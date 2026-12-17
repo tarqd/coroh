@@ -14,10 +14,16 @@ fn cfg() -> RoomConfig {
         room_name: "room".into(),
         host: HOST,
         host_name: "hosty".into(),
-        secret: Some([9; 16]),
+        code: Some(code()),
         allowlist: None,
         autosend: true,
     }
+}
+
+const CODE: &str = "K7QM-3XPD";
+
+fn code() -> JoinCode {
+    JoinCode::parse(CODE).unwrap()
 }
 
 fn room() -> Room {
@@ -25,7 +31,11 @@ fn room() -> Room {
 }
 
 fn hello(name: &str) -> GuestMsg {
-    GuestMsg::Hello { proto: PROTO_VERSION, name: name.into(), secret: Some([9; 16]) }
+    hello_with(name, Some(CODE))
+}
+
+fn hello_with(name: &str, code: Option<&str>) -> GuestMsg {
+    GuestMsg::Hello { proto: PROTO_VERSION, name: name.into(), code: code.map(Into::into) }
 }
 
 fn join(r: &mut Room, p: PeerId, name: &str) -> Vec<Effect> {
@@ -139,7 +149,7 @@ fn deny_bad_proto() {
     let p = pid(1);
     r.handle(RoomInput::Connected { peer: p }, 0);
     let fx = r.handle(
-        RoomInput::Guest { peer: p, msg: GuestMsg::Hello { proto: PROTO_VERSION + 1, name: "x".into(), secret: Some([9; 16]) } },
+        RoomInput::Guest { peer: p, msg: GuestMsg::Hello { proto: PROTO_VERSION + 1, name: "x".into(), code: Some(CODE.into()) } },
         0,
     );
     assert!(denied(&fx, p).contains("protocol"));
@@ -147,23 +157,107 @@ fn deny_bad_proto() {
 }
 
 #[test]
-fn deny_bad_or_missing_secret() {
+fn deny_wrong_or_missing_code() {
     let mut r = room();
-    for (b, secret) in [(1u8, Some([8; 16])), (2, None)] {
+    for (b, c, want) in [(1u8, Some("K7QM-3XPE"), "wrong join code"), (2, None, "needs a join code"), (3, Some("junk"), "wrong")] {
         let p = pid(b);
         r.handle(RoomInput::Connected { peer: p }, 0);
-        let fx = r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Hello { proto: PROTO_VERSION, name: "x".into(), secret } }, 0);
-        assert!(denied(&fx, p).contains("secret"));
+        let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("x", c) }, 0);
+        assert!(denied(&fx, p).contains(want), "{c:?}");
     }
     assert_eq!(r.members().len(), 1);
 }
 
 #[test]
-fn no_secret_room_accepts_any_secret() {
+fn code_input_is_forgiving() {
+    let mut r = room();
+    let p = pid(1);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("a", Some(" k7qm 3xpd ")) }, 0);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
+}
+
+#[test]
+fn no_code_room_accepts_anyone() {
     let mut c = cfg();
-    c.secret = None;
+    c.code = None;
     let mut r = Room::new(c, GRID);
-    let fx = join(&mut r, pid(1), "a");
+    r.handle(RoomInput::Connected { peer: pid(1) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(1), msg: hello_with("a", None) }, 0);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
+    // /kick in a code-less room doesn't try to rotate.
+    join(&mut r, pid(2), "b");
+    let fx = host(&mut r, "/kick b");
+    assert!(!fx.contains(&Effect::RotateCode));
+}
+
+#[test]
+fn kick_rotates_code_and_old_code_stops_working_immediately() {
+    let mut r = room();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let fx = host(&mut r, "/kick alice");
+    assert!(fx.contains(&Effect::RotateCode));
+    assert!(r.join_code().is_none());
+    // Before the new code arrives: everyone is denied, old code included,
+    // and so is a fresh identity (the kicked guest with a new key).
+    let fx = join(&mut r, pid(9), "alice2");
+    assert!(denied(&fx, pid(9)).contains("changing"));
+    // New code: host-only Notice with it; others just get a System line.
+    let new = JoinCode::parse("ABCD-EF12").unwrap();
+    let fx = r.handle(RoomInput::SetJoinCode(new.clone()), 5);
+    let host_notes = notices(&fx, Target::Host).join("\n");
+    assert!(host_notes.contains("ABCD-EF12"));
+    for e in &fx {
+        if let Effect::Broadcast(m) | Effect::SendTo(Target::Peer(_), m) = e {
+            assert!(!format!("{m:?}").contains("ABCD"), "code leaked to guests: {m:?}");
+        }
+    }
+    assert!(chats(&fx).iter().any(|c| c.text.contains("join code was changed")));
+    // Old code fails, new code works; bob stayed in throughout.
+    let fx = join(&mut r, pid(10), "x");
+    assert!(denied(&fx, pid(10)).contains("wrong"));
+    r.handle(RoomInput::Connected { peer: pid(11) }, 6);
+    let fx = r.handle(RoomInput::Guest { peer: pid(11), msg: hello_with("y", Some("abcd-ef12")) }, 6);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
+    assert!(r.members().iter().any(|m| m.name == "bob"));
+}
+
+#[test]
+fn code_and_rotate_are_host_only() {
+    let mut r = room();
+    join(&mut r, pid(1), "alice");
+    let fx = say(&mut r, pid(1), "/code");
+    assert!(notices(&fx, Target::Peer(pid(1)))[0].contains("host only"));
+    let fx = say(&mut r, pid(1), "/rotate");
+    assert!(!fx.contains(&Effect::RotateCode));
+    let fx = host(&mut r, "/code");
+    assert!(notices(&fx, Target::Host)[0].contains(CODE));
+    let fx = host(&mut r, "/rotate");
+    assert_eq!(fx, vec![Effect::RotateCode]);
+    let fx = host(&mut r, "/code");
+    assert!(notices(&fx, Target::Host)[0].contains("being changed"));
+}
+
+#[test]
+fn wrong_codes_are_rate_limited_room_wide() {
+    let mut r = room();
+    let mut tripped = 0;
+    for i in 0..CODE_FAIL_MAX {
+        let p = pid(i as u8 + 1);
+        r.handle(RoomInput::Connected { peer: p }, 100);
+        let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("g", Some("0000-0000")) }, 100);
+        tripped += notices(&fx, Target::Host).len();
+    }
+    assert_eq!(tripped, 1, "host told once when the limiter trips");
+    // Now even the right code is refused (no oracle) until the window passes.
+    let p = pid(200);
+    r.handle(RoomInput::Connected { peer: p }, 200);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello("ok") }, 200);
+    assert!(denied(&fx, p).contains("too many"));
+    let p = pid(201);
+    r.handle(RoomInput::Connected { peer: p }, 100 + CODE_FAIL_WINDOW_MS);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello("ok") }, 100 + CODE_FAIL_WINDOW_MS);
     assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
 }
 

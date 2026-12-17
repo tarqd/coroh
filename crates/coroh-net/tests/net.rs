@@ -18,7 +18,7 @@ fn hello(name: &str) -> GuestMsg {
     GuestMsg::Hello {
         proto: coroh_proto::PROTO_VERSION,
         name: name.into(),
-        secret: Some([7; 16]),
+        code: Some("ABCD-1234".into()),
     }
 }
 
@@ -31,7 +31,7 @@ async fn timed<F: std::future::Future>(f: F) -> F::Output {
 #[tokio::test]
 async fn ticket_roundtrip() {
     let host = HostEndpoint::bind(local()).await.unwrap();
-    let ticket = host.ticket([42; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
     let s = ticket.to_string();
     assert!(s.starts_with("coroh"), "{s}");
     let back: CorohTicket = s.parse().unwrap();
@@ -46,7 +46,7 @@ async fn ticket_roundtrip() {
 #[tokio::test]
 async fn host_guest_exchange() {
     let host = HostEndpoint::bind(local()).await.unwrap();
-    let ticket = host.ticket([7; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
 
     let mut guest = timed(dial(&ticket, hello("alice"), local())).await.unwrap();
     let mut hc = timed(host.accept()).await.unwrap();
@@ -103,7 +103,7 @@ async fn host_guest_exchange() {
 #[tokio::test]
 async fn connection_close_is_clean_none() {
     let host = HostEndpoint::bind(local()).await.unwrap();
-    let ticket = host.ticket([0; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
     let mut guest = timed(dial(&ticket, hello("bob"), local())).await.unwrap();
     let mut hc = timed(host.accept()).await.unwrap();
     assert!(timed(hc.rx.recv()).await.unwrap().is_some());
@@ -134,7 +134,7 @@ async fn connection_close_is_clean_none() {
 #[tokio::test]
 async fn two_concurrent_guests() {
     let host = HostEndpoint::bind(local()).await.unwrap();
-    let ticket = host.ticket([1; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
 
     let (a, b) = tokio::join!(
         dial(&ticket, hello("a"), local()),
@@ -180,7 +180,7 @@ async fn two_concurrent_guests() {
 #[tokio::test]
 async fn silent_client_does_not_block_others() {
     let host = HostEndpoint::bind(local()).await.unwrap();
-    let ticket = host.ticket([1; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
 
     // A client that connects but never opens a stream.
     let silent_ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -227,7 +227,7 @@ async fn stable_identity_via_secret_key() {
 
     let host = HostEndpoint::bind(opts(&host_key)).await.unwrap();
     assert_eq!(host.peer_id(), peer_id(&host_key.public()));
-    let ticket = host.ticket([3; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
     assert_eq!(ticket.addr.id, host_key.public());
     host.close().await;
     drop(host);
@@ -235,7 +235,7 @@ async fn stable_identity_via_secret_key() {
     // Rebind with the same key: same identity, new ticket still dialable.
     let host = HostEndpoint::bind(opts(&host_key)).await.unwrap();
     assert_eq!(host.peer_id(), peer_id(&host_key.public()));
-    let ticket = host.ticket([3; 16]).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
 
     let guest = timed(dial(&ticket, hello("g"), opts(&guest_key)))
         .await

@@ -84,9 +84,19 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 ## Networking — iroh
 
 [iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
-separate relay. `coroh host` prints a **ticket** (`iroh-tickets`: host id +
-addr + room secret); `coroh join <ticket>` dials it. Guest identity = iroh
-public key; host keeps an **allowlist** (gate by *who*, not by link knowledge).
+separate relay. `coroh host` prints two things:
+
+- a **ticket** (`iroh-tickets`: host id + addrs) — *where* the room is. Not a
+  secret by itself; it never admits anyone.
+- a **join code** (8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) — *that
+  you're invited*. Share it separately. Every `/kick` (and host `/rotate`)
+  invalidates it instantly and mints a new one shown only to the host, so a
+  kicked guest can't rejoin with a fresh identity and a forwarded ticket+code
+  stops working. Guests already in stay. Wrong codes are rate-limited
+  room-wide (30/min), so online guessing is hopeless.
+
+`coroh join <ticket> [code]` dials it (prompts for the code). Guest identity =
+iroh public key; `--allow` adds an **allowlist** (gate by *who*) on top.
 
 Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 `iroh-gossip` 0.103, `iroh-docs` 0.101, `loro` 1.21, `rmcp` 3.15,
@@ -94,8 +104,9 @@ Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 
 ## Components (one binary, modes)
 
-- `coroh host -- <agent cmd>` — launches the agent in a PTY it owns, runs the
-  composed TUI for the host, starts the iroh endpoint, prints the ticket.
+- `coroh host [-- <claude args>]` — launches `claude` in a PTY it owns (args
+  after `--` pass through to claude), runs the composed TUI for the host,
+  starts the iroh endpoint, prints the ticket + join code.
 - `coroh join <ticket>` — connects; renders the same composed TUI (agent pane
   read-only, chat interactive).
 - internal **Claude hook shim** — emits the `seen` ack (`UserPromptSubmit`) and
@@ -191,7 +202,8 @@ editable* state — e.g. a reorderable `@claude` queue guests vote on. Deferred.
   as your user's approval…"). coroh keeps its own label on top.
 - No permission passthrough to guests — socket-delivered messages can't approve
   tool use or run slash commands (verified behavior).
-- Host veto = `/autosend off` + `/mute` + `/kick`; allowlist by iroh key.
+- Host veto = `/autosend off` + `/mute` + `/kick` (kick rotates the join code);
+  optional allowlist by iroh key.
 - **Caveat:** the mirror shows the whole screen, secrets included, and redaction
   is hard on raw ANSI. Same exposure as any screen-share; redaction is a later
   iteration.

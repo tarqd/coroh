@@ -31,7 +31,7 @@ use coroh_mirror::{CommandSpec, MirrorEvent, PtyHost, ScreenMirror};
 use coroh_net::{FrameSender, HostEndpoint, NetOptions};
 use coroh_proto::{DeliveryStatus, GridSize, GuestMsg, HostMsg, PeerId, Role};
 use coroh_room::delivery::{ClaudeSocket, ClaudeTarget, DeliveryAdapter, PtyStdin};
-use coroh_room::{AgentMessage, Effect, Room, RoomConfig, RoomInput, Target};
+use coroh_room::{AgentMessage, Effect, JoinCode, Room, RoomConfig, RoomInput, Target};
 use coroh_tui::{ChatUi, UiAction};
 use crossterm::event::Event;
 use iroh::endpoint::Connection;
@@ -89,10 +89,9 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
     let allowlist = parse_allowlist(&a.allow)?;
 
-    let command = if a.command.is_empty() { vec!["claude".to_string()] } else { a.command.clone() };
     let spec = CommandSpec {
-        program: command[0].clone(),
-        args: command[1..].to_vec(),
+        program: a.agent.clone(),
+        args: a.claude_args.clone(),
         cwd: None,
         env: vec![("COROH".into(), "1".into()), ("TERM".into(), "xterm-256color".into())],
     };
@@ -107,14 +106,15 @@ pub async fn run(a: HostArgs) -> Result<()> {
             .context("binding iroh endpoint")?,
     );
     let me = endpoint.peer_id();
-    let room_secret: [u8; 16] = rand::random();
-    let ticket = endpoint.ticket(room_secret).await.context("building ticket")?.to_string();
-    if let Some(path) = &a.ticket_file {
-        keyfile::write_private(path, &ticket)?;
-    }
-    eprintln!("coroh: share this ticket:\n\n  {ticket}\n");
+    let ticket = endpoint.ticket().await.context("building ticket")?.to_string();
+    let code = JoinCode::random();
+    let ticket_file = a.ticket_file.clone();
+    write_ticket_file(ticket_file.as_deref(), &ticket, &code)?;
+    eprintln!("coroh: share the ticket and the join code (ideally over different channels):\n");
+    eprintln!("  ticket: {ticket}\n  code:   {code}\n");
 
-    let pty = PtyHost::spawn(spec.clone(), grid, 1024).with_context(|| format!("spawning {:?}", command))?;
+    let pty = PtyHost::spawn(spec.clone(), grid, 1024)
+        .with_context(|| format!("starting `{}` (is it installed and on PATH?)", spec.program))?;
     let deliverer = Deliverer::new(a.deliver, &spec, &pty, a.sessions_dir.clone())?;
 
     let room = Room::new(
@@ -122,7 +122,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
             room_name: a.room.clone(),
             host: me,
             host_name: a.name.clone(),
-            secret: Some(room_secret),
+            code: Some(code.clone()),
             allowlist,
             autosend: !a.no_autosend,
         },
@@ -134,10 +134,10 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let (deliver_tx, deliver_rx) = mpsc::channel::<AgentMessage>(DELIVERY_QUEUE);
 
     let delivery_task = tokio::spawn(delivery_worker(deliverer, deliver_rx, loop_tx.clone()));
-    let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx));
+    let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx, ticket.clone(), ticket_file));
     let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
 
-    let result = ui_loop(&a, &ticket, pty.clone(), loop_tx, ui_rx, !a.no_autosend).await;
+    let result = ui_loop(&a, &ticket, &code, pty.clone(), loop_tx, ui_rx, !a.no_autosend).await;
 
     pty.kill();
     accept_task.abort();
@@ -148,6 +148,14 @@ pub async fn run(a: HostArgs) -> Result<()> {
     }
     eprintln!("coroh: session ended. ticket was:\n  {ticket}");
     result
+}
+
+/// `--ticket-file`: ticket on line 1, current join code on line 2.
+fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: &JoinCode) -> Result<()> {
+    match path {
+        Some(p) => keyfile::write_private(p, &format!("{ticket}\n{code}\n")),
+        None => Ok(()),
+    }
 }
 
 fn parse_allowlist(hexes: &[String]) -> Result<Option<HashSet<PeerId>>> {
@@ -264,6 +272,8 @@ struct Ctx {
     guests: HashMap<PeerId, GuestSlot>,
     ui_tx: mpsc::UnboundedSender<HostMsg>,
     deliver_tx: mpsc::Sender<AgentMessage>,
+    ticket: String,
+    ticket_file: Option<PathBuf>,
 }
 
 async fn room_loop(
@@ -271,8 +281,10 @@ async fn room_loop(
     mut rx: mpsc::UnboundedReceiver<LoopIn>,
     ui_tx: mpsc::UnboundedSender<HostMsg>,
     deliver_tx: mpsc::Sender<AgentMessage>,
+    ticket: String,
+    ticket_file: Option<PathBuf>,
 ) {
-    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx };
+    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx, ticket, ticket_file };
 
     while let Some(inp) = rx.recv().await {
         let input = match inp {
@@ -347,6 +359,15 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                 if let Some(slot) = ctx.guests.remove(&p) {
                     close_slot(slot);
                 }
+            }
+            Effect::RotateCode => {
+                // Answer inline: the room denies every join until it has a
+                // new code, so there's no window where the old one works.
+                let code = JoinCode::random();
+                if let Err(e) = write_ticket_file(ctx.ticket_file.as_deref(), &ctx.ticket, &code) {
+                    tracing::warn!("updating ticket file: {e:#}");
+                }
+                apply(room, RoomInput::SetJoinCode(code), ctx);
             }
             Effect::Deliver(msg) => {
                 let id = msg.id;
@@ -515,6 +536,7 @@ async fn recv_mirror(
 async fn ui_loop(
     a: &HostArgs,
     ticket: &str,
+    code: &JoinCode,
     pty: PtyHost,
     loop_tx: mpsc::UnboundedSender<LoopIn>,
     mut ui_rx: mpsc::UnboundedReceiver<HostMsg>,
@@ -524,6 +546,7 @@ async fn ui_loop(
     ui.set_autosend(autosend);
     ui.set_connection_status("hosting".into());
     ui.notice(format!("ticket: {ticket}"));
+    ui.notice(format!("join code: {code}  (rotates on /kick; /code shows it, /rotate changes it)"));
     ui.notice("Ctrl-] switch focus (agent/chat) · Ctrl-\\ collapse chat · Ctrl-Q quit".into());
 
     let (snap, sub) = pty.snapshot_and_subscribe();

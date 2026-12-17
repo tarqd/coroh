@@ -22,8 +22,16 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     let ticket: CorohTicket = a.ticket.trim().parse().context("invalid ticket")?;
     let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
 
+    let code = match &a.code {
+        Some(c) => c.clone(),
+        None => prompt_code()?,
+    };
+    if coroh_room::JoinCode::parse(&code).is_none() {
+        bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
+    }
+
     eprintln!("coroh: connecting…");
-    let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), secret: Some(ticket.secret) };
+    let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), code: Some(code) };
     let conn = dial(&ticket, hello, NetOptions { secret_key, no_relay: a.no_relay })
         .await
         .context("connecting to host")?;
@@ -149,4 +157,13 @@ fn clean(s: &str) -> String {
         .filter(|c| !c.is_control())
         .take(200)
         .collect()
+}
+
+fn prompt_code() -> Result<String> {
+    use std::io::{BufRead, Write};
+    eprint!("join code: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).context("reading join code")?;
+    Ok(line.trim().to_string())
 }

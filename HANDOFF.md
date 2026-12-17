@@ -12,10 +12,11 @@ independent reviews found 25 issues (incl. a guest→shell newline injection and
 a host wedge); all fixed and re-verified with a hostile client.
 
 ```
-cargo build && target/debug/coroh host [--no-autosend] [--allow <peer-hex>] -- claude
-target/debug/coroh join <ticket>          # coroh id  → your peer id for --allow
+cargo build && target/debug/coroh host [--no-autosend] [--allow <peer-hex>] [-- <claude args>]
+target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
 # keys: Ctrl-] pane/chat focus (host) · Ctrl-\ collapse chat · Ctrl-Q quit
-# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick
+# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick /code /rotate
+# testing without claude: coroh host --agent bash -- --norc   (hidden flag)
 ```
 Workspace (`crates/`): `coroh-proto` (wire v1, codec) · `coroh-mirror` (PTY +
 vt100 snapshot/stream) · `coroh-room` (sans-IO room + ClaudeSocket/PtyStdin
@@ -31,8 +32,9 @@ contract.
   `claude --plugin-dir plugin/coroh`. Plugin renamed `coroh-probe` → `coroh`
   (delete any old `~/.claude/dev-mods/*/coroh-probe/`). `/coroh say` removed
   (args may reach the model); chat = `;msg` or the band field.
-- **Kick/mute are bypassable with a fresh key** unless `--allow` is used (one
-  room secret per session). Needs secret rotation / `/lock`.
+- Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
+  Mute is still per-key (a muted guest could rejoin with a fresh key *if* they
+  have the current code).
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
 - Mod ↔ daemon sidecar wiring (step 3) not started; mod and binary are separate.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).

@@ -26,11 +26,11 @@
 //!   entry so late joiners' `ChatHistory` shows the latest status.
 //! - Commands. Anyone: `/who` (Notice to sender). Host only: `/autosend on|off`,
 //!   `/mute <name|peer-prefix>`, `/unmute …`, `/kick …`, `/approve <id>`,
-//!   `/deny <id> [reason]`. Non-host using host commands → Notice "host only".
+//!   `/deny <id> [reason]`, `/code`, `/rotate`. Non-host using host commands → Notice "host only".
 //!   Mode changes / mutes / kicks produce a System chat line. Unknown command →
 //!   Notice. (`/collapse` is client-local and never reaches the room.)
-//! - Join: `GuestMsg::Hello` validated against proto version, room secret,
-//!   allowlist (if set), and the kicked set. Reject → `SendTo` Denied +
+//! - Join: `GuestMsg::Hello` validated against proto version, the kicked
+//!   set, the **join code** (see "Join codes"), and the allowlist (if set). Reject → `SendTo` Denied +
 //!   `Disconnect`. Accept → the effects below, **in this order** (the
 //!   integration layer relies on `Welcome` being the first frame a joiner
 //!   gets, and must treat the peer as joined for `Broadcast` from then on):
@@ -43,7 +43,24 @@
 //! - `/autosend` changing the value → System line + `Broadcast(RoomState)`.
 //! - Any GuestMsg from a peer that hasn't completed Hello → Disconnect.
 //! - Leave / Bye → remove, broadcast Presence + System line.
-//! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set.
+//! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set,
+//!   and **rotate the join code** (below).
+//!
+//! ## Join codes
+//! The ticket is only the room's address; a guest also needs the current
+//! [`JoinCode`] (`RoomConfig::code`; `None` = no code, for tests/LAN).
+//! - `/kick` and host `/rotate` invalidate the code **immediately** — from that
+//!   input on, every Hello is denied ("join code is changing") — and emit
+//!   [`Effect::RotateCode`]. The integration layer generates a fresh code and
+//!   feeds it back as [`RoomInput::SetJoinCode`] (it should do so inline, in
+//!   the same step). The new code goes to the host only (Notice); everyone
+//!   gets a System line that the code changed. Guests already in the room are
+//!   unaffected.
+//! - `/code` (host only) shows the current code.
+//! - Wrong codes are rate-limited **room-wide** (not per peer: identities are
+//!   free): at most [`CODE_FAIL_MAX`] failures per [`CODE_FAIL_WINDOW_MS`];
+//!   beyond that every Hello is denied without checking the code until the
+//!   window frees up. The host gets one Notice when the limiter trips.
 //! - Name collisions between guests are allowed (identity is the PeerId);
 //!   presence shows both.
 //!
@@ -88,8 +105,8 @@
 //!   re-sent. A legitimate reconnect arrives as `Disconnected` (old
 //!   connection) then `Connected` + Hello and joins normally. (A `Connected`
 //!   for a peer that is still joined is ignored, so its Hello hits this rule.)
-//! - Hello validation order: proto version → kicked → own host id → secret →
-//!   allowlist → rate limit. First failure wins.
+//! - Hello validation order: proto version → kicked → own host id → join code
+//!   → allowlist → rate limit. First failure wins.
 //! - Frames from unknown peers (never `Connected`, or already kicked/left) →
 //!   `Disconnect` only. `Disconnected` for unknown peers → no effects.
 //! - `Bye` → leave handling followed by `Disconnect`.
@@ -112,14 +129,17 @@
 //!   if no name matches, hex prefix of the full peer id. >1 match → Notice
 //!   listing candidates; 0 → Notice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, Member, MsgId, PROTO_VERSION,
     PeerId, Role, Seq, TimestampMs,
 };
 
+pub mod code;
 pub mod delivery;
+
+pub use code::JoinCode;
 
 /// Max characters kept from a guest's Hello name (before any
 /// [`RESERVED_NAME_SUFFIX`]).
@@ -142,6 +162,10 @@ pub const RATE_BURST: u64 = 10;
 pub const RATE_PER_SEC: u64 = 2;
 /// Minimum gap between two "slow down" Notices to the same guest.
 pub const RATE_NOTICE_INTERVAL_MS: u64 = 1000;
+/// Room-wide wrong-join-code limiter: max failures per window.
+pub const CODE_FAIL_MAX: usize = 30;
+/// Room-wide wrong-join-code limiter window.
+pub const CODE_FAIL_WINDOW_MS: u64 = 60_000;
 /// Prune idle rate buckets of absent peers once the map reaches this size.
 const BUCKET_PRUNE_AT: usize = 4096;
 
@@ -151,8 +175,8 @@ pub struct RoomConfig {
     pub room_name: String,
     pub host: PeerId,
     pub host_name: String,
-    /// If `Some`, Hello must carry exactly this secret.
-    pub secret: Option<[u8; 16]>,
+    /// Join code guests must present. `None` = no code required.
+    pub code: Option<JoinCode>,
     /// If `Some`, only these peers (plus the host) may join.
     pub allowlist: Option<HashSet<PeerId>>,
     /// Initial `/autosend` state (DESIGN default: on).
@@ -207,6 +231,9 @@ pub enum RoomInput {
     DeliveryUpdate { id: MsgId, status: DeliveryStatus },
     /// The agent screen changed size (for Welcome of future joiners).
     GridChanged(GridSize),
+    /// A fresh join code, in answer to [`Effect::RotateCode`] (or to replace
+    /// the code at any time).
+    SetJoinCode(JoinCode),
 }
 
 /// Who a frame goes to. The host's own TUI is a recipient too, so the host
@@ -234,6 +261,9 @@ pub enum Effect {
     /// Hand this message to the delivery adapter. Results come back as
     /// `RoomInput::DeliveryUpdate`.
     Deliver(AgentMessage),
+    /// The join code was invalidated (kick or `/rotate`); all joins are denied
+    /// until the integration layer answers with `RoomInput::SetJoinCode`.
+    RotateCode,
 }
 
 /// Who typed a line.
@@ -297,6 +327,15 @@ impl Bucket {
     }
 }
 
+/// Join-code state.
+enum CodeState {
+    /// No code required.
+    Open,
+    Active(JoinCode),
+    /// Invalidated; waiting for `SetJoinCode`. Denies every join.
+    Rotating,
+}
+
 /// The room state machine.
 pub struct Room {
     cfg: RoomConfig,
@@ -312,6 +351,9 @@ pub struct Room {
     log: Vec<ChatEntry>,
     agent: HashMap<MsgId, AgentRecord>,
     buckets: HashMap<PeerId, Bucket>,
+    code: CodeState,
+    /// Timestamps of recent wrong-code attempts (room-wide).
+    code_fails: VecDeque<TimestampMs>,
     next_seq: Seq,
     next_msg_id: MsgId,
 }
@@ -321,7 +363,13 @@ impl Room {
     pub fn new(mut cfg: RoomConfig, grid: GridSize) -> Self {
         cfg.host_name = sanitize_name(&cfg.host_name, &cfg.host);
         let autosend = cfg.autosend;
+        let code = match cfg.code.take() {
+            Some(c) => CodeState::Active(c),
+            None => CodeState::Open,
+        };
         Room {
+            code,
+            code_fails: VecDeque::new(),
             cfg,
             grid,
             autosend,
@@ -356,6 +404,7 @@ impl Room {
             RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, now_ms, &mut fx),
             RoomInput::DeliveryUpdate { id, status } => self.on_delivery_update(id, status, &mut fx),
             RoomInput::GridChanged(g) => self.grid = g,
+            RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
         }
         fx
     }
@@ -388,6 +437,14 @@ impl Room {
         &self.log
     }
 
+    /// The current join code (`None` if the room has none or it's rotating).
+    pub fn join_code(&self) -> Option<&JoinCode> {
+        match &self.code {
+            CodeState::Active(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Current agent grid (as sent in Welcome).
     pub fn grid(&self) -> GridSize {
         self.grid
@@ -415,8 +472,8 @@ impl Room {
         let joined = self.is_joined(&peer);
         let pending = self.pending.contains(&peer);
         match msg {
-            GuestMsg::Hello { proto, name, secret } if pending && !joined => {
-                self.on_hello(peer, proto, &name, secret, now_ms, fx)
+            GuestMsg::Hello { proto, name, code } if pending && !joined => {
+                self.on_hello(peer, proto, &name, code.as_deref(), now_ms, fx)
             }
             _ if !joined => {
                 // Pre-Hello frame, or a peer we don't know (left / kicked).
@@ -471,7 +528,14 @@ impl Room {
         false
     }
 
-    fn deny_reason(&self, peer: &PeerId, proto: u16, secret: Option<[u8; 16]>) -> Option<String> {
+    fn deny_reason(
+        &mut self,
+        peer: &PeerId,
+        proto: u16,
+        code: Option<&str>,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) -> Option<String> {
         if proto != PROTO_VERSION {
             return Some(format!(
                 "protocol version mismatch (host {PROTO_VERSION}, you {proto})"
@@ -483,11 +547,8 @@ impl Room {
         if *peer == self.cfg.host {
             return Some("cannot join as the host's own id".into());
         }
-        if let Some(want) = &self.cfg.secret {
-            let ok = secret.is_some_and(|got| ct_eq(want, &got));
-            if !ok {
-                return Some("bad room secret".into());
-            }
+        if let Some(reason) = self.check_code(code, now_ms, fx) {
+            return Some(reason);
         }
         if let Some(allow) = &self.cfg.allowlist
             && !allow.contains(peer)
@@ -502,12 +563,12 @@ impl Room {
         peer: PeerId,
         proto: u16,
         raw_name: &str,
-        secret: Option<[u8; 16]>,
+        code: Option<&str>,
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
     ) {
         self.pending.remove(&peer);
-        let reason = self.deny_reason(&peer, proto, secret).or_else(|| {
+        let reason = self.deny_reason(&peer, proto, code, now_ms, fx).or_else(|| {
             (!self.bucket(peer, now_ms).take(now_ms))
                 .then(|| "joining too fast; try again in a few seconds".to_string())
         });
@@ -541,6 +602,59 @@ impl Room {
         fx.push(Effect::SendTo(to, HostMsg::RoomState { autosend: self.autosend }));
         self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
         fx.push(Effect::SendSnapshot(peer));
+    }
+
+    // ---- join codes -----------------------------------------------------
+
+    fn check_code(&mut self, input: Option<&str>, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> Option<String> {
+        let code = match &self.code {
+            CodeState::Open => return None,
+            CodeState::Rotating => {
+                return Some("the join code is changing; ask the host for the new code".into());
+            }
+            CodeState::Active(c) => c,
+        };
+        while self.code_fails.front().is_some_and(|t| now_ms.saturating_sub(*t) >= CODE_FAIL_WINDOW_MS) {
+            self.code_fails.pop_front();
+        }
+        if self.code_fails.len() >= CODE_FAIL_MAX {
+            return Some("too many wrong join codes recently; try again in a minute".into());
+        }
+        if input.is_some_and(|i| code.matches(i)) {
+            return None;
+        }
+        self.code_fails.push_back(now_ms);
+        if self.code_fails.len() == CODE_FAIL_MAX {
+            Self::notice(
+                fx,
+                Target::Host,
+                format!(
+                    "{CODE_FAIL_MAX} wrong join codes in the last minute; joins are paused briefly. \
+                     /rotate if you think the code leaked."
+                ),
+            );
+        }
+        Some(if input.is_some() { "wrong join code" } else { "this room needs a join code" }.into())
+    }
+
+    /// Invalidate the current code now and ask the integration layer for a
+    /// new one. No-op for rooms without codes.
+    fn start_rotation(&mut self, fx: &mut Vec<Effect>) {
+        if matches!(self.code, CodeState::Open) {
+            return;
+        }
+        self.code = CodeState::Rotating;
+        fx.push(Effect::RotateCode);
+    }
+
+    fn set_code(&mut self, code: JoinCode, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        let was_set = !matches!(self.code, CodeState::Open);
+        Self::notice(fx, Target::Host, format!("join code is now {code} (share it only with people you want in)"));
+        self.code = CodeState::Active(code);
+        self.code_fails.clear();
+        if was_set {
+            self.system("the join code was changed".into(), now_ms, fx);
+        }
     }
 
     /// Remove a joined guest; broadcast Presence + System line `"<name> <verb>"`.
@@ -701,7 +815,10 @@ impl Room {
             None => (cmd, ""),
         };
         let name = name.to_ascii_lowercase();
-        let host_only = matches!(name.as_str(), "autosend" | "mute" | "unmute" | "kick" | "approve" | "deny");
+        let host_only = matches!(
+            name.as_str(),
+            "autosend" | "mute" | "unmute" | "kick" | "approve" | "deny" | "code" | "rotate"
+        );
         if host_only && sender != Sender::Host {
             Self::notice(fx, to, format!("host only: /{name}"));
             return;
@@ -784,7 +901,22 @@ impl Room {
                         fx.push(Effect::Disconnect(peer));
                         self.kicked.insert(peer);
                         self.leave(peer, "was kicked by the host", now_ms, fx);
+                        // They may have shared ticket + code; a fresh identity
+                        // must not get back in.
+                        self.start_rotation(fx);
                     }
+                }
+            }
+            "code" => match &self.code {
+                CodeState::Open => Self::notice(fx, to, "this room has no join code"),
+                CodeState::Rotating => Self::notice(fx, to, "the join code is being changed"),
+                CodeState::Active(c) => Self::notice(fx, to, format!("join code: {c}")),
+            },
+            "rotate" => {
+                if matches!(self.code, CodeState::Open) {
+                    Self::notice(fx, to, "this room has no join code");
+                } else {
+                    self.start_rotation(fx);
                 }
             }
             "approve" | "deny" => {
@@ -920,9 +1052,6 @@ fn bound_reason(status: DeliveryStatus) -> DeliveryStatus {
     }
 }
 
-fn ct_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
 
 fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }

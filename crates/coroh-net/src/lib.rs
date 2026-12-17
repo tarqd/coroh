@@ -16,7 +16,9 @@
 //! - **Close**: [`FrameSender::finish`] flushes and finishes the send stream;
 //!   integration calls it on `Effect::Disconnect` before dropping the
 //!   connection. `FrameReceiver::recv` returns `Ok(None)` on clean close.
-//! - **Ticket**: `CorohTicket` = host `EndpointAddr` + 16-byte room secret,
+//! - **Ticket**: `CorohTicket` = host `EndpointAddr` only — the room's *address*.
+//!   Admission is a separate short join code (coroh-room) that the host shares
+//!   out of band and rotates on kick; a ticket alone never admits anyone.
 //!   serialized via `iroh-tickets` (`Ticket` trait, kind `"coroh"`), so it
 //!   round-trips through `Display`/`FromStr`.
 //! - **Relays**: default iroh discovery/relays are acceptable (they only help
@@ -91,37 +93,36 @@ pub enum NetError {
 
 // ---------------------------------------------------------------- ticket
 
-/// Join ticket: how to reach the host + the room secret.
+/// Join ticket: how to reach the host. Carries no secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorohTicket {
     pub addr: iroh::EndpointAddr,
-    pub secret: [u8; 16],
 }
 
 /// Private wire format. The postcard enum discriminant is the first byte and
 /// doubles as the format version: append variants, never reorder.
 #[derive(Serialize, Deserialize)]
 enum TicketWire {
+    /// Pre-join-code tickets (embedded a room secret). Decoded, secret ignored.
     V0 {
         addr: iroh::EndpointAddr,
         secret: [u8; 16],
     },
+    /// Address only.
+    V1 { addr: iroh::EndpointAddr },
 }
 
 impl Ticket for CorohTicket {
     const KIND: &'static str = "coroh";
 
     fn encode_bytes(&self) -> Vec<u8> {
-        let wire = TicketWire::V0 {
-            addr: self.addr.clone(),
-            secret: self.secret,
-        };
+        let wire = TicketWire::V1 { addr: self.addr.clone() };
         postcard::to_stdvec(&wire).expect("postcard serialization of ticket cannot fail")
     }
 
     fn decode_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
-        let TicketWire::V0 { addr, secret } = postcard::from_bytes(bytes)?;
-        Ok(Self { addr, secret })
+        let (TicketWire::V0 { addr, .. } | TicketWire::V1 { addr }) = postcard::from_bytes(bytes)?;
+        Ok(Self { addr })
     }
 }
 
@@ -294,14 +295,14 @@ impl HostEndpoint {
         &self.endpoint
     }
 
-    /// Ticket for this endpoint with `secret`. May wait briefly for the
+    /// Ticket (address) for this endpoint. May wait briefly for the
     /// endpoint to learn its addresses (relay / direct).
     ///
     /// With relays: waits up to [`TICKET_ONLINE_TIMEOUT`] for a home relay
     /// connection, then snapshots the current address (relay URL + direct
     /// addrs). With `no_relay`: returns immediately with the direct addrs
     /// plus loopback addrs for the bound ports (same-host guests).
-    pub async fn ticket(&self, secret: [u8; 16]) -> Result<CorohTicket, NetError> {
+    pub async fn ticket(&self) -> Result<CorohTicket, NetError> {
         if !self.no_relay
             && tokio::time::timeout(TICKET_ONLINE_TIMEOUT, self.endpoint.online())
                 .await
@@ -320,7 +321,7 @@ impl HostEndpoint {
         if addr.is_empty() {
             return Err(NetError::Ticket("endpoint has no known addresses".into()));
         }
-        Ok(CorohTicket { addr, secret })
+        Ok(CorohTicket { addr })
     }
 
     /// Next incoming guest (connection established + bi stream accepted).

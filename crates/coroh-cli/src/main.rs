@@ -1,11 +1,12 @@
 //! `coroh` binary — the integration layer.
 //!
 //! Owns all IO and wires the crates together:
-//! - `coroh host [opts] [-- <agent cmd…>]` — spawn the agent in a PTY
+//! - `coroh host [opts] [-- <claude args…>]` — run `claude` in a PTY
 //!   (coroh-mirror), run the room (coroh-room), accept guests over iroh
-//!   (coroh-net), draw the composed TUI (coroh-tui).
-//! - `coroh join <ticket> [opts]` — dial a host and draw the same TUI with a
-//!   read-only agent pane.
+//!   (coroh-net), draw the composed TUI (coroh-tui). Prints a **ticket** (where
+//!   the room is) and a **join code** (what admits you; rotates on `/kick`).
+//! - `coroh join <ticket> [code]` — dial a host and draw the same TUI with a
+//!   read-only agent pane. Prompts for the code if not given.
 //!
 //! The terminal is in raw/alternate-screen mode while running, so logs go to a
 //! file (`--log <path>` or `$COROH_LOG`), never stderr.
@@ -32,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Host a session: run the agent and share it.
+    /// Host a session: run claude and share it. Args after `--` go to claude.
     Host(HostArgs),
     /// Join a hosted session with a ticket.
     Join(JoinArgs),
@@ -45,6 +46,9 @@ pub struct HostArgs {
     /// Your display name.
     #[arg(long, default_value_t = default_name())]
     pub name: String,
+    /// Agent program to run instead of `claude` (testing / other agents).
+    #[arg(long, hide = true, default_value = "claude")]
+    pub agent: String,
     /// Room name shown to guests.
     #[arg(long, default_value = "coroh")]
     pub room: String,
@@ -70,17 +74,18 @@ pub struct HostArgs {
     /// Disable iroh relays/discovery (direct addresses only, e.g. LAN).
     #[arg(long)]
     pub no_relay: bool,
-    /// Also write the ticket to this file (scripts, tests).
+    /// Also write the ticket and join code to this file, one per line
+    /// (scripts, tests). Created 0600; the code line is updated on rotation.
     #[arg(long)]
     pub ticket_file: Option<PathBuf>,
-    /// Agent command (default: `claude`).
-    #[arg(last = true)]
-    pub command: Vec<String>,
+    /// Arguments passed through to `claude` (everything after `--`).
+    #[arg(last = true, value_name = "CLAUDE_ARGS")]
+    pub claude_args: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DeliverMode {
-    /// `claude` agent → Claude inbox socket; anything else → PTY stdin.
+    /// `claude` → Claude inbox socket; other agents → off.
     Auto,
     /// Claude Code cross-session inbox socket.
     Claude,
@@ -92,8 +97,10 @@ pub enum DeliverMode {
 
 #[derive(clap::Args)]
 pub struct JoinArgs {
-    /// Ticket printed by `coroh host`.
+    /// Ticket printed by `coroh host` (where the room is).
     pub ticket: String,
+    /// Join code from the host (e.g. K7QM-3XPD). Prompted for if omitted.
+    pub code: Option<String>,
     /// Your display name.
     #[arg(long, default_value_t = default_name())]
     pub name: String,

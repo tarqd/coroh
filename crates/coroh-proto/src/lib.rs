@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -145,13 +145,15 @@ pub struct ChatEntry {
 /// guest → host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuestMsg {
-    /// First frame on a connection. `secret` must match the ticket's room
-    /// secret (when the room has one). Identity comes from the transport
-    /// (iroh key), never from this frame.
+    /// First frame on a connection. `code` is the room's join code as the
+    /// user typed it (the host normalizes case/dashes/look-alikes). The ticket
+    /// only says where the room is; the code is what admits you, and the host
+    /// rotates it on every kick. Identity comes from the transport (iroh key),
+    /// never from this frame.
     Hello {
         proto: u16,
         name: String,
-        secret: Option<[u8; 16]>,
+        code: Option<String>,
     },
     /// A line the guest typed in their chat drawer. The host decides whether
     /// it is chat, `@claude`, or a slash command. `client_ref` is echoed back
@@ -173,7 +175,7 @@ pub enum HostMsg {
         room_name: String,
         grid: GridSize,
     },
-    /// Hello rejected (bad secret, not allowlisted, proto mismatch, kicked).
+    /// Hello rejected (wrong join code, not allowlisted, proto mismatch, kicked).
     /// The host closes the connection after sending this.
     Denied { reason: String },
     /// Full chat log so far (late joiners), ascending by seq.
@@ -226,7 +228,7 @@ mod tests {
             assert_eq!(used, b.len());
             assert_eq!(back, m);
         }
-        let g = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), secret: Some([1; 16]) };
+        let g = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), code: Some("K7QM-3XPD".into()) };
         let b = codec::encode(&g).unwrap();
         assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, g);
     }
