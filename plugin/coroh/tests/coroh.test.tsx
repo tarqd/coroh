@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import type { SidecarInject } from '../types'
+import { ASIDE_SENT } from '../hooks/register'
 
 const CMD = {
   origin: { kind: 'composer' },
@@ -124,7 +125,8 @@ test('/aside sends the line through the bridge, and its text never reaches the e
   const out = await $.command.run({ ...CMD, command: 'aside', args: '@claude run the tests' })
   expect(engineArgs).toEqual([''])
   expect(out.isTextDisplayOnly).toBe(true)
-  expect(out.text).toBeUndefined()
+  // A confirmation (not "no answer came back"); it never repeats the text.
+  expect(out.text).toBe(ASIDE_SENT)
   const say = eng.runs.find(r => r.argv[1] === 'bridge')
   expect(say).toEqual({ argv: [BIN, 'bridge', 'say', '--socket', SOCK], stdin: '@claude run the tests\n' })
 

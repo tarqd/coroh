@@ -15,11 +15,14 @@ import type { BridgeLine, ChatRowData, Delivery, SidecarInject, SidecarResult, I
 //   The terminal is mirrored to guests, so they read the chat there too.
 // - `/aside <text>` sends a line to the room as the host (chat, `@claude …`
 //   or a room `/command`); the row comes back through the watcher. The hook
-//   rewrites the command's arguments to "" before it runs (`next({ ...e,
-//   args: '' })`), so neither of the command's rows nor its history line holds
-//   the text ("both of the command's rows and its prompt-history line then
-//   hold the arguments as it left them": reference.md); its own answer is
-//   display-only. Checked on this build: the model can't see the text.
+//   blanks the command's arguments before it runs (`next({ ...e, args: '' })`),
+//   so the stored rows and the history line never hold the text. What the
+//   model does read is the harness's local-command record: a caveat, the
+//   command with empty args, and this hook's answer — `isTextDisplayOnly`
+//   doesn't take those rows out of requests. Avoiding even that would mean a
+//   `prompt.submit` drop, which never fires for a registered command at the
+//   interactive prompt (and an unregistered one shows "Unknown command"
+//   noise). Checked on this build with canaries: the text never reaches it.
 // - `@claude` lines reach the model only through the room's delivery adapter
 //   (the inbox socket), as an untrusted peer message.
 //
@@ -68,6 +71,9 @@ const HELP = [
   '  /aside <msg>                  chat with the room (also @claude <msg>, /who, /help …)',
   '  /coroh ask [--pid N] <text>   inject <text> via the inbox socket (default: this session)',
 ].join('\n')
+
+/** `/aside`'s answer when the line reached the room. */
+export const ASIDE_SENT = 'sent to the room (Claude sees only that /aside ran)'
 
 /** Where the host's bridge is, when this session runs under `coroh host`. */
 async function bridge($: $): Promise<{ bin: string; socket: string } | undefined> {
@@ -261,7 +267,8 @@ export const register: Register = on => {
     await next({ ...e, args: '' }).catch(() => undefined)
     if (!text) return { text: 'usage: /aside <message>', isTextDisplayOnly: true as const }
     const err = await say($, text)
-    return err ? { text: err, isTextDisplayOnly: true as const } : { isTextDisplayOnly: true as const }
+    // The model reads this row too (see the header): say nothing it shouldn't.
+    return { text: err ?? ASIDE_SENT, isTextDisplayOnly: true as const }
   })
 
   // Every answer is display-only.

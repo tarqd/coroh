@@ -40,11 +40,15 @@
 //!   guests) left-drag selects text, copied on release via
 //!   [`ChatUi::take_copied`]. Clicking the pane or the bar moves the host's
 //!   focus there; clicking the chip switches it.
+//! - Guests hide the agent's own prompt box (Claude Code's `─` rule / `❯` /
+//!   `─` rule block, found by [`find_prompt_box`]): those rows are drawn
+//!   blank in place, in the terminal's own background. Best effort, screen-scraped; no
+//!   match → nothing hidden. `/promptbox` (local, never sent) toggles it.
 //! - Key → PTY byte encoding (Pane focus) lives in `keys`.
 //!
 //! ## Implementation notes
 //! - The pane is drawn with tui-term's `PseudoTerminal` (through a small
-//!   row-offset adapter for the clip case); its painted cursor is disabled —
+//!   row-map adapter for the clip and the hidden prompt box); its painted cursor is disabled —
 //!   the *real* terminal cursor is placed by [`draw`] (in the input when
 //!   Chat-focused, at the mirrored cursor when Pane-focused and visible).
 //! - Reserved keys never reach the agent: `Ctrl-]`, `Ctrl-\`, `Ctrl-Q`.
@@ -157,7 +161,12 @@ pub struct ChatUi {
     /// Where the PTY grid is drawn inside `pane_area`, and how many grid rows
     /// are scrolled off above it.
     pane_grid: Option<Rect>,
-    pane_row_off: u16,
+    /// Source row of each drawn pane row (the clip); `None` = blanked (the
+    /// hidden prompt box).
+    pane_rows: Vec<Option<u16>>,
+    /// Hide the agent's own prompt box (see [`find_prompt_box`]) in the pane.
+    /// Default on for guests, who can't type into it; `/promptbox` toggles.
+    hide_prompt_box: bool,
     bar_area: Option<Rect>,
     chip_area: Option<Rect>,
     app_cursor: bool,
@@ -195,7 +204,8 @@ impl ChatUi {
             quit_armed: None,
             pane_area: None,
             pane_grid: None,
-            pane_row_off: 0,
+            pane_rows: Vec::new(),
+            hide_prompt_box: role == Role::Guest,
             bar_area: None,
             chip_area: None,
             app_cursor: false,
@@ -422,6 +432,13 @@ impl ChatUi {
         None
     }
 
+    pub fn hide_prompt_box(&self) -> bool {
+        self.hide_prompt_box
+    }
+    pub fn set_hide_prompt_box(&mut self, hide: bool) {
+        self.hide_prompt_box = hide;
+    }
+
     fn submit(&mut self) -> Option<UiAction> {
         let text: String = self.input.iter().collect();
         if text.trim().is_empty() {
@@ -429,6 +446,15 @@ impl ChatUi {
         }
         self.clear_input();
         self.history_pos = None;
+        // Client-local: never reaches the room.
+        if text.trim() == "/promptbox" {
+            self.hide_prompt_box = !self.hide_prompt_box;
+            self.notice(format!(
+                "Claude's prompt box {}",
+                if self.hide_prompt_box { "hidden" } else { "shown" }
+            ));
+            return None;
+        }
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
             if self.history.len() > MAX_HISTORY {
@@ -624,7 +650,7 @@ impl ChatUi {
     fn forward_mouse(&self, ev: &MouseEvent) -> Option<UiAction> {
         let g = self.pane_grid?;
         let col = ev.column.clamp(g.left(), g.right() - 1) - g.x;
-        let row = (ev.row.clamp(g.top(), g.bottom() - 1) - g.y).saturating_add(self.pane_row_off);
+        let row = (*self.pane_rows.get(usize::from(ev.row.clamp(g.top(), g.bottom() - 1) - g.y))?)?;
         encode_mouse(ev, col, row, self.mouse_mode, self.mouse_enc).map(UiAction::PtyInput)
     }
 }
@@ -664,25 +690,99 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-/// Adapter: view a `vt100::Screen` starting at `row_off` (clip that keeps the
-/// cursor row visible).
-struct OffsetScreen<'a> {
+/// Adapter: view a `vt100::Screen` through a row map (`rows[i]` = source
+/// row shown at view row `i`, `None` = drawn blank). Covers both the clip (a
+/// window of rows that keeps the cursor visible) and blanking the agent's
+/// prompt box.
+struct MappedScreen<'a> {
     screen: &'a vt100::Screen,
-    row_off: u16,
+    rows: &'a [Option<u16>],
 }
 
-impl tui_term::widget::Screen for OffsetScreen<'_> {
+impl tui_term::widget::Screen for MappedScreen<'_> {
     type C = vt100::Cell;
     fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
-        self.screen.cell(row.checked_add(self.row_off)?, col)
+        self.screen.cell((*self.rows.get(usize::from(row))?)?, col)
     }
     fn hide_cursor(&self) -> bool {
         self.screen.hide_cursor()
     }
     fn cursor_position(&self) -> (u16, u16) {
+        // Unused (the painted cursor is disabled) but keep it coherent.
         let (r, c) = self.screen.cursor_position();
-        (r.saturating_sub(self.row_off), c)
+        let vr = self.rows.iter().position(|&x| x == Some(r)).map_or(u16::MAX, |i| i as u16);
+        (vr, c)
     }
+}
+
+/// A horizontal rule's label, if `row` is one: it starts (after blanks) with
+/// `─`, at least half the width is `─`, and any other text forms one label
+/// (Claude Code's `─── ↑ 5 more ───` when its input box scrolls). `Some("")`
+/// for a plain rule.
+fn rule_label(screen: &vt100::Screen, row: u16, cols: u16) -> Option<String> {
+    let mut dashes = 0u16;
+    let mut label = String::new();
+    let mut seen_dash = false;
+    for col in 0..cols {
+        let cell = screen.cell(row, col)?;
+        match cell.contents() {
+            "─" => {
+                dashes += 1;
+                seen_dash = true;
+            }
+            "" | " " => {
+                if seen_dash && !label.is_empty() {
+                    label.push(' ');
+                }
+            }
+            // Text before the first dash: not a rule.
+            _ if !seen_dash => return None,
+            c => label.push_str(c),
+        }
+    }
+    (dashes >= (cols / 2).max(1)).then(|| label.trim().to_string())
+}
+
+/// A scroll label on the input box's border (`↑ 5 more`, `↓ 2 more`).
+fn is_scroll_label(label: &str) -> bool {
+    (label.contains('↑') || label.contains('↓')) && label.contains("more")
+}
+
+/// Does `row` start (after leading blanks) with the agent's `❯` prompt glyph?
+fn is_prompt_row(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    for col in 0..cols {
+        match screen.cell(row, col).map(|c| c.contents()) {
+            Some("" | " ") => {}
+            Some("❯") => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Best-effort detection of Claude Code's input box: the bottom-most pair of
+/// full-width `─` rules with rows between them whose first inner row starts
+/// with `❯`, or — when a long draft scrolls and the `❯` line is out of view —
+/// whose border carries a `↑ N more` / `↓ N more` label. Returns the
+/// inclusive row range `(top, bottom)` of the box, borders included.
+///
+/// Heuristic, screen-scraped: a different agent, theme or Claude Code version
+/// may simply not match, in which case nothing is hidden.
+pub fn find_prompt_box(screen: &vt100::Screen) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    let rows = rows.min(GridSize::MAX.rows);
+    let cols = cols.min(GridSize::MAX.cols);
+    // Bottom-up: (row, label) of every rule.
+    let rules: Vec<(u16, String)> =
+        (0..rows).rev().filter_map(|r| rule_label(screen, r, cols).map(|l| (r, l))).collect();
+    // Try each adjacent (upper, lower) pair.
+    rules.windows(2).find_map(|w| {
+        let ((bottom, bl), (top, tl)) = (&w[0], &w[1]);
+        let (top, bottom) = (*top, *bottom);
+        let is_box = bottom > top + 1
+            && (is_prompt_row(screen, top + 1, cols) || is_scroll_label(tl) || is_scroll_label(bl));
+        is_box.then_some((top, bottom))
+    })
 }
 
 /// Draw the full composed view.
@@ -722,6 +822,7 @@ pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
 fn draw_pane(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen, area: Rect) -> Option<Position> {
     ui.pane_area = Some(area);
     ui.pane_grid = None;
+    ui.pane_rows.clear();
     ui.app_cursor = screen.application_cursor();
     ui.bracketed_paste = screen.bracketed_paste();
     ui.mouse_mode = screen.mouse_protocol_mode();
@@ -757,19 +858,24 @@ fn draw_pane(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen, area: R
         return None;
     }
     let (crow, ccol) = screen.cursor_position();
-    let row_off = if rows > h && crow >= h {
-        crow.saturating_add(1).saturating_sub(h).min(rows - h)
-    } else {
-        0
+    // The agent's prompt box, blanked in place (rows keep their positions).
+    let hidden = if ui.hide_prompt_box { find_prompt_box(screen) } else { None };
+    let is_hidden = |r: u16| hidden.is_some_and(|(t, b)| (t..=b).contains(&r));
+    // Keep the cursor row in view; if it's inside the hidden box, the row
+    // past it (so the footer stays in view).
+    let anchor = match hidden {
+        Some((_, b)) if is_hidden(crow) => b.saturating_add(1).min(rows - 1),
+        _ => crow,
     };
+    let row_off = if rows > h && anchor >= h { anchor.saturating_add(1).saturating_sub(h).min(rows - h) } else { 0 };
+    ui.pane_rows.extend((row_off..row_off + h).map(|r| (!is_hidden(r)).then_some(r)));
     ui.pane_grid = Some(grid);
-    ui.pane_row_off = row_off;
-    let view = OffsetScreen { screen, row_off };
+    let view = MappedScreen { screen, rows: &ui.pane_rows };
     frame.render_widget(PseudoTerminal::new(&view).cursor(Cursor::default().visibility(false)), grid);
 
-    let vis_row = crow.checked_sub(row_off)?;
-    (!screen.hide_cursor() && vis_row < h && ccol < w)
-        .then(|| Position::new(grid.x.saturating_add(ccol), grid.y.saturating_add(vis_row)))
+    let vis_row = ui.pane_rows.iter().position(|&r| r == Some(crow))?;
+    (!screen.hide_cursor() && ccol < w)
+        .then(|| Position::new(grid.x.saturating_add(ccol), grid.y.saturating_add(vis_row as u16)))
 }
 
 /// The chip's label and color: where `Ctrl-]` goes (host).

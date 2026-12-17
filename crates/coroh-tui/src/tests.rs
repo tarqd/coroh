@@ -654,3 +654,95 @@ fn ctrl_c_in_pane_goes_to_agent() {
     assert_eq!(u.handle_key(ctrl('c')), Some(UiAction::PtyInput(vec![3])));
     assert!(!u.quit_armed());
 }
+
+#[test]
+fn guest_hides_agent_prompt_box() {
+    // 7x20: transcript, rule, "❯ " input (2 lines), rule, footer.
+    let rule = "─".repeat(20);
+    let bytes = format!(
+        "hello\r\n● reply\r\n{rule}❯ some input\r\n  line two\r\n{rule}  ? for shortcuts\x1b[4;3H"
+    );
+    let p = parser(7, 20, bytes.as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), Some((2, 5)));
+
+    let mut g = ui(Role::Guest);
+    // Pane = 20x7: rows keep their places; the box's rows are blank, in the
+    // terminal's own background (no letterbox gray).
+    let d = render(&mut g, p.screen(), 20, 8);
+    let rows = all_rows(&d.buf);
+    assert!(rows[0].starts_with("hello") && rows[6].starts_with("  ? for shortcuts"), "{rows:?}");
+    for y in 2..=5u16 {
+        assert_eq!(row_text(&d.buf, y).trim(), "", "row {y}");
+        for x in 0..20 {
+            assert_eq!(d.buf[(x, y)].bg, Color::Reset, "({x},{y})");
+        }
+    }
+
+    // Pane smaller than the grid, cursor inside the box → clip keeps the
+    // footer in view (bottom row), the box's last row blank above it.
+    let d = render(&mut g, p.screen(), 20, 3);
+    assert_eq!(row_text(&d.buf, 1).trim_end(), "  ? for shortcuts");
+    assert_eq!(row_text(&d.buf, 0).trim(), "");
+
+    // Host shows it; `/promptbox` toggles it for the guest, locally.
+    let mut h = ui(Role::Host);
+    assert!(all_rows(&render(&mut h, p.screen(), 20, 8).buf).join("").contains('❯'));
+    typed(&mut g, "/promptbox");
+    assert_eq!(g.handle_key(key(KeyCode::Enter)), None);
+    assert!(!g.hide_prompt_box());
+    g.dismiss_notices();
+    let d = render(&mut g, p.screen(), 20, 8);
+    assert!(all_rows(&d.buf).join("").contains('❯'));
+
+    // A lone rule (markdown hr) or rules without a ❯ row aren't a box.
+    let p = parser(5, 20, format!("a\r\n{rule}b\r\n{rule}").as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), None);
+}
+
+#[test]
+fn forwarded_mouse_rows_keep_their_places_around_the_hidden_box() {
+    // Host hiding the box (opt-in): rows don't move, so a click maps 1:1;
+    // a click on a blanked row reaches nothing.
+    let rule = "─".repeat(20);
+    let bytes = format!("a\r\n{rule}❯ x\r\n{rule}footer\x1b[?1000h\x1b[?1006h");
+    let p = parser(5, 20, bytes.as_bytes());
+    let mut h = ui(Role::Host);
+    h.set_hide_prompt_box(true);
+    render(&mut h, p.screen(), 20, 5 + BAR_ROWS);
+    let got = h.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 4));
+    assert_eq!(got, Some(UiAction::PtyInput(b"\x1b[<0;1;5M".to_vec())));
+    assert_eq!(h.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2)), None);
+}
+
+#[test]
+fn prompt_box_found_when_a_long_draft_scrolls() {
+    // Claude Code scrolls a long draft: the top border carries "↑ N more"
+    // and the visible lines (here blank) have no ❯.
+    let rule = "─".repeat(30);
+    let up = format!("─── ↑ 5 more {}", "─".repeat(17));
+    let bytes = format!("done\r\n{up}\r\n\r\n\r\n{rule}  footer");
+    let p = parser(6, 30, bytes.as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), Some((1, 4)));
+
+    // Scrolled the other way: the label is on the bottom border.
+    let down = format!("─── ↓ 2 more {}", "─".repeat(17));
+    let bytes = format!("done\r\n{rule}  middle line\r\n{down}  footer");
+    let p = parser(5, 30, bytes.as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), Some((1, 3)));
+
+    // Text before the dashes isn't a rule; an unrelated labelled rule pair
+    // without ❯ or a scroll label isn't a box.
+    let titled = format!("─── notes {}", "─".repeat(20));
+    let bytes = format!("x ─────────────────────────────\r\n{titled}\r\nbody\r\n{rule}");
+    let p = parser(4, 30, bytes.as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), None);
+
+    // The guest's pane drops the scrolled box too.
+    let bytes = format!("done\r\n{up}\r\n  secret draft\r\n\r\n{rule}  footer");
+    let p = parser(6, 30, bytes.as_bytes());
+    let mut g = ui(Role::Guest);
+    let d = render(&mut g, p.screen(), 30, 7);
+    let text = all_rows(&d.buf).join("\n");
+    assert!(!text.contains("secret draft") && !text.contains("more"), "{text}");
+    assert!(text.contains("done") && text.contains("footer"));
+}

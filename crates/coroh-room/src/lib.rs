@@ -168,6 +168,7 @@ pub const HISTORY_TAIL: usize = 200;
 const GUEST_HELP: &str = "\
 @claude <msg>  ask the agent (the host may need to approve)
 /who  who's in the room
+/promptbox  show/hide Claude's input box (just for you)
 Ctrl-C twice  leave";
 
 /// `/help` for the host (one notice per line).

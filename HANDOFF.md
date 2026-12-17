@@ -36,6 +36,19 @@ contract.
   guests summoning claude, `/lock` keeps the session but refuses new joins.
   Wire protocol is v3.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
+- Guest pane blanks Claude Code's input box (in place) by scraping for `─`
+  rules with a `❯` row or a `↑/↓ N more` label (`coroh_tui::find_prompt_box`);
+  `/promptbox` toggles. Breaks if CC restyles it; no match → nothing hidden.
+  Tried mod-painted markers instead (`$.prompt.paint` virtualText): zero-width
+  chars and escape/OSC sequences never reach the terminal (cell renderer,
+  controls stripped); only a cell-taking marker survives (a space with a
+  unique RGB fg is invisible and kept by vt100), at the cost of a 1-col shift
+  per draft line, and trailing markers are trimmed. Not worth it over the
+  border check.
+- `/aside`: the message text never reaches the model, but the harness's
+  local-command record (empty `/aside` + its output row) does;
+  `isTextDisplayOnly` doesn't remove it, and `prompt.submit` never fires for a
+  registered command. See the header of `plugin/coroh/hooks/register.tsx`.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is

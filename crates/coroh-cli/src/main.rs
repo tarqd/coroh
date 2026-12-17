@@ -50,8 +50,9 @@ enum Cmd {
 
 #[derive(clap::Args)]
 pub struct BridgeArgs {
-    /// The host's bridge socket.
-    #[arg(long, env = "COROH_BRIDGE")]
+    /// The host's bridge socket. Accepted before or after the subcommand
+    /// (the coroh mod passes `bridge watch --socket …`).
+    #[arg(long, env = "COROH_BRIDGE", global = true)]
     pub socket: Option<PathBuf>,
     #[command(subcommand)]
     pub cmd: BridgeCmd,
@@ -205,6 +206,26 @@ async fn main() -> Result<()> {
             let key = keyfile::load_or_create(a.key.as_deref())?;
             println!("{}", hex::encode(key.public().as_bytes()));
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exact argv the coroh mod spawns (plugin/coroh/hooks/register.tsx).
+    #[test]
+    fn bridge_argv_from_the_mod_parses() {
+        for argv in [
+            &["coroh", "bridge", "watch", "--socket", "/s"][..],
+            &["coroh", "bridge", "watch", "--socket", "/s", "--after", "41"],
+            &["coroh", "bridge", "say", "--socket", "/s"],
+            &["coroh", "bridge", "--socket", "/s", "say"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Cmd::Bridge(b) = cli.cmd else { panic!("not bridge") };
+            assert_eq!(b.socket.as_deref(), Some(std::path::Path::new("/s")));
         }
     }
 }
