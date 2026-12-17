@@ -1,0 +1,6 @@
+{
+  "name": "coroh-probe",
+  "version": "0.1.0",
+  "description": "coroh probe: a side-chat band above the prompt (UI-only, never sent to the model)",
+  "types": "./types/index.d.ts"
+}

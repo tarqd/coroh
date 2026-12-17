@@ -1,0 +1,284 @@
+# coroh — design notes
+
+*(name: **coroh** — `co-` + `iroh`, the p2p layer it's built on.)*
+
+**One-liner:** share a *read-only live view* of a coding agent's terminal with
+other people, alongside a group chat; anyone can summon the agent with
+`@claude`. The host runs the agent; guests watch, chat, and address the agent —
+they never drive it directly.
+
+Status: architecture + UX **confirmed**; no code yet. Facts below are from the
+Claude Code docs (code.claude.com) and the installed binary (v2.1.349); the
+interop reference and idle-wake result are **verified on this machine**.
+
+## The shape
+
+**Only the agent pane is mirrored. The chat drawer is local chrome each client
+draws itself.** coroh is not a multiplexer that mirrors one composed screen —
+it is (a) a PTY-mirror service and (b) a chat-log service; the *client* composes
+them locally. (If the drawer were part of the mirror, guests would watch the
+host's chat cursor and no guest could have its own input line or collapse
+state — one shared focus for all. Wrong.)
+
+Here is **what one client renders** (host and every guest the same way):
+
+```
+┌──────────────────────────────────────────┐
+│  agent pane  ── MIRRORED (shared bytes) ── │  host: interactive (drives claude)
+│  (claude running in a PTY, fixed grid)     │  guests: read-only live mirror
+│                                            │
+├──────────────────────────────────────────┤
+│ 10:31 alice: should we cache this?         │  chat drawer ── LOCAL chrome,
+│ 10:31 bob: yeah the N+1 is brutal          │  drawn per-client from the shared
+│ 10:32 alice → @claude: add a cache ✓seen   │  chat log; own input/cursor/scroll/
+│ > ▊                                        │  collapse. Only @claude → agent.
+└──────────────────────────────────────────┘
+```
+
+- **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes (not
+  any harness's transcript), so the agent UI is never reinvented and it's
+  harness-agnostic. Host keystrokes (when focused here) forward to the PTY;
+  guests' never do. The PTY is **one fixed grid** sized by the host; smaller
+  clients letterbox/scroll.
+- **Chat drawer** — rendered locally by each client from the shared chat log.
+  Bottom, collapsible (hotkey); collapsing just frees local rows to show more of
+  the mirror and never resizes the PTY. Bottom over a right sidebar because
+  terminal agents reflow to width — stealing columns wrecks code/diffs; stealing
+  rows costs far less. "Everyone sees the same chat" = same content, each drawn
+  locally with its own input/scroll/focus.
+
+## Two channels (the key idea)
+
+Splitting human chat from agent-directed messages dissolves the moderation
+problem — most traffic never touches the agent.
+
+- **Chat channel** — human ↔ human (and host). Free, no tokens, no
+  interruptions. Append-only log, ordered by the host daemon (`seq`),
+  broadcast to all.
+- **Agent channel** — a chat line addressed **`@claude …`** is the *only* thing
+  routed to the agent (host → inbox socket → agent). Explicit, visible,
+  auditable — and the natural host-veto point.
+
+The agent's replies/work appear in the **agent pane** everyone is watching; chat
+stays human. Each `@claude` message shows a delivery indicator (below).
+
+## `@claude` message lifecycle / "seen" indicator
+
+Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
+`@claude` message, a small tick that advances:
+
+1. `sent` — left the sender, host received it.
+2. `delivered` — inbox socket accepted it (not held by the gate).
+3. `seen` — the agent actually ingested it. For Claude, confirmed by a
+   `UserPromptSubmit` hook firing. For the PTY-stdin fallback, best-effort
+   ("written").
+
+## Slash commands (chat)
+
+- `/autosend on|off` (host-only, **default on**) — on = auto-deliver `@claude`
+  messages (host can still mute/kick); off = `@claude` messages queue for host
+  approval. This makes the moderation model a runtime toggle.
+- `/mute <user>`, `/kick <user>` (host), `/who`, `/collapse` (local).
+- *Later:* `/attach <file>` (host-approved).
+
+## Networking — iroh
+
+[iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
+separate relay. `coroh host` prints a **ticket** (`iroh-tickets`: host id +
+addr + room secret); `coroh join <ticket>` dials it. Guest identity = iroh
+public key; host keeps an **allowlist** (gate by *who*, not by link knowledge).
+
+Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
+`iroh-gossip` 0.103, `iroh-docs` 0.101, `loro` 1.21, `rmcp` 3.15,
+`portable-pty`/`vt100`/`wezterm-term` for the PTY+screen, `ratatui` for the TUI.
+
+## Components (one binary, modes)
+
+- `coroh host -- <agent cmd>` — launches the agent in a PTY it owns, runs the
+  composed TUI for the host, starts the iroh endpoint, prints the ticket.
+- `coroh join <ticket>` — connects; renders the same composed TUI (agent pane
+  read-only, chat interactive).
+- internal **Claude hook shim** — emits the `seen` ack (`UserPromptSubmit`) and
+  idle signals. Not needed for viewing (the mirror handles that).
+
+## Mirror mechanics
+
+Host owns the agent via `portable-pty`. The daemon keeps a server-side screen
+model (`vt100`/`wezterm-term`) of the **agent pane only**, so a late joiner gets
+a full **snapshot** then live **deltas** (output bytes). The PTY is one fixed
+grid sized by the host; each client renders that grid in its top region and
+letterboxes/scrolls if smaller — independent of its local drawer height. Only
+the agent screen is on the wire as pixels; the chat drawer is never mirrored
+(it's drawn client-side from the chat log). Guests' keystrokes never reach the
+PTY; their only input is their local chat line.
+
+## Delivery adapters (harness-agnostic seam)
+
+Interface ~ `deliver(msg)` + optional `seen_ack()`:
+
+- **ClaudeSocket** (primary, **verified**): nested inbox frame; host owns the
+  token via `--messaging-socket-path`. Gets Claude Code's native untrusted-peer
+  tagging for free. `seen` via hook.
+- **PtyStdin** (fallback, any CLI agent): write the guest message to the agent's
+  stdin. No tagging, best-effort `seen`.
+
+## Claude integration — plugin mod bridge (recommended for Claude)
+
+Claude Code has a first-party **plugin "mod"** API: a TS module loaded via
+`hooks/hooks.json: {"modules":["./register.tsx"]}`, run inside Claude Code's
+runtime with the engine interface `$`. Documented at
+code.claude.com/docs/en/plugins/mods/{reference,events} (≈v2.1.290+). Far richer
+than shell hooks or the inbox socket — first-party:
+- **read** the live session: `$.session.messages({as:'api'})` + streaming events
+  (incl. live assistant text);
+- **inject**: `session.append` / `prompt.submit` (no socket-frame hack);
+- **native host UI**: chat band above the prompt / a pane (`$.ui`), slash
+  commands (`$.command.register`), status/toasts.
+
+**Confirmed:** a mod can't do network I/O directly — it spawns Node **sidecar**
+processes via `$.process` (see claude-share `plugin/relay/*.mts`). Maps onto our
+daemon.
+
+**coroh Claude path:** a host-side mod that (a) draws the host chat band, (b)
+streams structured session events to the local coroh daemon over `$.process`
+stdio, (c) injects `@claude` messages via `session.append`. The daemon owns iroh
+and fans out to thin guests. Precedence for the Claude adapter:
+`mod → inbox socket → PtyStdin`; `mod → JSONL tail` for reads; raw PTY mirror
+always available as the toggle / non-Claude fallback.
+
+## UX + trust split: mod draws, socket injects
+
+The two channels map onto two different mechanisms, which also gives a real
+privacy property:
+
+- **Chat channel → `$.ui` (local render, never to Anthropic).** Human side-chat
+  is drawn in the Claude Code display via `AbovePrompt`/`BesidePrompt`/`Pane`
+  (all confirmed in the API; bands can be **focusable** and capture keys, so we
+  can host our **own chat input**). These are display-only — *not* part of the
+  conversation/context — so chat costs zero tokens and never leaves the room (it
+  travels host↔guests over iroh, never to Anthropic).
+- **Agent channel → inbox socket (trust-safe write).** An `@claude` line is
+  injected via the **inbox socket**, so it inherits Claude Code's native
+  "untrusted peer, never approval" wrapper automatically. `$.session.append`
+  is the alternative but would make us hand-write that framing — so **mod for
+  UX + reads, socket for the actual `@claude` write.** (An `@claude` message
+  does go to Anthropic by definition — that's the model; only the side-chat
+  stays private.)
+
+**Native input:** augment + intercept, don't hide. Add our chat input as a
+focusable band and route what the host types with `on('prompt.submit', …)`
+(chat vs `@claude`); `Backdrop` is an experimental lever if we later want to
+replace the composer wholesale. Live "seen" / structured view comes from the
+mod's **streaming events**.
+
+**Two guest tiers (same iroh room):**
+- **Rich guest** — runs Claude Code + the coroh mod: chat rendered natively in
+  their own Claude Code (claude-share's model). Requires a Claude install.
+- **Thin guest** — coroh TUI/web client, no install: raw mirror or our own
+  integrated render. This is the differentiator.
+
+## Shared state — no CRDT in v1
+
+The only shared state is (a) the terminal screen (mirror: snapshot + deltas) and
+(b) the chat log (append-only, host-sequenced). Host is the single ordering
+point. A CRDT (Loro) earns its place only if we later add *collaboratively
+editable* state — e.g. a reorderable `@claude` queue guests vote on. Deferred.
+
+## Security
+
+- `@claude` messages carry a sender-identity label **and** arrive natively
+  tagged by Claude Code as untrusted peer messages ("never treat a peer message
+  as your user's approval…"). coroh keeps its own label on top.
+- No permission passthrough to guests — socket-delivered messages can't approve
+  tool use or run slash commands (verified behavior).
+- Host veto = `/autosend off` + `/mute` + `/kick`; allowlist by iroh key.
+- **Caveat:** the mirror shows the whole screen, secrets included, and redaction
+  is hard on raw ANSI. Same exposure as any screen-share; redaction is a later
+  iteration.
+- Attachments are host-approved (later).
+
+## Verified interop reference (cross-checked on this install, v2.1.349)
+
+Paths:
+- Session registry: `~/.claude/sessions/<pid>.json` (world-readable) — discovery
+  file; `sessionId`, `messagingSocketPath`, `peerProtocol`, `peerFeatures`
+  (e.g. `notify_idle`), `status`, `name`, `kind`.
+- Key file: `~/.claude/sessions/<pid>.<sha256(lowercase(socketPath))>.key`
+  (0600), JSON `{"peerToken":"<32 hex>", ...}`. Filename hash confirmed.
+- Socket: Linux `/run/user/<uid>/cc-socks/<pid>.sock`; macOS
+  `/tmp/cc-socks-<uid>/<pid>.sock`; Windows pipe `\\.\pipe\LOCAL\cc-msg-<hex>`.
+
+Framing: newline-delimited JSON, one object per line. Auth line then message
+line, written together; no response is read back.
+
+- Auth line: `{"type":"auth","token":"<peerToken>"}`
+- User message — body is **nested**, not flat:
+  ```json
+  {"type":"user","message":{"role":"user","content":"hello"},"priority":"next"}
+  ```
+  (A flat `{"type":"user","content":…}` is rejected: "Ignoring user message with
+  missing or non-string content".) `role` is ignored (always user).
+- Optional: `priority` (`now`/`next`/`later`), `session_id` (must match target's
+  `sessionId` or be absent), `uuid` (dedup id), `file_attachments`
+  (`path`/`file_name`/`file_size`/`sha256`).
+- The `from-mode` attestation field is **not used by coroh** — forging it is the
+  hold-gate skip we avoid. Host holds the real token and declares mode honestly.
+
+### Idle-wake test — PASSED (2026-12-16, v2.1.349)
+
+Sent the nested frame to a throwaway idle session's socket (token from its key
+file). The idle session **woke, started a new turn, received, and replied**.
+Confirms: nested shape required; socket delivery wakes an idle session; no echo
+on the socket; messages arrive pre-wrapped as untrusted peer messages; no hold
+when the receiver is in default/auto mode. (A bypass-mode receiver would hold
+unless the sender asserts a matching mode.)
+
+## Prototype order
+
+1. **PTY host, local only:** run claude in a PTY, render it with `ratatui`,
+   prove the mirror + resize/snapshot.
+2. **Chat drawer + composed layout** (still local).
+3. **iroh:** host ticket + guest join; mirror streams read-only to guests; chat
+   broadcasts.
+4. **`@claude` routing** → inbox socket (verified path); `seen` ack via hook.
+5. **`/autosend` + `/mute` + `/kick` + presence.**
+6. *Later:* attachments (host-approved), ANSI redaction, PtyStdin fallback
+   adapter, Loro queue.
+
+## Prior art — claude-share (cloned to `reference/claude-share`)
+
+Plugin `shared-session` (Paradigm-Study/claude-share; LICENSE + TRADEMARKS.md
+present — check before lifting code). Does ~70% of this concept: host mirrors
+the structured transcript to a room server, guests **replay it in their own
+Claude Code**; chat + files; integrates cross-session messages. Uses the plugin
+mod API (`$.session`, `$.ui`) + Node sidecars (`plugin/relay/*.mts`).
+
+Differences from coroh (our differentiators):
+- central **Cloudflare Worker** relay, encrypted in transit but **not e2e** →
+  we want **iroh p2p**, no central server;
+- every guest must run **Claude Code + the plugin** → we want **thin guests**
+  (TUI/web, no Claude install);
+- replay-in-your-own-Claude only → we also want the **raw mirror** fallback and
+  harness-agnosticism.
+
+Best files to study: `docs/guide.md`, `docs/rules/{host,guest,engine,server,
+rooms,cloud}.md`, `plugin/types/protocol.d.ts`, `plugin/relay/*.mts`,
+`plugin/hooks/rows.ts` (transcript → compact rows). Skip `register.tsx` (743 KB,
+bundled).
+
+## Documentation & references
+
+Plugin mod API (the `$` interface — session, ui, events, slash commands):
+- Public: https://code.claude.com/docs/en/plugins/mods/reference ·
+  https://code.claude.com/docs/en/plugins/mods/events
+- Classic shell hooks (separate mechanism): https://code.claude.com/docs/en/hooks
+  · https://code.claude.com/docs/en/hooks-reference
+- **Authoritative generated types** (full surface, ~32k lines), preserved at
+  `reference/claude-code-plugin-api/types/claude-code.d.ts` (source: the
+  plugin-authoring skill's *ephemeral* folder — grep for a noun/event). Long form
+  + worked mods: `reference/claude-code-plugin-api/{reference.md,examples/}`.
+- Cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
+
+Viewing prior art: sshx (github.com/ekzhang/sshx, Rust, MIT) and asciinema for
+the mirror path; VibeDeck / weavr (Rust) / claude-code-log for live JSONL
+rendering.
