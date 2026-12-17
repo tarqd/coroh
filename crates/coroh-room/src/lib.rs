@@ -29,32 +29,67 @@
 //!   `/deny <id> [reason]`. Non-host using host commands → Notice "host only".
 //!   Mode changes / mutes / kicks produce a System chat line. Unknown command →
 //!   Notice. (`/collapse` is client-local and never reaches the room.)
-//! - Join: [`RoomInput::Hello`] validated against proto version, room secret,
-//!   allowlist (if set), and the kicked set. Accept → `SendTo` Welcome,
-//!   ChatHistory, Presence (to joiner), then `Broadcast` Presence + a System
-//!   "x joined" line, and `Effect::SendSnapshot(peer)` (integration layer owns
-//!   the screen). Reject → `SendTo` Denied + `Disconnect`.
+//! - Join: `GuestMsg::Hello` validated against proto version, room secret,
+//!   allowlist (if set), and the kicked set. Reject → `SendTo` Denied +
+//!   `Disconnect`. Accept → the effects below, **in this order** (the
+//!   integration layer relies on `Welcome` being the first frame a joiner
+//!   gets, and must treat the peer as joined for `Broadcast` from then on):
+//!   1. `SendTo(joiner, Welcome)`
+//!   2. `SendTo(joiner, ChatHistory)` — the last [`HISTORY_TAIL`] entries
+//!   3. `Broadcast(Presence)` — the joiner's (only) copy of Presence
+//!   4. `SendTo(joiner, RoomState { autosend })`
+//!   5. `Broadcast(Chat)` — the System "x joined" line
+//!   6. `SendSnapshot(joiner)` (integration layer owns the screen)
+//! - `/autosend` changing the value → System line + `Broadcast(RoomState)`.
 //! - Any GuestMsg from a peer that hasn't completed Hello → Disconnect.
 //! - Leave / Bye → remove, broadcast Presence + System line.
 //! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set.
-//! - Name collisions are allowed (identity is the PeerId); presence shows both.
+//! - Name collisions between guests are allowed (identity is the PeerId);
+//!   presence shows both.
+//!
+//! ## Sanitizing (agent-label integrity, terminal safety)
+//! - All chat text (human and `@claude`, guest and host) is made **single
+//!   line**: every C0/C1 control (incl. `\r`, `\n`, `\t`, ESC, NEL) becomes a
+//!   space; bidi/zero-width format characters (U+061C, U+200B–200F,
+//!   U+202A–202E, U+2060–2069, U+FEFF) and U+2028/2029 are removed; runs of
+//!   whitespace collapse to one ASCII space; leading/trailing whitespace is
+//!   trimmed. Lines longer than [`MAX_LINE_CHARS`] (after sanitizing) are
+//!   refused with a Notice.
+//! - Names (guest Hello names and the configured host name) get the same
+//!   treatment, then `[ ] ( ) : "` are removed, and they are capped at
+//!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id. A guest name equal
+//!   (case-insensitive) to the host's name or [`SYSTEM_NAME`] gets
+//!   [`RESERVED_NAME_SUFFIX`] appended.
+//! - [`AgentMessage::labeled`] is therefore unambiguous on its single line:
+//!   `[coroh] guest "<name>" (<peerhex8>): <text>` or
+//!   `[coroh] host "<name>": <text>`.
+//!
+//! ## Resource bounds (hostile guests)
+//! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted
+//!   together with their `@claude` bookkeeping (a later `/approve` of an
+//!   evicted id gets "unknown id"). `ChatHistory` carries only the last
+//!   [`HISTORY_TAIL`]. Delivery-status reasons are capped at
+//!   [`MAX_REASON_CHARS`]. Together these keep the worst-case `ChatHistory`
+//!   frame well under `MAX_FRAME` (see the `worst_case_history_frame` test).
+//! - Per-guest token bucket ([`RATE_BURST`] lines, refilled at
+//!   [`RATE_PER_SEC`]/s, clocked by `now_ms`): every `Chat` frame and every
+//!   accepted Hello costs one token. A Chat over the limit is dropped and the
+//!   guest gets a Notice, at most one per [`RATE_NOTICE_INTERVAL_MS`]. A Hello
+//!   over the limit is Denied ("joining too fast"). Buckets survive leave /
+//!   rejoin (so reconnecting doesn't reset them). The host is exempt.
 //!
 //! ## Edge-case decisions (beyond DESIGN.md)
 //! - `@claude` with no body (`@claude`, `@claude   `) → Notice "usage" to the
 //!   sender; nothing is logged or delivered, no id is consumed.
 //! - `@claudette …` is human chat (the mention must be followed by whitespace
 //!   or end of line).
-//! - Lines are trimmed; control characters other than `\n`/`\t` are stripped
-//!   (no ANSI injection into other members' terminals). Lines longer than
-//!   [`MAX_LINE_CHARS`] are refused with a Notice.
-//! - Guest names: control chars stripped, trimmed, capped at
-//!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id.
-//! - Hello from an already-joined peer (e.g. a reconnect raced ahead of the
-//!   old connection's `Disconnected`): re-sent Welcome/ChatHistory/Presence +
-//!   snapshot, name updated (Presence broadcast if it changed); no second
-//!   "joined" line.
+//! - A second Hello on an already-joined peer is a protocol error: the peer
+//!   leaves (Presence + System line) and is `Disconnect`ed; nothing is
+//!   re-sent. A legitimate reconnect arrives as `Disconnected` (old
+//!   connection) then `Connected` + Hello and joins normally. (A `Connected`
+//!   for a peer that is still joined is ignored, so its Hello hits this rule.)
 //! - Hello validation order: proto version → kicked → own host id → secret →
-//!   allowlist. First failure wins.
+//!   allowlist → rate limit. First failure wins.
 //! - Frames from unknown peers (never `Connected`, or already kicked/left) →
 //!   `Disconnect` only. `Disconnected` for unknown peers → no effects.
 //! - `Bye` → leave handling followed by `Disconnect`.
@@ -63,8 +98,8 @@
 //! - `/autosend` without argument reports the current state; setting the
 //!   current state again → Notice, no System line. Turning autosend back on
 //!   does **not** flush messages awaiting approval (host still decides).
-//! - `/approve` / `/deny` accept `<id>` or `#<id>`. Unknown id or an id not
-//!   in `AwaitingApproval` → Notice. Approval delivers even if the sender was
+//! - `/approve` / `/deny` accept `<id>` or `#<id>`. Unknown (or evicted) id
+//!   or an id not in `AwaitingApproval` → Notice. Approval delivers even if the sender was
 //!   muted/kicked/left meanwhile (the host explicitly chose to).
 //! - With autosend off, the host additionally gets a Notice per held message.
 //! - `DeliveryUpdate`: unknown id ignored. Terminal states (`Seen`,
@@ -86,12 +121,29 @@ use coroh_proto::{
 
 pub mod delivery;
 
-/// Max characters kept from a guest's Hello name.
+/// Max characters kept from a guest's Hello name (before any
+/// [`RESERVED_NAME_SUFFIX`]).
 pub const MAX_NAME_CHARS: usize = 32;
-/// Max characters in one chat line (after trimming).
-pub const MAX_LINE_CHARS: usize = 8192;
+/// Max characters in one chat line (after sanitizing).
+pub const MAX_LINE_CHARS: usize = 2000;
+/// Max characters kept from a `Rejected`/`Failed` delivery reason.
+pub const MAX_REASON_CHARS: usize = 200;
 /// `from_name` used for System chat lines.
 pub const SYSTEM_NAME: &str = "coroh";
+/// Appended to a guest name that would impersonate the host or the system.
+pub const RESERVED_NAME_SUFFIX: &str = "-guest";
+/// Chat log entries kept in memory; the oldest are evicted beyond this.
+pub const LOG_CAP: usize = 1000;
+/// Entries sent to a joiner in `ChatHistory`.
+pub const HISTORY_TAIL: usize = 200;
+/// Per-guest token bucket: burst size (lines).
+pub const RATE_BURST: u64 = 10;
+/// Per-guest token bucket: refill rate (lines per second).
+pub const RATE_PER_SEC: u64 = 2;
+/// Minimum gap between two "slow down" Notices to the same guest.
+pub const RATE_NOTICE_INTERVAL_MS: u64 = 1000;
+/// Prune idle rate buckets of absent peers once the map reaches this size.
+const BUCKET_PRUNE_AT: usize = 4096;
 
 /// Static room configuration.
 #[derive(Clone, Debug)]
@@ -112,16 +164,30 @@ pub struct RoomConfig {
 pub struct AgentMessage {
     pub id: MsgId,
     pub from: PeerId,
+    /// Whether the room's host typed it (vs. a guest).
+    pub from_host: bool,
     pub from_name: String,
-    /// The text with the leading `@claude` stripped and trimmed.
+    /// The text with the leading `@claude` stripped; single-line (see the
+    /// crate docs' "Sanitizing").
     pub text: String,
 }
 
 impl AgentMessage {
-    /// The content actually handed to the agent, with coroh's sender label,
-    /// e.g. `[coroh] alice (1a2b3c4d): add a cache`.
+    /// The content actually handed to the agent, with coroh's sender label:
+    /// `[coroh] guest "alice" (1a2b3c4d): add a cache` or
+    /// `[coroh] host "bob": add a cache`.
+    ///
+    /// Always a single line. Name and text are re-sanitized here (defense in
+    /// depth for hand-built messages), so neither can contain a quote,
+    /// newline or control character and the label can't be forged.
     pub fn labeled(&self) -> String {
-        format!("[coroh] {} ({}): {}", self.from_name, self.from.short(), self.text)
+        let name = clean_name(&self.from_name);
+        let text = sanitize_text(&self.text);
+        if self.from_host {
+            format!("[coroh] host \"{name}\": {text}")
+        } else {
+            format!("[coroh] guest \"{name}\" ({}): {text}", self.from.short())
+        }
     }
 }
 
@@ -188,9 +254,47 @@ impl Sender {
 
 /// Bookkeeping for one `@claude` message.
 struct AgentRecord {
-    /// Index into `Room::log`.
-    log_idx: usize,
+    /// `seq` of its entry in `Room::log` (seqs in the log are contiguous).
+    seq: Seq,
     msg: AgentMessage,
+}
+
+/// Per-guest token bucket, in milli-lines so integer refill is exact.
+struct Bucket {
+    milli: u64,
+    last_ms: TimestampMs,
+    last_notice_ms: Option<TimestampMs>,
+}
+
+impl Bucket {
+    const CAP: u64 = RATE_BURST * 1000;
+
+    fn full(now_ms: TimestampMs) -> Self {
+        Bucket { milli: Self::CAP, last_ms: now_ms, last_notice_ms: None }
+    }
+
+    fn refill(&mut self, now_ms: TimestampMs) {
+        // RATE_PER_SEC lines/s == RATE_PER_SEC milli-lines/ms.
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.milli = self.milli.saturating_add(elapsed.saturating_mul(RATE_PER_SEC)).min(Self::CAP);
+        self.last_ms = self.last_ms.max(now_ms);
+    }
+
+    /// Take one line's worth of tokens if available.
+    fn take(&mut self, now_ms: TimestampMs) -> bool {
+        self.refill(now_ms);
+        if self.milli >= 1000 {
+            self.milli -= 1000;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_full_at(&self, now_ms: TimestampMs) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.milli.saturating_add(elapsed.saturating_mul(RATE_PER_SEC)) >= Self::CAP
+    }
 }
 
 /// The room state machine.
@@ -204,14 +308,18 @@ pub struct Room {
     guests: Vec<(PeerId, String)>,
     muted: HashSet<PeerId>,
     kicked: HashSet<PeerId>,
+    /// At most [`LOG_CAP`] entries, contiguous ascending seqs.
     log: Vec<ChatEntry>,
     agent: HashMap<MsgId, AgentRecord>,
+    buckets: HashMap<PeerId, Bucket>,
     next_seq: Seq,
     next_msg_id: MsgId,
 }
 
 impl Room {
-    pub fn new(cfg: RoomConfig, grid: GridSize) -> Self {
+    /// `cfg.host_name` is sanitized like a guest name (see crate docs).
+    pub fn new(mut cfg: RoomConfig, grid: GridSize) -> Self {
+        cfg.host_name = sanitize_name(&cfg.host_name, &cfg.host);
         let autosend = cfg.autosend;
         Room {
             cfg,
@@ -223,6 +331,7 @@ impl Room {
             kicked: HashSet::new(),
             log: Vec::new(),
             agent: HashMap::new(),
+            buckets: HashMap::new(),
             next_seq: 1,
             next_msg_id: 1,
         }
@@ -273,7 +382,8 @@ impl Room {
         out
     }
 
-    /// The chat log so far (ascending by seq), with latest delivery statuses.
+    /// The retained chat log (last [`LOG_CAP`] entries, ascending by seq),
+    /// with latest delivery statuses.
     pub fn chat_log(&self) -> &[ChatEntry] {
         &self.log
     }
@@ -305,21 +415,60 @@ impl Room {
         let joined = self.is_joined(&peer);
         let pending = self.pending.contains(&peer);
         match msg {
-            GuestMsg::Hello { proto, name, secret } if pending || joined => {
-                self.on_hello(peer, proto, &name, secret, joined, now_ms, fx)
+            GuestMsg::Hello { proto, name, secret } if pending && !joined => {
+                self.on_hello(peer, proto, &name, secret, now_ms, fx)
             }
             _ if !joined => {
                 // Pre-Hello frame, or a peer we don't know (left / kicked).
                 self.pending.remove(&peer);
                 fx.push(Effect::Disconnect(peer));
             }
-            GuestMsg::Chat { text, .. } => self.on_line(Sender::Guest(peer), &text, now_ms, fx),
+            GuestMsg::Hello { .. } => {
+                // Protocol error: Hello on an already-joined peer. Nothing is
+                // re-sent (that would be a cheap amplification vector).
+                self.leave(peer, "was disconnected (protocol error)", now_ms, fx);
+                fx.push(Effect::Disconnect(peer));
+            }
+            GuestMsg::Chat { text, .. } => {
+                if self.allow_line(peer, now_ms, fx) {
+                    self.on_line(Sender::Guest(peer), &text, now_ms, fx);
+                }
+            }
             GuestMsg::Bye => {
                 self.leave(peer, "left", now_ms, fx);
                 fx.push(Effect::Disconnect(peer));
             }
-            GuestMsg::Hello { .. } => unreachable!("handled above"),
         }
+    }
+
+    // ---- rate limiting --------------------------------------------------
+
+    fn bucket(&mut self, peer: PeerId, now_ms: TimestampMs) -> &mut Bucket {
+        if !self.buckets.contains_key(&peer) && self.buckets.len() >= BUCKET_PRUNE_AT {
+            let guests = &self.guests;
+            self.buckets
+                .retain(|p, b| guests.iter().any(|(g, _)| g == p) || !b.is_full_at(now_ms));
+        }
+        self.buckets.entry(peer).or_insert_with(|| Bucket::full(now_ms))
+    }
+
+    /// Charge one line to a guest. Over the limit → false, plus a Notice at
+    /// most once per [`RATE_NOTICE_INTERVAL_MS`].
+    fn allow_line(&mut self, peer: PeerId, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> bool {
+        let b = self.bucket(peer, now_ms);
+        if b.take(now_ms) {
+            return true;
+        }
+        let notify = b.last_notice_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RATE_NOTICE_INTERVAL_MS);
+        if notify {
+            b.last_notice_ms = Some(now_ms);
+            Self::notice(
+                fx,
+                Target::Peer(peer),
+                format!("slow down: max {RATE_PER_SEC} lines/s (burst {RATE_BURST}); message dropped"),
+            );
+        }
+        false
     }
 
     fn deny_reason(&self, peer: &PeerId, proto: u16, secret: Option<[u8; 16]>) -> Option<String> {
@@ -348,40 +497,31 @@ impl Room {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_hello(
         &mut self,
         peer: PeerId,
         proto: u16,
         raw_name: &str,
         secret: Option<[u8; 16]>,
-        already_joined: bool,
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
     ) {
         self.pending.remove(&peer);
-        if let Some(reason) = self.deny_reason(&peer, proto, secret) {
-            if already_joined {
-                // Can't normally happen (kick removes membership), but be safe.
-                self.guests.retain(|(p, _)| *p != peer);
-                fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-            }
+        let reason = self.deny_reason(&peer, proto, secret).or_else(|| {
+            (!self.bucket(peer, now_ms).take(now_ms))
+                .then(|| "joining too fast; try again in a few seconds".to_string())
+        });
+        if let Some(reason) = reason {
             fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason }));
             fx.push(Effect::Disconnect(peer));
             return;
         }
-        let name = sanitize_name(raw_name, &peer);
-        let mut name_changed = false;
-        if already_joined {
-            if let Some(slot) = self.guests.iter_mut().find(|(p, _)| *p == peer)
-                && slot.1 != name
-            {
-                slot.1 = name.clone();
-                name_changed = true;
-            }
-        } else {
-            self.guests.push((peer, name.clone()));
+        let mut name = sanitize_name(raw_name, &peer);
+        let lc = name.to_lowercase();
+        if lc == self.cfg.host_name.to_lowercase() || lc == SYSTEM_NAME {
+            name.push_str(RESERVED_NAME_SUFFIX);
         }
+        self.guests.push((peer, name.clone()));
 
         let to = Target::Peer(peer);
         fx.push(Effect::SendTo(
@@ -394,14 +534,12 @@ impl Room {
                 grid: self.grid,
             },
         ));
-        fx.push(Effect::SendTo(to, HostMsg::ChatHistory(self.log.clone())));
-        fx.push(Effect::SendTo(to, HostMsg::Presence(self.members())));
-        if !already_joined {
-            fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-            self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
-        } else if name_changed {
-            fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-        }
+        let tail = &self.log[self.log.len().saturating_sub(HISTORY_TAIL)..];
+        fx.push(Effect::SendTo(to, HostMsg::ChatHistory(tail.to_vec())));
+        // The joiner is a member now, so this Broadcast is its Presence too.
+        fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
+        fx.push(Effect::SendTo(to, HostMsg::RoomState { autosend: self.autosend }));
+        self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
         fx.push(Effect::SendSnapshot(peer));
     }
 
@@ -425,12 +563,28 @@ impl Room {
         text: String,
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
-    ) -> usize {
-        let entry = ChatEntry { seq: self.next_seq, ts_ms: now_ms, from, from_name, kind, text };
+    ) -> Seq {
+        let seq = self.next_seq;
+        let entry = ChatEntry { seq, ts_ms: now_ms, from, from_name, kind, text };
         self.next_seq += 1;
         self.log.push(entry.clone());
+        if self.log.len() > LOG_CAP {
+            let excess = self.log.len() - LOG_CAP;
+            for old in self.log.drain(..excess) {
+                if let ChatKind::ToAgent { id, .. } = old.kind {
+                    self.agent.remove(&id);
+                }
+            }
+        }
         fx.push(Effect::Broadcast(HostMsg::Chat(entry)));
-        self.log.len() - 1
+        seq
+    }
+
+    /// Log entry with this seq, if still retained.
+    fn entry_mut(&mut self, seq: Seq) -> Option<&mut ChatEntry> {
+        let first = self.log.first()?.seq;
+        let idx = usize::try_from(seq.checked_sub(first)?).ok()?;
+        self.log.get_mut(idx)
     }
 
     fn system(&mut self, text: String, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
@@ -442,7 +596,7 @@ impl Room {
     }
 
     fn on_line(&mut self, sender: Sender, raw: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
-        let text = sanitize_line(raw);
+        let text = sanitize_text(raw);
         if text.is_empty() {
             return;
         }
@@ -468,7 +622,13 @@ impl Room {
             }
             let id = self.next_msg_id;
             self.next_msg_id += 1;
-            let msg = AgentMessage { id, from: from_peer, from_name: from_name.clone(), text: body.to_string() };
+            let msg = AgentMessage {
+                id,
+                from: from_peer,
+                from_host: sender == Sender::Host,
+                from_name: from_name.clone(),
+                text: body.to_string(),
+            };
             let status = if muted {
                 DeliveryStatus::Rejected { reason: "muted".into() }
             } else if self.autosend {
@@ -476,7 +636,7 @@ impl Room {
             } else {
                 DeliveryStatus::AwaitingApproval
             };
-            let idx = self.push_entry(
+            let seq = self.push_entry(
                 Some(from_peer),
                 from_name.clone(),
                 ChatKind::ToAgent { id, status: status.clone() },
@@ -484,7 +644,7 @@ impl Room {
                 now_ms,
                 fx,
             );
-            self.agent.insert(id, AgentRecord { log_idx: idx, msg: msg.clone() });
+            self.agent.insert(id, AgentRecord { seq, msg: msg.clone() });
             match status {
                 DeliveryStatus::Sent => fx.push(Effect::Deliver(msg)),
                 DeliveryStatus::AwaitingApproval => Self::notice(
@@ -507,8 +667,9 @@ impl Room {
     // ---- delivery status ------------------------------------------------
 
     fn set_status(&mut self, id: MsgId, status: DeliveryStatus, fx: &mut Vec<Effect>) {
-        let Some(rec) = self.agent.get(&id) else { return };
-        if let Some(ChatEntry { kind: ChatKind::ToAgent { status: s, .. }, .. }) = self.log.get_mut(rec.log_idx) {
+        let Some(seq) = self.agent.get(&id).map(|r| r.seq) else { return };
+        let status = bound_reason(status);
+        if let Some(ChatEntry { kind: ChatKind::ToAgent { status: s, .. }, .. }) = self.entry_mut(seq) {
             *s = status.clone();
         }
         fx.push(Effect::Broadcast(HostMsg::Delivery { id, status }));
@@ -516,7 +677,9 @@ impl Room {
 
     fn status_of(&self, id: MsgId) -> Option<&DeliveryStatus> {
         let rec = self.agent.get(&id)?;
-        match &self.log.get(rec.log_idx)?.kind {
+        let first = self.log.first()?.seq;
+        let idx = usize::try_from(rec.seq.checked_sub(first)?).ok()?;
+        match &self.log.get(idx)?.kind {
             ChatKind::ToAgent { status, .. } => Some(status),
             _ => None,
         }
@@ -576,6 +739,7 @@ impl Room {
                             "autosend off: @claude messages now need host approval"
                         };
                         self.system(text.into(), now_ms, fx);
+                        fx.push(Effect::Broadcast(HostMsg::RoomState { autosend: want }));
                     }
                 }
                 _ => Self::notice(fx, to, "usage: /autosend on|off"),
@@ -633,7 +797,9 @@ impl Room {
                     return Self::notice(fx, to, format!("usage: /{name} <id>{extra}"));
                 };
                 match self.status_of(id) {
-                    None => return Self::notice(fx, to, format!("no @claude message #{id}")),
+                    None => {
+                        return Self::notice(fx, to, format!("unknown id: no @claude message #{id} (or it was evicted)"));
+                    }
                     Some(DeliveryStatus::AwaitingApproval) => {}
                     Some(s) => {
                         return Self::notice(fx, to, format!("#{id} is not awaiting approval (status: {})", status_label(s)));
@@ -693,19 +859,65 @@ fn parse_agent(text: &str) -> Option<&str> {
     }
 }
 
-fn sanitize_line(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect::<String>()
-        .trim()
-        .to_string()
+/// Invisible format characters that can reorder or hide text (bidi
+/// overrides/isolates/marks, zero-width chars, BOM) plus the Unicode line and
+/// paragraph separators. Removed from all chat text and names.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// Single-line, terminal-safe text: C0/C1 controls (incl. `\r\n\t`, ESC)
+/// become spaces, invisible format chars are removed, whitespace runs
+/// collapse to one ASCII space, ends are trimmed.
+pub(crate) fn sanitize_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut gap = false;
+    for c in raw.chars() {
+        if is_invisible_format(c) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// [`sanitize_text`] minus the label delimiters `[ ] ( ) : "`.
+fn clean_name(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | ':' | '"')).collect();
+    sanitize_text(&stripped)
 }
 
 fn sanitize_name(raw: &str, peer: &PeerId) -> String {
-    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let name: String = cleaned.trim().chars().take(MAX_NAME_CHARS).collect();
+    let name: String = clean_name(raw).chars().take(MAX_NAME_CHARS).collect();
     let name = name.trim_end().to_string();
     if name.is_empty() { peer.short() } else { name }
+}
+
+/// Sanitize and cap a `Rejected`/`Failed` reason (it is stored in the log).
+fn bound_reason(status: DeliveryStatus) -> DeliveryStatus {
+    let cap = |r: String| sanitize_text(&r).chars().take(MAX_REASON_CHARS).collect::<String>();
+    match status {
+        DeliveryStatus::Rejected { reason } => DeliveryStatus::Rejected { reason: cap(reason) },
+        DeliveryStatus::Failed { reason } => DeliveryStatus::Failed { reason: cap(reason) },
+        s => s,
+    }
 }
 
 fn ct_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {

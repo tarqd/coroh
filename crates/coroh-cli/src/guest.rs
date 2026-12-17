@@ -35,9 +35,9 @@ pub async fn run(a: JoinArgs) -> Result<()> {
             if proto != PROTO_VERSION {
                 bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
             }
-            (room_name, grid)
+            (clean(&room_name), grid.clamped())
         }
-        Some(HostMsg::Denied { reason }) => bail!("host refused: {reason}"),
+        Some(HostMsg::Denied { reason }) => bail!("host refused: {}", clean(&reason)),
         Some(other) => bail!("unexpected first frame from host: {other:?}"),
         None => bail!("host closed the connection"),
     };
@@ -136,7 +136,17 @@ pub async fn run(a: JoinArgs) -> Result<()> {
             eprintln!("coroh: the host ended the session");
             Ok(())
         }
-        End::Kicked(r) => bail!("removed from the room: {r}"),
+        End::Kicked(r) => bail!("removed from the room: {}", clean(&r)),
         End::Error(e) => bail!("connection lost: {e}"),
     }
+}
+
+/// Host-supplied text printed outside the TUI (after the terminal is
+/// restored) must not carry terminal escapes: drop C0/C1 controls and DEL,
+/// and cap the length.
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
 }

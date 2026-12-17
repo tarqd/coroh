@@ -2,18 +2,29 @@
 //!
 //! Task layout:
 //! - **room loop** (one task) owns the [`Room`] state machine and the map of
-//!   guest writers; every input funnels through one channel so ordering is
-//!   total. It executes the room's effects.
+//!   guest connections; every input funnels through one channel so ordering
+//!   is total. It executes the room's effects and never blocks.
+//! - **delivery worker** (one task) delivers `@claude` messages strictly in
+//!   order, one at a time, and reports status back to the room loop.
 //! - **accept loop** turns each iroh connection into a reader task (frames →
 //!   room loop) and a writer task (room frames + mirror stream → guest).
 //! - **UI loop** (this task) draws the host TUI, feeds keys to the PTY / room.
 //!
-//! Connection generations (`gen`) guard against a peer reconnecting: stale
-//! readers' frames and disconnects from an older connection are ignored.
+//! Hostile-guest bounds: Hello must arrive within [`HELLO_TIMEOUT`] and fit in
+//! [`HELLO_MAX`] bytes; later guest frames are capped at [`GUEST_FRAME_MAX`];
+//! at most [`MAX_PENDING`] connections may be pre-Hello at once; every write
+//! to a guest has [`SEND_TIMEOUT`]; a guest whose queue fills is evicted and
+//! its connection closed; a disconnected guest's connection is force-closed
+//! after [`CLOSE_GRACE`] even if its writer is stuck.
+//!
+//! Connection generations guard against a peer reconnecting: stale readers'
+//! frames and disconnects from an older connection are ignored.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use coroh_mirror::{CommandSpec, MirrorEvent, PtyHost, ScreenMirror};
@@ -23,6 +34,7 @@ use coroh_room::delivery::{ClaudeSocket, ClaudeTarget, DeliveryAdapter, PtyStdin
 use coroh_room::{AgentMessage, Effect, Room, RoomConfig, RoomInput, Target};
 use coroh_tui::{ChatUi, UiAction};
 use crossterm::event::Event;
+use iroh::endpoint::Connection;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{DeliverMode, HostArgs, keyfile, term};
@@ -31,14 +43,28 @@ use crate::{DeliverMode, HostArgs, keyfile, term};
 /// the real pane size (expanded drawer + status line).
 const RESERVED_ROWS: u16 = coroh_tui::DEFAULT_DRAWER_ROWS + 1;
 /// Wait for terminal resizes to settle before resizing the PTY.
-const RESIZE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
-/// Per-guest outbound queue. A guest that falls this far behind on room
-/// frames is disconnected (the mirror stream has its own lag/resync path).
-const GUEST_QUEUE: usize = 1024;
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Per-guest outbound queue (frames). A guest that falls this far behind on
+/// room frames is evicted (the mirror stream has its own lag/resync path).
+const GUEST_QUEUE: usize = 256;
+/// Max time for one frame write to a guest before we give up on it.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// After `Disconnect`, how long the writer gets to flush before we close.
+const CLOSE_GRACE: Duration = Duration::from_secs(3);
+/// A connection must send Hello within this time.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Max encoded size of a guest's Hello.
+const HELLO_MAX: usize = 4 * 1024;
+/// Max encoded size of any later guest frame (chat lines are ≤ 2000 chars).
+const GUEST_FRAME_MAX: usize = 64 * 1024;
+/// Max connections that haven't sent Hello yet.
+const MAX_PENDING: usize = 32;
+/// Max queued `@claude` deliveries.
+const DELIVERY_QUEUE: usize = 64;
 
 /// Into the room loop.
 enum LoopIn {
-    Connected { peer: PeerId, generation: u64, out: mpsc::Sender<Out> },
+    Connected { peer: PeerId, generation: u64, out: mpsc::Sender<Out>, conn: Connection },
     Guest { peer: PeerId, generation: u64, msg: GuestMsg },
     Disconnected { peer: PeerId, generation: u64 },
     Input(RoomInput),
@@ -53,10 +79,10 @@ enum Out {
     Close,
 }
 
-/// Into the host UI.
-enum UiIn {
-    Msg(HostMsg),
-    Autosend(bool),
+struct GuestSlot {
+    generation: u64,
+    out: mpsc::Sender<Out>,
+    conn: Connection,
 }
 
 pub async fn run(a: HostArgs) -> Result<()> {
@@ -72,7 +98,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
     };
 
     let (cols, rows) = crossterm::terminal::size().context("reading terminal size")?;
-    let grid = GridSize { rows: rows.saturating_sub(RESERVED_ROWS).max(5), cols: cols.max(20) };
+    let grid = GridSize { rows: rows.saturating_sub(RESERVED_ROWS), cols }.clamped();
 
     eprintln!("coroh: starting iroh endpoint…");
     let endpoint = Arc::new(
@@ -84,12 +110,12 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let room_secret: [u8; 16] = rand::random();
     let ticket = endpoint.ticket(room_secret).await.context("building ticket")?.to_string();
     if let Some(path) = &a.ticket_file {
-        std::fs::write(path, &ticket).with_context(|| format!("writing {}", path.display()))?;
+        keyfile::write_private(path, &ticket)?;
     }
     eprintln!("coroh: share this ticket:\n\n  {ticket}\n");
 
     let pty = PtyHost::spawn(spec.clone(), grid, 1024).with_context(|| format!("spawning {:?}", command))?;
-    let deliverer = Arc::new(Deliverer::new(a.deliver, &spec, &pty, a.sessions_dir.clone())?);
+    let deliverer = Deliverer::new(a.deliver, &spec, &pty, a.sessions_dir.clone())?;
 
     let room = Room::new(
         RoomConfig {
@@ -100,13 +126,15 @@ pub async fn run(a: HostArgs) -> Result<()> {
             allowlist,
             autosend: !a.no_autosend,
         },
-        grid,
+        pty.grid(),
     );
 
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopIn>();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiIn>();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<HostMsg>();
+    let (deliver_tx, deliver_rx) = mpsc::channel::<AgentMessage>(DELIVERY_QUEUE);
 
-    let room_task = tokio::spawn(room_loop(room, loop_rx, loop_tx.clone(), ui_tx, deliverer));
+    let delivery_task = tokio::spawn(delivery_worker(deliverer, deliver_rx, loop_tx.clone()));
+    let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx));
     let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
 
     let result = ui_loop(&a, &ticket, pty.clone(), loop_tx, ui_rx, !a.no_autosend).await;
@@ -114,7 +142,10 @@ pub async fn run(a: HostArgs) -> Result<()> {
     pty.kill();
     accept_task.abort();
     room_task.abort();
-    endpoint.close().await;
+    delivery_task.abort();
+    if tokio::time::timeout(Duration::from_secs(3), endpoint.close()).await.is_err() {
+        tracing::warn!("endpoint close timed out");
+    }
     eprintln!("coroh: session ended. ticket was:\n  {ticket}");
     result
 }
@@ -154,7 +185,15 @@ impl Deliverer {
             .is_some_and(|n| n == "claude");
         let mode = match mode {
             DeliverMode::Auto if is_claude => DeliverMode::Claude,
-            DeliverMode::Auto => DeliverMode::Pty,
+            // PtyStdin lets guests type into the agent's terminal; never the
+            // silent default for an unknown program.
+            DeliverMode::Auto => {
+                eprintln!(
+                    "coroh: agent is not `claude`; @claude delivery is off. \
+                     Use --deliver pty to type messages into its terminal."
+                );
+                DeliverMode::None
+            }
             m => m,
         };
         Ok(match mode {
@@ -169,9 +208,14 @@ impl Deliverer {
                 Deliverer::Claude { sessions_dir, pid }
             }
             DeliverMode::Pty => {
+                eprintln!(
+                    "coroh: --deliver pty: approved @claude lines are TYPED into the agent's terminal \
+                     (no untrusted-peer tagging). Consider --no-autosend."
+                );
                 let pty = pty.clone();
                 Deliverer::Pty(PtyStdin {
                     write: Box::new(move |b: &[u8]| pty.write_input(b).map_err(std::io::Error::other)),
+                    bracketed: false,
                 })
             }
             DeliverMode::None => Deliverer::None,
@@ -200,69 +244,87 @@ impl Deliverer {
     }
 }
 
+/// One message at a time, in room order.
+async fn delivery_worker(
+    deliverer: Deliverer,
+    mut rx: mpsc::Receiver<AgentMessage>,
+    loop_tx: mpsc::UnboundedSender<LoopIn>,
+) {
+    while let Some(msg) = rx.recv().await {
+        let status = deliverer.deliver(&msg).await;
+        if loop_tx.send(LoopIn::Input(RoomInput::DeliveryUpdate { id: msg.id, status })).is_err() {
+            break;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- room loop
+
+struct Ctx {
+    guests: HashMap<PeerId, GuestSlot>,
+    ui_tx: mpsc::UnboundedSender<HostMsg>,
+    deliver_tx: mpsc::Sender<AgentMessage>,
+}
 
 async fn room_loop(
     mut room: Room,
     mut rx: mpsc::UnboundedReceiver<LoopIn>,
-    loop_tx: mpsc::UnboundedSender<LoopIn>,
-    ui_tx: mpsc::UnboundedSender<UiIn>,
-    deliverer: Arc<Deliverer>,
+    ui_tx: mpsc::UnboundedSender<HostMsg>,
+    deliver_tx: mpsc::Sender<AgentMessage>,
 ) {
-    let mut guests: HashMap<PeerId, (u64, mpsc::Sender<Out>)> = HashMap::new();
-    let mut autosend = room.autosend();
+    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx };
 
     while let Some(inp) = rx.recv().await {
         let input = match inp {
-            LoopIn::Connected { peer, generation, out } => {
-                if let Some((_, old)) = guests.insert(peer, (generation, out)) {
+            LoopIn::Connected { peer, generation, out, conn } => {
+                if let Some(old) = ctx.guests.insert(peer, GuestSlot { generation, out, conn }) {
                     tracing::info!(%peer, "peer reconnected; closing older connection");
-                    let _ = old.try_send(Out::Close);
+                    close_slot(old);
                     // Let the room forget the old session before the new one.
-                    apply(&mut room, RoomInput::Disconnected { peer }, &mut guests, &loop_tx, &ui_tx, &deliverer);
+                    apply(&mut room, RoomInput::Disconnected { peer }, &mut ctx);
                 }
                 RoomInput::Connected { peer }
             }
             LoopIn::Guest { peer, generation, msg } => {
-                if guests.get(&peer).map(|g| g.0) != Some(generation) {
+                if ctx.guests.get(&peer).map(|g| g.generation) != Some(generation) {
                     continue;
                 }
                 RoomInput::Guest { peer, msg }
             }
             LoopIn::Disconnected { peer, generation } => {
-                if guests.get(&peer).map(|g| g.0) != Some(generation) {
+                if ctx.guests.get(&peer).map(|g| g.generation) != Some(generation) {
                     continue;
                 }
-                guests.remove(&peer);
+                ctx.guests.remove(&peer);
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
         };
-        apply(&mut room, input, &mut guests, &loop_tx, &ui_tx, &deliverer);
-        if room.autosend() != autosend {
-            autosend = room.autosend();
-            let _ = ui_tx.send(UiIn::Autosend(autosend));
-        }
+        apply(&mut room, input, &mut ctx);
     }
 }
 
-fn apply(
-    room: &mut Room,
-    input: RoomInput,
-    guests: &mut HashMap<PeerId, (u64, mpsc::Sender<Out>)>,
-    loop_tx: &mpsc::UnboundedSender<LoopIn>,
-    ui_tx: &mpsc::UnboundedSender<UiIn>,
-    deliverer: &Arc<Deliverer>,
-) {
+/// Ask the writer to flush + finish; force-close after a grace period in case
+/// it's stuck on a non-reading peer.
+fn close_slot(slot: GuestSlot) {
+    let GuestSlot { out, conn, .. } = slot;
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(CLOSE_GRACE, out.send(Out::Close)).await;
+        tokio::time::sleep(CLOSE_GRACE).await;
+        conn.close(0u32.into(), b"bye");
+    });
+}
+
+fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
     let effects = room.handle(input, term::now_ms());
     // Broadcasts go to *joined* guests only; pending (pre-Hello) connections
     // are in `guests` too but must not see room traffic.
     let joined: HashSet<PeerId> = room.members().into_iter().map(|m| m.peer).collect();
     let mut overflowed = Vec::new();
 
-    let mut send = |peer: PeerId, out: Out, guests: &mut HashMap<PeerId, (u64, mpsc::Sender<Out>)>| {
-        if let Some((_, tx)) = guests.get(&peer)
-            && tx.try_send(out).is_err()
+    let mut send = |peer: PeerId, out: Out, guests: &HashMap<PeerId, GuestSlot>| {
+        if let Some(slot) = guests.get(&peer)
+            && slot.out.try_send(out).is_err()
         {
             overflowed.push(peer);
         }
@@ -271,81 +333,101 @@ fn apply(
     for eff in effects {
         match eff {
             Effect::Broadcast(msg) => {
-                let peers: Vec<PeerId> = guests.keys().copied().filter(|p| joined.contains(p)).collect();
-                for p in peers {
-                    send(p, Out::Msg(msg.clone()), guests);
+                for p in ctx.guests.keys().filter(|p| joined.contains(p)) {
+                    send(*p, Out::Msg(msg.clone()), &ctx.guests);
                 }
-                let _ = ui_tx.send(UiIn::Msg(msg));
+                let _ = ctx.ui_tx.send(msg);
             }
             Effect::SendTo(Target::Host, msg) => {
-                let _ = ui_tx.send(UiIn::Msg(msg));
+                let _ = ctx.ui_tx.send(msg);
             }
-            Effect::SendTo(Target::Peer(p), msg) => send(p, Out::Msg(msg), guests),
-            Effect::SendSnapshot(p) => send(p, Out::Mirror, guests),
+            Effect::SendTo(Target::Peer(p), msg) => send(p, Out::Msg(msg), &ctx.guests),
+            Effect::SendSnapshot(p) => send(p, Out::Mirror, &ctx.guests),
             Effect::Disconnect(p) => {
-                if let Some((_, tx)) = guests.remove(&p) {
-                    // Queue Close behind whatever was queued (Denied/Kicked).
-                    let tx2 = tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx2.send(Out::Close).await;
-                    });
+                if let Some(slot) = ctx.guests.remove(&p) {
+                    close_slot(slot);
                 }
             }
             Effect::Deliver(msg) => {
-                let deliverer = deliverer.clone();
-                let loop_tx = loop_tx.clone();
-                tokio::spawn(async move {
-                    let status = deliverer.deliver(&msg).await;
-                    let _ = loop_tx.send(LoopIn::Input(RoomInput::DeliveryUpdate { id: msg.id, status }));
-                });
+                let id = msg.id;
+                if ctx.deliver_tx.try_send(msg).is_err() {
+                    // Resolve inline after this batch (re-entrancy below).
+                    overflowed_delivery(room, id, ctx);
+                }
             }
         }
     }
 
+    // Slow consumers: evict now, through the room, so a reconnect that's
+    // already queued sees a consistent state.
+    overflowed.sort();
+    overflowed.dedup();
     for p in overflowed {
-        tracing::warn!(%p, "guest outbound queue full; disconnecting");
-        // Dropping the sender ends the writer task (it finishes the stream);
-        // tell the room directly since the reader's report will be stale.
-        if guests.remove(&p).is_some() {
-            let _ = loop_tx.send(LoopIn::Input(RoomInput::Disconnected { peer: p }));
+        if let Some(slot) = ctx.guests.remove(&p) {
+            tracing::warn!(%p, "guest outbound queue full; evicting");
+            slot.conn.close(1u32.into(), b"too slow");
+            apply(room, RoomInput::Disconnected { peer: p }, ctx);
         }
     }
+}
+
+fn overflowed_delivery(room: &mut Room, id: u64, ctx: &mut Ctx) {
+    tracing::warn!(id, "delivery queue full");
+    let status = DeliveryStatus::Failed { reason: "delivery queue full".into() };
+    apply(room, RoomInput::DeliveryUpdate { id, status }, ctx);
 }
 
 // ---------------------------------------------------------------- network
 
 async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender<LoopIn>, pty: PtyHost) {
+    let pending = Arc::new(AtomicUsize::new(0));
     let mut generation = 0u64;
     while let Some(conn) = endpoint.accept().await {
-        generation += 1;
         let peer = conn.peer;
+        if pending.load(Ordering::SeqCst) >= MAX_PENDING {
+            tracing::warn!(%peer, "too many pending connections; refusing");
+            conn.conn.close(2u32.into(), b"busy");
+            continue;
+        }
+        pending.fetch_add(1, Ordering::SeqCst);
+        generation += 1;
         tracing::info!(%peer, generation, "guest connected");
         let (out_tx, out_rx) = mpsc::channel(GUEST_QUEUE);
+        let coroh_net::HostConn { tx, mut rx, conn, .. } = conn;
         // Register before the reader can forward anything (same channel ⇒ ordered).
-        if loop_tx.send(LoopIn::Connected { peer, generation, out: out_tx }).is_err() {
+        if loop_tx.send(LoopIn::Connected { peer, generation, out: out_tx, conn: conn.clone() }).is_err() {
             break;
         }
-        let coroh_net::HostConn { tx, mut rx, conn, .. } = conn;
-        let conn_w = conn.clone();
-        tokio::spawn(guest_writer(peer, tx, out_rx, pty.clone(), conn_w));
+        tokio::spawn(guest_writer(peer, tx, out_rx, pty.clone(), conn.clone()));
         let loop_tx = loop_tx.clone();
+        let pending = pending.clone();
         tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(Some(msg)) => {
-                        if loop_tx.send(LoopIn::Guest { peer, generation, msg }).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::debug!(%peer, "read ended: {e}");
-                        break;
-                    }
+            // First frame: small, and on a deadline.
+            let first = tokio::time::timeout(HELLO_TIMEOUT, rx.recv_max(HELLO_MAX)).await;
+            pending.fetch_sub(1, Ordering::SeqCst);
+            let mut next = match first {
+                Ok(Ok(Some(msg))) => Some(msg),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => {
+                    tracing::debug!(%peer, "bad first frame: {e}");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "no Hello within {HELLO_TIMEOUT:?}");
+                    None
+                }
+            };
+            while let Some(msg) = next.take() {
+                if loop_tx.send(LoopIn::Guest { peer, generation, msg }).is_err() {
+                    break;
+                }
+                match rx.recv_max(GUEST_FRAME_MAX).await {
+                    Ok(m) => next = m,
+                    Err(e) => tracing::debug!(%peer, "read ended: {e}"),
                 }
             }
             let _ = loop_tx.send(LoopIn::Disconnected { peer, generation });
-            drop(conn);
+            conn.close(0u32.into(), b"bye");
         });
     }
 }
@@ -356,28 +438,28 @@ async fn guest_writer(
     mut tx: FrameSender<HostMsg>,
     mut rx: mpsc::Receiver<Out>,
     pty: PtyHost,
-    conn: iroh::endpoint::Connection,
+    conn: Connection,
 ) {
     let mut mirror: Option<broadcast::Receiver<MirrorEvent>> = None;
-    let res: Result<(), coroh_net::NetError> = async {
+    let res: Result<(), String> = async {
         loop {
             tokio::select! {
                 out = rx.recv() => match out {
                     None | Some(Out::Close) => {
-                        let _ = tx.finish().await;
+                        let _ = tokio::time::timeout(SEND_TIMEOUT, tx.finish()).await;
                         return Ok(());
                     }
-                    Some(Out::Msg(m)) => tx.send(&m).await?,
+                    Some(Out::Msg(m)) => send(&mut tx, &m).await?,
                     Some(Out::Mirror) => mirror = Some(send_snapshot(&pty, &mut tx).await?),
                 },
                 ev = recv_mirror(&mut mirror) => match ev {
-                    Ok(MirrorEvent::Output(b)) => tx.send(&HostMsg::Output(b.to_vec())).await?,
+                    Ok(MirrorEvent::Output(b)) => send(&mut tx, &HostMsg::Output(b.to_vec())).await?,
                     Ok(MirrorEvent::Resized(g)) => {
-                        tx.send(&HostMsg::Resize(g)).await?;
+                        send(&mut tx, &HostMsg::Resize(g)).await?;
                         mirror = Some(send_snapshot(&pty, &mut tx).await?);
                     }
                     Ok(MirrorEvent::Exited(code)) => {
-                        tx.send(&HostMsg::AgentExited { code }).await?;
+                        send(&mut tx, &HostMsg::AgentExited { code }).await?;
                         mirror = None;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -396,15 +478,24 @@ async fn guest_writer(
     conn.close(0u32.into(), b"bye");
 }
 
+/// One frame with a deadline, so a non-reading peer can't pin this task.
+async fn send(tx: &mut FrameSender<HostMsg>, m: &HostMsg) -> Result<(), String> {
+    match tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("send timed out".into()),
+    }
+}
+
 async fn send_snapshot(
     pty: &PtyHost,
     tx: &mut FrameSender<HostMsg>,
-) -> Result<broadcast::Receiver<MirrorEvent>, coroh_net::NetError> {
+) -> Result<broadcast::Receiver<MirrorEvent>, String> {
     let (snap, sub) = pty.snapshot_and_subscribe();
-    tx.send(&HostMsg::Snapshot { grid: snap.grid, bytes: snap.bytes }).await?;
+    send(tx, &HostMsg::Snapshot { grid: snap.grid, bytes: snap.bytes }).await?;
     // A subscription made after exit never sees `Exited`; report it directly.
     if let Some(code) = pty.exit_status() {
-        tx.send(&HostMsg::AgentExited { code }).await?;
+        send(tx, &HostMsg::AgentExited { code }).await?;
     }
     Ok(sub)
 }
@@ -426,7 +517,7 @@ async fn ui_loop(
     ticket: &str,
     pty: PtyHost,
     loop_tx: mpsc::UnboundedSender<LoopIn>,
-    mut ui_rx: mpsc::UnboundedReceiver<UiIn>,
+    mut ui_rx: mpsc::UnboundedReceiver<HostMsg>,
     autosend: bool,
 ) -> Result<()> {
     let mut ui = ChatUi::new(Role::Host, a.room.clone());
@@ -469,8 +560,9 @@ async fn ui_loop(
                         let _ = loop_tx.send(LoopIn::Input(RoomInput::HostLine { text }));
                     }
                     Some(UiAction::PtyInput(bytes)) => {
+                        // Non-blocking: queued to the PTY writer thread.
                         if let Err(e) = pty.write_input(&bytes) {
-                            ui.notice(format!("agent input failed: {e}"));
+                            ui.notice(format!("agent input dropped: {e}"));
                         }
                     }
                     None => {}
@@ -479,10 +571,7 @@ async fn ui_loop(
             msg = ui_rx.recv() => {
                 let Some(msg) = msg else { break };
                 dirty = true;
-                match msg {
-                    UiIn::Autosend(on) => ui.set_autosend(on),
-                    UiIn::Msg(m) => apply_host_msg(&mut ui, m),
-                }
+                apply_host_msg(&mut ui, msg);
             }
             ev = recv_mirror(&mut sub) => {
                 dirty = true;
@@ -513,7 +602,7 @@ async fn ui_loop(
                     resize_at = None;
                     let collapsed_extra = if ui.collapsed() { coroh_tui::DEFAULT_DRAWER_ROWS - 1 } else { 0 };
                     let rows = area.height.saturating_sub(collapsed_extra);
-                    let want = GridSize { rows: rows.max(5), cols: area.width.max(20) };
+                    let want = GridSize { rows, cols: area.width }.clamped();
                     if want != pty.grid() && sub.is_some() {
                         if let Err(e) = pty.resize(want) {
                             ui.notice(format!("resize failed: {e}"));
@@ -538,10 +627,10 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         HostMsg::Delivery { id, status } => ui.update_delivery(id, status),
         HostMsg::Presence(members) => ui.set_presence(members),
         HostMsg::Notice(text) => ui.notice(text),
+        HostMsg::RoomState { autosend } => ui.set_autosend(autosend),
         HostMsg::AgentExited { code } => {
             ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
         }
-        HostMsg::RoomState { autosend } => ui.set_autosend(autosend),
         HostMsg::Welcome { .. }
         | HostMsg::Denied { .. }
         | HostMsg::Kicked { .. }

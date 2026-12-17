@@ -45,7 +45,7 @@ use std::{
 
 use coroh_proto::{
     GuestMsg, HostMsg, PeerId,
-    codec::{CodecError, read_frame, write_frame},
+    codec::{CodecError, write_frame},
 };
 use iroh::{
     Endpoint,
@@ -231,7 +231,14 @@ impl<T: serde::de::DeserializeOwned> FrameReceiver<T> {
     /// `Ok(None)` on clean close: the peer finished its stream, or the
     /// connection was closed deliberately by the application on either side.
     pub async fn recv(&mut self) -> Result<Option<T>, NetError> {
-        match read_frame(&mut self.stream).await {
+        self.recv_max(coroh_proto::MAX_FRAME).await
+    }
+
+    /// Like [`recv`](Self::recv) but rejects frames longer than `max` bytes
+    /// before reading their body (use a small cap for untrusted peers' frames,
+    /// e.g. guest → host).
+    pub async fn recv_max(&mut self, max: usize) -> Result<Option<T>, NetError> {
+        match coroh_proto::codec::read_frame_max(&mut self.stream, max).await {
             Ok(v) => Ok(v),
             Err(CodecError::Io(e)) if is_clean_close(&e) => Ok(None),
             Err(e) => Err(e.into()),

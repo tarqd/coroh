@@ -4,6 +4,9 @@
 //! `Ctrl-]` (focus toggle), `Ctrl-\` (collapse), `Ctrl-Q` (quit). Those are
 //! filtered by [`crate::ChatUi::handle_key`] before this encoder runs; the
 //! encoder itself is a pure mapping and will happily encode them.
+//!
+//! Enter: plain → `\r` (submit); Shift+Enter and Alt+Enter → `\x1b\r`
+//! (newline in Claude Code and most line editors).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -57,7 +60,9 @@ pub fn key_to_bytes(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
             }
             out
         }
-        KeyCode::Enter => alt_prefixed(alt, b"\r"),
+        // Shift/Alt+Enter → ESC CR, which Claude Code (and most TUIs) read
+        // as "insert newline"; plain Enter → CR (submit).
+        KeyCode::Enter => alt_prefixed(alt || shift, b"\r"),
         KeyCode::Tab => alt_prefixed(alt, b"\t"),
         KeyCode::BackTab => b"\x1b[Z".to_vec(),
         KeyCode::Backspace => {

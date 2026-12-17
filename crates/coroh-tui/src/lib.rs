@@ -55,12 +55,21 @@
 //!   spellings are recognised.)
 //! - All remote text (names, messages, notices) is sanitised: control chars
 //!   are replaced so peers can't inject escape sequences into our terminal.
+//! - Bounded work per frame: the drawer keeps at most [`LOG_CAP`] items
+//!   (log entries + notices, oldest dropped) and only wraps the newest items
+//!   needed to fill the visible rows; the input line holds at most
+//!   [`MAX_INPUT_CHARS`] chars (longer pastes are truncated with a notice).
+//! - Pane-focus pastes drop every control char except `\t` and newlines
+//!   (C0, DEL and C1 alike), so a paste can never carry `ESC` — in
+//!   particular it can't end a bracketed paste early.
 
 mod keys;
 
 pub use keys::key_to_bytes;
 
-use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, Member, MsgId, Role};
+use std::collections::VecDeque;
+
+use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, GridSize, Member, MsgId, Role, Seq};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -78,8 +87,10 @@ pub const DEFAULT_DRAWER_ROWS: u16 = 8;
 /// Background of pane cells outside the PTY grid (letterbox).
 pub const LETTERBOX_BG: Color = Color::Indexed(234);
 
-/// Max ephemeral notices kept (oldest dropped first).
-const MAX_NOTICES: usize = 200;
+/// Max drawer items (log entries + local notices) kept; oldest dropped first.
+pub const LOG_CAP: usize = 1000;
+/// Max chars in the chat input line; longer pastes are truncated.
+pub const MAX_INPUT_CHARS: usize = 4000;
 /// Max input-history entries.
 const MAX_HISTORY: usize = 100;
 
@@ -103,7 +114,20 @@ pub enum UiAction {
 #[derive(Clone, Debug)]
 enum Item {
     Entry(ChatEntry),
-    Notice(String),
+    /// `after`: the highest entry seq at the time the notice was added, so
+    /// [`Item::key`] stays non-decreasing along the ring.
+    Notice { text: String, after: Seq },
+}
+
+impl Item {
+    /// Sort key: entries by seq, notices by the seq they follow. The ring is
+    /// kept non-decreasing in this key, so it can be binary-searched.
+    fn key(&self) -> Seq {
+        match self {
+            Item::Entry(e) => e.seq,
+            Item::Notice { after, .. } => *after,
+        }
+    }
 }
 
 /// Local chat-drawer + view state. Owned by the integration layer.
@@ -114,7 +138,9 @@ pub struct ChatUi {
     collapsed: bool,
     drawer_rows: u16,
 
-    items: Vec<Item>,
+    items: VecDeque<Item>,
+    /// Highest entry seq ever held (None before the first entry).
+    last_seq: Option<Seq>,
     members: Vec<Member>,
     autosend: bool,
     conn_status: String,
@@ -147,7 +173,8 @@ impl ChatUi {
             },
             collapsed: false,
             drawer_rows: DEFAULT_DRAWER_ROWS,
-            items: Vec::new(),
+            items: VecDeque::new(),
+            last_seq: None,
             members: Vec::new(),
             autosend: true,
             conn_status: String::new(),
@@ -167,27 +194,66 @@ impl ChatUi {
     // --- model updates from HostMsg (integration layer calls these) ---
 
     /// Replace the log with `entries` (ascending by seq). Local notices are
-    /// kept and shown after the history.
-    pub fn set_history(&mut self, entries: Vec<ChatEntry>) {
-        let notices: Vec<Item> = self
+    /// kept and shown after the history. At most [`LOG_CAP`] items are kept
+    /// (oldest dropped).
+    pub fn set_history(&mut self, mut entries: Vec<ChatEntry>) {
+        let notices: Vec<String> = self
             .items
             .drain(..)
-            .filter(|i| matches!(i, Item::Notice(_)))
+            .filter_map(|i| match i {
+                Item::Notice { text, .. } => Some(text),
+                Item::Entry(_) => None,
+            })
             .collect();
+        // Defensive: the contract says ascending, but keep the ring sorted
+        // (binary search relies on it) even if a peer sends otherwise.
+        if !entries.is_sorted_by_key(|e| e.seq) {
+            entries.sort_by_key(|e| e.seq);
+        }
+        let skip = (entries.len() + notices.len()).saturating_sub(LOG_CAP);
+        self.last_seq = entries.last().map(|e| e.seq);
+        let after = self.last_seq.unwrap_or(0);
         self.items = entries.into_iter().map(Item::Entry).collect();
-        self.items.extend(notices);
+        self.items.extend(notices.into_iter().map(|text| Item::Notice { text, after }));
+        self.items.drain(..skip.min(self.items.len()));
     }
 
     /// Append one entry. An entry whose `seq` is already present replaces
-    /// it in place (idempotent on reconnect overlap).
+    /// it in place (idempotent on reconnect overlap); an older, unseen seq is
+    /// inserted in order. At most [`LOG_CAP`] items are kept.
     pub fn push_entry(&mut self, entry: ChatEntry) {
-        if let Some(existing) = self.items.iter_mut().rev().find_map(|i| match i {
-            Item::Entry(e) if e.seq == entry.seq => Some(e),
-            _ => None,
-        }) {
-            *existing = entry;
-        } else {
-            self.items.push(Item::Entry(entry));
+        let seq = entry.seq;
+        match self.last_seq {
+            Some(last) if seq <= last => {
+                // Ring is non-decreasing in `key`: find the first item with
+                // key >= seq, then look through the run with key == seq.
+                let start = self.items.partition_point(|i| i.key() < seq);
+                let mut pos = start;
+                while let Some(item) = self.items.get_mut(pos)
+                    && item.key() == seq
+                {
+                    if let Item::Entry(e) = item {
+                        *e = entry;
+                        return;
+                    }
+                    pos += 1;
+                }
+                // Not present (gap, or already evicted): insert in order. If
+                // it is older than everything kept, the trim drops it again.
+                self.items.insert(start, Item::Entry(entry));
+            }
+            _ => {
+                self.last_seq = Some(seq);
+                self.items.push_back(Item::Entry(entry));
+            }
+        }
+        self.trim();
+    }
+
+    /// Drop the oldest items beyond [`LOG_CAP`].
+    fn trim(&mut self) {
+        while self.items.len() > LOG_CAP {
+            self.items.pop_front();
         }
     }
 
@@ -208,14 +274,11 @@ impl ChatUi {
     }
 
     /// Ephemeral local notice (shown in the drawer, not part of the log).
+    /// Counts toward [`LOG_CAP`].
     pub fn notice(&mut self, text: String) {
-        self.items.push(Item::Notice(text));
-        let n = self.items.iter().filter(|i| matches!(i, Item::Notice(_))).count();
-        if n > MAX_NOTICES
-            && let Some(pos) = self.items.iter().position(|i| matches!(i, Item::Notice(_)))
-        {
-            self.items.remove(pos);
-        }
+        let after = self.last_seq.unwrap_or(0);
+        self.items.push_back(Item::Notice { text, after });
+        self.trim();
     }
 
     /// Status-line flags.
@@ -299,7 +362,10 @@ impl ChatUi {
                 _ => {}
             },
             KeyCode::Char(_) if alt => {}
-            KeyCode::Char(c) => self.insert_str(&c.to_string()),
+            KeyCode::Char(c) => {
+                // Full input: the keystroke is silently dropped.
+                self.insert_str(c.encode_utf8(&mut [0; 4]));
+            }
             KeyCode::Backspace => {
                 if self.cursor > 0 {
                     self.cursor -= 1;
@@ -358,11 +424,15 @@ impl ChatUi {
         self.cursor = 0;
     }
 
-    fn insert_str(&mut self, s: &str) {
-        for c in s.chars() {
-            self.input.insert(self.cursor, c);
-            self.cursor += 1;
-        }
+    /// Insert at the cursor, up to [`MAX_INPUT_CHARS`] total. Returns the
+    /// number of chars dropped because the input was full.
+    fn insert_str(&mut self, s: &str) -> usize {
+        let room = MAX_INPUT_CHARS.saturating_sub(self.input.len());
+        let total = s.chars().count();
+        let n = total.min(room);
+        self.input.splice(self.cursor..self.cursor, s.chars().take(n));
+        self.cursor += n;
+        total - n
     }
 
     fn delete_word_back(&mut self) {
@@ -412,10 +482,14 @@ impl ChatUi {
 
     /// Bracketed paste: into the input (Chat) or the PTY (Pane).
     ///
-    /// Chat: newlines/tabs become spaces, other control chars are dropped.
-    /// Pane: if the agent enabled bracketed paste (as of the last [`draw`]),
-    /// the text is wrapped in `ESC[200~ … ESC[201~` (with any embedded end
-    /// marker stripped); otherwise sent raw with `\n`/`\r\n` → `\r`.
+    /// Chat: newlines/tabs become spaces, other control chars are dropped;
+    /// the input is capped at [`MAX_INPUT_CHARS`] (a notice reports any
+    /// truncation).
+    /// Pane: `\n`/`\r\n` → `\r`, `\t` kept, every other control char (C0
+    /// incl. `ESC`, DEL, C1) dropped — so the text can't contain an escape
+    /// sequence, e.g. a premature end-of-paste marker. If the agent enabled
+    /// bracketed paste (as of the last [`draw`]), the result is wrapped in
+    /// `ESC[200~ … ESC[201~`; otherwise sent as-is.
     pub fn handle_paste(&mut self, text: String) -> Option<UiAction> {
         if text.is_empty() {
             return None;
@@ -431,13 +505,20 @@ impl ChatUi {
                         c => Some(c),
                     })
                     .collect();
-                self.insert_str(&cleaned);
+                let dropped = self.insert_str(&cleaned);
+                if dropped > 0 {
+                    self.notice(format!(
+                        "paste truncated: input is limited to {MAX_INPUT_CHARS} chars ({dropped} dropped)"
+                    ));
+                }
                 None
             }
             Focus::Pane => {
-                let body = text.replace("\r\n", "\r").replace('\n', "\r");
+                let body = sanitize_pty_paste(&text);
+                if body.is_empty() {
+                    return None;
+                }
                 let bytes = if self.bracketed_paste {
-                    let body = body.replace("\x1b[201~", "");
                     format!("\x1b[200~{body}\x1b[201~").into_bytes()
                 } else {
                     body.into_bytes()
@@ -460,7 +541,7 @@ impl ChatUi {
 
     fn item_line(&self, item: &Item) -> Line<'static> {
         match item {
-            Item::Notice(text) => Line::from(vec![
+            Item::Notice { text, .. } => Line::from(vec![
                 Span::styled("» ", Style::new().fg(Color::Yellow)),
                 Span::styled(sanitize(text), Style::new().fg(Color::Yellow)),
             ]),
@@ -537,6 +618,30 @@ fn strip_claude_prefix(text: &str) -> &str {
         }
         _ => text,
     }
+}
+
+/// Pane-focus paste body: `\r\n`/`\n` → `\r`, keep `\t`, drop every other
+/// control char (C0 incl. `ESC`, DEL, C1 U+0080–U+009F). Single pass, so no
+/// sequence can be reassembled from the pieces left after a removal.
+fn sanitize_pty_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\r');
+            }
+            '\n' => out.push('\r'),
+            '\t' => out.push('\t'),
+            // `is_control` = Unicode Cc: C0, DEL and C1.
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Replace control characters so remote text can't emit terminal escapes.
@@ -667,7 +772,11 @@ fn draw_pane(
     if area.is_empty() {
         return None;
     }
+    // Clamp to the protocol's max grid (defence in depth; the mirror already
+    // clamps) so nothing below scales with an absurd remote size.
     let (rows, cols) = screen.size();
+    let rows = rows.min(GridSize::MAX.rows);
+    let cols = cols.min(GridSize::MAX.cols);
     let w = cols.min(area.width);
     let h = rows.min(area.height);
 
@@ -680,14 +789,22 @@ fn draw_pane(
             }
         }
     }
+    // w <= area.width and h <= area.height, so the subtractions can't wrap.
     let grid = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
+        x: area.x.saturating_add((area.width - w) / 2),
+        y: area.y.saturating_add((area.height - h) / 2),
         width: w,
         height: h,
     };
+    if grid.is_empty() {
+        return None;
+    }
     let (crow, ccol) = screen.cursor_position();
-    let row_off = if rows > h && crow >= h { (crow + 1 - h).min(rows - h) } else { 0 };
+    let row_off = if rows > h && crow >= h {
+        crow.saturating_add(1).saturating_sub(h).min(rows - h)
+    } else {
+        0
+    };
     let view = OffsetScreen { screen, row_off };
     frame.render_widget(
         PseudoTerminal::new(&view).cursor(Cursor::default().visibility(false)),
@@ -696,7 +813,7 @@ fn draw_pane(
 
     let vis_row = crow.checked_sub(row_off)?;
     (!screen.hide_cursor() && vis_row < h && ccol < w)
-        .then(|| Position::new(grid.x + ccol, grid.y + vis_row))
+        .then(|| Position::new(grid.x.saturating_add(ccol), grid.y.saturating_add(vis_row)))
 }
 
 fn draw_drawer(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> {
@@ -718,11 +835,22 @@ fn draw_drawer(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Positio
         ui.last_msg_rows = msg_rows;
         let width = area.width;
 
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for item in &ui.items {
-            lines.extend(wrap_line(ui.item_line(item), width));
+        // Wrap only from the newest item backward until the visible rows
+        // plus the scroll offset are covered (O(visible), not O(log)).
+        let need = usize::from(msg_rows).saturating_add(ui.scroll);
+        let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+        let mut total = 0usize;
+        for item in ui.items.iter().rev() {
+            if total >= need {
+                break;
+            }
+            let wrapped = wrap_line(ui.item_line(item), width);
+            total += wrapped.len();
+            chunks.push(wrapped);
         }
-        let total = lines.len();
+        // If we stopped early, total >= need, so the clamp below is a no-op;
+        // if we wrapped everything, total is exact.
+        let mut lines: Vec<Line<'static>> = chunks.into_iter().rev().flatten().collect();
         let max_scroll = total.saturating_sub(usize::from(msg_rows));
         ui.scroll = ui.scroll.min(max_scroll);
         let end = total - ui.scroll;
@@ -770,13 +898,30 @@ fn draw_drawer(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Positio
             .filter(|p| p.x < input_row.right());
     }
 
-    // Horizontal scroll so the cursor stays visible.
-    let mut start = 0usize;
-    let width_of = |cs: &[char]| cs.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
-    while start < ui.cursor && width_of(&ui.input[start..ui.cursor]) > avail {
-        start += 1;
+    // Horizontal scroll so the cursor stays visible: walk back from the
+    // cursor while the text still fits (O(visible width)).
+    let cw = |c: &char| c.width().unwrap_or(0);
+    let mut start = ui.cursor;
+    let mut before_cursor = 0usize;
+    while start > 0 {
+        let w = cw(&ui.input[start - 1]);
+        if before_cursor + w > avail {
+            break;
+        }
+        before_cursor += w;
+        start -= 1;
     }
-    let shown: String = ui.input[start..].iter().collect();
+    // Only the chars that can appear on the row.
+    let row_w = usize::from(input_row.width);
+    let mut shown = String::new();
+    let mut shown_w = 0usize;
+    for c in &ui.input[start..] {
+        if shown_w > row_w {
+            break;
+        }
+        shown_w += cw(c);
+        shown.push(*c);
+    }
     let text_style = if chat_focused { Style::new() } else { Style::new().fg(Color::Gray) };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -785,7 +930,7 @@ fn draw_drawer(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Positio
         ])),
         input_row,
     );
-    let cx = input_row.x as usize + prompt.width() + width_of(&ui.input[start..ui.cursor]);
+    let cx = input_row.x as usize + prompt.width() + before_cursor;
     (cx < usize::from(input_row.right())).then(|| Position::new(cx as u16, input_row.y))
 }
 

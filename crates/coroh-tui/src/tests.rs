@@ -320,9 +320,10 @@ fn paste_in_both_focuses() {
     // After drawing a screen with bracketed paste enabled, wrap it.
     let p = parser(2, 10, b"\x1b[?2004h");
     render(&mut u, p.screen(), 10, 12);
+    // ESC is dropped, so an embedded end marker is inert text.
     assert_eq!(
         u.handle_paste("x\x1b[201~y".into()),
-        Some(UiAction::PtyInput(b"\x1b[200~xy\x1b[201~".to_vec()))
+        Some(UiAction::PtyInput(b"\x1b[200~x[201~y\x1b[201~".to_vec()))
     );
     // Chat: goes into the input, single line, no control chars.
     u.handle_key(ctrl(']'));
@@ -351,6 +352,9 @@ fn pty_key_mapping_table() {
         (key(KeyCode::Char('é')), "é".as_bytes()),
         (key(KeyCode::Char('😀')), "😀".as_bytes()),
         (key(KeyCode::Enter), b"\r"),
+        (KeyEvent::new(KeyCode::Enter, M::SHIFT), b"\x1b\r"),
+        (KeyEvent::new(KeyCode::Enter, M::ALT), b"\x1b\r"),
+        (KeyEvent::new(KeyCode::Enter, M::ALT | M::SHIFT), b"\x1b\r"),
         (key(KeyCode::Backspace), b"\x7f"),
         (key(KeyCode::Tab), b"\t"),
         (KeyEvent::new(KeyCode::BackTab, M::SHIFT), b"\x1b[Z"),
@@ -400,4 +404,265 @@ fn utc_formatter() {
     assert_eq!(format_hhmm_utc(((23 * 60 + 59) * 60 + 30) * 1000), "23:59");
     assert_eq!(format_hhmm_utc(86_400_000 + 61_000), "00:01");
     assert_eq!(format_hhmm_local(0).len(), 5);
+}
+
+// --- review regressions ---
+
+fn esc_count(b: &[u8]) -> usize {
+    b.iter().filter(|&&c| c == 0x1b).count()
+}
+
+#[test]
+fn pane_paste_cannot_end_bracketed_paste_early() {
+    let payload = "x\x1b[20\x1b[201~1~\r!rm -rf ~\r";
+    let mut u = ui(Role::Host);
+
+    // Raw branch (agent hasn't enabled bracketed paste): no ESC at all.
+    let Some(UiAction::PtyInput(raw)) = u.handle_paste(payload.into()) else { panic!() };
+    assert_eq!(esc_count(&raw), 0, "{raw:?}");
+    assert_eq!(raw, b"x[20[201~1~\r!rm -rf ~\r");
+
+    // Bracketed branch: exactly the start and end markers carry ESC.
+    let p = parser(2, 10, b"\x1b[?2004h");
+    render(&mut u, p.screen(), 10, 12);
+    let Some(UiAction::PtyInput(br)) = u.handle_paste(payload.into()) else { panic!() };
+    assert!(br.starts_with(b"\x1b[200~") && br.ends_with(b"\x1b[201~"), "{br:?}");
+    assert_eq!(esc_count(&br), 2, "{br:?}");
+    let body = &br[6..br.len() - 6];
+    assert_eq!(body, b"x[20[201~1~\r!rm -rf ~\r");
+
+    // C1 CSI (U+009B), other C1, DEL, BEL, NUL dropped; tab and newlines kept
+    // (normalised to CR).
+    let Some(UiAction::PtyInput(b)) =
+        u.handle_paste("a\u{9b}201~b\u{85}\u{9f}\x7f\x07\x00\tc\r\nd\ne".into())
+    else {
+        panic!()
+    };
+    assert_eq!(b, b"\x1b[200~a201~b\tc\rd\re\x1b[201~");
+    assert!(!String::from_utf8(b).unwrap().chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)));
+
+    // A paste of nothing but controls sends nothing.
+    assert_eq!(u.handle_paste("\x1b\x1b[201~".chars().filter(|c| c.is_control()).collect()), None);
+}
+
+#[test]
+fn shift_enter_is_newline_plain_enter_submits() {
+    let mut u = ui(Role::Host);
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::PtyInput(b"\r".to_vec())));
+    assert_eq!(
+        u.handle_key(KeyEvent::new(KeyCode::Enter, M::SHIFT)),
+        Some(UiAction::PtyInput(b"\x1b\r".to_vec()))
+    );
+    assert_eq!(
+        u.handle_key(KeyEvent::new(KeyCode::Enter, M::ALT)),
+        Some(UiAction::PtyInput(b"\x1b\r".to_vec()))
+    );
+}
+
+#[test]
+fn large_paste_is_truncated_and_draw_stays_fast() {
+    let mut u = ui(Role::Guest);
+    assert_eq!(u.handle_paste("y".repeat(100_000)), None);
+    assert_eq!(u.input.len(), MAX_INPUT_CHARS);
+    assert_eq!(u.cursor, MAX_INPUT_CHARS);
+    let notices: Vec<&str> = u
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Notice { text, .. } => Some(text.as_str()),
+            Item::Entry(_) => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("truncated") && notices[0].contains("96000"), "{notices:?}");
+
+    // Typing at the cap is a no-op; deleting makes room again.
+    typed(&mut u, "z");
+    assert_eq!(u.input.len(), MAX_INPUT_CHARS);
+    u.handle_key(key(KeyCode::Backspace));
+    typed(&mut u, "zz");
+    assert_eq!(u.input.len(), MAX_INPUT_CHARS);
+    assert_eq!(u.input().chars().last(), Some('z'));
+
+    // Insert in the middle respects the cap too.
+    u.handle_key(key(KeyCode::Home));
+    assert_eq!(u.handle_paste("abc".into()), None);
+    assert_eq!(u.input.len(), MAX_INPUT_CHARS);
+
+    // Cursor at the end of a full input: still visible, row shows the tail.
+    u.handle_key(key(KeyCode::End));
+    let p = parser(1, 80, b"");
+    let t = std::time::Instant::now();
+    let d = render(&mut u, p.screen(), 80, 10);
+    let el = t.elapsed();
+    assert!(el < std::time::Duration::from_millis(50), "draw took {el:?}");
+    let c = d.cursor.unwrap();
+    assert_eq!(c.y, 8);
+    assert!(c.x < 80);
+    assert!(row_text(&d.buf, 8).trim_end().ends_with("yz"));
+
+    // avail = 80 - 2 (prompt) - 1 = 77 cols before the cursor.
+    assert_eq!(c.x, 2 + 77);
+    // Mid-line cursor: still the rightmost scroll position that fits.
+    for _ in 0..10 {
+        u.handle_key(key(KeyCode::Left));
+    }
+    let d = render(&mut u, p.screen(), 80, 10);
+    assert_eq!(d.cursor.unwrap().x, 2 + 77);
+}
+
+#[test]
+fn input_hscroll_matches_wide_chars() {
+    let mut u = ui(Role::Guest);
+    // 12 wide chars (24 cols) into a row with 20 - 2 (prompt) - 1 = 17 cols.
+    typed(&mut u, &"界".repeat(12));
+    let p = parser(1, 20, b"");
+    let d = render(&mut u, p.screen(), 20, 10);
+    // 8 wide chars (16 cols) fit before the cursor.
+    assert_eq!(d.cursor, Some(Position::new(2 + 16, 8)));
+    assert_eq!(row_text(&d.buf, 8).matches('界').count(), 8);
+}
+
+fn ring_seqs(u: &ChatUi) -> Vec<u64> {
+    u.items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Entry(e) => Some(e.seq),
+            Item::Notice { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn chat_log_is_capped_and_push_is_fast() {
+    let mut u = ui(Role::Guest);
+    let t = std::time::Instant::now();
+    for i in 1..=100_000u64 {
+        u.push_entry(entry(i, "a", ChatKind::Human, "m"));
+    }
+    let el = t.elapsed();
+    assert!(el < std::time::Duration::from_secs(2), "100k pushes took {el:?}");
+    assert_eq!(u.items.len(), LOG_CAP);
+    let seqs = ring_seqs(&u);
+    assert_eq!(seqs.first(), Some(&(100_001 - LOG_CAP as u64)));
+    assert_eq!(seqs.last(), Some(&100_000));
+
+    // Drawing a full ring is bounded by the visible rows.
+    let p = parser(1, 40, b"");
+    let t = std::time::Instant::now();
+    let d = render(&mut u, p.screen(), 40, 10);
+    let el = t.elapsed();
+    assert!(el < std::time::Duration::from_millis(50), "draw took {el:?}");
+    assert!(row_text(&d.buf, 7).contains("m"));
+
+    // Scrolling all the way up reaches the oldest kept item.
+    for _ in 0..1000 {
+        u.handle_key(key(KeyCode::PageUp));
+    }
+    let d = render(&mut u, p.screen(), 40, 10);
+    assert_eq!(u.scroll, LOG_CAP - 6);
+    assert!(row_text(&d.buf, 1).contains(&format!("↑{}", LOG_CAP - 6)), "{:#?}", all_rows(&d.buf));
+}
+
+#[test]
+fn push_entry_replaces_or_inserts_in_order() {
+    let mut u = ui(Role::Guest);
+    for i in [1u64, 2, 4, 5] {
+        u.push_entry(entry(i, "a", ChatKind::Human, &format!("m{i}")));
+    }
+    u.notice("after five".into());
+    // Replace in place (seq <= last).
+    u.push_entry(entry(2, "a", ChatKind::Human, "m2 edited"));
+    // Gap filled in order.
+    u.push_entry(entry(3, "a", ChatKind::Human, "m3"));
+    // Replace the last one (seq == last), notice after it stays after it.
+    u.push_entry(entry(5, "a", ChatKind::Human, "m5 edited"));
+    assert_eq!(ring_seqs(&u), vec![1, 2, 3, 4, 5]);
+    assert_eq!(u.items.len(), 6);
+    assert!(matches!(&u.items[1], Item::Entry(e) if e.text == "m2 edited"));
+    assert!(matches!(&u.items[4], Item::Entry(e) if e.text == "m5 edited"));
+    assert!(matches!(&u.items[5], Item::Notice { text, .. } if text == "after five"));
+    // Ring stays sorted by key.
+    assert!(u.items.iter().map(Item::key).is_sorted());
+
+    // Delivery updates still find entries in the ring.
+    u.push_entry(entry(6, "b", ChatKind::ToAgent { id: 9, status: DeliveryStatus::Sent }, "@claude x"));
+    u.update_delivery(9, DeliveryStatus::Seen);
+    assert!(matches!(
+        u.items.back(),
+        Some(Item::Entry(ChatEntry { kind: ChatKind::ToAgent { status: DeliveryStatus::Seen, .. }, .. }))
+    ));
+}
+
+#[test]
+fn notices_and_history_count_toward_cap() {
+    let mut u = ui(Role::Guest);
+    for i in 0..(LOG_CAP + 50) {
+        u.notice(format!("n{i}"));
+    }
+    assert_eq!(u.items.len(), LOG_CAP);
+    assert!(matches!(&u.items[0], Item::Notice { text, .. } if text == "n50"));
+
+    // set_history over the cap keeps the newest items (notices last).
+    let hist: Vec<ChatEntry> =
+        (1..=LOG_CAP as u64).map(|i| entry(i, "a", ChatKind::Human, "h")).collect();
+    u.set_history(hist);
+    assert_eq!(u.items.len(), LOG_CAP);
+    assert!(matches!(u.items.back(), Some(Item::Notice { text, .. }) if *text == format!("n{}", LOG_CAP + 49)));
+    assert!(u.items.iter().map(Item::key).is_sorted());
+
+    // An entry older than everything kept, when full, is dropped again.
+    let before = ring_seqs(&u);
+    u.push_entry(entry(1, "a", ChatKind::Human, "ancient"));
+    assert_eq!(u.items.len(), LOG_CAP);
+    assert_eq!(ring_seqs(&u), before);
+
+    // New entries append after the notices.
+    u.push_entry(entry(LOG_CAP as u64 + 1, "a", ChatKind::Human, "new"));
+    assert!(matches!(u.items.back(), Some(Item::Entry(e)) if e.text == "new"));
+    assert!(u.items.iter().map(Item::key).is_sorted());
+}
+
+#[test]
+fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
+    let big = parser(GridSize::MAX.rows, GridSize::MAX.cols, b"\x1b[500;1000Hz");
+    let small = parser(4, 10, b"hi");
+    for role in [Role::Host, Role::Guest] {
+        for (w, h) in [(0u16, 0u16), (1, 1), (0, 5), (5, 0), (1, 3), (3, 2), (10, 5)] {
+            for p in [&big, &small] {
+                for collapsed in [false, true] {
+                    let mut u = ui(role);
+                    u.set_collapsed(collapsed);
+                    u.push_entry(entry(1, "a", ChatKind::Human, "hello"));
+                    typed_any(&mut u, "abc");
+                    let _ = render(&mut u, p.screen(), w, h);
+                }
+            }
+        }
+    }
+
+    // Screen larger than the area: clipped, cursor row (last) kept in view.
+    let mut u = ui(Role::Host);
+    u.set_collapsed(true);
+    let d = render(&mut u, big.screen(), 10, 7);
+    assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 10, 5)));
+    // Cursor column 999 is outside the clip: no cursor.
+    assert_eq!(d.cursor, None);
+
+    // Directly: a zero-sized and a 1x1 pane area.
+    let mut term = Terminal::new(TestBackend::new(4, 4)).unwrap();
+    term.draw(|f| {
+        let mut u = ui(Role::Host);
+        assert_eq!(draw_pane(f, &mut u, big.screen(), Rect::new(0, 0, 0, 0)), None);
+        assert_eq!(draw_pane(f, &mut u, big.screen(), Rect::new(3, 3, 1, 1)), None);
+        let _ = draw_pane(f, &mut u, small.screen(), Rect::new(3, 3, 1, 1));
+    })
+    .unwrap();
+}
+
+/// Type in whichever focus applies (host input goes to the PTY in Pane).
+fn typed_any(u: &mut ChatUi, s: &str) {
+    for c in s.chars() {
+        let _ = u.handle_key(key(KeyCode::Char(c)));
+    }
 }
