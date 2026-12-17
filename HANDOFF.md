@@ -145,7 +145,7 @@ hot-reloaded copy you can see). Safe to delete.
 ```
 cat DESIGN.md HANDOFF.md
 # test the plugin standalone:
-cd /home/tarq/agent-multiplayer && claude --plugin-dir /home/tarq/agent-multiplayer/plugin/coroh
+claude --plugin-dir plugin/coroh   # from the repo root
 # then /coroh a few times; band appears above the prompt
 ```
 Toolchain: cargo 1.96.1, Claude Code 2.1.349/2.1.350. Git repo (session 2);
