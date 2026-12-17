@@ -5,6 +5,8 @@
 //!   (coroh-mirror), run the room (coroh-room), accept guests over iroh
 //!   (coroh-net), draw the composed TUI (coroh-tui). Prints a **ticket** (where
 //!   the room is) and a **join code** (what admits you; rotates on `/kick`).
+//!   The coroh Claude Code plugin is embedded in the binary and passed to
+//!   `claude` as `--plugin-dir` (see `plugin.rs`; `--no-plugin` to skip).
 //! - `coroh join <ticket> [code]` — dial a host and draw the same TUI with a
 //!   read-only agent pane. Prompts for the code if not given.
 //!
@@ -14,6 +16,7 @@
 mod guest;
 mod host;
 mod keyfile;
+mod plugin;
 mod term;
 
 use std::path::PathBuf;
@@ -78,6 +81,13 @@ pub struct HostArgs {
     /// (scripts, tests). Created 0600; the code line is updated on rotation.
     #[arg(long)]
     pub ticket_file: Option<PathBuf>,
+    /// Don't load the coroh Claude Code plugin into `claude`.
+    #[arg(long, conflicts_with = "plugin_dir")]
+    pub no_plugin: bool,
+    /// Load the coroh plugin from this dir (e.g. a checkout's plugin/coroh)
+    /// instead of the copy embedded in this binary.
+    #[arg(long, env = "COROH_PLUGIN_DIR", value_name = "DIR")]
+    pub plugin_dir: Option<PathBuf>,
     /// Arguments passed through to `claude` (everything after `--`).
     #[arg(last = true, value_name = "CLAUDE_ARGS")]
     pub claude_args: Vec<String>,

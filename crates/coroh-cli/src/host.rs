@@ -37,7 +37,7 @@ use crossterm::event::Event;
 use iroh::endpoint::Connection;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{DeliverMode, HostArgs, keyfile, term};
+use crate::{DeliverMode, HostArgs, keyfile, plugin, term};
 
 /// Rows the TUI reserves below the agent pane before its first draw tells us
 /// the real pane size (expanded drawer + status line).
@@ -91,7 +91,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
 
     let spec = CommandSpec {
         program: a.agent.clone(),
-        args: a.claude_args.clone(),
+        args: agent_args(&a)?,
         cwd: None,
         env: vec![("COROH".into(), "1".into()), ("TERM".into(), "xterm-256color".into())],
     };
@@ -177,6 +177,26 @@ fn parse_allowlist(hexes: &[String]) -> Result<Option<HashSet<PeerId>>> {
 
 type PtyWriter = Box<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>;
 
+fn is_claude(program: &str) -> bool {
+    std::path::Path::new(program).file_name().is_some_and(|n| n == "claude")
+}
+
+/// The agent's argv: for `claude`, `--plugin-dir <coroh plugin>` first, then
+/// the user's pass-through args.
+fn agent_args(a: &HostArgs) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    if is_claude(&a.agent) && !a.no_plugin {
+        let dir = match &a.plugin_dir {
+            Some(d) => d.canonicalize().with_context(|| format!("plugin dir {}", d.display()))?,
+            None => plugin::materialize(&plugin::default_cache_base()?).context("installing the coroh plugin")?,
+        };
+        let dir = dir.into_os_string().into_string().map_err(|d| anyhow::anyhow!("plugin dir is not UTF-8: {d:?}"))?;
+        args.extend(["--plugin-dir".to_string(), dir]);
+    }
+    args.extend(a.claude_args.iter().cloned());
+    Ok(args)
+}
+
 /// Enum dispatch over the delivery adapters (the trait isn't dyn-safe).
 enum Deliverer {
     /// Resolve the Claude session lazily: its registry file appears only once
@@ -188,11 +208,8 @@ enum Deliverer {
 
 impl Deliverer {
     fn new(mode: DeliverMode, spec: &CommandSpec, pty: &PtyHost, sessions_dir: Option<PathBuf>) -> Result<Self> {
-        let is_claude = std::path::Path::new(&spec.program)
-            .file_name()
-            .is_some_and(|n| n == "claude");
         let mode = match mode {
-            DeliverMode::Auto if is_claude => DeliverMode::Claude,
+            DeliverMode::Auto if is_claude(&spec.program) => DeliverMode::Claude,
             // PtyStdin lets guests type into the agent's terminal; never the
             // silent default for an unknown program.
             DeliverMode::Auto => {
