@@ -75,10 +75,16 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 
 ## Slash commands (chat)
 
-- `/autosend on|off` (host-only, **default on**) — on = auto-deliver `@claude`
-  messages (host can still mute/kick); off = `@claude` messages queue for host
-  approval. This makes the moderation model a runtime toggle.
-- `/mute <user>`, `/kick <user>` (host), `/who`, `/collapse` (local).
+- `/summon auto|approve|off` (host-only, **default auto**) — who may summon the
+  agent: auto = guests' `@claude` messages are delivered; approve = they queue
+  for host `/approve`/`/deny`; off = guests can't summon at all (they can
+  still chat). The host's own `@claude` always goes through. This makes the
+  moderation model a runtime toggle. (`--summon` sets the starting mode.)
+- No per-guest mute: identities are free, so a muted guest could rejoin with a
+  new key. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
+- `/lock` / `/unlock` (host) — keep the session going with the people already
+  in, but refuse every new join (even with the right code).
+- `/kick <user>` (host), `/code`, `/rotate` (host), `/who`, `/collapse` (local).
 - *Later:* `/attach <file>` (host-approved).
 
 ## Networking — iroh
@@ -202,7 +208,8 @@ editable* state — e.g. a reorderable `@claude` queue guests vote on. Deferred.
   as your user's approval…"). coroh keeps its own label on top.
 - No permission passthrough to guests — socket-delivered messages can't approve
   tool use or run slash commands (verified behavior).
-- Host veto = `/autosend off` + `/mute` + `/kick` (kick rotates the join code);
+- Host veto = `/summon approve|off` + `/kick` (kick rotates the join code) +
+  `/lock`;
   optional allowlist by iroh key.
 - **Caveat:** the mirror shows the whole screen, secrets included, and redaction
   is hard on raw ANSI. Same exposure as any screen-share; redaction is a later
@@ -253,7 +260,7 @@ unless the sender asserts a matching mode.)
 3. **iroh:** host ticket + guest join; mirror streams read-only to guests; chat
    broadcasts.
 4. **`@claude` routing** → inbox socket (verified path); `seen` ack via hook.
-5. **`/autosend` + `/mute` + `/kick` + presence.**
+5. **`/summon` + `/kick` + `/lock` + presence.**
 6. *Later:* attachments (host-approved), ANSI redaction, PtyStdin fallback
    adapter, Loro queue.
 

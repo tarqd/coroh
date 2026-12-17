@@ -5,7 +5,7 @@
 //! ├ chat drawer: local chrome, from the chat log           ┤
 //! │ 10:31 alice: …   10:32 bob → @claude: … ✓seen          │
 //! │ > input line                                           │
-//! └ status line: room · role · members · autosend · focus  ┘
+//! └ status line: room · role · members · summon · lock · focus┘
 //! ```
 //!
 //! **Rendering + key mapping only, no IO.** The integration layer owns the
@@ -69,7 +69,7 @@ pub use keys::key_to_bytes;
 
 use std::collections::VecDeque;
 
-use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, GridSize, Member, MsgId, Role, Seq};
+use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, GridSize, Member, MsgId, Role, Seq, Summon};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -142,7 +142,8 @@ pub struct ChatUi {
     /// Highest entry seq ever held (None before the first entry).
     last_seq: Option<Seq>,
     members: Vec<Member>,
-    autosend: bool,
+    summon: Summon,
+    locked: bool,
     conn_status: String,
 
     input: Vec<char>,
@@ -176,7 +177,8 @@ impl ChatUi {
             items: VecDeque::new(),
             last_seq: None,
             members: Vec::new(),
-            autosend: true,
+            summon: Summon::Auto,
+            locked: false,
             conn_status: String::new(),
             input: Vec::new(),
             cursor: 0,
@@ -282,8 +284,9 @@ impl ChatUi {
     }
 
     /// Status-line flags.
-    pub fn set_autosend(&mut self, on: bool) {
-        self.autosend = on;
+    pub fn set_room_state(&mut self, summon: Summon, locked: bool) {
+        self.summon = summon;
+        self.locked = locked;
     }
     pub fn set_connection_status(&mut self, text: String) {
         self.conn_status = text;
@@ -961,9 +964,6 @@ fn draw_status(frame: &mut Frame, ui: &ChatUi, area: Rect) {
             if m.role == Role::Host {
                 n.push_str("[h]");
             }
-            if m.muted {
-                n.push_str("[m]");
-            }
             n
         })
         .collect();
@@ -973,9 +973,17 @@ fn draw_status(frame: &mut Frame, ui: &ChatUi, area: Rect) {
     ));
     spans.push(sep.clone());
     spans.push(Span::styled(
-        format!("autosend {}", if ui.autosend { "on" } else { "off" }),
-        if ui.autosend { base } else { base.fg(Color::Yellow) },
+        format!("@claude {}", ui.summon.as_str()),
+        match ui.summon {
+            Summon::Auto => base,
+            Summon::Approve => base.fg(Color::Yellow),
+            Summon::Off => base.fg(Color::LightRed),
+        },
     ));
+    if ui.locked {
+        spans.push(sep.clone());
+        spans.push(Span::styled("locked", base.fg(Color::LightRed)));
+    }
     spans.push(sep.clone());
     let (label, color) = match ui.focus {
         Focus::Pane => (" PANE ", Color::Green),
