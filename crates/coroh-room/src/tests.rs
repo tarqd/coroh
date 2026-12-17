@@ -17,7 +17,7 @@ fn cfg() -> RoomConfig {
         code: Some(code()),
         ticket: Some("corohticket".into()),
         allowlist: None,
-        autosend: true,
+        summon: Summon::Auto,
     }
 }
 
@@ -104,8 +104,8 @@ fn join_accept_effects_in_order() {
     let a = pid(1);
     let fx = join(&mut r, a, "  alice  ");
     let members = vec![
-        Member { peer: HOST, name: "hosty".into(), role: Role::Host, muted: false },
-        Member { peer: a, name: "alice".into(), role: Role::Guest, muted: false },
+        Member { peer: HOST, name: "hosty".into(), role: Role::Host },
+        Member { peer: a, name: "alice".into(), role: Role::Guest },
     ];
     assert_eq!(fx.len(), 6, "{fx:?}");
     assert_eq!(
@@ -124,7 +124,7 @@ fn join_accept_effects_in_order() {
         e => panic!("{e:?}"),
     }
     assert_eq!(fx[2], Effect::Broadcast(HostMsg::Presence(members.clone())));
-    assert_eq!(fx[3], Effect::SendTo(Target::Peer(a), HostMsg::RoomState { autosend: true }));
+    assert_eq!(fx[3], Effect::SendTo(Target::Peer(a), HostMsg::RoomState { summon: Summon::Auto, locked: false }));
     assert!(matches!(&fx[4], Effect::Broadcast(HostMsg::Chat(_))));
     let c = chats(&fx);
     assert_eq!(c.len(), 1);
@@ -478,7 +478,7 @@ fn agent_parsing() {
 }
 
 #[test]
-fn agent_autosend_on_delivers() {
+fn agent_summon_auto_delivers() {
     let mut r = room();
     let a = pid(1);
     join(&mut r, a, "alice");
@@ -529,13 +529,13 @@ fn bare_claude_is_usage_notice() {
 }
 
 #[test]
-fn autosend_off_then_approve_and_deny() {
+fn summon_approve_then_approve_and_deny() {
     let mut r = room();
     let a = pid(1);
     join(&mut r, a, "alice");
-    let fx = host(&mut r, "/autosend off");
+    let fx = host(&mut r, "/summon approve");
     assert_eq!(chats(&fx)[0].kind, ChatKind::System);
-    assert!(!r.autosend());
+    assert_eq!(r.summon(), Summon::Approve);
 
     let fx = say(&mut r, a, "@claude one");
     assert_eq!(agent_status(&chats(&fx)[0]), (1, DeliveryStatus::AwaitingApproval));
@@ -578,88 +578,115 @@ fn autosend_off_then_approve_and_deny() {
 }
 
 #[test]
-fn autosend_toggle_details() {
+fn summon_mode_details() {
     let mut r = room();
-    assert!(r.autosend());
-    assert!(notices(&host(&mut r, "/autosend"), Target::Host)[0].contains("on"));
-    let fx = host(&mut r, "/autosend on");
+    let a = pid(1);
+    join(&mut r, a, "alice");
+    assert_eq!(r.summon(), Summon::Auto);
+    assert!(notices(&host(&mut r, "/summon"), Target::Host)[0].contains("auto"));
+    let fx = host(&mut r, "/summon auto");
     assert!(chats(&fx).is_empty());
     assert!(notices(&fx, Target::Host)[0].contains("already"));
-    assert!(notices(&host(&mut r, "/autosend maybe"), Target::Host)[0].contains("usage"));
-    host(&mut r, "/AUTOSEND OFF");
-    assert!(!r.autosend());
-    // Turning it back on doesn't flush held messages.
-    host(&mut r, "@claude held");
-    let fx = host(&mut r, "/autosend on");
+    assert!(notices(&host(&mut r, "/summon maybe"), Target::Host)[0].contains("usage"));
+    host(&mut r, "/SUMMON APPROVE");
+    assert_eq!(r.summon(), Summon::Approve);
+    // Leaving approve doesn't flush held messages.
+    say(&mut r, a, "@claude held");
+    let fx = host(&mut r, "/summon auto");
     assert!(delivers(&fx).is_empty());
-    assert!(r.autosend());
+    assert_eq!(r.summon(), Summon::Auto);
     assert_eq!(delivers(&host(&mut r, "/approve 1")).len(), 1);
 }
 
-// ---- mute ------------------------------------------------------------------
+#[test]
+fn host_summons_regardless_of_mode() {
+    let mut r = room();
+    for mode in ["approve", "off"] {
+        host(&mut r, &format!("/summon {mode}"));
+        let fx = host(&mut r, "@claude go");
+        assert_eq!(delivers(&fx).len(), 1, "{mode}");
+        assert_eq!(agent_status(&chats(&fx)[0]).1, DeliveryStatus::Sent);
+    }
+}
 
 #[test]
-fn mute_semantics() {
+fn summon_off_blocks_guests_but_not_chat() {
     let mut r = room();
     let (a, b) = (pid(1), pid(2));
     join(&mut r, a, "alice");
     join(&mut r, b, "bob");
-    let fx = host(&mut r, "/mute Alice");
-    let c = chats(&fx);
-    assert_eq!(c[0].kind, ChatKind::System);
-    assert!(c[0].text.contains("muted"));
-    let pres = fx.iter().find_map(|e| match e {
-        Effect::Broadcast(HostMsg::Presence(m)) => Some(m.clone()),
-        _ => None,
-    });
-    assert!(pres.unwrap()[1].muted);
+    let fx = host(&mut r, "/summon off");
+    assert!(chats(&fx)[0].text.contains("can't summon"));
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { summon: Summon::Off, locked: false })));
 
-    // Human chat dropped with a Notice only to the sender.
+    // @claude from a guest: Notice to them only; nothing logged, no id used.
     let n = r.chat_log().len();
-    let fx = say(&mut r, a, "can you hear me");
-    assert_eq!(fx.len(), 1);
-    assert_eq!(notices(&fx, Target::Peer(a)).len(), 1);
-    assert_eq!(r.chat_log().len(), n);
-
-    // @claude lines logged as Rejected{muted}, never delivered.
     let fx = say(&mut r, a, "@claude rm -rf");
-    assert_eq!(agent_status(&chats(&fx)[0]), (1, DeliveryStatus::Rejected { reason: "muted".into() }));
-    assert!(delivers(&fx).is_empty());
-    // Adapter updates can't revive it, nor can /approve.
-    assert!(r.handle(RoomInput::DeliveryUpdate { id: 1, status: DeliveryStatus::Delivered }, 0).is_empty());
-    assert_eq!(notices(&host(&mut r, "/approve 1"), Target::Host).len(), 1);
-
-    // Others unaffected.
-    assert_eq!(chats(&say(&mut r, b, "hi")).len(), 1);
-    // /who still works for muted user.
-    assert!(notices(&say(&mut r, a, "/who"), Target::Peer(a))[0].contains("muted"));
-
-    // Double mute → Notice.
-    assert!(notices(&host(&mut r, "/mute alice"), Target::Host)[0].contains("already"));
-
-    // Mute persists across rejoin.
-    r.handle(RoomInput::Disconnected { peer: a }, 0);
-    join(&mut r, a, "alice");
-    assert!(r.members()[2].muted);
-
-    // Unmute.
-    let fx = host(&mut r, "/unmute alice");
-    assert!(chats(&fx)[0].text.contains("unmuted"));
-    assert!(!r.members().iter().any(|m| m.muted));
-    assert_eq!(chats(&say(&mut r, a, "back")).len(), 1);
-    assert!(notices(&host(&mut r, "/unmute alice"), Target::Host)[0].contains("not muted"));
+    assert_eq!(fx.len(), 1);
+    assert!(notices(&fx, Target::Peer(a))[0].contains("turned off"));
+    assert_eq!(r.chat_log().len(), n);
+    // Human chat still works for everyone.
+    assert_eq!(chats(&say(&mut r, a, "fine")).len(), 1);
+    assert_eq!(chats(&say(&mut r, b, "ok")).len(), 1);
+    // Back on: ids start at 1.
+    host(&mut r, "/summon on");
+    assert_eq!(delivers(&say(&mut r, b, "@claude hi"))[0].id, 1);
 }
 
 #[test]
-fn host_never_muted_or_kicked() {
+fn host_never_kicked() {
     let mut r = room();
     join(&mut r, pid(1), "alice");
-    for cmd in ["/mute hosty", "/kick hosty", &format!("/mute {}", hex::encode(HOST.0))] {
+    for cmd in ["/kick hosty", &format!("/kick {}", hex::encode(HOST.0))] {
         let fx = host(&mut r, cmd);
         assert_eq!(fx.len(), 1, "{cmd}");
         assert!(notices(&fx, Target::Host)[0].contains("host"), "{cmd}");
     }
     assert_eq!(r.members().len(), 2);
+}
+
+#[test]
+fn mute_is_gone() {
+    let mut r = room();
+    join(&mut r, pid(1), "alice");
+    assert!(notices(&host(&mut r, "/mute alice"), Target::Host)[0].contains("unknown command"));
+}
+
+// ---- lock ------------------------------------------------------------------
+
+#[test]
+fn lock_keeps_guests_and_refuses_new_ones() {
+    let mut r = room();
+    let (a, b) = (pid(1), pid(2));
+    join(&mut r, a, "alice");
+    let fx = host(&mut r, "/lock");
+    assert!(chats(&fx)[0].text.contains("locked"));
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { summon: Summon::Auto, locked: true })));
+    assert!(r.locked());
+    assert!(notices(&host(&mut r, "/lock"), Target::Host)[0].contains("already"));
+
+    // Alice stays and can chat.
+    assert_eq!(chats(&say(&mut r, a, "still here")).len(), 1);
+    // Bob, with the right code, is refused.
+    let fx = join(&mut r, b, "bob");
+    assert!(matches!(&fx[0], Effect::SendTo(_, HostMsg::Denied { reason }) if reason.contains("locked")), "{fx:?}");
+    assert_eq!(fx[1], Effect::Disconnect(b));
+    // Alice reconnecting is a new join: refused too.
+    r.handle(RoomInput::Disconnected { peer: a }, 0);
+    assert!(matches!(&join(&mut r, a, "alice")[0], Effect::SendTo(_, HostMsg::Denied { .. })));
+    // Locked-room attempts don't feed the wrong-code limiter.
+    for i in 0..(CODE_FAIL_MAX as u8 + 5) {
+        let p = pid(100 + i);
+        r.handle(RoomInput::Connected { peer: p }, 0);
+        r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Hello { proto: PROTO_VERSION, name: "x".into(), code: Some("WRONGWRONG".into()) } }, 1);
+    }
+    assert!(r.code_fails.is_empty());
+
+    let fx = host(&mut r, "/unlock");
+    assert!(chats(&fx)[0].text.contains("unlocked"));
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { summon: Summon::Auto, locked: false })));
+    assert!(matches!(&join(&mut r, b, "bob")[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
+    assert!(notices(&host(&mut r, "/unlock"), Target::Host)[0].contains("already"));
 }
 
 // ---- peer matching ----------------------------------------------------------
@@ -678,19 +705,20 @@ fn peer_matching_by_name_and_prefix() {
     join(&mut r, p2, "sam");
 
     // Ambiguous by name → Notice listing both.
-    let n = notices(&host(&mut r, "/mute SAM"), Target::Host);
+    let n = notices(&host(&mut r, "/kick SAM"), Target::Host);
     assert!(n[0].contains("ambiguous") && n[0].contains(&p1.short()) && n[0].contains(&p2.short()), "{n:?}");
     // Ambiguous prefix.
-    assert!(notices(&host(&mut r, "/mute ab"), Target::Host)[0].contains("ambiguous"));
-    // Unique prefix (case-insensitive hex).
-    let fx = host(&mut r, "/mute AB22");
-    assert!(chats(&fx)[0].text.contains(&p2.short()));
-    assert!(r.members()[2].muted && !r.members()[1].muted);
+    assert!(notices(&host(&mut r, "/kick ab"), Target::Host)[0].contains("ambiguous"));
     // Not found.
-    assert!(notices(&host(&mut r, "/mute zed"), Target::Host)[0].contains("no member"));
-    assert!(notices(&host(&mut r, "/mute cd"), Target::Host)[0].contains("no member"));
+    assert!(notices(&host(&mut r, "/kick zed"), Target::Host)[0].contains("no member"));
+    assert!(notices(&host(&mut r, "/kick cd"), Target::Host)[0].contains("no member"));
     // Missing arg.
-    assert!(notices(&host(&mut r, "/mute"), Target::Host)[0].contains("usage"));
+    assert!(notices(&host(&mut r, "/kick"), Target::Host)[0].contains("usage"));
+    // Unique prefix (case-insensitive hex).
+    let fx = host(&mut r, "/kick AB22");
+    assert!(chats(&fx)[0].text.contains(&p2.short()));
+    assert_eq!(r.members().len(), 2);
+    assert_eq!(r.members()[1].peer, p1);
 }
 
 // ---- kick ------------------------------------------------------------------
@@ -746,14 +774,14 @@ fn host_only_enforced() {
     join(&mut r, b, "bob");
     say(&mut r, a, "@claude x");
     let log_len = r.chat_log().len();
-    for cmd in ["/autosend off", "/mute bob", "/unmute bob", "/kick bob", "/approve 1", "/deny 1 no"] {
+    for cmd in ["/summon off", "/lock", "/unlock", "/kick bob", "/approve 1", "/deny 1 no"] {
         let fx = say(&mut r, a, cmd);
         assert_eq!(fx.len(), 1, "{cmd}");
         assert!(notices(&fx, Target::Peer(a))[0].contains("host only"), "{cmd}");
     }
-    assert!(r.autosend());
+    assert_eq!(r.summon(), Summon::Auto);
+    assert!(!r.locked());
     assert_eq!(r.members().len(), 3);
-    assert!(!r.members()[2].muted);
     assert_eq!(r.chat_log().len(), log_len);
 }
 
@@ -821,8 +849,9 @@ fn delivery_failure_and_skip_ahead() {
 #[test]
 fn awaiting_message_ignores_adapter_updates() {
     let mut r = room();
-    host(&mut r, "/autosend off");
-    host(&mut r, "@claude wait");
+    join(&mut r, pid(1), "alice");
+    host(&mut r, "/summon approve");
+    say(&mut r, pid(1), "@claude wait");
     let id = agent_status(r.chat_log().last().unwrap()).0;
     assert!(r.handle(RoomInput::DeliveryUpdate { id, status: DeliveryStatus::Delivered }, 0).is_empty());
     assert_eq!(agent_status(r.chat_log().last().unwrap()).1, DeliveryStatus::AwaitingApproval);
@@ -833,7 +862,7 @@ fn approve_after_sender_left_still_delivers() {
     let mut r = room();
     let a = pid(1);
     join(&mut r, a, "alice");
-    host(&mut r, "/autosend off");
+    host(&mut r, "/summon approve");
     say(&mut r, a, "@claude later");
     r.handle(RoomInput::Disconnected { peer: a }, 0);
     let fx = host(&mut r, "/approve 1");
@@ -955,21 +984,23 @@ fn host_name_from_config_is_sanitized() {
 #[test]
 fn log_cap_evicts_oldest_and_agent_records() {
     let mut r = room();
-    host(&mut r, "/autosend off"); // seq 1
-    host(&mut r, "@claude held"); // seq 2, id 1
+    let a = pid(1);
+    join(&mut r, a, "alice"); // seq 1
+    host(&mut r, "/summon approve"); // seq 2
+    say(&mut r, a, "@claude held"); // seq 3, id 1
     for i in 0..LOG_CAP {
         host(&mut r, &format!("line {i}"));
     }
     let log = r.chat_log();
     assert_eq!(log.len(), LOG_CAP);
-    assert_eq!(log[0].seq, 3);
-    assert_eq!(log.last().unwrap().seq, LOG_CAP as Seq + 2);
+    assert_eq!(log[0].seq, 4);
+    assert_eq!(log.last().unwrap().seq, LOG_CAP as Seq + 3);
     assert!(log.windows(2).all(|w| w[1].seq == w[0].seq + 1));
     assert!(r.agent.is_empty(), "agent record for evicted line must go");
     let n = notices(&host(&mut r, "/approve 1"), Target::Host);
     assert!(n[0].contains("unknown id"), "{n:?}");
     // A still-retained message keeps working after eviction shifted the log.
-    host(&mut r, "@claude fresh"); // id 2
+    say(&mut r, a, "@claude fresh"); // id 2
     for i in 0..10 {
         host(&mut r, &format!("more {i}"));
     }
@@ -1011,14 +1042,12 @@ fn worst_case_history_frame() {
     let mut c = cfg();
     c.host_name = wide.to_string().repeat(MAX_NAME_CHARS + 10);
     let mut r = Room::new(c, GRID);
-    host(&mut r, "/autosend off");
     for _ in 0..HISTORY_TAIL {
         let body = wide.to_string().repeat(MAX_LINE_CHARS - "@claude ".len());
         let fx = host(&mut r, &format!("@claude {body}"));
         let id = agent_status(&chats(&fx)[0]).0;
-        let deny = format!("/deny {id} ");
-        let reason = wide.to_string().repeat(MAX_LINE_CHARS - deny.len());
-        host(&mut r, &format!("{deny}{reason}"));
+        let reason = wide.to_string().repeat(MAX_LINE_CHARS);
+        r.handle(RoomInput::DeliveryUpdate { id, status: DeliveryStatus::Rejected { reason } }, 10);
     }
     // Every retained entry is maximal (ToAgent, full line, max reason).
     assert!(r.chat_log().iter().rev().take(HISTORY_TAIL).all(|e| {
@@ -1112,22 +1141,22 @@ fn rate_limit_survives_rejoin_and_limits_join_churn() {
     assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })));
 }
 
-/// Finding 5: guests learn autosend on join and on every change.
+/// Finding 5: guests learn the room state on join and on every change.
 #[test]
 fn room_state_on_join_and_on_change() {
     let mut c = cfg();
-    c.autosend = false;
+    c.summon = Summon::Approve;
     let mut r = Room::new(c, GRID);
     let a = pid(1);
     let fx = join(&mut r, a, "alice");
-    assert!(fx.contains(&Effect::SendTo(Target::Peer(a), HostMsg::RoomState { autosend: false })));
-    let fx = host(&mut r, "/autosend on");
-    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Broadcast(HostMsg::RoomState { autosend: true }))).count(), 1);
+    assert!(fx.contains(&Effect::SendTo(Target::Peer(a), HostMsg::RoomState { summon: Summon::Approve, locked: false })));
+    let fx = host(&mut r, "/summon auto");
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Broadcast(HostMsg::RoomState { summon: Summon::Auto, .. }))).count(), 1);
     // No change → no RoomState.
-    let fx = host(&mut r, "/autosend on");
+    let fx = host(&mut r, "/summon auto");
     assert!(!fx.iter().any(|e| matches!(e, Effect::Broadcast(HostMsg::RoomState { .. }))));
-    let fx = host(&mut r, "/autosend off");
-    assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { autosend: false })));
+    let fx = host(&mut r, "/summon off");
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { summon: Summon::Off, locked: false })));
 }
 
 /// Finding 6: the joiner gets Presence exactly once, after ChatHistory and

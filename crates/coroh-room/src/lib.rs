@@ -17,30 +17,37 @@
 //! - Every accepted line becomes a [`coroh_proto::ChatEntry`] with the next
 //!   `seq`, appended to the log, and broadcast to **all** members (including
 //!   the sender and the host).
-//! - `@claude`: assign a [`MsgId`]. autosend on → status `Sent` + emit
-//!   `Effect::Deliver`. autosend off → `AwaitingApproval`, host `/approve <id>`
-//!   or `/deny <id> [reason]`. Muted senders: their `@claude` lines are
-//!   `Rejected{"muted"}` and never delivered (their human chat is dropped with
-//!   a Notice to them only).
+//! - `@claude`: assign a [`MsgId`]. The host's own lines are always `Sent` +
+//!   `Effect::Deliver`. Guests' lines follow the room's [`Summon`] mode:
+//!   `Auto` → `Sent` + `Deliver`; `Approve` → `AwaitingApproval`, host
+//!   `/approve <id>` or `/deny <id> [reason]`; `Off` → not logged, Notice to
+//!   the sender only (no id consumed). There is no per-guest mute: identities
+//!   are free, so a muted guest could just rejoin. `/summon off` (everyone)
+//!   and `/kick` (rotates the code) are the levers.
 //! - Status changes are broadcast as `HostMsg::Delivery` and update the stored
 //!   entry so late joiners' `ChatHistory` shows the latest status.
-//! - Commands. Anyone: `/who` (Notice to sender). Host only: `/autosend on|off`,
-//!   `/mute <name|peer-prefix>`, `/unmute …`, `/kick …`, `/approve <id>`,
-//!   `/deny <id> [reason]`, `/invite` (alias `/code`), `/rotate`; `/help` for anyone. Non-host using host commands → Notice "host only".
-//!   Mode changes / mutes / kicks produce a System chat line. Unknown command →
-//!   Notice. 
+//! - Commands. Anyone: `/who` (Notice to sender), `/help`. Host only:
+//!   `/summon auto|approve|off`, `/lock`, `/unlock`, `/kick <name|peer-prefix>
+//!   [reason]`, `/approve <id>`, `/deny <id> [reason]`, `/invite` (alias
+//!   `/code`), `/rotate`. Non-host using host commands → Notice "host only".
+//!   Mode changes / locks / kicks produce a System chat line. Unknown command →
+//!   Notice.
 //! - Join: `GuestMsg::Hello` validated against proto version, the kicked
-//!   set, the **join code** (see "Join codes"), and the allowlist (if set). Reject → `SendTo` Denied +
+//!   set, the lock (`/lock`), the **join code** (see "Join codes"), and the allowlist (if set). Reject → `SendTo` Denied +
 //!   `Disconnect`. Accept → the effects below, **in this order** (the
 //!   integration layer relies on `Welcome` being the first frame a joiner
 //!   gets, and must treat the peer as joined for `Broadcast` from then on):
 //!   1. `SendTo(joiner, Welcome)`
 //!   2. `SendTo(joiner, ChatHistory)` — the last [`HISTORY_TAIL`] entries
 //!   3. `Broadcast(Presence)` — the joiner's (only) copy of Presence
-//!   4. `SendTo(joiner, RoomState { autosend })`
+//!   4. `SendTo(joiner, RoomState { summon, locked })`
 //!   5. `Broadcast(Chat)` — the System "x joined" line
 //!   6. `SendSnapshot(joiner)` (integration layer owns the screen)
-//! - `/autosend` changing the value → System line + `Broadcast(RoomState)`.
+//! - `/summon`, `/lock`, `/unlock` changing a value → System line +
+//!   `Broadcast(RoomState)`.
+//! - `/lock`: guests already in stay; every new Hello is denied ("the room is
+//!   locked") until `/unlock`. Checked before the join code, so locked-room
+//!   attempts don't count toward the wrong-code limiter.
 //! - Any GuestMsg from a peer that hasn't completed Hello → Disconnect.
 //! - Leave / Bye → remove, broadcast Presence + System line.
 //! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set,
@@ -105,27 +112,27 @@
 //!   re-sent. A legitimate reconnect arrives as `Disconnected` (old
 //!   connection) then `Connected` + Hello and joins normally. (A `Connected`
 //!   for a peer that is still joined is ignored, so its Hello hits this rule.)
-//! - Hello validation order: proto version → kicked → own host id → join code
+//! - Hello validation order: proto version → kicked → own host id → locked → join code
 //!   → allowlist → rate limit. First failure wins.
 //! - Frames from unknown peers (never `Connected`, or already kicked/left) →
 //!   `Disconnect` only. `Disconnected` for unknown peers → no effects.
 //! - `Bye` → leave handling followed by `Disconnect`.
-//! - Mutes are remembered by PeerId and survive leave/rejoin. The host can
-//!   never be muted or kicked (Notice). Already-muted/not-muted → Notice.
-//! - `/autosend` without argument reports the current state; setting the
-//!   current state again → Notice, no System line. Turning autosend back on
-//!   does **not** flush messages awaiting approval (host still decides).
+//! - The host can never be kicked (Notice).
+//! - `/summon` without argument reports the current mode; setting the
+//!   current mode again → Notice, no System line. Leaving `approve` does
+//!   **not** flush messages awaiting approval (host still decides).
+//! - `/lock` when locked / `/unlock` when unlocked → Notice, no System line.
 //! - `/approve` / `/deny` accept `<id>` or `#<id>`. Unknown (or evicted) id
 //!   or an id not in `AwaitingApproval` → Notice. Approval delivers even if the sender was
-//!   muted/kicked/left meanwhile (the host explicitly chose to).
-//! - With autosend off, the host additionally gets a Notice per held message.
+//!   kicked/left meanwhile, or `/summon` changed (the host explicitly chose to).
+//! - In `approve` mode, the host additionally gets a Notice per held message.
 //! - `DeliveryUpdate`: unknown id ignored. Terminal states (`Seen`,
 //!   `Rejected`, `Failed`) never change. A message in `AwaitingApproval`
 //!   only changes through `/approve`/`/deny`. Otherwise `Failed`/`Rejected`
 //!   are accepted, and progress statuses only move forward
 //!   (`Sent < Delivered < Seen`); regressions/duplicates are ignored.
-//! - Peer matching for `/mute` etc.: exact name (case-insensitive) among
-//!   joined members (host included, to give a clear "can't mute the host");
+//! - Peer matching for `/kick`: exact name (case-insensitive) among
+//!   joined members (host included, to give a clear "can't kick the host");
 //!   if no name matches, hex prefix of the full peer id. >1 match → Notice
 //!   listing candidates; 0 → Notice.
 
@@ -133,7 +140,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, Member, MsgId, PROTO_VERSION,
-    PeerId, Role, Seq, TimestampMs,
+    PeerId, Role, Seq, Summon, TimestampMs,
 };
 
 pub mod code;
@@ -168,8 +175,9 @@ const HOST_HELP: &str = "\
 @claude <msg>  prompt the agent · /aside <msg> in Claude chats too
 Ctrl-] switch between Claude and chat · Ctrl-\\ invite (ticket + code, c to copy)
 /rotate  new join code (old one stops working; also happens on /kick)
-/kick <name> [reason] · /mute <name> · /unmute <name>
-/autosend on|off  deliver guests' @claude lines without approval
+/summon auto|approve|off  whether guests' @claude lines go straight through
+/lock · /unlock  refuse / allow new joins
+/kick <name> [reason]
 /approve <id> · /deny <id> [reason]  for held @claude lines
 /who · /invite · /help";
 
@@ -198,8 +206,8 @@ pub struct RoomConfig {
     pub ticket: Option<String>,
     /// If `Some`, only these peers (plus the host) may join.
     pub allowlist: Option<HashSet<PeerId>>,
-    /// Initial `/autosend` state (DESIGN default: on).
-    pub autosend: bool,
+    /// Initial `/summon` mode (default: auto).
+    pub summon: Summon,
 }
 
 /// An `@claude` message ready for an adapter.
@@ -359,12 +367,13 @@ enum CodeState {
 pub struct Room {
     cfg: RoomConfig,
     grid: GridSize,
-    autosend: bool,
+    summon: Summon,
+    /// `/lock`: no new guests.
+    locked: bool,
     /// Connected, Hello not yet received.
     pending: HashSet<PeerId>,
     /// Joined guests, in join order: (peer, name).
     guests: Vec<(PeerId, String)>,
-    muted: HashSet<PeerId>,
     kicked: HashSet<PeerId>,
     /// At most [`LOG_CAP`] entries, contiguous ascending seqs.
     log: Vec<ChatEntry>,
@@ -381,7 +390,7 @@ impl Room {
     /// `cfg.host_name` is sanitized like a guest name (see crate docs).
     pub fn new(mut cfg: RoomConfig, grid: GridSize) -> Self {
         cfg.host_name = sanitize_name(&cfg.host_name, &cfg.host);
-        let autosend = cfg.autosend;
+        let summon = cfg.summon;
         let code = match cfg.code.take() {
             Some(c) => CodeState::Active(c),
             None => CodeState::Open,
@@ -391,10 +400,10 @@ impl Room {
             code_fails: VecDeque::new(),
             cfg,
             grid,
-            autosend,
+            summon,
+            locked: false,
             pending: HashSet::new(),
             guests: Vec::new(),
-            muted: HashSet::new(),
             kicked: HashSet::new(),
             log: Vec::new(),
             agent: HashMap::new(),
@@ -428,8 +437,16 @@ impl Room {
         fx
     }
 
-    pub fn autosend(&self) -> bool {
-        self.autosend
+    pub fn summon(&self) -> Summon {
+        self.summon
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    fn room_state(&self) -> HostMsg {
+        HostMsg::RoomState { summon: self.summon, locked: self.locked }
     }
 
     /// Currently joined members, host first.
@@ -439,13 +456,11 @@ impl Room {
             peer: self.cfg.host,
             name: self.cfg.host_name.clone(),
             role: Role::Host,
-            muted: false,
         });
         out.extend(self.guests.iter().map(|(p, n)| Member {
             peer: *p,
             name: n.clone(),
             role: Role::Guest,
-            muted: self.muted.contains(p),
         }));
         out
     }
@@ -566,6 +581,9 @@ impl Room {
         if *peer == self.cfg.host {
             return Some("cannot join as the host's own id".into());
         }
+        if self.locked {
+            return Some("the room is locked; no new guests right now".into());
+        }
         if let Some(reason) = self.check_code(code, now_ms, fx) {
             return Some(reason);
         }
@@ -618,7 +636,7 @@ impl Room {
         fx.push(Effect::SendTo(to, HostMsg::ChatHistory(tail.to_vec())));
         // The joiner is a member now, so this Broadcast is its Presence too.
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-        fx.push(Effect::SendTo(to, HostMsg::RoomState { autosend: self.autosend }));
+        fx.push(Effect::SendTo(to, self.room_state()));
         self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
         fx.push(Effect::SendSnapshot(peer));
     }
@@ -745,7 +763,6 @@ impl Room {
             Sender::Host => self.cfg.host,
             Sender::Guest(p) => p,
         };
-        let muted = matches!(sender, Sender::Guest(p) if self.muted.contains(&p));
         let from_name = self.name_of(sender);
 
         if let Some(body) = parse_agent(&text) {
@@ -753,6 +770,18 @@ impl Room {
                 Self::notice(fx, sender.target(), "usage: @claude <message>");
                 return;
             }
+            let status = match (sender, self.summon) {
+                (Sender::Host, _) | (_, Summon::Auto) => DeliveryStatus::Sent,
+                (_, Summon::Approve) => DeliveryStatus::AwaitingApproval,
+                (_, Summon::Off) => {
+                    Self::notice(
+                        fx,
+                        sender.target(),
+                        "the host has turned off @claude for guests; your message was not sent",
+                    );
+                    return;
+                }
+            };
             let id = self.next_msg_id;
             self.next_msg_id += 1;
             let msg = AgentMessage {
@@ -761,13 +790,6 @@ impl Room {
                 from_host: sender == Sender::Host,
                 from_name: from_name.clone(),
                 text: body.to_string(),
-            };
-            let status = if muted {
-                DeliveryStatus::Rejected { reason: "muted".into() }
-            } else if self.autosend {
-                DeliveryStatus::Sent
-            } else {
-                DeliveryStatus::AwaitingApproval
             };
             let seq = self.push_entry(
                 Some(from_peer),
@@ -790,10 +812,6 @@ impl Room {
             return;
         }
 
-        if muted {
-            Self::notice(fx, sender.target(), "you are muted; your message was not sent");
-            return;
-        }
         self.push_entry(Some(from_peer), from_name, ChatKind::Human, text, now_ms, fx);
     }
 
@@ -836,7 +854,7 @@ impl Room {
         let name = name.to_ascii_lowercase();
         let host_only = matches!(
             name.as_str(),
-            "autosend" | "mute" | "unmute" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate"
+            "summon" | "lock" | "unlock" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate"
         );
         if host_only && sender != Sender::Host {
             Self::notice(fx, to, format!("host only: /{name}"));
@@ -852,79 +870,66 @@ impl Room {
                         if m.role == Role::Host {
                             s.push_str(", host");
                         }
-                        if m.muted {
-                            s.push_str(", muted");
-                        }
                         s.push(')');
                         s
                     })
                     .collect();
                 Self::notice(fx, to, format!("{} in room: {}", list.len(), list.join(", ")));
             }
-            "autosend" => match rest.to_ascii_lowercase().as_str() {
-                "" => Self::notice(fx, to, format!("autosend is {}", on_off(self.autosend))),
-                arg @ ("on" | "off") => {
-                    let want = arg == "on";
-                    if want == self.autosend {
-                        Self::notice(fx, to, format!("autosend is already {arg}"));
-                    } else {
-                        self.autosend = want;
-                        let text = if want {
-                            "autosend on: @claude messages are delivered automatically"
-                        } else {
-                            "autosend off: @claude messages now need host approval"
-                        };
-                        self.system(text.into(), now_ms, fx);
-                        fx.push(Effect::Broadcast(HostMsg::RoomState { autosend: want }));
+            "summon" => {
+                let want = match rest.to_ascii_lowercase().as_str() {
+                    "" => {
+                        return Self::notice(fx, to, format!("summon is {} ({})", self.summon.as_str(), summon_help(self.summon)));
                     }
+                    "auto" | "on" => Summon::Auto,
+                    "approve" => Summon::Approve,
+                    "off" => Summon::Off,
+                    _ => return Self::notice(fx, to, "usage: /summon auto|approve|off"),
+                };
+                if want == self.summon {
+                    return Self::notice(fx, to, format!("summon is already {}", want.as_str()));
                 }
-                _ => Self::notice(fx, to, "usage: /autosend on|off"),
-            },
-            "mute" | "unmute" | "kick" => {
+                self.summon = want;
+                self.system(format!("summon {}: {}", want.as_str(), summon_help(want)), now_ms, fx);
+                fx.push(Effect::Broadcast(self.room_state()));
+            }
+            "lock" | "unlock" => {
+                let want = name == "lock";
+                if want == self.locked {
+                    return Self::notice(fx, to, format!("the room is already {name}ed"));
+                }
+                self.locked = want;
+                let text = if want {
+                    "the room is locked: no new guests can join"
+                } else {
+                    "the room is unlocked: guests with the join code can join"
+                };
+                self.system(text.into(), now_ms, fx);
+                fx.push(Effect::Broadcast(self.room_state()));
+            }
+            "kick" => {
                 let (who, reason) = match rest.split_once(char::is_whitespace) {
                     Some((w, r)) => (w, r.trim()),
                     None => (rest, ""),
                 };
                 if who.is_empty() {
-                    let extra = if name == "kick" { " [reason]" } else { "" };
-                    Self::notice(fx, to, format!("usage: /{name} <name|peer-id-prefix>{extra}"));
-                    return;
+                    return Self::notice(fx, to, "usage: /kick <name|peer-id-prefix> [reason]");
                 }
                 let peer = match self.resolve(who) {
                     Ok(p) => p,
                     Err(e) => return Self::notice(fx, to, e),
                 };
                 if peer == self.cfg.host {
-                    return Self::notice(fx, to, format!("cannot {name} the host"));
+                    return Self::notice(fx, to, "cannot kick the host");
                 }
-                let pname = self.name_of(Sender::Guest(peer));
-                let label = format!("{pname} ({})", peer.short());
-                match name.as_str() {
-                    "mute" => {
-                        if !self.muted.insert(peer) {
-                            return Self::notice(fx, to, format!("{label} is already muted"));
-                        }
-                        self.system(format!("{label} was muted by the host"), now_ms, fx);
-                        fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-                    }
-                    "unmute" => {
-                        if !self.muted.remove(&peer) {
-                            return Self::notice(fx, to, format!("{label} is not muted"));
-                        }
-                        self.system(format!("{label} was unmuted by the host"), now_ms, fx);
-                        fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
-                    }
-                    _ => {
-                        let reason = if reason.is_empty() { "kicked by host".to_string() } else { reason.to_string() };
-                        fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Kicked { reason }));
-                        fx.push(Effect::Disconnect(peer));
-                        self.kicked.insert(peer);
-                        self.leave(peer, "was kicked by the host", now_ms, fx);
-                        // They may have shared ticket + code; a fresh identity
-                        // must not get back in.
-                        self.start_rotation(fx);
-                    }
-                }
+                let reason = if reason.is_empty() { "kicked by host".to_string() } else { reason.to_string() };
+                fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Kicked { reason }));
+                fx.push(Effect::Disconnect(peer));
+                self.kicked.insert(peer);
+                self.leave(peer, "was kicked by the host", now_ms, fx);
+                // They may have shared ticket + code; a fresh identity
+                // must not get back in.
+                self.start_rotation(fx);
             }
             "help" => {
                 let text = if sender == Sender::Host { HOST_HELP } else { GUEST_HELP };
@@ -980,7 +985,7 @@ impl Room {
         }
     }
 
-    /// Resolve a `/mute`-style target among joined members (host included).
+    /// Resolve a `/kick` target among joined members (host included).
     fn resolve(&self, who: &str) -> Result<PeerId, String> {
         let members = self.members();
         let who_lc = who.to_lowercase();
@@ -1005,6 +1010,14 @@ impl Room {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+fn summon_help(s: Summon) -> &'static str {
+    match s {
+        Summon::Auto => "guests' @claude messages are delivered automatically",
+        Summon::Approve => "guests' @claude messages need host approval",
+        Summon::Off => "guests can't summon @claude",
+    }
+}
 
 /// If `text` is addressed to the agent, the trimmed body after `@claude`.
 fn parse_agent(text: &str) -> Option<&str> {
@@ -1083,9 +1096,6 @@ fn bound_reason(status: DeliveryStatus) -> DeliveryStatus {
 }
 
 
-fn on_off(b: bool) -> &'static str {
-    if b { "on" } else { "off" }
-}
 
 fn status_label(s: &DeliveryStatus) -> String {
     match s {

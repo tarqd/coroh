@@ -66,7 +66,7 @@ use mouse::Selection;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use coroh_proto::{GridSize, Member, Role};
+use coroh_proto::{GridSize, Member, Role, Summon};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
@@ -134,7 +134,8 @@ pub struct ChatUi {
     focus: Focus,
 
     members: Vec<Member>,
-    autosend: bool,
+    summon: Summon,
+    locked: bool,
     conn_status: String,
 
     input: Vec<char>,
@@ -179,7 +180,8 @@ impl ChatUi {
                 Role::Guest => Focus::Chat,
             },
             members: Vec::new(),
-            autosend: true,
+            summon: Summon::Auto,
+            locked: false,
             conn_status: String::new(),
             input: Vec::new(),
             cursor: 0,
@@ -227,8 +229,9 @@ impl ChatUi {
         self.notices_until = None;
     }
 
-    pub fn set_autosend(&mut self, on: bool) {
-        self.autosend = on;
+    pub fn set_room_state(&mut self, summon: Summon, locked: bool) {
+        self.summon = summon;
+        self.locked = locked;
     }
     pub fn set_connection_status(&mut self, text: String) {
         self.conn_status = text;
@@ -804,8 +807,11 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     let rest = Rect { x: area.x + used, width: area.width - used, ..area };
 
     let mut status = vec![format!("{} online", ui.members.len())];
-    if !ui.autosend {
-        status.push("autosend off".into());
+    if ui.summon != Summon::Auto {
+        status.push(format!("@claude {}", ui.summon.as_str()));
+    }
+    if ui.locked {
+        status.push("locked".into());
     }
     if !ui.conn_status.is_empty() {
         status.push(sanitize(&ui.conn_status));

@@ -6,19 +6,19 @@ Read `DESIGN.md` first for the full architecture + UX. This file is the
 ## Session 2 status — working v1 of the Rust binary + hardened mod
 `coroh host` ⇄ `coroh join` works end to end over iroh (verified in tmux on
 loopback): mirrored agent pane, chat, `@claude` routing (PtyStdin path),
-`/autosend off` + `/approve`, `/kick`, resize propagation, clean quit.
+`/summon approve` + `/approve`, `/kick`, resize propagation, clean quit.
 111 Rust tests + 10 mod tests + 6 sidecar tests pass; clippy clean. Two
 independent reviews found 25 issues (incl. a guest→shell newline injection and
 a host wedge); all fixed and re-verified with a hostile client.
 
 ```
-cargo build && target/debug/coroh host [--no-autosend] [--allow <peer-hex>] [-- <claude args>]
+cargo build && target/debug/coroh host [--summon auto|approve|off] [--allow <peer-hex>] [-- <claude args>]
 target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
 # keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice / Ctrl-Q quit
-# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick /invite /rotate /help
+# chat: plain text = human chat · "@claude …" = to agent · /who /summon /approve N /deny N /kick /lock /unlock /invite /rotate /help
 # testing without claude: coroh host --agent bash -- --norc   (hidden flag)
 ```
-Workspace (`crates/`): `coroh-proto` (wire v1, codec) · `coroh-mirror` (PTY +
+Workspace (`crates/`): `coroh-proto` (wire v3, codec) · `coroh-mirror` (PTY +
 vt100 snapshot/stream) · `coroh-room` (sans-IO room + ClaudeSocket/PtyStdin
 adapters) · `coroh-net` (iroh 1.7, tickets) · `coroh-tui` (ratatui view) ·
 `coroh-cli` (binary `coroh`, all IO/wiring). Each crate's lib.rs doc is its
@@ -32,8 +32,9 @@ contract.
   tested (`claude plugin test plugin/coroh`) and the bridge was checked live
   with a fake agent; not yet watched in a real `coroh host` session.
 - Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
-  Mute is still per-key (a muted guest could rejoin with a fresh key *if* they
-  have the current code).
+  Per-guest mute was dropped (identities are free); `/summon off` stops all
+  guests summoning claude, `/lock` keeps the session but refuses new joins.
+  Wire protocol is v3.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
@@ -54,7 +55,7 @@ goal. P2P over iroh — no central server.
   **local chrome per client** (bottom, collapsible); only the agent pane is
   mirrored as bytes.
 - **Moderation:** auto-deliver with host veto, as a runtime toggle
-  (`/autosend on|off` + mute/kick). `@claude` is the natural veto point.
+  (`/summon auto|approve|off` + kick + lock). `@claude` is the natural veto point.
 - **Claude integration (the spine):** a host-side **plugin mod** for UX + reads
   (draw the chat band, stream `$.session` events), **inbox socket** for the
   trust-safe `@claude` write (inherits the native untrusted-peer wrapper). Mod

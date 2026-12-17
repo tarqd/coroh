@@ -136,7 +136,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
             code: Some(code.clone()),
             ticket: Some(ticket.clone()),
             allowlist,
-            autosend: !a.no_autosend,
+            summon: a.summon.into(),
         },
         pty.grid(),
     );
@@ -162,7 +162,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx, ticket.clone(), ticket_file));
     let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
 
-    let result = ui_loop(pty.clone(), loop_tx, ui_rx, &ticket, &code, members, !a.no_autosend).await;
+    let result = ui_loop(pty.clone(), loop_tx, ui_rx, &ticket, &code, members, a.summon.into()).await;
 
     pty.kill();
     bridge_task.abort();
@@ -267,7 +267,7 @@ impl Deliverer {
             DeliverMode::Pty => {
                 eprintln!(
                     "coroh: --deliver pty: approved @claude lines are TYPED into the agent's terminal \
-                     (no untrusted-peer tagging). Consider --no-autosend."
+                     (no untrusted-peer tagging). Consider --summon approve."
                 );
                 let pty = pty.clone();
                 Deliverer::Pty(PtyStdin {
@@ -606,11 +606,11 @@ async fn ui_loop(
     ticket: &str,
     code: &JoinCode,
     members: Vec<coroh_proto::Member>,
-    autosend: bool,
+    summon: coroh_proto::Summon,
 ) -> Result<Option<String>> {
     let mut ui = ChatUi::new(Role::Host);
     ui.set_presence(members);
-    ui.set_autosend(autosend);
+    ui.set_room_state(summon, false);
     ui.set_invite(ticket.to_string(), code.to_string());
     let mut ended = None;
 
@@ -726,7 +726,7 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
     match m {
         HostMsg::Presence(members) => ui.set_presence(members),
         HostMsg::Notice(text) => ui.notice(text),
-        HostMsg::RoomState { autosend } => ui.set_autosend(autosend),
+        HostMsg::RoomState { summon, locked } => ui.set_room_state(summon, locked),
         HostMsg::AgentExited { code } => {
             ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
         }

@@ -83,9 +83,9 @@ pub struct HostArgs {
     /// Without it, anyone holding the ticket may join.
     #[arg(long = "allow", value_name = "PEER_HEX")]
     pub allow: Vec<String>,
-    /// Start with @claude auto-delivery off (host approves each message).
-    #[arg(long)]
-    pub no_autosend: bool,
+    /// Who may summon claude with @claude at start (change later with /summon).
+    #[arg(long, value_enum, default_value_t = SummonMode::Auto)]
+    pub summon: SummonMode,
     /// How @claude messages reach the agent.
     #[arg(long, value_enum, default_value_t = DeliverMode::Auto)]
     pub deliver: DeliverMode,
@@ -115,6 +115,26 @@ pub struct HostArgs {
     /// Arguments passed through to `claude` (everything after `--`).
     #[arg(last = true, value_name = "CLAUDE_ARGS")]
     pub claude_args: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SummonMode {
+    /// Guests' @claude messages are delivered right away.
+    Auto,
+    /// Guests' @claude messages wait for /approve.
+    Approve,
+    /// Guests can't summon claude.
+    Off,
+}
+
+impl From<SummonMode> for coroh_proto::Summon {
+    fn from(m: SummonMode) -> Self {
+        match m {
+            SummonMode::Auto => Self::Auto,
+            SummonMode::Approve => Self::Approve,
+            SummonMode::Off => Self::Off,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

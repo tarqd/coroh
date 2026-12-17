@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 2;
+pub const PROTO_VERSION: u16 = 3;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -94,15 +94,37 @@ pub struct Member {
     pub peer: PeerId,
     pub name: String,
     pub role: Role,
-    pub muted: bool,
+}
+
+/// Who may summon the agent with `@claude` (host's `/summon`). The host's own
+/// `@claude` lines are always delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Summon {
+    /// Guests' `@claude` lines are delivered right away.
+    #[default]
+    Auto,
+    /// Guests' `@claude` lines wait for the host's `/approve`.
+    Approve,
+    /// Guests can't summon the agent (they can still chat).
+    Off,
+}
+
+impl Summon {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Summon::Auto => "auto",
+            Summon::Approve => "approve",
+            Summon::Off => "off",
+        }
+    }
 }
 
 /// Delivery lifecycle of an `@claude` message (DESIGN.md "seen indicator").
-/// Normal path: `Sent → Delivered → Seen`. With `/autosend off`:
+/// Normal path: `Sent → Delivered → Seen`. With `/summon approve`:
 /// `AwaitingApproval → (Sent → …) | Rejected`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryStatus {
-    /// Host received it; held for host approval (`/autosend off`).
+    /// Host received it; held for host approval (`/summon approve`).
     AwaitingApproval,
     /// Host received it and is handing it to the delivery adapter.
     Sent,
@@ -110,7 +132,7 @@ pub enum DeliveryStatus {
     Delivered,
     /// The agent actually ingested it (Claude: `UserPromptSubmit` hook).
     Seen,
-    /// Host denied it (or the sender was muted).
+    /// Host denied it.
     Rejected { reason: String },
     /// The adapter failed.
     Failed { reason: String },
@@ -184,7 +206,7 @@ pub enum HostMsg {
     Chat(ChatEntry),
     /// Delivery status changed for an `@claude` message.
     Delivery { id: MsgId, status: DeliveryStatus },
-    /// Full presence list (sent on every membership/mute change).
+    /// Full presence list (sent on every membership change).
     Presence(Vec<Member>),
     /// A reply meant only for this guest (e.g. `/who`, command errors).
     Notice(String),
@@ -202,7 +224,8 @@ pub enum HostMsg {
     Kicked { reason: String },
     /// Room-wide settings guests display. Sent to a joiner after `Presence`
     /// and broadcast whenever a value changes.
-    RoomState { autosend: bool },
+    /// `locked`: no new guests can join (`/lock`).
+    RoomState { summon: Summon, locked: bool },
 }
 
 #[cfg(test)]
