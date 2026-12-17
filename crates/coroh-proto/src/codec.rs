@@ -54,6 +54,18 @@ where
     T: DeserializeOwned,
     R: AsyncRead + Unpin,
 {
+    read_frame_max(r, MAX_FRAME).await
+}
+
+/// Like [`read_frame`] but rejects frames longer than `max` (≤ `MAX_FRAME`)
+/// before reading the body. The body buffer grows as bytes actually arrive,
+/// so a peer announcing a large frame and then stalling pins only what it
+/// sent, not the announced length.
+pub async fn read_frame_max<T, R>(r: &mut R, max: usize) -> Result<Option<T>, CodecError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -61,11 +73,17 @@ where
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max.min(MAX_FRAME) {
         return Err(CodecError::TooLarge(len));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
+    const STEP: usize = 64 * 1024;
+    let mut body = Vec::with_capacity(len.min(STEP));
+    while body.len() < len {
+        let want = (len - body.len()).min(STEP);
+        let start = body.len();
+        body.resize(start + want, 0);
+        r.read_exact(&mut body[start..]).await?;
+    }
     Ok(Some(postcard::from_bytes(&body)?))
 }
 
@@ -98,5 +116,22 @@ mod tests {
         assert_eq!(g, GuestMsg::Bye);
         writer.await.unwrap();
         assert!(read_frame::<GuestMsg, _>(&mut b).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn max_rejects_before_reading_body() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        write_frame(&mut a, &HostMsg::Output(vec![1; 5000])).await.unwrap();
+        let err = read_frame_max::<HostMsg, _>(&mut b, 4096).await.unwrap_err();
+        assert!(matches!(err, CodecError::TooLarge(_)));
+    }
+
+    #[test]
+    fn grid_clamp() {
+        use crate::GridSize;
+        assert_eq!(GridSize { rows: 0, cols: 0 }.clamped(), GridSize::MIN);
+        assert_eq!(GridSize { rows: 65535, cols: 65535 }.clamped(), GridSize::MAX);
+        let g = GridSize { rows: 30, cols: 100 };
+        assert_eq!(g.clamped(), g);
     }
 }

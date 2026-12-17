@@ -541,6 +541,7 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         HostMsg::AgentExited { code } => {
             ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
         }
+        HostMsg::RoomState { autosend } => ui.set_autosend(autosend),
         HostMsg::Welcome { .. }
         | HostMsg::Denied { .. }
         | HostMsg::Kicked { .. }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 0;
+pub const PROTO_VERSION: u16 = 1;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -61,6 +61,24 @@ pub type TimestampMs = u64;
 pub struct GridSize {
     pub rows: u16,
     pub cols: u16,
+}
+
+impl GridSize {
+    /// Smallest grid any coroh component will create (vt100 panics on tiny
+    /// grids with wide characters).
+    pub const MIN: GridSize = GridSize { rows: 4, cols: 10 };
+    /// Largest grid any coroh component will create (bounds allocation from a
+    /// hostile peer's `Welcome`/`Snapshot`/`Resize`).
+    pub const MAX: GridSize = GridSize { rows: 500, cols: 1000 };
+
+    /// Clamp each dimension into `[MIN, MAX]`. Every component that creates
+    /// an emulator or PTY from a size it didn't choose itself must call this.
+    pub fn clamped(self) -> GridSize {
+        GridSize {
+            rows: self.rows.clamp(Self::MIN.rows, Self::MAX.rows),
+            cols: self.cols.clamp(Self::MIN.cols, Self::MAX.cols),
+        }
+    }
 }
 
 /// Room-level role.
@@ -180,6 +198,9 @@ pub enum HostMsg {
     AgentExited { code: Option<i32> },
     /// You were removed. The host closes the connection after this.
     Kicked { reason: String },
+    /// Room-wide settings guests display. Sent to a joiner after `Presence`
+    /// and broadcast whenever a value changes.
+    RoomState { autosend: bool },
 }
 
 #[cfg(test)]
