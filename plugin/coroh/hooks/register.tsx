@@ -16,7 +16,8 @@ import type { ChatKind, ChatLine, InjectTarget, SidecarInject, SidecarResult } f
 //   message.
 //
 // Chat-prefix scheme at the normal prompt (only for what the host types,
-// origin `composer`; slash commands, peers, plugins pass untouched):
+// origin `composer` or `bridge`; slash commands, peers, plugins pass untouched).
+// Leading whitespace is ignored when looking for the prefix:
 //   ;hello            -> side-chat line "hello" (dropped before the model)
 //   ;@claude fix it   -> side-chat line + inject "fix it" into this session's inbox
 //   ;;literal         -> sent to the model as ";literal" (escape)
@@ -24,9 +25,84 @@ import type { ChatKind, ChatLine, InjectTarget, SidecarInject, SidecarResult } f
 // In the band's own chat field (focus it with ctrl+x tab, or click it):
 //   hello             -> side-chat line
 //   @claude fix it    -> inject, as above
+//
+// `@claude` is matched as the Rust room does (crates/coroh-room parse_agent):
+// `@claude`, any case, then whitespace or the end of the line. `@claude's`,
+// `@claude-code`, `@claude.` and `@claudette` are human chat. A bare `@claude`
+// is a usage notice, never an injection.
+//
+// There is deliberately no `/coroh say <msg>`. `isTextDisplayOnly` keeps only a
+// command's *output* row out of requests ("the output row is drawn and kept,
+// and goes in no request": CommandRunResult.isTextDisplayOnly in
+// reference/claude-code-plugin-api/types/claude-code.d.ts). The typed line is a
+// row of its own: reference.md ("both of the command's rows and its
+// prompt-history line then hold the arguments") stores the arguments in the
+// command's rows, and nothing in the API says that input row stays out of the
+// next request. A `{ drop }` at `prompt.submit` cannot stop it either: for a
+// local command that event fires after the command ran (PromptSubmitInput.
+// command: a drop stops only a skill/prompt command, or a model-asking
+// built-in's turn). And without `isWorkspaceFree` a terminal attached to a
+// cloud session sends the whole line on to that session (CommandSpec.
+// isWorkspaceFree). So chat text never travels as a command argument: use
+// `;msg` or the band field. `/coroh ask <text>` stays: its text is for the
+// model anyway.
 
 const MAX_LINES = 200
 const PREFIX = ';'
+/** Max characters in a sender name, as the Rust room's MAX_NAME_CHARS. */
+const MAX_NAME = 32
+
+/**
+ * Origins whose `;` lines are side-chat. `composer` is the host's Enter at
+ * this terminal; `bridge` is "the user's message through the Remote Control
+ * bridge (a phone or web client)" (PromptOrigin in the API types): the same
+ * person typing from another device, so a `;` line from there is chat too and
+ * must not reach the model. Every other origin (peer, sdk, plugin, ...) is
+ * not the host typing and passes untouched.
+ */
+const CHAT_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge'])
+
+// Characters that could forge or hide a line: C0 controls, DEL, C1 controls,
+// zero-width and directional marks (U+200B-200F), bidi embeddings/overrides
+// (U+202A-202E), bidi isolates (U+2066-2069), BOM (U+FEFF). Line breaks,
+// tabs and U+2028/2029 become spaces first, so text stays one line.
+// Keep in step with relay/inject.mts.
+const BREAKS = /[\r\n\t\v\f\u0085\u2028\u2029]+/g
+const UNSAFE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u2028\u2029]/g
+/** Name-only: characters that could close or fake the `host "<name>":` label. */
+const NAME_PUNCT = /["'`\[\](){}<>:]/g
+
+/** One display-safe line: no controls, bidi or zero-width characters. */
+function cleanText(raw: string): string {
+  return raw.replace(BREAKS, ' ').replace(UNSAFE, '').trim()
+}
+
+/** A display- and label-safe sender name, at most MAX_NAME characters. */
+function cleanName(raw: string, fallback = '?'): string {
+  const name = Array.from(cleanText(raw).replace(NAME_PUNCT, ''))
+    .slice(0, MAX_NAME)
+    .join('')
+    .trim()
+  return name || fallback
+}
+
+/** `@claude <body>` -> body (trimmed, possibly ''); anything else -> undefined. */
+function parseMention(text: string): string | undefined {
+  const m = /^@claude(?:\s+([\s\S]*))?$/i.exec(text)
+  return m ? (m[1] ?? '').trim() : undefined
+}
+
+/** The `;` side-chat line a host typed, or undefined when it is not one. */
+function chatLine(e: { text: string; command?: unknown; isMeta?: true; origin?: { kind: string } }):
+  | { escaped: string }
+  | { chat: string }
+  | undefined {
+  if (e.command || e.isMeta || !CHAT_ORIGINS.has(e.origin?.kind ?? '')) return undefined
+  const text = e.text.trimStart()
+  if (!text.startsWith(PREFIX)) return undefined
+  if (text.startsWith(PREFIX + PREFIX)) return { escaped: text.slice(1) }
+  return { chat: text.slice(1) }
+}
 
 // Explicit atom types: the contract (types/index.d.ts) declares chat as
 // Shaped<ChatLine[]>, which is what lets `atom` infer instead of `never`.
@@ -38,6 +114,8 @@ const isCollapsed: Atom<boolean> = atom({ plugin: 'coroh', key: 'isCollapsed' } 
 const draft: Atom<string> = atom({ plugin: 'coroh', key: 'draft' } as const, '')
 
 type $ = EngineInterface
+
+const USAGE = 'usage: @claude <message>'
 
 /** Canned guest lines for `/coroh demo`. */
 const DEMO: readonly (readonly [string, string])[] = [
@@ -51,14 +129,14 @@ const HELP = [
   '  ;<msg>                 chat from the prompt   (;;text sends ";text" to Claude)',
   '  ;@claude <text>        inject <text> into this session via its inbox socket',
   '  band field             ctrl+x tab (or click) to focus, Enter sends, Esc returns',
-  '  /coroh say <msg>       chat line',
   '  /coroh ask [--pid N] <text>   inject via socket (default: this session)',
   '  /coroh collapse|expand toggle the band   /coroh clear   /coroh demo',
 ].join('\n')
 
 async function addLine($: $, who: string, text: string, kind: ChatKind): Promise<void> {
   const at = await $.clock.now()
-  await update($, chat, list => [...list, { who, text, at, kind }].slice(-MAX_LINES))
+  const line: ChatLine = { who: cleanName(who), text: cleanText(text), at, kind }
+  await update($, chat, list => [...list, line].slice(-MAX_LINES))
 }
 
 let seq = 0
@@ -90,8 +168,8 @@ async function inject($: $, target: InjectTarget, from: string, text: string): P
 async function askClaude($: $, text: string, pid?: number): Promise<string> {
   const body = text.trim()
   if (!body) {
-    await addLine($, 'coroh', '@claude needs a message', 'result')
-    return '@claude needs a message'
+    await addLine($, 'coroh', USAGE, 'system')
+    return USAGE
   }
   await addLine($, 'host', `@claude ${body}`, 'claude')
   const target: InjectTarget = pid ? { pid } : { sessionId: await $.session.id() }
@@ -108,9 +186,9 @@ async function askClaude($: $, text: string, pid?: number): Promise<string> {
 async function handleChatLine($: $, raw: string): Promise<void> {
   const text = raw.trim()
   if (!text) return
-  const m = /^@claude\b\s*([\s\S]*)$/i.exec(text)
-  if (m) {
-    await askClaude($, m[1] ?? '')
+  const body = parseMention(text)
+  if (body !== undefined) {
+    await askClaude($, body)
   } else {
     await addLine($, 'host', text, 'chat')
   }
@@ -132,8 +210,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'coroh',
-      description: 'coroh side-chat band: say, ask (@claude via socket), collapse, clear, demo',
-      argumentHint: '[say <msg> | ask [--pid N] <text> | collapse | expand | clear | demo]',
+      description: 'coroh side-chat band: ask (@claude via socket), collapse, clear, demo; chat with ;msg',
+      argumentHint: '[ask [--pid N] <text> | collapse | expand | clear | demo]',
       immediate: true,
     })
     await update($, chat, list =>
@@ -153,9 +231,9 @@ export const register: Register = on => {
     switch (sub) {
       case 'say':
       case 'chat':
-        if (!tail) return shown('usage: /coroh say <msg>')
-        await addLine($, 'host', tail, 'chat')
-        return shown('coroh: chat line added to the band (not sent to Claude).')
+        // Removed (see the header): a command's typed line may reach the model.
+        // The text is not added to the band, so nobody relies on this path.
+        return shown('coroh: /coroh say was removed because a command line can reach Claude. Chat with ;msg or the band field.')
       case 'ask': {
         const { pid, text } = parseAsk(tail)
         return shown(`coroh: ${await askClaude($, text, pid)}`)
@@ -181,22 +259,19 @@ export const register: Register = on => {
     }
   })
 
-  // `;`-prefixed lines the host types become chat and never reach the model.
-  // Fails closed: if this hook breaks on a `;` line, the line is dropped, not sent.
+  // `;`-prefixed lines the host types (here or over Remote Control) become
+  // chat and never reach the model. Fails closed: if this hook breaks on a `;`
+  // line, the line is dropped, not sent.
   on('prompt.submit', async ($, e, next) => {
-    if (e.command || e.isMeta || e.origin?.kind !== 'composer' || !e.text.startsWith(PREFIX)) {
-      return next(e)
-    }
-    if (e.text.startsWith(PREFIX + PREFIX)) {
-      return next({ ...e, text: e.text.slice(1) })
-    }
-    await handleChatLine($, e.text.slice(1))
+    const line = chatLine(e)
+    if (!line) return next(e)
+    if ('escaped' in line) return next({ ...e, text: line.escaped })
+    await handleChatLine($, line.chat)
     return { drop: 'coroh: side-chat (not sent to Claude)' }
-  }).catch(($, e, next) =>
-    next.called || e.origin?.kind !== 'composer' || !e.text.startsWith(PREFIX) || e.text.startsWith(PREFIX + PREFIX)
-      ? next(e)
-      : { drop: 'coroh: chat hook failed; line not sent to Claude' },
-  )
+  }).catch(($, e, next) => {
+    const line = next.called ? undefined : chatLine(e)
+    return line && 'chat' in line ? { drop: 'coroh: chat hook failed; line not sent to Claude' } : next(e)
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
@@ -216,7 +291,7 @@ export const register: Register = on => {
           </Button>
           <Text dimColor wrap="truncate-end">
             coroh · {list.length} line{list.length === 1 ? '' : 's'}
-            {last ? ` · ${last.who}: ${last.text}` : ''}
+            {last ? ` · ${cleanName(last.who)}: ${cleanText(last.text)}` : ''}
           </Text>
         </Box>
       )
@@ -235,7 +310,7 @@ export const register: Register = on => {
         </Box>
         {list.slice(-room).map(line => (
           <Text color={COLORS[line.kind]} dimColor={line.kind === 'system'} wrap="truncate-end">
-            {line.who}: {line.text}
+            {cleanName(line.who)}: {cleanText(line.text)}
           </Text>
         ))}
         <Input

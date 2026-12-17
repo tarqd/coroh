@@ -16,7 +16,11 @@ export type ChatKind =
   /** coroh's own notices (room opened, help). */
   | 'system'
 
-/** One line of the chat band's log. `at` is epoch milliseconds. */
+/**
+ * One line of the chat band's log. `at` is epoch milliseconds. `who` and
+ * `text` are stored, and drawn, without control, bidi or zero-width
+ * characters, `text` on one line; a guest's line is cleaned the same way.
+ */
 export type ChatLine = { who: string; text: string; at: number; kind: ChatKind }
 
 // ---------------------------------------------------------------------------
@@ -45,16 +49,25 @@ export type InjectTarget =
  * mod -> sidecar: inject `text` into the target session's cross-session inbox
  * socket as a user message. The sidecar writes exactly
  *   {"type":"auth","token":"<peerToken>"}\n
- *   {"type":"user","message":{"role":"user","content":"[coroh] <from>: <text>"},"priority":"next"}\n
- * and never sets any `from-mode` field.
+ *   {"type":"user","message":{"role":"user","content":"[coroh] <role> \"<from>\": <text>"},"priority":"next"}\n
+ * and never sets any `from-mode` field. `from` and `text` are sanitized first
+ * (controls, bidi and zero-width characters stripped; line breaks become
+ * spaces, so the content is one line), and `from` also loses quotes,
+ * brackets, parentheses and colons and is cut to 32 characters, so neither
+ * can forge another `[coroh]` label. This is the Rust room's label format.
+ *
+ * With `{sessionId}` live in several processes, the sidecar picks the one
+ * that is its parent or ancestor, and otherwise fails rather than guess.
  */
 export type SidecarInject = {
   t: 'inject'
   /** Correlates the `result`. */
   id: string
   target: InjectTarget
-  /** Sender label, e.g. `host` or a guest's handle. */
+  /** Sender name, e.g. `host` or a guest's handle (sanitized by the sidecar). */
   from: string
+  /** The sender's role in the label; `host` when left out. */
+  role?: 'host' | 'guest'
   /** The message body, without the label. */
   text: string
 }
