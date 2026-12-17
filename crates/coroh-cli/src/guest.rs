@@ -1,0 +1,142 @@
+//! `coroh join`: dial the host, render the mirror read-only, chat.
+
+use anyhow::{Context, Result, bail};
+use coroh_mirror::ScreenMirror;
+use coroh_net::{CorohTicket, NetOptions, dial};
+use coroh_proto::{GuestMsg, HostMsg, PROTO_VERSION, Role};
+use coroh_tui::{ChatUi, UiAction};
+use crossterm::event::Event;
+use tokio::sync::mpsc;
+
+use crate::{JoinArgs, host::apply_host_msg, keyfile, term};
+
+/// Why the session ended, printed after the terminal is restored.
+enum End {
+    Quit,
+    HostClosed,
+    Kicked(String),
+    Error(String),
+}
+
+pub async fn run(a: JoinArgs) -> Result<()> {
+    let ticket: CorohTicket = a.ticket.trim().parse().context("invalid ticket")?;
+    let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
+
+    eprintln!("coroh: connecting…");
+    let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), secret: Some(ticket.secret) };
+    let conn = dial(&ticket, hello, NetOptions { secret_key, no_relay: a.no_relay })
+        .await
+        .context("connecting to host")?;
+    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, me, .. } = conn;
+
+    // Handshake before taking over the terminal, so a denial prints plainly.
+    let (room_name, grid) = match rx.recv().await.context("waiting for welcome")? {
+        Some(HostMsg::Welcome { proto, room_name, grid, .. }) => {
+            if proto != PROTO_VERSION {
+                bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
+            }
+            (room_name, grid)
+        }
+        Some(HostMsg::Denied { reason }) => bail!("host refused: {reason}"),
+        Some(other) => bail!("unexpected first frame from host: {other:?}"),
+        None => bail!("host closed the connection"),
+    };
+
+    // FrameReceiver::recv is not cancel-safe; give it its own task.
+    let (net_tx, mut net_rx) = mpsc::channel::<Result<HostMsg, String>>(1024);
+    let reader = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(Some(m)) => {
+                    if net_tx.send(Ok(m)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = net_tx.send(Err(e.to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut ui = ChatUi::new(Role::Guest, room_name);
+    ui.set_connection_status(format!("connected as {me}"));
+    ui.notice("watching read-only · type to chat · @claude <msg> to ask the agent · Ctrl-\\ collapse · Ctrl-Q quit".into());
+    let mut screen = ScreenMirror::new(grid);
+
+    let mut guard = term::TermGuard::enter()?;
+    let mut input = term::spawn_input();
+    let mut tick = tokio::time::interval(term::FRAME);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
+    let mut client_ref = 0u64;
+
+    let end = loop {
+        tokio::select! {
+            ev = input.recv() => {
+                let Some(ev) = ev else { break End::Quit };
+                let action = match ev {
+                    Event::Key(k) => ui.handle_key(k),
+                    Event::Paste(s) => ui.handle_paste(s),
+                    _ => None,
+                };
+                dirty = true;
+                match action {
+                    Some(UiAction::Quit) => break End::Quit,
+                    Some(UiAction::SendLine(text)) => {
+                        client_ref += 1;
+                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, text }).await {
+                            break End::Error(format!("send failed: {e}"));
+                        }
+                    }
+                    // Guests never drive the agent.
+                    Some(UiAction::PtyInput(_)) | None => {}
+                }
+            }
+            msg = net_rx.recv() => {
+                dirty = true;
+                match msg {
+                    None => break End::HostClosed,
+                    Some(Err(e)) => break End::Error(e),
+                    Some(Ok(m)) => match m {
+                        HostMsg::Snapshot { grid, bytes } => screen.apply_snapshot(grid, &bytes),
+                        HostMsg::Output(b) => screen.apply_output(&b),
+                        HostMsg::Kicked { reason } => break End::Kicked(reason),
+                        HostMsg::Denied { reason } => break End::Kicked(reason),
+                        HostMsg::AgentExited { .. } => {
+                            ui.set_connection_status("agent exited".into());
+                            apply_host_msg(&mut ui, m);
+                        }
+                        // Resize: a fresh Snapshot follows; nothing to do.
+                        other => apply_host_msg(&mut ui, other),
+                    },
+                }
+            }
+            _ = tick.tick(), if dirty => {
+                dirty = false;
+                guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
+            }
+        }
+    };
+    drop(guard);
+
+    if matches!(end, End::Quit) {
+        let _ = tx.send(&GuestMsg::Bye).await;
+        let _ = tx.finish().await;
+    }
+    reader.abort();
+    conn.close(0u32.into(), b"bye");
+    endpoint.close().await;
+
+    match end {
+        End::Quit => Ok(()),
+        End::HostClosed => {
+            eprintln!("coroh: the host ended the session");
+            Ok(())
+        }
+        End::Kicked(r) => bail!("removed from the room: {r}"),
+        End::Error(e) => bail!("connection lost: {e}"),
+    }
+}

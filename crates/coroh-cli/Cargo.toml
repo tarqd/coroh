@@ -16,7 +16,7 @@ coroh-room.workspace = true
 coroh-net.workspace = true
 coroh-tui.workspace = true
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -24,3 +24,4 @@ crossterm.workspace = true
 ratatui.workspace = true
 rand.workspace = true
 hex.workspace = true
+iroh.workspace = true

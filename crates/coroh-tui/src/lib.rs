@@ -36,10 +36,52 @@
 //! - Key → PTY byte encoding (Pane focus) lives here: printable chars, Enter
 //!   `\r`, Backspace `\x7f`, Tab, Esc, arrows/home/end/pgup/pgdn (xterm
 //!   sequences), Ctrl-<letter>.
+//!
+//! ## Implementation notes
+//! - Layout (top → bottom): pane (all remaining rows, no border so the host
+//!   can size the PTY to the full [`ChatUi::pane_area`]), drawer
+//!   (`drawer_rows` expanded = 1 separator + messages + 1 input row; 1 row
+//!   collapsed = input only), status line (1 row).
+//! - Letterbox: the grid is centred in the pane; surplus cells get
+//!   [`LETTERBOX_BG`]. Clip: rows/cols past the pane are cut, top-left
+//!   anchored, except the view scrolls down just enough to keep the cursor
+//!   row visible.
+//! - The pane is drawn with tui-term's `PseudoTerminal` (through a small
+//!   row-offset adapter for the clip case); its painted cursor is disabled —
+//!   the *real* terminal cursor is placed by [`draw`] (in the input line when
+//!   Chat-focused, at the mirrored cursor when Pane-focused and visible).
+//! - Reserved keys never reach the agent: `Ctrl-]`, `Ctrl-\`, `Ctrl-Q`.
+//!   (Legacy terminals report `Ctrl-]`/`Ctrl-\` as `Ctrl-5`/`Ctrl-4`; both
+//!   spellings are recognised.)
+//! - All remote text (names, messages, notices) is sanitised: control chars
+//!   are replaced so peers can't inject escape sequences into our terminal.
 
-use coroh_proto::{ChatEntry, DeliveryStatus, Member, MsgId, Role};
-use crossterm::event::KeyEvent;
-use ratatui::{Frame, layout::Rect};
+mod keys;
+
+pub use keys::key_to_bytes;
+
+use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, Member, MsgId, Role};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Position, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+use tui_term::widget::{Cursor, PseudoTerminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Default drawer height (rows, including separator and input) when expanded.
+pub const DEFAULT_DRAWER_ROWS: u16 = 8;
+
+/// Background of pane cells outside the PTY grid (letterbox).
+pub const LETTERBOX_BG: Color = Color::Indexed(234);
+
+/// Max ephemeral notices kept (oldest dropped first).
+const MAX_NOTICES: usize = 200;
+/// Max input-history entries.
+const MAX_HISTORY: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -57,71 +99,760 @@ pub enum UiAction {
     Quit,
 }
 
+/// One drawer row source: a log entry or a local notice.
+#[derive(Clone, Debug)]
+enum Item {
+    Entry(ChatEntry),
+    Notice(String),
+}
+
 /// Local chat-drawer + view state. Owned by the integration layer.
 pub struct ChatUi {
-    _todo: (),
+    role: Role,
+    room_name: String,
+    focus: Focus,
+    collapsed: bool,
+    drawer_rows: u16,
+
+    items: Vec<Item>,
+    members: Vec<Member>,
+    autosend: bool,
+    conn_status: String,
+
+    input: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    /// Drawer scroll, in visual lines up from the bottom (0 = newest).
+    scroll: usize,
+    /// Message rows visible at the last draw (page size for PgUp/PgDn).
+    last_msg_rows: u16,
+
+    time_fmt: fn(u64) -> String,
+
+    // Cached from the last draw.
+    pane_area: Option<Rect>,
+    app_cursor: bool,
+    bracketed_paste: bool,
 }
 
 impl ChatUi {
     pub fn new(role: Role, room_name: String) -> Self {
-        let _ = (role, room_name);
-        todo!()
+        Self {
+            role,
+            room_name,
+            focus: match role {
+                Role::Host => Focus::Pane,
+                Role::Guest => Focus::Chat,
+            },
+            collapsed: false,
+            drawer_rows: DEFAULT_DRAWER_ROWS,
+            items: Vec::new(),
+            members: Vec::new(),
+            autosend: true,
+            conn_status: String::new(),
+            input: Vec::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_pos: None,
+            scroll: 0,
+            last_msg_rows: DEFAULT_DRAWER_ROWS - 2,
+            time_fmt: format_hhmm_local,
+            pane_area: None,
+            app_cursor: false,
+            bracketed_paste: false,
+        }
     }
 
     // --- model updates from HostMsg (integration layer calls these) ---
+
+    /// Replace the log with `entries` (ascending by seq). Local notices are
+    /// kept and shown after the history.
     pub fn set_history(&mut self, entries: Vec<ChatEntry>) {
-        let _ = entries;
-        todo!()
+        let notices: Vec<Item> = self
+            .items
+            .drain(..)
+            .filter(|i| matches!(i, Item::Notice(_)))
+            .collect();
+        self.items = entries.into_iter().map(Item::Entry).collect();
+        self.items.extend(notices);
     }
+
+    /// Append one entry. An entry whose `seq` is already present replaces
+    /// it in place (idempotent on reconnect overlap).
     pub fn push_entry(&mut self, entry: ChatEntry) {
-        let _ = entry;
-        todo!()
+        if let Some(existing) = self.items.iter_mut().rev().find_map(|i| match i {
+            Item::Entry(e) if e.seq == entry.seq => Some(e),
+            _ => None,
+        }) {
+            *existing = entry;
+        } else {
+            self.items.push(Item::Entry(entry));
+        }
     }
+
     pub fn update_delivery(&mut self, id: MsgId, status: DeliveryStatus) {
-        let _ = (id, status);
-        todo!()
+        for item in self.items.iter_mut().rev() {
+            if let Item::Entry(ChatEntry { kind: ChatKind::ToAgent { id: eid, status: s }, .. }) =
+                item
+                && *eid == id
+            {
+                *s = status;
+                return;
+            }
+        }
     }
+
     pub fn set_presence(&mut self, members: Vec<Member>) {
-        let _ = members;
-        todo!()
+        self.members = members;
     }
+
     /// Ephemeral local notice (shown in the drawer, not part of the log).
     pub fn notice(&mut self, text: String) {
-        let _ = text;
-        todo!()
+        self.items.push(Item::Notice(text));
+        let n = self.items.iter().filter(|i| matches!(i, Item::Notice(_))).count();
+        if n > MAX_NOTICES
+            && let Some(pos) = self.items.iter().position(|i| matches!(i, Item::Notice(_)))
+        {
+            self.items.remove(pos);
+        }
     }
+
     /// Status-line flags.
     pub fn set_autosend(&mut self, on: bool) {
-        let _ = on;
-        todo!()
+        self.autosend = on;
     }
     pub fn set_connection_status(&mut self, text: String) {
-        let _ = text;
-        todo!()
+        self.conn_status = text;
+    }
+
+    // --- view config ---
+
+    /// Set focus. Ignored for guests (always `Chat`).
+    pub fn set_focus(&mut self, focus: Focus) {
+        if self.role == Role::Host {
+            self.focus = focus;
+        }
+    }
+    pub fn collapsed(&self) -> bool {
+        self.collapsed
+    }
+    pub fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+    }
+    /// Expanded drawer height in rows (separator + messages + input). Min 1.
+    pub fn set_drawer_rows(&mut self, rows: u16) {
+        self.drawer_rows = rows.max(1);
+    }
+    /// Override how `ts_ms` is rendered (default: local `HH:MM`). Tests use
+    /// [`format_hhmm_utc`] for timezone independence.
+    pub fn set_time_formatter(&mut self, f: fn(u64) -> String) {
+        self.time_fmt = f;
+    }
+    /// Current input line contents.
+    pub fn input(&self) -> String {
+        self.input.iter().collect()
     }
 
     // --- input ---
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<UiAction> {
-        let _ = key;
-        todo!()
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && let KeyCode::Char(c) = key.code {
+            match c {
+                'q' | 'Q' => return Some(UiAction::Quit),
+                ']' | '5' => {
+                    if self.role == Role::Host {
+                        self.focus = match self.focus {
+                            Focus::Pane => Focus::Chat,
+                            Focus::Chat => Focus::Pane,
+                        };
+                    }
+                    return None;
+                }
+                '\\' | '4' => {
+                    self.collapsed = !self.collapsed;
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match self.focus {
+            Focus::Pane => key_to_bytes(&key, self.app_cursor).map(UiAction::PtyInput),
+            Focus::Chat => self.chat_key(key),
+        }
     }
+
+    fn chat_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter => return self.submit(),
+            KeyCode::Char(c) if ctrl => match c {
+                'u' | 'U' => self.clear_input(),
+                'a' | 'A' => self.cursor = 0,
+                'e' | 'E' => self.cursor = self.input.len(),
+                'w' | 'W' => self.delete_word_back(),
+                _ => {}
+            },
+            KeyCode::Char(_) if alt => {}
+            KeyCode::Char(c) => self.insert_str(&c.to_string()),
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.input.remove(self.cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.cursor < self.input.len() {
+                    self.input.remove(self.cursor);
+                }
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Up => self.history_prev(),
+            KeyCode::Down => self.history_next(),
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_add(self.page());
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(self.page());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn page(&self) -> usize {
+        usize::from(self.last_msg_rows.saturating_sub(1).max(1))
+    }
+
+    fn submit(&mut self) -> Option<UiAction> {
+        let text: String = self.input.iter().collect();
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.clear_input();
+        self.history_pos = None;
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        if text.trim() == "/collapse" {
+            self.collapsed = !self.collapsed;
+            return None;
+        }
+        self.scroll = 0;
+        Some(UiAction::SendLine(text))
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+
+    fn delete_word_back(&mut self) {
+        let mut i = self.cursor;
+        while i > 0 && self.input[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.input[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.input.drain(i..self.cursor);
+        self.cursor = i;
+    }
+
+    fn set_input(&mut self, s: &str) {
+        self.input = s.chars().collect();
+        self.cursor = self.input.len();
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match self.history_pos {
+            None => self.history.len() - 1,
+            Some(p) => p.saturating_sub(1),
+        };
+        self.history_pos = Some(pos);
+        let s = self.history[pos].clone();
+        self.set_input(&s);
+    }
+
+    fn history_next(&mut self) {
+        match self.history_pos {
+            None => {}
+            Some(p) if p + 1 < self.history.len() => {
+                self.history_pos = Some(p + 1);
+                let s = self.history[p + 1].clone();
+                self.set_input(&s);
+            }
+            Some(_) => {
+                self.history_pos = None;
+                self.clear_input();
+            }
+        }
+    }
+
     /// Bracketed paste: into the input (Chat) or the PTY (Pane).
+    ///
+    /// Chat: newlines/tabs become spaces, other control chars are dropped.
+    /// Pane: if the agent enabled bracketed paste (as of the last [`draw`]),
+    /// the text is wrapped in `ESC[200~ … ESC[201~` (with any embedded end
+    /// marker stripped); otherwise sent raw with `\n`/`\r\n` → `\r`.
     pub fn handle_paste(&mut self, text: String) -> Option<UiAction> {
-        let _ = text;
-        todo!()
+        if text.is_empty() {
+            return None;
+        }
+        match self.focus {
+            Focus::Chat => {
+                let cleaned: String = text
+                    .replace("\r\n", " ")
+                    .chars()
+                    .filter_map(|c| match c {
+                        '\n' | '\r' | '\t' => Some(' '),
+                        c if c.is_control() => None,
+                        c => Some(c),
+                    })
+                    .collect();
+                self.insert_str(&cleaned);
+                None
+            }
+            Focus::Pane => {
+                let body = text.replace("\r\n", "\r").replace('\n', "\r");
+                let bytes = if self.bracketed_paste {
+                    let body = body.replace("\x1b[201~", "");
+                    format!("\x1b[200~{body}\x1b[201~").into_bytes()
+                } else {
+                    body.into_bytes()
+                };
+                Some(UiAction::PtyInput(bytes))
+            }
+        }
     }
+
     pub fn focus(&self) -> Focus {
-        todo!()
+        self.focus
     }
 
     /// The agent-pane rect computed by the last [`draw`] (for host PTY sizing).
     pub fn pane_area(&self) -> Option<Rect> {
-        todo!()
+        self.pane_area
+    }
+
+    // --- rendering helpers ---
+
+    fn item_line(&self, item: &Item) -> Line<'static> {
+        match item {
+            Item::Notice(text) => Line::from(vec![
+                Span::styled("» ", Style::new().fg(Color::Yellow)),
+                Span::styled(sanitize(text), Style::new().fg(Color::Yellow)),
+            ]),
+            Item::Entry(e) => self.entry_line(e),
+        }
+    }
+
+    fn entry_line(&self, e: &ChatEntry) -> Line<'static> {
+        let time = Span::styled(
+            format!("{} ", (self.time_fmt)(e.ts_ms)),
+            Style::new().fg(Color::DarkGray),
+        );
+        let name_style = Style::new()
+            .fg(e.from.map_or(Color::White, |p| peer_color(&p.0)))
+            .add_modifier(Modifier::BOLD);
+        match &e.kind {
+            ChatKind::System => {
+                let dim = Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM);
+                Line::from(vec![time.style(dim), Span::styled(sanitize(&e.text), dim)])
+            }
+            ChatKind::Human => Line::from(vec![
+                time,
+                Span::styled(sanitize(&e.from_name), name_style),
+                Span::raw(": "),
+                Span::raw(sanitize(&e.text)),
+            ]),
+            ChatKind::ToAgent { id, status } => Line::from(vec![
+                time,
+                Span::styled(sanitize(&e.from_name), name_style),
+                Span::styled(
+                    " → @claude",
+                    Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(": "),
+                Span::raw(sanitize(strip_claude_prefix(&e.text))),
+                Span::raw(" "),
+                delivery_span(*id, status),
+            ]),
+        }
+    }
+}
+
+/// The status glyph for an `@claude` line, as specified in the module doc.
+pub fn delivery_glyph(id: MsgId, status: &DeliveryStatus) -> String {
+    match status {
+        DeliveryStatus::AwaitingApproval => format!("⧗ #{id}"),
+        DeliveryStatus::Sent => "·".into(),
+        DeliveryStatus::Delivered => "✓".into(),
+        DeliveryStatus::Seen => "✓✓".into(),
+        DeliveryStatus::Rejected { reason } | DeliveryStatus::Failed { reason } => {
+            format!("✗ {}", sanitize(reason))
+        }
+    }
+}
+
+fn delivery_span(id: MsgId, status: &DeliveryStatus) -> Span<'static> {
+    let style = match status {
+        DeliveryStatus::AwaitingApproval => Style::new().fg(Color::Yellow),
+        DeliveryStatus::Sent => Style::new().fg(Color::DarkGray),
+        DeliveryStatus::Delivered => Style::new().fg(Color::Green),
+        DeliveryStatus::Seen => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+        DeliveryStatus::Rejected { .. } | DeliveryStatus::Failed { .. } => {
+            Style::new().fg(Color::Red)
+        }
+    };
+    Span::styled(delivery_glyph(id, status), style)
+}
+
+/// `"@claude add x"` → `"add x"` (the `→ @claude` marker already says it).
+fn strip_claude_prefix(text: &str) -> &str {
+    match text.strip_prefix("@claude") {
+        Some(rest) if rest.is_empty() || rest.starts_with([' ', ',', ':', '\t']) => {
+            rest.trim_start_matches([' ', ',', ':', '\t'])
+        }
+        _ => text,
+    }
+}
+
+/// Replace control characters so remote text can't emit terminal escapes.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
+}
+
+fn peer_color(bytes: &[u8; 32]) -> Color {
+    const PALETTE: [Color; 6] = [
+        Color::Cyan,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::LightRed,
+        Color::LightMagenta,
+    ];
+    let h = bytes.iter().fold(0usize, |a, &b| a.wrapping_mul(31).wrapping_add(b as usize));
+    PALETTE[h % PALETTE.len()]
+}
+
+/// `ts_ms` → local `HH:MM` (default formatter).
+pub fn format_hhmm_local(ts_ms: u64) -> String {
+    use chrono::{Local, TimeZone, Timelike};
+    match i64::try_from(ts_ms).ok().and_then(|ms| Local.timestamp_millis_opt(ms).single()) {
+        Some(t) => format!("{:02}:{:02}", t.hour(), t.minute()),
+        None => format_hhmm_utc(ts_ms),
+    }
+}
+
+/// `ts_ms` → UTC `HH:MM` (timezone-independent; for tests / fallback).
+pub fn format_hhmm_utc(ts_ms: u64) -> String {
+    let mins = ts_ms / 60_000;
+    format!("{:02}:{:02}", (mins / 60) % 24, mins % 60)
+}
+
+/// Hard-wrap a styled line to `width` columns (char-based).
+fn wrap_line(line: Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut out = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+    for span in line.spans {
+        let mut buf = String::new();
+        for c in span.content.chars() {
+            let cw = c.width().unwrap_or(0);
+            if cur_w + cw > width && cur_w > 0 {
+                if !buf.is_empty() {
+                    cur.push(Span::styled(std::mem::take(&mut buf), span.style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur)));
+                cur_w = 0;
+            }
+            buf.push(c);
+            cur_w += cw;
+        }
+        if !buf.is_empty() {
+            cur.push(Span::styled(buf, span.style));
+        }
+    }
+    out.push(Line::from(cur));
+    out
+}
+
+/// Adapter: view a `vt100::Screen` starting at `row_off` (clip that keeps the
+/// cursor row visible).
+struct OffsetScreen<'a> {
+    screen: &'a vt100::Screen,
+    row_off: u16,
+}
+
+impl tui_term::widget::Screen for OffsetScreen<'_> {
+    type C = vt100::Cell;
+    fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
+        self.screen.cell(row.checked_add(self.row_off)?, col)
+    }
+    fn hide_cursor(&self) -> bool {
+        self.screen.hide_cursor()
+    }
+    fn cursor_position(&self) -> (u16, u16) {
+        let (r, c) = self.screen.cursor_position();
+        (r.saturating_sub(self.row_off), c)
     }
 }
 
 /// Draw the full composed view.
+///
+/// Sets the terminal cursor: in the input line when Chat-focused, at the
+/// mirrored PTY cursor when Pane-focused (if visible and within the clip);
+/// otherwise the cursor stays hidden for this frame.
 pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
-    let _ = (frame, ui, screen);
-    todo!()
+    let area = frame.area();
+    let drawer_h = if ui.collapsed { 1 } else { ui.drawer_rows };
+    let [pane, drawer, status] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(drawer_h),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let pane_cursor = draw_pane(frame, ui, screen, pane);
+    let input_cursor = draw_drawer(frame, ui, drawer);
+    draw_status(frame, ui, status);
+
+    let cursor = match ui.focus {
+        Focus::Pane => pane_cursor,
+        Focus::Chat => input_cursor,
+    };
+    if let Some(p) = cursor {
+        frame.set_cursor_position(p);
+    }
 }
+
+fn draw_pane(
+    frame: &mut Frame,
+    ui: &mut ChatUi,
+    screen: &vt100::Screen,
+    area: Rect,
+) -> Option<Position> {
+    ui.pane_area = Some(area);
+    ui.app_cursor = screen.application_cursor();
+    ui.bracketed_paste = screen.bracketed_paste();
+    if area.is_empty() {
+        return None;
+    }
+    let (rows, cols) = screen.size();
+    let w = cols.min(area.width);
+    let h = rows.min(area.height);
+
+    if w < area.width || h < area.height {
+        let buf = frame.buffer_mut();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                buf[(x, y)].reset();
+                buf[(x, y)].set_bg(LETTERBOX_BG);
+            }
+        }
+    }
+    let grid = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    let (crow, ccol) = screen.cursor_position();
+    let row_off = if rows > h && crow >= h { (crow + 1 - h).min(rows - h) } else { 0 };
+    let view = OffsetScreen { screen, row_off };
+    frame.render_widget(
+        PseudoTerminal::new(&view).cursor(Cursor::default().visibility(false)),
+        grid,
+    );
+
+    let vis_row = crow.checked_sub(row_off)?;
+    (!screen.hide_cursor() && vis_row < h && ccol < w)
+        .then(|| Position::new(grid.x + ccol, grid.y + vis_row))
+}
+
+fn draw_drawer(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> {
+    if area.is_empty() {
+        return None;
+    }
+    let chat_focused = ui.focus == Focus::Chat;
+    let input_row = Rect { y: area.bottom() - 1, height: 1, ..area };
+
+    if area.height >= 2 {
+        // Separator.
+        let sep_row = Rect { height: 1, ..area };
+        let sep_style = if chat_focused {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        };
+        let msg_rows = area.height - 2;
+        ui.last_msg_rows = msg_rows;
+        let width = area.width;
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for item in &ui.items {
+            lines.extend(wrap_line(ui.item_line(item), width));
+        }
+        let total = lines.len();
+        let max_scroll = total.saturating_sub(usize::from(msg_rows));
+        ui.scroll = ui.scroll.min(max_scroll);
+        let end = total - ui.scroll;
+        let start = end.saturating_sub(usize::from(msg_rows));
+
+        let mut label = format!("── chat · {} ", sanitize(&ui.room_name));
+        if ui.scroll > 0 {
+            label.push_str(&format!("· ↑{} (PgDn) ", ui.scroll));
+        }
+        let fill = usize::from(width).saturating_sub(label.width());
+        label.push_str(&"─".repeat(fill));
+        frame.render_widget(Paragraph::new(Line::styled(label, sep_style)), sep_row);
+
+        if msg_rows > 0 {
+            let visible: Vec<Line<'static>> = lines.drain(start..end).collect();
+            // Bottom-align so the newest line sits just above the input.
+            let pad = msg_rows - visible.len() as u16;
+            let msg_area = Rect { y: area.y + 1 + pad, height: msg_rows - pad, ..area };
+            frame.render_widget(Paragraph::new(visible), msg_area);
+        }
+    }
+
+    // Input line.
+    let prompt = "> ";
+    let prompt_style = if chat_focused {
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    };
+    let avail = usize::from(input_row.width).saturating_sub(prompt.width() + 1);
+    if ui.input.is_empty() {
+        let hint = match (ui.role, ui.focus) {
+            (Role::Host, Focus::Pane) => "Ctrl-] to chat",
+            (Role::Host, Focus::Chat) => "chat · @claude … to prompt the agent · Ctrl-] back to pane",
+            (Role::Guest, _) => "chat · @claude … to ask the agent",
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prompt, prompt_style),
+                Span::styled(hint, Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM)),
+            ])),
+            input_row,
+        );
+        return Some(Position::new(input_row.x + prompt.width() as u16, input_row.y))
+            .filter(|p| p.x < input_row.right());
+    }
+
+    // Horizontal scroll so the cursor stays visible.
+    let mut start = 0usize;
+    let width_of = |cs: &[char]| cs.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    while start < ui.cursor && width_of(&ui.input[start..ui.cursor]) > avail {
+        start += 1;
+    }
+    let shown: String = ui.input[start..].iter().collect();
+    let text_style = if chat_focused { Style::new() } else { Style::new().fg(Color::Gray) };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(prompt, prompt_style),
+            Span::styled(sanitize(&shown), text_style),
+        ])),
+        input_row,
+    );
+    let cx = input_row.x as usize + prompt.width() + width_of(&ui.input[start..ui.cursor]);
+    (cx < usize::from(input_row.right())).then(|| Position::new(cx as u16, input_row.y))
+}
+
+fn draw_status(frame: &mut Frame, ui: &ChatUi, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let base = Style::new().bg(Color::DarkGray).fg(Color::White);
+    let sep = Span::styled(" │ ", base.fg(Color::Gray));
+    let mut spans = vec![Span::styled(
+        format!(" {} ", sanitize(&ui.room_name)),
+        base.add_modifier(Modifier::BOLD),
+    )];
+    spans.push(sep.clone());
+    spans.push(Span::styled(
+        match ui.role {
+            Role::Host => "host",
+            Role::Guest => "guest",
+        },
+        base,
+    ));
+    spans.push(sep.clone());
+    let names: Vec<String> = ui
+        .members
+        .iter()
+        .map(|m| {
+            let mut n = sanitize(&m.name);
+            if m.role == Role::Host {
+                n.push_str("[h]");
+            }
+            if m.muted {
+                n.push_str("[m]");
+            }
+            n
+        })
+        .collect();
+    spans.push(Span::styled(
+        format!("{} online: {}", ui.members.len(), names.join(", ")),
+        base,
+    ));
+    spans.push(sep.clone());
+    spans.push(Span::styled(
+        format!("autosend {}", if ui.autosend { "on" } else { "off" }),
+        if ui.autosend { base } else { base.fg(Color::Yellow) },
+    ));
+    spans.push(sep.clone());
+    let (label, color) = match ui.focus {
+        Focus::Pane => (" PANE ", Color::Green),
+        Focus::Chat => (" CHAT ", Color::Cyan),
+    };
+    spans.push(Span::styled(
+        label,
+        Style::new().bg(color).fg(Color::Black).add_modifier(Modifier::BOLD),
+    ));
+    if !ui.conn_status.is_empty() {
+        spans.push(sep.clone());
+        spans.push(Span::styled(sanitize(&ui.conn_status), base));
+    }
+    spans.push(sep);
+    let keys = if ui.role == Role::Host {
+        "^] focus  ^\\ collapse  ^Q quit"
+    } else {
+        "^\\ collapse  ^Q quit"
+    };
+    spans.push(Span::styled(keys, base.fg(Color::Gray)));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+}
+
+#[cfg(test)]
+mod tests;

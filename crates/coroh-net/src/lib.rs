@@ -26,11 +26,54 @@
 //!   key so a host can keep a stable identity across restarts (allowlists are
 //!   by key). Same for guests ([`dial`]).
 
-use std::marker::PhantomData;
+//!
+//! ## Lifetimes / integration notes
+//! - [`HostEndpoint`] owns a background accept task; dropping it aborts that
+//!   task. Call [`HostEndpoint::close`] for a graceful shutdown (pending
+//!   connections get a proper CONNECTION_CLOSE).
+//! - A connection lives as long as its `conn` handle (or any stream half) is
+//!   alive. Dropping every handle closes it implicitly; unsent data may be
+//!   lost, so call [`FrameSender::finish`] first (it waits, bounded, for the
+//!   peer to acknowledge everything written).
+//! - [`GuestConn::endpoint`] must outlive the guest's connection.
 
-use coroh_proto::{GuestMsg, HostMsg, PeerId};
+use std::{
+    marker::PhantomData,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use coroh_proto::{
+    GuestMsg, HostMsg, PeerId,
+    codec::{CodecError, read_frame, write_frame},
+};
+use iroh::{
+    Endpoint,
+    endpoint::{ConnectionError, PortmapperConfig, ReadError, RecvStream, SendStream, presets},
+};
+use iroh_tickets::{ParseError, Ticket};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
+use tracing::{debug, warn};
 
 pub const ALPN: &[u8] = b"coroh/0";
+
+/// How long a new guest gets to complete the QUIC handshake and open its
+/// stream (i.e. send `Hello`) before the host gives up on it.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on how long [`HostEndpoint::ticket`] waits for a relay
+/// connection when relays are enabled.
+pub const TICKET_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on how long [`FrameSender::finish`] waits for the peer to
+/// acknowledge all written data.
+pub const FINISH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Completed guest connections buffered between the accept task and
+/// [`HostEndpoint::accept`].
+const ACCEPT_QUEUE: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -46,6 +89,8 @@ pub enum NetError {
     Other(String),
 }
 
+// ---------------------------------------------------------------- ticket
+
 /// Join ticket: how to reach the host + the room secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorohTicket {
@@ -53,19 +98,46 @@ pub struct CorohTicket {
     pub secret: [u8; 16],
 }
 
+/// Private wire format. The postcard enum discriminant is the first byte and
+/// doubles as the format version: append variants, never reorder.
+#[derive(Serialize, Deserialize)]
+enum TicketWire {
+    V0 {
+        addr: iroh::EndpointAddr,
+        secret: [u8; 16],
+    },
+}
+
+impl Ticket for CorohTicket {
+    const KIND: &'static str = "coroh";
+
+    fn encode_bytes(&self) -> Vec<u8> {
+        let wire = TicketWire::V0 {
+            addr: self.addr.clone(),
+            secret: self.secret,
+        };
+        postcard::to_stdvec(&wire).expect("postcard serialization of ticket cannot fail")
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
+        let TicketWire::V0 { addr, secret } = postcard::from_bytes(bytes)?;
+        Ok(Self { addr, secret })
+    }
+}
+
 impl std::fmt::Display for CorohTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        todo!()
+        f.write_str(&self.encode_string())
     }
 }
 impl std::str::FromStr for CorohTicket {
     type Err = NetError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        todo!()
+        Self::decode_string(s.trim()).map_err(|e| NetError::Ticket(e.to_string()))
     }
 }
+
+// ---------------------------------------------------------------- options
 
 /// Transport options.
 #[derive(Clone, Debug, Default)]
@@ -76,62 +148,240 @@ pub struct NetOptions {
     pub no_relay: bool,
 }
 
+async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>) -> Result<Endpoint, NetError> {
+    let mut builder = if opts.no_relay {
+        // Minimal = crypto provider only: no relays, no address lookup.
+        Endpoint::builder(presets::Minimal).portmapper_config(PortmapperConfig::Disabled)
+    } else {
+        Endpoint::builder(presets::N0)
+    };
+    if let Some(key) = &opts.secret_key {
+        builder = builder.secret_key(key.clone());
+    }
+    builder
+        .alpns(alpns)
+        .bind()
+        .await
+        .map_err(|e| NetError::Bind(e.to_string()))
+}
+
+// ---------------------------------------------------------------- frames
+
 /// Sending half: writes `T` frames.
 pub struct FrameSender<T> {
-    _todo: (),
+    stream: SendStream,
     _t: PhantomData<fn(T)>,
 }
+
+impl<T> FrameSender<T> {
+    fn new(stream: SendStream) -> Self {
+        Self {
+            stream,
+            _t: PhantomData,
+        }
+    }
+}
+
 impl<T: serde::Serialize> FrameSender<T> {
     pub async fn send(&mut self, msg: &T) -> Result<(), NetError> {
-        let _ = msg;
-        todo!()
+        write_frame(&mut self.stream, msg).await?;
+        Ok(())
     }
     /// Flush and finish the stream. Further sends error.
+    ///
+    /// Waits (at most [`FINISH_TIMEOUT`]) for the peer to acknowledge all
+    /// written data, so dropping the connection right after is safe.
     pub async fn finish(&mut self) -> Result<(), NetError> {
-        todo!()
+        self.stream
+            .finish()
+            .map_err(|e| NetError::Other(format!("finish: {e}")))?;
+        match tokio::time::timeout(FINISH_TIMEOUT, self.stream.stopped()).await {
+            Ok(Ok(None)) => Ok(()),
+            // Peer sent STOP_SENDING: it no longer wants our data. Not an
+            // error for a closing sender.
+            Ok(Ok(Some(code))) => {
+                debug!(%code, "peer stopped stream during finish");
+                Ok(())
+            }
+            Ok(Err(e)) => Err(NetError::Other(format!("finish: {e}"))),
+            Err(_) => {
+                debug!("finish: peer did not acknowledge within {FINISH_TIMEOUT:?}");
+                Ok(())
+            }
+        }
     }
 }
 
 /// Receiving half: reads `T` frames.
 pub struct FrameReceiver<T> {
-    _todo: (),
+    stream: RecvStream,
     _t: PhantomData<fn() -> T>,
 }
-impl<T: serde::de::DeserializeOwned> FrameReceiver<T> {
-    /// `Ok(None)` on clean close.
-    pub async fn recv(&mut self) -> Result<Option<T>, NetError> {
-        todo!()
+
+impl<T> FrameReceiver<T> {
+    fn new(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            _t: PhantomData,
+        }
     }
 }
 
+impl<T: serde::de::DeserializeOwned> FrameReceiver<T> {
+    /// `Ok(None)` on clean close: the peer finished its stream, or the
+    /// connection was closed deliberately by the application on either side.
+    pub async fn recv(&mut self) -> Result<Option<T>, NetError> {
+        match read_frame(&mut self.stream).await {
+            Ok(v) => Ok(v),
+            Err(CodecError::Io(e)) if is_clean_close(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn is_clean_close(e: &std::io::Error) -> bool {
+    matches!(
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ReadError>()),
+        Some(ReadError::ConnectionLost(
+            ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed
+        ))
+    )
+}
+
+// ---------------------------------------------------------------- host
+
 /// Host side.
 pub struct HostEndpoint {
-    _todo: (),
+    endpoint: Endpoint,
+    no_relay: bool,
+    incoming: Mutex<mpsc::Receiver<HostConn>>,
+    accept_task: JoinHandle<()>,
+}
+
+impl Drop for HostEndpoint {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 impl HostEndpoint {
     pub async fn bind(opts: NetOptions) -> Result<Self, NetError> {
-        let _ = opts;
-        todo!()
+        let endpoint = bind_endpoint(&opts, vec![ALPN.to_vec()]).await?;
+        let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
+        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx));
+        Ok(Self {
+            endpoint,
+            no_relay: opts.no_relay,
+            incoming: Mutex::new(rx),
+            accept_task,
+        })
     }
+
     pub fn peer_id(&self) -> PeerId {
-        todo!()
+        peer_id(&self.endpoint.id())
     }
+
+    /// The underlying iroh endpoint (for diagnostics; do not accept on it).
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
     /// Ticket for this endpoint with `secret`. May wait briefly for the
     /// endpoint to learn its addresses (relay / direct).
+    ///
+    /// With relays: waits up to [`TICKET_ONLINE_TIMEOUT`] for a home relay
+    /// connection, then snapshots the current address (relay URL + direct
+    /// addrs). With `no_relay`: returns immediately with the direct addrs
+    /// plus loopback addrs for the bound ports (same-host guests).
     pub async fn ticket(&self, secret: [u8; 16]) -> Result<CorohTicket, NetError> {
-        let _ = secret;
-        todo!()
+        if !self.no_relay
+            && tokio::time::timeout(TICKET_ONLINE_TIMEOUT, self.endpoint.online())
+                .await
+                .is_err()
+        {
+            warn!(
+                "endpoint not online after {TICKET_ONLINE_TIMEOUT:?}; ticket may lack a relay URL"
+            );
+        }
+        let mut addr = self.endpoint.addr();
+        if self.no_relay {
+            for sock in self.endpoint.bound_sockets() {
+                addr = addr.with_ip_addr(loopback_for(sock));
+            }
+        }
+        if addr.is_empty() {
+            return Err(NetError::Ticket("endpoint has no known addresses".into()));
+        }
+        Ok(CorohTicket { addr, secret })
     }
+
     /// Next incoming guest (connection established + bi stream accepted).
     /// Returns `None` once the endpoint is closed. Failed handshakes are
     /// logged and skipped, not returned.
+    ///
+    /// Cancel-safe. Handshakes run concurrently in background tasks, so a
+    /// slow guest never blocks others.
     pub async fn accept(&self) -> Option<HostConn> {
-        todo!()
+        self.incoming.lock().await.recv().await
     }
+
     pub async fn close(&self) {
-        todo!()
+        self.endpoint.close().await;
+        self.accept_task.abort();
     }
+}
+
+fn loopback_for(sock: SocketAddr) -> SocketAddr {
+    let ip = match sock.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, sock.port())
+}
+
+async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>) {
+    while let Some(incoming) = endpoint.accept().await {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let remote = incoming.remote_addr();
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await {
+                Ok(Ok(conn)) => {
+                    debug!(peer = %conn.peer, "guest connected");
+                    // Receiver gone = host shutting down; dropping closes it.
+                    let _ = tx.send(conn).await;
+                }
+                Ok(Err(e)) => warn!(?remote, "guest handshake failed: {e}"),
+                Err(_) => warn!(?remote, "guest handshake timed out"),
+            }
+        });
+    }
+    debug!("accept loop ended (endpoint closed)");
+}
+
+async fn handshake(incoming: iroh::endpoint::Incoming) -> Result<HostConn, NetError> {
+    let conn = incoming
+        .await
+        .map_err(|e| NetError::Connect(e.to_string()))?;
+    if conn.alpn() != ALPN {
+        conn.close(1u32.into(), b"bad alpn");
+        return Err(NetError::Connect(format!(
+            "unexpected alpn {:?}",
+            String::from_utf8_lossy(conn.alpn())
+        )));
+    }
+    let peer = peer_id(&conn.remote_id());
+    let (send, recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| NetError::Connect(format!("accept_bi from {peer}: {e}")))?;
+    Ok(HostConn {
+        peer,
+        tx: FrameSender::new(send),
+        rx: FrameReceiver::new(recv),
+        conn,
+    })
 }
 
 /// One accepted guest connection, host's view.
@@ -142,6 +392,8 @@ pub struct HostConn {
     /// Keep the connection alive while either half is in use.
     pub conn: iroh::endpoint::Connection,
 }
+
+// ---------------------------------------------------------------- guest
 
 /// Guest side: a dialed connection.
 pub struct GuestConn {
@@ -155,9 +407,56 @@ pub struct GuestConn {
 }
 
 /// Dial the host and send `hello` as the first frame (see contract).
-pub async fn dial(ticket: &CorohTicket, hello: GuestMsg, opts: NetOptions) -> Result<GuestConn, NetError> {
-    let _ = (ticket, hello, opts);
-    todo!()
+pub async fn dial(
+    ticket: &CorohTicket,
+    hello: GuestMsg,
+    opts: NetOptions,
+) -> Result<GuestConn, NetError> {
+    // Guests accept nothing; no ALPNs needed on their endpoint.
+    let endpoint = bind_endpoint(&opts, vec![]).await?;
+    match dial_on(&endpoint, ticket, &hello).await {
+        Ok((conn, tx, rx)) => Ok(GuestConn {
+            me: peer_id(&endpoint.id()),
+            host: peer_id(&conn.remote_id()),
+            tx,
+            rx,
+            conn,
+            endpoint,
+        }),
+        Err(e) => {
+            endpoint.close().await;
+            Err(e)
+        }
+    }
+}
+
+type Dialed = (
+    iroh::endpoint::Connection,
+    FrameSender<GuestMsg>,
+    FrameReceiver<HostMsg>,
+);
+
+async fn dial_on(
+    endpoint: &Endpoint,
+    ticket: &CorohTicket,
+    hello: &GuestMsg,
+) -> Result<Dialed, NetError> {
+    let conn = endpoint
+        .connect(ticket.addr.clone(), ALPN)
+        .await
+        .map_err(|e| NetError::Connect(e.to_string()))?;
+    if conn.remote_id() != ticket.addr.id {
+        // TLS already authenticates the dialed id; belt and braces.
+        return Err(NetError::Connect("host identity mismatch".into()));
+    }
+    let (send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| NetError::Connect(format!("open_bi: {e}")))?;
+    let mut tx = FrameSender::new(send);
+    // The stream is only announced to the host once data is written.
+    tx.send(hello).await?;
+    Ok((conn, tx, FrameReceiver::new(recv)))
 }
 
 /// Convert an iroh public key to a [`PeerId`].
