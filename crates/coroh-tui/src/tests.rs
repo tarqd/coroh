@@ -1,5 +1,4 @@
 use super::*;
-use coroh_proto::PeerId;
 use crossterm::event::{KeyEventState, KeyModifiers as M};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
@@ -22,9 +21,7 @@ fn parser(rows: u16, cols: u16, bytes: &[u8]) -> vt100::Parser {
 }
 
 fn ui(role: Role) -> ChatUi {
-    let mut ui = ChatUi::new(role, "room1".into());
-    ui.set_time_formatter(format_hhmm_utc);
-    ui
+    ChatUi::new(role)
 }
 
 struct Drawn {
@@ -53,52 +50,38 @@ fn all_rows(buf: &Buffer) -> Vec<String> {
     (0..buf.area.height).map(|y| row_text(buf, y)).collect()
 }
 
-fn entry(seq: u64, name: &str, kind: ChatKind, text: &str) -> ChatEntry {
-    ChatEntry {
-        seq,
-        // 10:31 UTC
-        ts_ms: (10 * 60 + 31) * 60_000,
-        from: Some(PeerId([seq as u8; 32])),
-        from_name: name.into(),
-        kind,
-        text: text.into(),
-    }
-}
 
 #[test]
 fn pane_content_and_layout_heights() {
-    let p = parser(4, 10, b"hello\r\nworld");
+    let p = parser(4, 40, b"hello\r\nworld");
     let mut u = ui(Role::Host);
-    let d = render(&mut u, p.screen(), 10, 4 + 8 + 1);
+    let d = render(&mut u, p.screen(), 40, 4 + BAR_ROWS);
     let rows = all_rows(&d.buf);
     assert!(rows[0].starts_with("hello"));
     assert!(rows[1].starts_with("world"));
-    // Drawer: separator at row 4, input at row 11, status at row 12.
-    assert!(rows[4].starts_with("── chat"), "{:?}", rows[4]);
-    assert!(rows[11].starts_with("> "));
-    assert!(rows[12].contains("room1"));
-    assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 10, 4)));
+    // One bar row; the chip says where Ctrl-] goes.
+    assert!(rows[4].starts_with(" coroh ^] "), "{:?}", rows[4]);
+    assert!(rows[4].contains("^\\ invite") && rows[4].contains("^Q quit"), "{:?}", rows[4]);
+    assert!(!rows[4].contains("PANE"));
+    assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 40, 4)));
     // Host starts in Pane focus: cursor at mirrored position (row 1, col 5).
     assert_eq!(u.focus(), Focus::Pane);
     assert_eq!(d.cursor, Some(Position::new(5, 1)));
 
-    // Collapsed: drawer is a single row.
-    assert_eq!(u.handle_key(ctrl('\\')), None);
-    assert!(u.collapsed());
-    let d = render(&mut u, p.screen(), 10, 13);
-    assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 10, 11)));
-    let rows = all_rows(&d.buf);
-    assert!(rows[11].starts_with("> "));
-    assert!(!rows.iter().any(|r| r.starts_with("── chat")));
+    // Chat focus: the chip flips and the bar is the input.
+    u.handle_key(ctrl(']'));
+    let d = render(&mut u, p.screen(), 40, 4 + BAR_ROWS);
+    let bar = row_text(&d.buf, 4);
+    assert!(bar.starts_with(" claude ^]  > "), "{bar:?}");
+    assert_eq!(d.cursor, Some(Position::new(14, 4)));
 }
 
 #[test]
 fn letterbox_when_larger() {
     let p = parser(2, 4, b"ab\r\ncd");
     let mut u = ui(Role::Guest);
-    u.set_collapsed(true);
-    // Pane = 8x4 (height 6 - 1 input - 1 status).
-    let d = render(&mut u, p.screen(), 8, 6);
+    // Pane = 8x4 (height 5 - 1 bar).
+    let d = render(&mut u, p.screen(), 8, 5);
     assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 8, 4)));
     // Grid centred: x offset 2, y offset 1.
     assert_eq!(&row_text(&d.buf, 1)[..6], "  ab  ");
@@ -113,9 +96,8 @@ fn clip_when_smaller_keeps_cursor_row() {
     // 6x8 grid, cursor ends on the last row.
     let p = parser(6, 8, b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5abcdef");
     let mut u = ui(Role::Host);
-    u.set_collapsed(true);
     // Pane = 5 cols x 3 rows.
-    let d = render(&mut u, p.screen(), 5, 5);
+    let d = render(&mut u, p.screen(), 5, 4);
     assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 5, 3)));
     let rows = all_rows(&d.buf);
     assert_eq!(rows[0], "r3   ");
@@ -126,86 +108,15 @@ fn clip_when_smaller_keeps_cursor_row() {
 
     // Cursor near the top → top-left anchored.
     let p = parser(6, 8, b"top\r\nx\x1b[1;2H");
-    let d = render(&mut u, p.screen(), 5, 5);
+    let d = render(&mut u, p.screen(), 5, 4);
     assert_eq!(row_text(&d.buf, 0), "top  ");
     assert_eq!(d.cursor, Some(Position::new(1, 0)));
 }
 
-#[test]
-fn chat_formatting_and_delivery_glyphs() {
-    let mut u = ui(Role::Guest);
-    let statuses = [
-        (DeliveryStatus::AwaitingApproval, "⧗ #7"),
-        (DeliveryStatus::Sent, "·"),
-        (DeliveryStatus::Delivered, "✓"),
-        (DeliveryStatus::Seen, "✓✓"),
-        (DeliveryStatus::Rejected { reason: "denied".into() }, "✗ denied"),
-        (DeliveryStatus::Failed { reason: "no socket".into() }, "✗ no socket"),
-    ];
-    for (status, glyph) in &statuses {
-        assert_eq!(delivery_glyph(7, status), *glyph);
-    }
 
-    u.set_history(vec![
-        entry(1, "alice", ChatKind::Human, "hi all"),
-        entry(2, "bob", ChatKind::ToAgent { id: 7, status: DeliveryStatus::Sent }, "@claude add a cache"),
-    ]);
-    let mut sys = entry(3, "", ChatKind::System, "carol joined");
-    sys.from = None;
-    u.push_entry(sys);
-    u.notice("only you see this".into());
-
-    let p = parser(2, 60, b"");
-    let d = render(&mut u, p.screen(), 60, 2 + 8 + 1);
-    let rows = all_rows(&d.buf);
-    let find = |needle: &str| rows.iter().position(|r| r.contains(needle));
-    assert!(find("10:31 alice: hi all").is_some(), "{rows:#?}");
-    let bob = find("10:31 bob → @claude: add a cache ·").expect("bob line");
-    let sys_row = find("10:31 carol joined").expect("system line");
-    assert!(find("» only you see this").is_some());
-    // System line is dimmed.
-    let x = rows[sys_row].find("carol").unwrap() as u16;
-    assert!(d.buf[(x, sys_row as u16)].modifier.contains(Modifier::DIM));
-    // Newest at the bottom: notice is last, right above the input row.
-    assert!(rows[8].contains("only you see this")); // input is row 9
-
-    for (status, glyph) in statuses {
-        u.update_delivery(7, status);
-        let d = render(&mut u, p.screen(), 60, 11);
-        let line = row_text(&d.buf, bob as u16);
-        assert!(line.trim_end().ends_with(glyph), "{line:?} !~ {glyph}");
-    }
-}
 
 #[test]
-fn drawer_scroll_pgup_pgdn() {
-    let mut u = ui(Role::Guest);
-    for i in 1..=20 {
-        u.push_entry(entry(i, "a", ChatKind::Human, &format!("m{i:02}")));
-    }
-    let p = parser(1, 30, b"");
-    let d = render(&mut u, p.screen(), 30, 1 + 8 + 1);
-    // 6 message rows: m15..m20.
-    assert!(row_text(&d.buf, 7).contains("m20"));
-    assert!(row_text(&d.buf, 2).contains("m15"));
-    u.handle_key(key(KeyCode::PageUp));
-    let d = render(&mut u, p.screen(), 30, 10);
-    assert!(row_text(&d.buf, 7).contains("m15"), "{:#?}", all_rows(&d.buf));
-    assert!(row_text(&d.buf, 1).contains("↑5"));
-    for _ in 0..10 {
-        u.handle_key(key(KeyCode::PageUp));
-    }
-    let d = render(&mut u, p.screen(), 30, 10);
-    assert!(row_text(&d.buf, 2).contains("m01")); // clamped at top
-    for _ in 0..10 {
-        u.handle_key(key(KeyCode::PageDown));
-    }
-    let d = render(&mut u, p.screen(), 30, 10);
-    assert!(row_text(&d.buf, 7).contains("m20"));
-}
-
-#[test]
-fn host_focus_toggle_send_and_collapse() {
+fn host_focus_toggle_send_and_quit() {
     let mut u = ui(Role::Host);
     assert_eq!(u.focus(), Focus::Pane);
     // Pane: typed keys go to the PTY.
@@ -223,14 +134,6 @@ fn host_focus_toggle_send_and_collapse() {
     assert_eq!(u.input(), "");
     // Empty Enter does nothing.
     assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
-
-    // /collapse is local.
-    typed(&mut u, "/collapse");
-    assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
-    assert!(u.collapsed());
-    typed(&mut u, "/collapse");
-    u.handle_key(key(KeyCode::Enter));
-    assert!(!u.collapsed());
 
     // Quit from either focus.
     assert_eq!(u.handle_key(ctrl('q')), Some(UiAction::Quit));
@@ -283,10 +186,10 @@ fn input_line_editing_and_cursor() {
     assert_eq!(u.input(), "ellé!");
 
     let p = parser(1, 20, b"");
-    let d = render(&mut u, p.screen(), 20, 1 + 8 + 1);
-    // Chat focus: cursor after "> ellé!" on the input row (row 8).
-    assert_eq!(d.cursor, Some(Position::new(2 + 5, 8)));
-    assert!(row_text(&d.buf, 8).starts_with("> ellé!"));
+    let d = render(&mut u, p.screen(), 20, 10);
+    // Chat focus: cursor after " coroh  > ellé!" on the bar (row 9).
+    assert_eq!(d.cursor, Some(Position::new(8 + 2 + 5, 9)));
+    assert!(row_text(&d.buf, 9).starts_with(" coroh  > ellé!"), "{:?}", row_text(&d.buf, 9));
 
     u.handle_key(ctrl('u'));
     assert_eq!(u.input(), "");
@@ -309,7 +212,7 @@ fn input_line_editing_and_cursor() {
     typed(&mut u, &"x".repeat(50));
     let d = render(&mut u, p.screen(), 20, 10);
     let c = d.cursor.unwrap();
-    assert!(c.x < 20 && c.y == 8);
+    assert!(c.x < 20 && c.y == 9);
 }
 
 #[test]
@@ -334,7 +237,7 @@ fn paste_in_both_focuses() {
 #[test]
 fn sanitizes_remote_text() {
     let mut u = ui(Role::Guest);
-    u.push_entry(entry(1, "ev\x1bil", ChatKind::Human, "a\x1b[2Jb"));
+    u.notice("ev\x1bil: a\x1b[2Jb".into());
     let p = parser(1, 40, b"");
     let d = render(&mut u, p.screen(), 40, 10);
     for y in 0..10 {
@@ -398,13 +301,6 @@ fn pty_key_mapping_table() {
     assert_eq!(u.handle_key(key(KeyCode::Up)), Some(UiAction::PtyInput(b"\x1bOA".to_vec())));
 }
 
-#[test]
-fn utc_formatter() {
-    assert_eq!(format_hhmm_utc(0), "00:00");
-    assert_eq!(format_hhmm_utc(((23 * 60 + 59) * 60 + 30) * 1000), "23:59");
-    assert_eq!(format_hhmm_utc(86_400_000 + 61_000), "00:01");
-    assert_eq!(format_hhmm_local(0).len(), 5);
-}
 
 // --- review regressions ---
 
@@ -465,14 +361,7 @@ fn large_paste_is_truncated_and_draw_stays_fast() {
     assert_eq!(u.handle_paste("y".repeat(100_000)), None);
     assert_eq!(u.input.len(), MAX_INPUT_CHARS);
     assert_eq!(u.cursor, MAX_INPUT_CHARS);
-    let notices: Vec<&str> = u
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Notice { text, .. } => Some(text.as_str()),
-            Item::Entry(_) => None,
-        })
-        .collect();
+    let notices: Vec<&str> = u.notices.iter().map(String::as_str).collect();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].contains("truncated") && notices[0].contains("96000"), "{notices:?}");
 
@@ -497,131 +386,37 @@ fn large_paste_is_truncated_and_draw_stays_fast() {
     let el = t.elapsed();
     assert!(el < std::time::Duration::from_millis(50), "draw took {el:?}");
     let c = d.cursor.unwrap();
-    assert_eq!(c.y, 8);
+    assert_eq!(c.y, 9);
     assert!(c.x < 80);
-    assert!(row_text(&d.buf, 8).trim_end().ends_with("yz"));
+    assert!(row_text(&d.buf, 9).trim_end().ends_with("yz"));
 
-    // avail = 80 - 2 (prompt) - 1 = 77 cols before the cursor.
-    assert_eq!(c.x, 2 + 77);
+    // The input starts after the chip (" coroh " + a space = 8 cols);
+    // avail = 72 - 2 (prompt) - 1 = 69 cols before the cursor.
+    assert_eq!(c.x, 8 + 2 + 69);
     // Mid-line cursor: still the rightmost scroll position that fits.
     for _ in 0..10 {
         u.handle_key(key(KeyCode::Left));
     }
     let d = render(&mut u, p.screen(), 80, 10);
-    assert_eq!(d.cursor.unwrap().x, 2 + 77);
+    assert_eq!(d.cursor.unwrap().x, 8 + 2 + 69);
 }
 
 #[test]
 fn input_hscroll_matches_wide_chars() {
     let mut u = ui(Role::Guest);
-    // 12 wide chars (24 cols) into a row with 20 - 2 (prompt) - 1 = 17 cols.
+    // 12 wide chars (24 cols) into a 30-col bar: 30 - 8 (chip) = 22 cols,
+    // 22 - 2 (prompt) - 1 = 19 cols before the cursor.
     typed(&mut u, &"界".repeat(12));
-    let p = parser(1, 20, b"");
-    let d = render(&mut u, p.screen(), 20, 10);
-    // 8 wide chars (16 cols) fit before the cursor.
-    assert_eq!(d.cursor, Some(Position::new(2 + 16, 8)));
-    assert_eq!(row_text(&d.buf, 8).matches('界').count(), 8);
+    let p = parser(1, 30, b"");
+    let d = render(&mut u, p.screen(), 30, 10);
+    // 9 wide chars (18 cols) fit before the cursor.
+    assert_eq!(d.cursor, Some(Position::new(8 + 2 + 18, 9)));
+    assert_eq!(row_text(&d.buf, 9).matches('界').count(), 9);
 }
 
-fn ring_seqs(u: &ChatUi) -> Vec<u64> {
-    u.items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Entry(e) => Some(e.seq),
-            Item::Notice { .. } => None,
-        })
-        .collect()
-}
 
-#[test]
-fn chat_log_is_capped_and_push_is_fast() {
-    let mut u = ui(Role::Guest);
-    let t = std::time::Instant::now();
-    for i in 1..=100_000u64 {
-        u.push_entry(entry(i, "a", ChatKind::Human, "m"));
-    }
-    let el = t.elapsed();
-    assert!(el < std::time::Duration::from_secs(2), "100k pushes took {el:?}");
-    assert_eq!(u.items.len(), LOG_CAP);
-    let seqs = ring_seqs(&u);
-    assert_eq!(seqs.first(), Some(&(100_001 - LOG_CAP as u64)));
-    assert_eq!(seqs.last(), Some(&100_000));
 
-    // Drawing a full ring is bounded by the visible rows.
-    let p = parser(1, 40, b"");
-    let t = std::time::Instant::now();
-    let d = render(&mut u, p.screen(), 40, 10);
-    let el = t.elapsed();
-    assert!(el < std::time::Duration::from_millis(50), "draw took {el:?}");
-    assert!(row_text(&d.buf, 7).contains("m"));
 
-    // Scrolling all the way up reaches the oldest kept item.
-    for _ in 0..1000 {
-        u.handle_key(key(KeyCode::PageUp));
-    }
-    let d = render(&mut u, p.screen(), 40, 10);
-    assert_eq!(u.scroll, LOG_CAP - 6);
-    assert!(row_text(&d.buf, 1).contains(&format!("↑{}", LOG_CAP - 6)), "{:#?}", all_rows(&d.buf));
-}
-
-#[test]
-fn push_entry_replaces_or_inserts_in_order() {
-    let mut u = ui(Role::Guest);
-    for i in [1u64, 2, 4, 5] {
-        u.push_entry(entry(i, "a", ChatKind::Human, &format!("m{i}")));
-    }
-    u.notice("after five".into());
-    // Replace in place (seq <= last).
-    u.push_entry(entry(2, "a", ChatKind::Human, "m2 edited"));
-    // Gap filled in order.
-    u.push_entry(entry(3, "a", ChatKind::Human, "m3"));
-    // Replace the last one (seq == last), notice after it stays after it.
-    u.push_entry(entry(5, "a", ChatKind::Human, "m5 edited"));
-    assert_eq!(ring_seqs(&u), vec![1, 2, 3, 4, 5]);
-    assert_eq!(u.items.len(), 6);
-    assert!(matches!(&u.items[1], Item::Entry(e) if e.text == "m2 edited"));
-    assert!(matches!(&u.items[4], Item::Entry(e) if e.text == "m5 edited"));
-    assert!(matches!(&u.items[5], Item::Notice { text, .. } if text == "after five"));
-    // Ring stays sorted by key.
-    assert!(u.items.iter().map(Item::key).is_sorted());
-
-    // Delivery updates still find entries in the ring.
-    u.push_entry(entry(6, "b", ChatKind::ToAgent { id: 9, status: DeliveryStatus::Sent }, "@claude x"));
-    u.update_delivery(9, DeliveryStatus::Seen);
-    assert!(matches!(
-        u.items.back(),
-        Some(Item::Entry(ChatEntry { kind: ChatKind::ToAgent { status: DeliveryStatus::Seen, .. }, .. }))
-    ));
-}
-
-#[test]
-fn notices_and_history_count_toward_cap() {
-    let mut u = ui(Role::Guest);
-    for i in 0..(LOG_CAP + 50) {
-        u.notice(format!("n{i}"));
-    }
-    assert_eq!(u.items.len(), LOG_CAP);
-    assert!(matches!(&u.items[0], Item::Notice { text, .. } if text == "n50"));
-
-    // set_history over the cap keeps the newest items (notices last).
-    let hist: Vec<ChatEntry> =
-        (1..=LOG_CAP as u64).map(|i| entry(i, "a", ChatKind::Human, "h")).collect();
-    u.set_history(hist);
-    assert_eq!(u.items.len(), LOG_CAP);
-    assert!(matches!(u.items.back(), Some(Item::Notice { text, .. }) if *text == format!("n{}", LOG_CAP + 49)));
-    assert!(u.items.iter().map(Item::key).is_sorted());
-
-    // An entry older than everything kept, when full, is dropped again.
-    let before = ring_seqs(&u);
-    u.push_entry(entry(1, "a", ChatKind::Human, "ancient"));
-    assert_eq!(u.items.len(), LOG_CAP);
-    assert_eq!(ring_seqs(&u), before);
-
-    // New entries append after the notices.
-    u.push_entry(entry(LOG_CAP as u64 + 1, "a", ChatKind::Human, "new"));
-    assert!(matches!(u.items.back(), Some(Item::Entry(e)) if e.text == "new"));
-    assert!(u.items.iter().map(Item::key).is_sorted());
-}
 
 #[test]
 fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
@@ -630,10 +425,13 @@ fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
     for role in [Role::Host, Role::Guest] {
         for (w, h) in [(0u16, 0u16), (1, 1), (0, 5), (5, 0), (1, 3), (3, 2), (10, 5)] {
             for p in [&big, &small] {
-                for collapsed in [false, true] {
+                for invite in [false, true] {
                     let mut u = ui(role);
-                    u.set_collapsed(collapsed);
-                    u.push_entry(entry(1, "a", ChatKind::Human, "hello"));
+                    u.notice("a notice that is fairly long and has to wrap".into());
+                    if invite {
+                        u.set_invite("corohticket".into(), "ABCD-1234".into());
+                        u.handle_key(ctrl('\\'));
+                    }
                     typed_any(&mut u, "abc");
                     let _ = render(&mut u, p.screen(), w, h);
                 }
@@ -643,8 +441,7 @@ fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
 
     // Screen larger than the area: clipped, cursor row (last) kept in view.
     let mut u = ui(Role::Host);
-    u.set_collapsed(true);
-    let d = render(&mut u, big.screen(), 10, 7);
+    let d = render(&mut u, big.screen(), 10, 6);
     assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 10, 5)));
     // Cursor column 999 is outside the clip: no cursor.
     assert_eq!(d.cursor, None);
@@ -665,4 +462,195 @@ fn typed_any(u: &mut ChatUi, s: &str) {
     for c in s.chars() {
         let _ = u.handle_key(key(KeyCode::Char(c)));
     }
+}
+
+// ---- mouse -------------------------------------------------------------------
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: M::NONE }
+}
+
+#[test]
+fn mouse_encoding() {
+    use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as P};
+    let down = mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+    let up = mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
+    let wheel = mouse(MouseEventKind::ScrollDown, 0, 0);
+    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0);
+    let moved = mouse(MouseEventKind::Moved, 0, 0);
+    // SGR, 1-based coordinates, release with `m`.
+    assert_eq!(encode_mouse(&down, 4, 2, P::PressRelease, E::Sgr).unwrap(), b"\x1b[<0;5;3M");
+    assert_eq!(encode_mouse(&up, 4, 2, P::PressRelease, E::Sgr).unwrap(), b"\x1b[<0;5;3m");
+    assert_eq!(encode_mouse(&wheel, 0, 0, P::PressRelease, E::Sgr).unwrap(), b"\x1b[<65;1;1M");
+    // Legacy: +32 offsets, release = button 3.
+    assert_eq!(encode_mouse(&down, 0, 0, P::PressRelease, E::Default).unwrap(), b"\x1b[M\x20\x21\x21");
+    assert_eq!(encode_mouse(&up, 0, 0, P::PressRelease, E::Default).unwrap(), b"\x1b[M\x23\x21\x21");
+    assert_eq!(encode_mouse(&down, 300, 0, P::PressRelease, E::Default), None);
+    // Modes filter what's reported.
+    assert_eq!(encode_mouse(&up, 0, 0, P::Press, E::Sgr), None);
+    assert_eq!(encode_mouse(&drag, 0, 0, P::PressRelease, E::Sgr), None);
+    assert_eq!(encode_mouse(&drag, 0, 0, P::ButtonMotion, E::Sgr).unwrap(), b"\x1b[<32;1;1M");
+    assert_eq!(encode_mouse(&moved, 0, 0, P::ButtonMotion, E::Sgr), None);
+    assert_eq!(encode_mouse(&down, 0, 0, P::None, E::Sgr), None);
+    // Modifiers: ctrl+shift.
+    let mut cs = down;
+    cs.modifiers = M::CONTROL | M::SHIFT;
+    assert_eq!(encode_mouse(&cs, 0, 0, P::PressRelease, E::Sgr).unwrap(), b"\x1b[<20;1;1M");
+}
+
+#[test]
+fn wheel_over_pane_goes_to_agent_only_when_it_asked() {
+    let mut u = ui(Role::Host);
+    // 4-row pane at rows 0..4; agent has no mouse mode yet.
+    let p = parser(4, 10, b"hi");
+    render(&mut u, p.screen(), 10, 4 + BAR_ROWS);
+    assert_eq!(u.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 1)), None);
+    // Agent enables SGR button-motion tracking.
+    let p = parser(4, 10, b"\x1b[?1002h\x1b[?1006h");
+    render(&mut u, p.screen(), 10, 4 + BAR_ROWS);
+    assert_eq!(
+        u.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 1)),
+        Some(UiAction::PtyInput(b"\x1b[<64;3;2M".to_vec()))
+    );
+    // A drag that starts in the pane keeps going to the agent (clamped).
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+    assert_eq!(
+        u.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1, 9)),
+        Some(UiAction::PtyInput(b"\x1b[<32;2;4M".to_vec()))
+    );
+    // Guests never drive the agent.
+    let mut g = ui(Role::Guest);
+    render(&mut g, p.screen(), 10, 4 + BAR_ROWS);
+    assert_eq!(g.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 1)), None);
+}
+
+
+#[test]
+fn drag_selects_and_copies_once() {
+    let mut u = ui(Role::Host);
+    let p = parser(4, 20, b"hello world\r\nsecond line");
+    render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    // Agent has no mouse mode: select "world" .. "sec" across two rows.
+    assert_eq!(u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 0)), None);
+    u.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 2, 1));
+    u.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, 1));
+    let d = render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    assert_eq!(u.take_copied().as_deref(), Some("world\nsec"));
+    assert!(d.buf[(6, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(!d.buf[(5, 0)].modifier.contains(Modifier::REVERSED));
+    // Redraws don't copy again; a key clears the highlight.
+    render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    assert_eq!(u.take_copied(), None);
+    u.handle_key(ctrl(']'));
+    let d = render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    assert!(!d.buf[(6, 0)].modifier.contains(Modifier::REVERSED));
+    // A plain click selects nothing.
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 0));
+    u.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, 0));
+    render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    assert_eq!(u.take_copied(), None);
+}
+
+#[test]
+fn click_moves_host_focus() {
+    let mut u = ui(Role::Host);
+    let p = parser(4, 20, b"");
+    render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    // The bar (past the chip) focuses the chat; the pane focuses the pane.
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 15, 4));
+    assert_eq!(u.focus, Focus::Chat);
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+    assert_eq!(u.focus, Focus::Pane);
+    // The chip switches.
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 4));
+    assert_eq!(u.focus, Focus::Chat);
+    render(&mut u, p.screen(), 20, 4 + BAR_ROWS);
+    u.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 4));
+    assert_eq!(u.focus, Focus::Pane);
+}
+
+#[test]
+fn invite_shows_and_copies_the_join_command() {
+    let mut u = ui(Role::Host);
+    let p = parser(4, 80, b"");
+    // No invite yet: Ctrl-\ does nothing (and never reaches the agent).
+    assert_eq!(u.handle_key(ctrl('\\')), None);
+    assert!(!u.invite_shown());
+    u.set_invite("corohabc".into(), "K7QM-3XPD".into());
+    u.handle_key(ctrl('\\'));
+    assert!(u.invite_shown());
+    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
+    let bar = row_text(&d.buf, 4);
+    assert!(bar.contains("ticket corohabc") && bar.contains("code K7QM-3XPD") && bar.contains("c copy"), "{bar:?}");
+    // `c` copies instead of reaching the agent, and hides the invite.
+    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), None);
+    assert_eq!(u.take_copied().as_deref(), Some("coroh join corohabc K7QM-3XPD"));
+    assert!(!u.invite_shown());
+    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
+    assert!(row_text(&d.buf, 4).contains("copied"));
+    // Esc hides it too; a rotated code shows the new one.
+    u.set_invite("corohabc".into(), "NEW0-CODE".into());
+    u.handle_key(ctrl('\\'));
+    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
+    assert!(row_text(&d.buf, 4).contains("NEW0-CODE"));
+    assert_eq!(u.handle_key(key(KeyCode::Esc)), None);
+    assert!(!u.invite_shown());
+    // Once hidden, `c` goes to the agent again.
+    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), Some(UiAction::PtyInput(b"c".to_vec())));
+}
+
+#[test]
+fn notices_pop_over_the_pane_and_expire() {
+    let mut u = ui(Role::Guest);
+    let p = parser(6, 60, b"");
+    u.notice("join code is now K7QM-3XPD".into());
+    u.notice("2 in room: alice, bob".into());
+    assert!(u.has_timers());
+    let d = render(&mut u, p.screen(), 60, 6 + BAR_ROWS);
+    let rows = all_rows(&d.buf);
+    assert!(rows.iter().any(|r| r.contains("join code is now K7QM-3XPD")), "{rows:?}");
+    assert!(rows.iter().any(|r| r.contains("only you see this")));
+    // The bar row is untouched by the pop-over.
+    assert!(rows[6].starts_with(" coroh "));
+    assert!(!u.expire(std::time::Instant::now()));
+    assert!(u.expire(std::time::Instant::now() + NOTICE_SECS));
+    let d = render(&mut u, p.screen(), 60, 6 + BAR_ROWS);
+    assert!(!all_rows(&d.buf).iter().any(|r| r.contains("join code")));
+    // Esc in the chat dismisses them early.
+    u.notice("x".into());
+    u.handle_key(key(KeyCode::Esc));
+    assert!(!u.has_timers());
+}
+
+#[test]
+fn ctrl_c_clears_then_double_tap_quits() {
+    let mut u = ui(Role::Guest);
+    typed(&mut u, "hello");
+    assert_eq!(u.handle_key(ctrl('c')), None);
+    assert_eq!(u.input(), "");
+    assert!(!u.quit_armed());
+    // Empty: first Ctrl-C arms and shows the prompt, second quits.
+    assert_eq!(u.handle_key(ctrl('c')), None);
+    assert!(u.quit_armed());
+    let p = parser(4, 40, b"");
+    let d = render(&mut u, p.screen(), 40, 4 + BAR_ROWS);
+    assert!(all_rows(&d.buf).iter().any(|r| r.contains("press Ctrl-C again to quit")));
+    assert_eq!(u.handle_key(ctrl('c')), Some(UiAction::Quit));
+    // Another key disarms.
+    u.handle_key(ctrl('c'));
+    typed(&mut u, "x");
+    u.handle_key(ctrl('c')); // clears "x"
+    assert_eq!(u.handle_key(ctrl('c')), None);
+    // Expiry disarms after QUIT_CONFIRM.
+    assert!(!u.expire(std::time::Instant::now()));
+    assert!(u.expire(std::time::Instant::now() + QUIT_CONFIRM));
+    assert!(!u.quit_armed());
+    assert_eq!(u.handle_key(ctrl('c')), None);
+}
+
+#[test]
+fn ctrl_c_in_pane_goes_to_agent() {
+    let mut u = ui(Role::Host);
+    assert_eq!(u.handle_key(ctrl('c')), Some(UiAction::PtyInput(vec![3])));
+    assert!(!u.quit_armed());
 }

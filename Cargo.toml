@@ -17,7 +17,6 @@ coroh-tui = { path = "crates/coroh-tui" }
 
 anyhow = "1"
 thiserror = "2"
-bytes = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1.1", features = ["use-std"] }

@@ -14,8 +14,8 @@ a host wedge); all fixed and re-verified with a hostile client.
 ```
 cargo build && target/debug/coroh host [--no-autosend] [--allow <peer-hex>] [-- <claude args>]
 target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
-# keys: Ctrl-] pane/chat focus (host) · Ctrl-\ collapse chat · Ctrl-Q quit
-# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick /code /rotate
+# keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice / Ctrl-Q quit
+# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick /invite /rotate /help
 # testing without claude: coroh host --agent bash -- --norc   (hidden flag)
 ```
 Workspace (`crates/`): `coroh-proto` (wire v1, codec) · `coroh-mirror` (PTY +
@@ -28,15 +28,13 @@ contract.
 - **ClaudeSocket path with a real Claude** inside `coroh host -- claude` (unit +
   fake-socket tested only). `--deliver auto` picks it for `claude`; non-claude
   agents default to delivery **off** (`--deliver pty` to opt in).
-- **Mod visual checks** (focusable band, `;` routing, `/coroh ask`, collapse):
-  `claude --plugin-dir plugin/coroh`. Plugin renamed `coroh-probe` → `coroh`
-  (delete any old `~/.claude/dev-mods/*/coroh-probe/`). `/coroh say` removed
-  (args may reach the model); chat = `;msg` or the band field.
+- **Mod with a real Claude**: chat rows (`coroh.chat`) and `/aside` are unit
+  tested (`claude plugin test plugin/coroh`) and the bridge was checked live
+  with a fake agent; not yet watched in a real `coroh host` session.
 - Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
   Mute is still per-key (a muted guest could rejoin with a fresh key *if* they
   have the current code).
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
-- Mod ↔ daemon sidecar wiring (step 3) not started; mod and binary are separate.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is

@@ -13,39 +13,37 @@ interop reference and idle-wake result are **verified on this machine**.
 
 ## The shape
 
-**Only the agent pane is mirrored. The chat drawer is local chrome each client
-draws itself.** coroh is not a multiplexer that mirrors one composed screen —
-it is (a) a PTY-mirror service and (b) a chat-log service; the *client* composes
-them locally. (If the drawer were part of the mirror, guests would watch the
-host's chat cursor and no guest could have its own input line or collapse
-state — one shared focus for all. Wrong.)
-
-Here is **what one client renders** (host and every guest the same way):
+**Only the agent pane is mirrored; the room's chat lives in the agent's
+transcript.** The coroh mod inside the hosted Claude appends each room line as
+a transcript row the model never reads (`$.session.append`, `type: "system"`,
+named `coroh.chat`), streamed from the host over a local bridge socket
+(`crates/coroh-cli/src/bridge.rs`). Guests see those rows because they see the
+mirrored pane. Each client adds one local bar row of its own:
 
 ```
 ┌──────────────────────────────────────────┐
 │  agent pane  ── MIRRORED (shared bytes) ── │  host: interactive (drives claude)
-│  (claude running in a PTY, fixed grid)     │  guests: read-only live mirror
-│                                            │
+│  … 10:31 alice: should we cache this?      │  chat rows: drawn by the coroh mod
+│  … 10:32 bob → do the N+1 fix ✓✓           │  in Claude's transcript, never sent
+│                       ┌ notices (local) ─┐ │  to the model
 ├──────────────────────────────────────────┤
-│ 10:31 alice: should we cache this?         │  chat drawer ── LOCAL chrome,
-│ 10:31 bob: yeah the N+1 is brutal          │  drawn per-client from the shared
-│ 10:32 alice → @claude: add a cache ✓seen   │  chat log; own input/cursor/scroll/
-│ > ▊                                        │  collapse. Only @claude → agent.
-└──────────────────────────────────────────┘
+│ coroh ^]  2 online      ^\ invite  ^Q quit │  bar ── LOCAL: chip = where Ctrl-]
+└──────────────────────────────────────────┘  goes; in chat focus it is the input
 ```
 
-- **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes (not
-  any harness's transcript), so the agent UI is never reinvented and it's
-  harness-agnostic. Host keystrokes (when focused here) forward to the PTY;
-  guests' never do. The PTY is **one fixed grid** sized by the host; smaller
-  clients letterbox/scroll.
-- **Chat drawer** — rendered locally by each client from the shared chat log.
-  Bottom, collapsible (hotkey); collapsing just frees local rows to show more of
-  the mirror and never resizes the PTY. Bottom over a right sidebar because
-  terminal agents reflow to width — stealing columns wrecks code/diffs; stealing
-  rows costs far less. "Everyone sees the same chat" = same content, each drawn
-  locally with its own input/scroll/focus.
+- **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes.
+  Host keystrokes (when focused here) forward to the PTY; guests' never do.
+  The PTY is **one fixed grid** sized by the host; smaller clients
+  letterbox/scroll.
+- **Bar** — one local row: the focus chip, the chat input (chat focus, and
+  always for guests), presence, the invite (`Ctrl-\`: ticket + code, `c` to
+  copy). Room replies meant for one person (`/help`, `/who`, code changes) pop
+  over the pane locally and are never mirrored — never put them in the
+  transcript, which guests can see.
+- Inside Claude the host can also chat with `/aside <msg>`; the mod blanks the
+  command's arguments before they are stored, so the text never reaches a
+  request (`plugin/coroh/hooks/register.tsx`).
+- The session ends when the agent exits.
 
 ## Two channels (the key idea)
 
@@ -78,7 +76,7 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 - `/autosend on|off` (host-only, **default on**) — on = auto-deliver `@claude`
   messages (host can still mute/kick); off = `@claude` messages queue for host
   approval. This makes the moderation model a runtime toggle.
-- `/mute <user>`, `/kick <user>` (host), `/who`, `/collapse` (local).
+- `/mute <user>`, `/kick <user>` (host), `/who`, `/help`, `/invite`.
 - *Later:* `/attach <file>` (host-approved).
 
 ## Networking — iroh
@@ -86,7 +84,8 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 [iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
 separate relay. `coroh host` prints two things:
 
-- a **ticket** (`iroh-tickets`: host id + addrs) — *where* the room is. Not a
+- a **ticket** (`iroh-tickets`: host id only, ~60 chars; addrs resolve via n0
+  DNS — `--no-relay` embeds direct addrs instead) — *where* the room is. Not a
   secret by itself; it never admits anyone.
 - a **join code** (8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) — *that
   you're invited*. Share it separately. Every `/kick` (and host `/rotate`)

@@ -1,7 +1,7 @@
 //! Key → PTY byte encoding (xterm conventions) for Pane focus.
 //!
 //! Reserved for the UI and therefore **never delivered to the agent**:
-//! `Ctrl-]` (focus toggle), `Ctrl-\` (collapse), `Ctrl-Q` (quit). Those are
+//! `Ctrl-]` (focus toggle), `Ctrl-\` (invite), `Ctrl-Q` (quit). Those are
 //! filtered by [`crate::ChatUi::handle_key`] before this encoder runs; the
 //! encoder itself is a pure mapping and will happily encode them.
 //!

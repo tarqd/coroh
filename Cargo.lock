@@ -538,6 +538,7 @@ dependencies = [
  "iroh",
  "rand 0.9.5",
  "ratatui",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -602,7 +603,6 @@ dependencies = [
 name = "coroh-tui"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "coroh-proto",
  "crossterm",
  "ratatui",

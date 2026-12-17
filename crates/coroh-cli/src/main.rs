@@ -13,6 +13,7 @@
 //! The terminal is in raw/alternate-screen mode while running, so logs go to a
 //! file (`--log <path>` or `$COROH_LOG`), never stderr.
 
+mod bridge;
 mod guest;
 mod host;
 mod keyfile;
@@ -42,6 +43,29 @@ enum Cmd {
     Join(JoinArgs),
     /// Print this machine's coroh peer id (for a host's --allow list).
     Id(IdArgs),
+    /// Talk to a running host's chat bridge (used by the coroh Claude Code mod).
+    #[command(hide = true)]
+    Bridge(BridgeArgs),
+}
+
+#[derive(clap::Args)]
+pub struct BridgeArgs {
+    /// The host's bridge socket.
+    #[arg(long, env = "COROH_BRIDGE")]
+    pub socket: Option<PathBuf>,
+    #[command(subcommand)]
+    pub cmd: BridgeCmd,
+}
+
+#[derive(Subcommand)]
+pub enum BridgeCmd {
+    /// Stream chat entries (JSON lines) after `--after <seq>`, then live ones.
+    Watch {
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Send stdin as one line, as if the host typed it in coroh.
+    Say,
 }
 
 #[derive(clap::Args)]
@@ -156,6 +180,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Host(a) => host::run(a).await,
         Cmd::Join(a) => guest::run(a).await,
+        Cmd::Bridge(a) => bridge::run_client(a).await,
         Cmd::Id(a) => {
             let key = keyfile::load_or_create(a.key.as_deref())?;
             println!("{}", hex::encode(key.public().as_bytes()));

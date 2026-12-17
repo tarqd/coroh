@@ -17,6 +17,8 @@
 //!   integration calls it on `Effect::Disconnect` before dropping the
 //!   connection. `FrameReceiver::recv` returns `Ok(None)` on clean close.
 //! - **Ticket**: `CorohTicket` = host `EndpointAddr` only — the room's *address*.
+//!   With relays it is the bare endpoint ID (addresses resolve via n0 DNS);
+//!   with `no_relay` it carries the direct addrs.
 //!   Admission is a separate short join code (coroh-room) that the host shares
 //!   out of band and rotates on kick; a ticket alone never admits anyone.
 //!   serialized via `iroh-tickets` (`Ticket` trait, kind `"coroh"`), so it
@@ -299,8 +301,9 @@ impl HostEndpoint {
     /// endpoint to learn its addresses (relay / direct).
     ///
     /// With relays: waits up to [`TICKET_ONLINE_TIMEOUT`] for a home relay
-    /// connection, then snapshots the current address (relay URL + direct
-    /// addrs). With `no_relay`: returns immediately with the direct addrs
+    /// connection (so our address is published to n0 DNS), then returns the
+    /// endpoint ID alone (~60 chars); guests resolve the rest on dial. With
+    /// `no_relay` (no DNS lookup): returns immediately with the direct addrs
     /// plus loopback addrs for the bound ports (same-host guests).
     pub async fn ticket(&self) -> Result<CorohTicket, NetError> {
         if !self.no_relay
@@ -309,14 +312,18 @@ impl HostEndpoint {
                 .is_err()
         {
             warn!(
-                "endpoint not online after {TICKET_ONLINE_TIMEOUT:?}; ticket may lack a relay URL"
+                "endpoint not online after {TICKET_ONLINE_TIMEOUT:?}; guests may not find it until it is"
             );
         }
+        if !self.no_relay {
+            // ID only: the N0 preset publishes our relay URL + direct addrs
+            // to n0 DNS (pkarr) and the guest's endpoint resolves them on
+            // dial. Embedding them made tickets hundreds of characters long.
+            return Ok(CorohTicket { addr: iroh::EndpointAddr::new(self.endpoint.id()) });
+        }
         let mut addr = self.endpoint.addr();
-        if self.no_relay {
-            for sock in self.endpoint.bound_sockets() {
-                addr = addr.with_ip_addr(loopback_for(sock));
-            }
+        for sock in self.endpoint.bound_sockets() {
+            addr = addr.with_ip_addr(loopback_for(sock));
         }
         if addr.is_empty() {
             return Err(NetError::Ticket("endpoint has no known addresses".into()));

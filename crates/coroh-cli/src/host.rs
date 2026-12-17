@@ -37,11 +37,11 @@ use crossterm::event::Event;
 use iroh::endpoint::Connection;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{DeliverMode, HostArgs, keyfile, plugin, term};
+use crate::{bridge, DeliverMode, HostArgs, keyfile, plugin, term};
 
 /// Rows the TUI reserves below the agent pane before its first draw tells us
-/// the real pane size (expanded drawer + status line).
-const RESERVED_ROWS: u16 = coroh_tui::DEFAULT_DRAWER_ROWS + 1;
+/// the real pane size (the bar).
+const RESERVED_ROWS: u16 = coroh_tui::BAR_ROWS;
 /// Wait for terminal resizes to settle before resizing the PTY.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Per-guest outbound queue (frames). A guest that falls this far behind on
@@ -68,6 +68,14 @@ enum LoopIn {
     Guest { peer: PeerId, generation: u64, msg: GuestMsg },
     Disconnected { peer: PeerId, generation: u64 },
     Input(RoomInput),
+    Bridge(bridge::BridgeIn),
+}
+
+/// Into the host UI.
+enum UiIn {
+    Msg(HostMsg),
+    /// The join code changed (`/rotate`, `/kick`).
+    Code(String),
 }
 
 /// Into a guest writer task.
@@ -89,12 +97,15 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
     let allowlist = parse_allowlist(&a.allow)?;
 
-    let spec = CommandSpec {
-        program: a.agent.clone(),
-        args: agent_args(&a)?,
-        cwd: None,
-        env: vec![("COROH".into(), "1".into()), ("TERM".into(), "xterm-256color".into())],
-    };
+    // The coroh mod inside Claude streams the room's chat into its
+    // transcript through this socket (see bridge.rs).
+    let bridge_dir = bridge::BridgeDir::create()?;
+    let mut env = vec![("COROH".into(), "1".into()), ("TERM".into(), "xterm-256color".into())];
+    env.push(("COROH_BRIDGE".into(), bridge_dir.socket.to_string_lossy().into_owned()));
+    if let Ok(exe) = std::env::current_exe() {
+        env.push(("COROH_BIN".into(), exe.to_string_lossy().into_owned()));
+    }
+    let spec = CommandSpec { program: a.agent.clone(), args: agent_args(&a)?, cwd: None, env };
 
     let (cols, rows) = crossterm::terminal::size().context("reading terminal size")?;
     let grid = GridSize { rows: rows.saturating_sub(RESERVED_ROWS), cols }.clamped();
@@ -123,31 +134,52 @@ pub async fn run(a: HostArgs) -> Result<()> {
             host: me,
             host_name: a.name.clone(),
             code: Some(code.clone()),
+            ticket: Some(ticket.clone()),
             allowlist,
             autosend: !a.no_autosend,
         },
         pty.grid(),
     );
 
+    let members = room.members();
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopIn>();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<HostMsg>();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiIn>();
     let (deliver_tx, deliver_rx) = mpsc::channel::<AgentMessage>(DELIVERY_QUEUE);
 
+    let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel();
+    let bridge_task = bridge::serve(&bridge_dir.socket, bridge_tx)?;
+    let bridge_fwd = {
+        let loop_tx = loop_tx.clone();
+        tokio::spawn(async move {
+            while let Some(b) = bridge_rx.recv().await {
+                if loop_tx.send(LoopIn::Bridge(b)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let delivery_task = tokio::spawn(delivery_worker(deliverer, deliver_rx, loop_tx.clone()));
     let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx, ticket.clone(), ticket_file));
     let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
 
-    let result = ui_loop(&a, &ticket, &code, pty.clone(), loop_tx, ui_rx, !a.no_autosend).await;
+    let result = ui_loop(pty.clone(), loop_tx, ui_rx, &ticket, &code, members, !a.no_autosend).await;
 
     pty.kill();
+    bridge_task.abort();
+    bridge_fwd.abort();
+    drop(bridge_dir);
     accept_task.abort();
     room_task.abort();
     delivery_task.abort();
     if tokio::time::timeout(Duration::from_secs(3), endpoint.close()).await.is_err() {
         tracing::warn!("endpoint close timed out");
     }
-    eprintln!("coroh: session ended. ticket was:\n  {ticket}");
-    result
+    // The terminal is restored by now: say why the session ended.
+    if let Some(why) = result? {
+        eprintln!("coroh: {why}");
+    }
+    eprintln!("coroh: session ended.");
+    Ok(())
 }
 
 /// `--ticket-file`: ticket on line 1, current join code on line 2.
@@ -287,21 +319,23 @@ async fn delivery_worker(
 
 struct Ctx {
     guests: HashMap<PeerId, GuestSlot>,
-    ui_tx: mpsc::UnboundedSender<HostMsg>,
+    ui_tx: mpsc::UnboundedSender<UiIn>,
     deliver_tx: mpsc::Sender<AgentMessage>,
     ticket: String,
     ticket_file: Option<PathBuf>,
+    /// Bridge watchers (the mod's `coroh bridge watch`): broadcast chat lines.
+    watchers: Vec<mpsc::Sender<String>>,
 }
 
 async fn room_loop(
     mut room: Room,
     mut rx: mpsc::UnboundedReceiver<LoopIn>,
-    ui_tx: mpsc::UnboundedSender<HostMsg>,
+    ui_tx: mpsc::UnboundedSender<UiIn>,
     deliver_tx: mpsc::Sender<AgentMessage>,
     ticket: String,
     ticket_file: Option<PathBuf>,
 ) {
-    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx, ticket, ticket_file };
+    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx, ticket, ticket_file, watchers: Vec::new() };
 
     while let Some(inp) = rx.recv().await {
         let input = match inp {
@@ -328,6 +362,14 @@ async fn room_loop(
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
+            LoopIn::Bridge(bridge::BridgeIn::Say(text)) => RoomInput::HostLine { text },
+            LoopIn::Bridge(bridge::BridgeIn::Watch { after, tx }) => {
+                let backlog = room.chat_log().iter().filter(|e| after.is_none_or(|a| e.seq > a));
+                if backlog.map(bridge::entry_line).all(|l| tx.try_send(l).is_ok()) {
+                    ctx.watchers.push(tx);
+                }
+                continue;
+            }
         };
         apply(&mut room, input, &mut ctx);
     }
@@ -365,10 +407,14 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                 for p in ctx.guests.keys().filter(|p| joined.contains(p)) {
                     send(*p, Out::Msg(msg.clone()), &ctx.guests);
                 }
-                let _ = ctx.ui_tx.send(msg);
+                if let Some(line) = bridge::broadcast_line(&msg) {
+                    // A full or gone watcher is dropped; the mod re-watches.
+                    ctx.watchers.retain(|w| w.try_send(line.clone()).is_ok());
+                }
+                let _ = ctx.ui_tx.send(UiIn::Msg(msg));
             }
             Effect::SendTo(Target::Host, msg) => {
-                let _ = ctx.ui_tx.send(msg);
+                let _ = ctx.ui_tx.send(UiIn::Msg(msg));
             }
             Effect::SendTo(Target::Peer(p), msg) => send(p, Out::Msg(msg), &ctx.guests),
             Effect::SendSnapshot(p) => send(p, Out::Mirror, &ctx.guests),
@@ -384,6 +430,7 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                 if let Err(e) = write_ticket_file(ctx.ticket_file.as_deref(), &ctx.ticket, &code) {
                     tracing::warn!("updating ticket file: {e:#}");
                 }
+                let _ = ctx.ui_tx.send(UiIn::Code(code.to_string()));
                 apply(room, RoomInput::SetJoinCode(code), ctx);
             }
             Effect::Deliver(msg) => {
@@ -550,21 +597,22 @@ async fn recv_mirror(
 
 // ---------------------------------------------------------------- host UI
 
+/// Runs until the host quits (`Ok(None)`) or the agent exits
+/// (`Ok(Some(why))`, printed once the terminal is restored).
 async fn ui_loop(
-    a: &HostArgs,
-    ticket: &str,
-    code: &JoinCode,
     pty: PtyHost,
     loop_tx: mpsc::UnboundedSender<LoopIn>,
-    mut ui_rx: mpsc::UnboundedReceiver<HostMsg>,
+    mut ui_rx: mpsc::UnboundedReceiver<UiIn>,
+    ticket: &str,
+    code: &JoinCode,
+    members: Vec<coroh_proto::Member>,
     autosend: bool,
-) -> Result<()> {
-    let mut ui = ChatUi::new(Role::Host, a.room.clone());
+) -> Result<Option<String>> {
+    let mut ui = ChatUi::new(Role::Host);
+    ui.set_presence(members);
     ui.set_autosend(autosend);
-    ui.set_connection_status("hosting".into());
-    ui.notice(format!("ticket: {ticket}"));
-    ui.notice(format!("join code: {code}  (rotates on /kick; /code shows it, /rotate changes it)"));
-    ui.notice("Ctrl-] switch focus (agent/chat) · Ctrl-\\ collapse chat · Ctrl-Q quit".into());
+    ui.set_invite(ticket.to_string(), code.to_string());
+    let mut ended = None;
 
     let (snap, sub) = pty.snapshot_and_subscribe();
     let mut screen = ScreenMirror::new(snap.grid);
@@ -576,8 +624,7 @@ async fn ui_loop(
     let mut tick = tokio::time::interval(term::FRAME);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
-    // PTY follows the *terminal* size (pane with the drawer expanded), never
-    // the drawer's collapse state (DESIGN: collapsing never resizes the PTY).
+    // The PTY follows the pane's size.
     let mut resize_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
 
     loop {
@@ -587,6 +634,7 @@ async fn ui_loop(
                 let action = match ev {
                     Event::Key(k) => ui.handle_key(k),
                     Event::Paste(s) => ui.handle_paste(s),
+                    Event::Mouse(m) => ui.handle_mouse(m),
                     Event::Resize(..) => {
                         resize_at = Some(tokio::time::Instant::now() + RESIZE_DEBOUNCE);
                         None
@@ -611,38 +659,52 @@ async fn ui_loop(
             msg = ui_rx.recv() => {
                 let Some(msg) = msg else { break };
                 dirty = true;
-                apply_host_msg(&mut ui, msg);
+                match msg {
+                    UiIn::Msg(m) => apply_host_msg(&mut ui, m),
+                    UiIn::Code(c) => ui.set_invite(ticket.to_string(), c),
+                }
             }
             ev = recv_mirror(&mut sub) => {
                 dirty = true;
                 match ev {
-                    Ok(MirrorEvent::Output(b)) => screen.apply_output(&b),
+                    Ok(MirrorEvent::Output(b)) => {
+                        screen.apply_output(&b);
+                        // The agent's own copy (e.g. its select-to-copy).
+                        for b64 in screen.take_clipboard() {
+                            term::copy_base64_to_clipboard(&b64);
+                        }
+                    }
                     Ok(MirrorEvent::Resized(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let (snap, s) = pty.snapshot_and_subscribe();
                         screen.apply_snapshot(snap.grid, &snap.bytes);
                         sub = Some(s);
                     }
                     Ok(MirrorEvent::Exited(code)) => {
-                        ui.notice(format!("agent exited ({}). Ctrl-Q to quit.", code.map_or("?".into(), |c| c.to_string())));
-                        ui.set_connection_status("agent exited".into());
-                        sub = None;
+                        // The session is the agent: end it with the agent.
+                        ended = Some(match code {
+                            Some(0) | None => "the agent exited".to_string(),
+                            Some(c) => format!("the agent exited with code {c}"),
+                        });
+                        break;
                     }
                     Err(broadcast::error::RecvError::Closed) => sub = None,
                 }
             }
-            _ = tick.tick(), if dirty || resize_at.is_some() => {
+            _ = tick.tick(), if dirty || resize_at.is_some() || ui.has_timers() => {
+                dirty |= ui.expire(std::time::Instant::now());
                 if dirty {
                     dirty = false;
                     guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
+                    if let Some(text) = ui.take_copied() {
+                        term::copy_to_clipboard(&text);
+                    }
                 }
-                // Size the PTY to the pane the TUI gives it with the drawer expanded.
+                // Size the PTY to the pane.
                 if let (Some(at), Some(area)) = (resize_at, ui.pane_area())
                     && tokio::time::Instant::now() >= at
                 {
                     resize_at = None;
-                    let collapsed_extra = if ui.collapsed() { coroh_tui::DEFAULT_DRAWER_ROWS - 1 } else { 0 };
-                    let rows = area.height.saturating_sub(collapsed_extra);
-                    let want = GridSize { rows, cols: area.width }.clamped();
+                    let want = GridSize { rows: area.height, cols: area.width }.clamped();
                     if want != pty.grid() && sub.is_some() {
                         if let Err(e) = pty.resize(want) {
                             ui.notice(format!("resize failed: {e}"));
@@ -655,22 +717,21 @@ async fn ui_loop(
         }
     }
     drop(guard);
-    Ok(())
+    Ok(ended)
 }
 
 /// Shared by host and guest UIs: apply a room frame to the chat UI. Screen
 /// frames are handled by the caller.
 pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
     match m {
-        HostMsg::ChatHistory(entries) => ui.set_history(entries),
-        HostMsg::Chat(e) => ui.push_entry(e),
-        HostMsg::Delivery { id, status } => ui.update_delivery(id, status),
         HostMsg::Presence(members) => ui.set_presence(members),
         HostMsg::Notice(text) => ui.notice(text),
         HostMsg::RoomState { autosend } => ui.set_autosend(autosend),
         HostMsg::AgentExited { code } => {
             ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
         }
+        // The room's chat shows in the agent's transcript (the coroh mod).
+        HostMsg::ChatHistory(_) | HostMsg::Chat(_) | HostMsg::Delivery { .. } => {}
         HostMsg::Welcome { .. }
         | HostMsg::Denied { .. }
         | HostMsg::Kicked { .. }

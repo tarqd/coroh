@@ -14,6 +14,7 @@ use crate::{JoinArgs, host::apply_host_msg, keyfile, term};
 enum End {
     Quit,
     HostClosed,
+    AgentExited,
     Kicked(String),
     Error(String),
 }
@@ -69,9 +70,8 @@ pub async fn run(a: JoinArgs) -> Result<()> {
         }
     });
 
-    let mut ui = ChatUi::new(Role::Guest, room_name);
-    ui.set_connection_status(format!("connected as {me}"));
-    ui.notice("watching read-only · type to chat · @claude <msg> to ask the agent · Ctrl-\\ collapse · Ctrl-Q quit".into());
+    let mut ui = ChatUi::new(Role::Guest);
+    ui.set_connection_status(format!("in {} as {me}", clean(&room_name)));
     let mut screen = ScreenMirror::new(grid);
 
     let mut guard = term::TermGuard::enter()?;
@@ -88,6 +88,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                 let action = match ev {
                     Event::Key(k) => ui.handle_key(k),
                     Event::Paste(s) => ui.handle_paste(s),
+                    Event::Mouse(m) => ui.handle_mouse(m),
                     _ => None,
                 };
                 dirty = true;
@@ -113,18 +114,21 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                         HostMsg::Output(b) => screen.apply_output(&b),
                         HostMsg::Kicked { reason } => break End::Kicked(reason),
                         HostMsg::Denied { reason } => break End::Kicked(reason),
-                        HostMsg::AgentExited { .. } => {
-                            ui.set_connection_status("agent exited".into());
-                            apply_host_msg(&mut ui, m);
-                        }
+                        HostMsg::AgentExited { .. } => break End::AgentExited,
                         // Resize: a fresh Snapshot follows; nothing to do.
                         other => apply_host_msg(&mut ui, other),
                     },
                 }
             }
-            _ = tick.tick(), if dirty => {
+            _ = tick.tick(), if dirty || ui.has_timers() => {
+                ui.expire(std::time::Instant::now());
                 dirty = false;
                 guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
+                if let Some(text) = ui.take_copied() {
+                    term::copy_to_clipboard(&text);
+                }
+                // The host's program may not write to a guest's clipboard.
+                screen.take_clipboard();
             }
         }
     };
@@ -142,6 +146,10 @@ pub async fn run(a: JoinArgs) -> Result<()> {
         End::Quit => Ok(()),
         End::HostClosed => {
             eprintln!("coroh: the host ended the session");
+            Ok(())
+        }
+        End::AgentExited => {
+            eprintln!("coroh: the host's agent exited; session ended");
             Ok(())
         }
         End::Kicked(r) => bail!("removed from the room: {}", clean(&r)),

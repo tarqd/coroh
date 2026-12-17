@@ -15,6 +15,7 @@ fn cfg() -> RoomConfig {
         host: HOST,
         host_name: "hosty".into(),
         code: Some(code()),
+        ticket: Some("corohticket".into()),
         allowlist: None,
         autosend: true,
     }
@@ -231,12 +232,28 @@ fn code_and_rotate_are_host_only() {
     assert!(notices(&fx, Target::Peer(pid(1)))[0].contains("host only"));
     let fx = say(&mut r, pid(1), "/rotate");
     assert!(!fx.contains(&Effect::RotateCode));
-    let fx = host(&mut r, "/code");
-    assert!(notices(&fx, Target::Host)[0].contains(CODE));
+    let fx = say(&mut r, pid(1), "/invite");
+    assert!(notices(&fx, Target::Peer(pid(1)))[0].contains("host only"));
+    for cmd in ["/invite", "/code"] {
+        let n = notices(&host(&mut r, cmd), Target::Host);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n[0].contains("corohticket") && n[1].contains(CODE), "{n:?}");
+    }
     let fx = host(&mut r, "/rotate");
     assert_eq!(fx, vec![Effect::RotateCode]);
-    let fx = host(&mut r, "/code");
-    assert!(notices(&fx, Target::Host)[0].contains("being changed"));
+    let n = notices(&host(&mut r, "/invite"), Target::Host);
+    assert!(n[1].contains("being changed"), "{n:?}");
+}
+
+#[test]
+fn help_is_role_specific() {
+    let mut r = room();
+    let a = pid(1);
+    join(&mut r, a, "alice");
+    let guest = notices(&say(&mut r, a, "/help"), Target::Peer(a)).join("\n");
+    assert!(guest.contains("/who") && !guest.contains("/kick"), "{guest}");
+    let host_help = notices(&host(&mut r, "/help"), Target::Host).join("\n");
+    assert!(host_help.contains("/invite") && host_help.contains("/kick"), "{host_help}");
 }
 
 #[test]

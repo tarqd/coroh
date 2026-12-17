@@ -26,9 +26,9 @@
 //!   entry so late joiners' `ChatHistory` shows the latest status.
 //! - Commands. Anyone: `/who` (Notice to sender). Host only: `/autosend on|off`,
 //!   `/mute <name|peer-prefix>`, `/unmute …`, `/kick …`, `/approve <id>`,
-//!   `/deny <id> [reason]`, `/code`, `/rotate`. Non-host using host commands → Notice "host only".
+//!   `/deny <id> [reason]`, `/invite` (alias `/code`), `/rotate`; `/help` for anyone. Non-host using host commands → Notice "host only".
 //!   Mode changes / mutes / kicks produce a System chat line. Unknown command →
-//!   Notice. (`/collapse` is client-local and never reaches the room.)
+//!   Notice. 
 //! - Join: `GuestMsg::Hello` validated against proto version, the kicked
 //!   set, the **join code** (see "Join codes"), and the allowlist (if set). Reject → `SendTo` Denied +
 //!   `Disconnect`. Accept → the effects below, **in this order** (the
@@ -56,7 +56,7 @@
 //!   the same step). The new code goes to the host only (Notice); everyone
 //!   gets a System line that the code changed. Guests already in the room are
 //!   unaffected.
-//! - `/code` (host only) shows the current code.
+//! - `/invite` (alias `/code`, host only) shows the ticket and current code.
 //! - Wrong codes are rate-limited **room-wide** (not per peer: identities are
 //!   free): at most [`CODE_FAIL_MAX`] failures per [`CODE_FAIL_WINDOW_MS`];
 //!   beyond that every Hello is denied without checking the code until the
@@ -156,6 +156,23 @@ pub const RESERVED_NAME_SUFFIX: &str = "-guest";
 pub const LOG_CAP: usize = 1000;
 /// Entries sent to a joiner in `ChatHistory`.
 pub const HISTORY_TAIL: usize = 200;
+
+/// `/help` for guests (one notice per line).
+const GUEST_HELP: &str = "\
+@claude <msg>  ask the agent (the host may need to approve)
+/who  who's in the room
+Ctrl-C twice  leave";
+
+/// `/help` for the host (one notice per line).
+const HOST_HELP: &str = "\
+@claude <msg>  prompt the agent · /aside <msg> in Claude chats too
+Ctrl-] switch between Claude and chat · Ctrl-\\ invite (ticket + code, c to copy)
+/rotate  new join code (old one stops working; also happens on /kick)
+/kick <name> [reason] · /mute <name> · /unmute <name>
+/autosend on|off  deliver guests' @claude lines without approval
+/approve <id> · /deny <id> [reason]  for held @claude lines
+/who · /invite · /help";
+
 /// Per-guest token bucket: burst size (lines).
 pub const RATE_BURST: u64 = 10;
 /// Per-guest token bucket: refill rate (lines per second).
@@ -177,6 +194,8 @@ pub struct RoomConfig {
     pub host_name: String,
     /// Join code guests must present. `None` = no code required.
     pub code: Option<JoinCode>,
+    /// The room's ticket, shown to the host by `/invite`. Display only.
+    pub ticket: Option<String>,
     /// If `Some`, only these peers (plus the host) may join.
     pub allowlist: Option<HashSet<PeerId>>,
     /// Initial `/autosend` state (DESIGN default: on).
@@ -817,7 +836,7 @@ impl Room {
         let name = name.to_ascii_lowercase();
         let host_only = matches!(
             name.as_str(),
-            "autosend" | "mute" | "unmute" | "kick" | "approve" | "deny" | "code" | "rotate"
+            "autosend" | "mute" | "unmute" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate"
         );
         if host_only && sender != Sender::Host {
             Self::notice(fx, to, format!("host only: /{name}"));
@@ -907,11 +926,22 @@ impl Room {
                     }
                 }
             }
-            "code" => match &self.code {
-                CodeState::Open => Self::notice(fx, to, "this room has no join code"),
-                CodeState::Rotating => Self::notice(fx, to, "the join code is being changed"),
-                CodeState::Active(c) => Self::notice(fx, to, format!("join code: {c}")),
-            },
+            "help" => {
+                let text = if sender == Sender::Host { HOST_HELP } else { GUEST_HELP };
+                for line in text.lines() {
+                    Self::notice(fx, to, line);
+                }
+            }
+            "invite" | "code" => {
+                if let Some(t) = &self.cfg.ticket {
+                    Self::notice(fx, to, format!("ticket: {t}"));
+                }
+                match &self.code {
+                    CodeState::Open => Self::notice(fx, to, "this room has no join code"),
+                    CodeState::Rotating => Self::notice(fx, to, "the join code is being changed"),
+                    CodeState::Active(c) => Self::notice(fx, to, format!("join code: {c}")),
+                }
+            }
             "rotate" => {
                 if matches!(self.code, CodeState::Open) {
                     Self::notice(fx, to, "this room has no join code");

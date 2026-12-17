@@ -248,3 +248,21 @@ async fn stable_identity_via_secret_key() {
     guest.endpoint.close().await;
     host.close().await;
 }
+
+/// Needs the internet (n0 relays + DNS): `cargo test -p coroh-net -- --ignored`.
+#[tokio::test]
+#[ignore = "network: n0 relays + DNS address lookup"]
+async fn id_only_ticket_dials_over_n0() {
+    let online = || NetOptions { secret_key: None, no_relay: false };
+    let host = HostEndpoint::bind(online()).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
+    let s = ticket.to_string();
+    assert!(s.len() < 80, "ticket too long ({}): {s}", s.len());
+    eprintln!("ticket ({} chars): {s}", s.len());
+    assert_eq!(ticket.addr.addrs.len(), 0);
+
+    let guest = timed(dial(&s.parse().unwrap(), hello("alice"), online())).await.unwrap();
+    let hc = timed(host.accept()).await.unwrap();
+    assert_eq!(hc.peer, guest.me);
+    host.close().await;
+}
