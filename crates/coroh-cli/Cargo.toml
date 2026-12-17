@@ -1,0 +1,26 @@
+[package]
+name = "coroh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "coroh"
+path = "src/main.rs"
+
+[dependencies]
+coroh-proto.workspace = true
+coroh-mirror.workspace = true
+coroh-room.workspace = true
+coroh-net.workspace = true
+coroh-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+rand.workspace = true
+hex.workspace = true

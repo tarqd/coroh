@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+
+[workspace.dependencies]
+coroh-proto = { path = "crates/coroh-proto" }
+coroh-mirror = { path = "crates/coroh-mirror" }
+coroh-room = { path = "crates/coroh-room" }
+coroh-net = { path = "crates/coroh-net" }
+coroh-tui = { path = "crates/coroh-tui" }
+
+anyhow = "1"
+thiserror = "2"
+bytes = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1.1", features = ["use-std"] }
+tokio = { version = "1.54", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hex = "0.4"
+rand = "0.9"
+sha2 = "0.10"
+iroh = "1.7"
+iroh-tickets = "1.0"
+portable-pty = "0.9"
+vt100 = "0.16"
+ratatui = "0.30"
+crossterm = "0.29"
+tui-term = "0.3"
+clap = { version = "4.6", features = ["derive"] }
