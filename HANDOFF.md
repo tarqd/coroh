@@ -1,8 +1,41 @@
-# coroh — session handoff (2026-12-16)
+# coroh — session handoff (2026-12-16, session 2)
 
 Read `DESIGN.md` first for the full architecture + UX. This file is the
-"where we are / how to resume" layer. **No production code written yet** — we're
-at validated-design + a throwaway plugin probe.
+"where we are / how to resume" layer.
+
+## Session 2 status — working v1 of the Rust binary + hardened mod
+`coroh host` ⇄ `coroh join` works end to end over iroh (verified in tmux on
+loopback): mirrored agent pane, chat, `@claude` routing (PtyStdin path),
+`/autosend off` + `/approve`, `/kick`, resize propagation, clean quit.
+111 Rust tests + 10 mod tests + 6 sidecar tests pass; clippy clean. Two
+independent reviews found 25 issues (incl. a guest→shell newline injection and
+a host wedge); all fixed and re-verified with a hostile client.
+
+```
+cargo build && target/debug/coroh host [--no-autosend] [--allow <peer-hex>] -- claude
+target/debug/coroh join <ticket>          # coroh id  → your peer id for --allow
+# keys: Ctrl-] pane/chat focus (host) · Ctrl-\ collapse chat · Ctrl-Q quit
+# chat: plain text = human chat · "@claude …" = to agent · /who /autosend /approve N /deny N /mute /kick
+```
+Workspace (`crates/`): `coroh-proto` (wire v1, codec) · `coroh-mirror` (PTY +
+vt100 snapshot/stream) · `coroh-room` (sans-IO room + ClaudeSocket/PtyStdin
+adapters) · `coroh-net` (iroh 1.7, tickets) · `coroh-tui` (ratatui view) ·
+`coroh-cli` (binary `coroh`, all IO/wiring). Each crate's lib.rs doc is its
+contract.
+
+### Not yet verified / open
+- **ClaudeSocket path with a real Claude** inside `coroh host -- claude` (unit +
+  fake-socket tested only). `--deliver auto` picks it for `claude`; non-claude
+  agents default to delivery **off** (`--deliver pty` to opt in).
+- **Mod visual checks** (focusable band, `;` routing, `/coroh ask`, collapse):
+  `claude --plugin-dir plugin/coroh`. Plugin renamed `coroh-probe` → `coroh`
+  (delete any old `~/.claude/dev-mods/*/coroh-probe/`). `/coroh say` removed
+  (args may reach the model); chat = `;msg` or the band field.
+- **Kick/mute are bypassable with a fresh key** unless `--allow` is used (one
+  room secret per session). Needs secret rotation / `/lock`.
+- `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
+- Mod ↔ daemon sidecar wiring (step 3) not started; mod and binary are separate.
+- Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is
 `co-` + `iroh`. Share a coding agent's session with other people: they **watch**
@@ -101,12 +134,9 @@ hot-reloaded copy you can see). Safe to delete.
   (e.g. a votable `@claude` queue). Not in v1.
 
 ## Next steps (suggested order)
-1. **Harden the probe mod:** add a focusable in-band chat input (type real
-   chat), give the atom an explicit type, gitignore the generated bits. Wire a
-   `/coroh` → socket-injection demo for the `@claude` path.
-2. **Rust scaffold:** Cargo workspace `coroh-proto` (frames), `coroh-host`
-   (daemon + PTY + iroh), `coroh-cli` (join/TUI). First milestone:
-   `coroh host` ⇄ `coroh join` exchanging chat + agent events over iroh.
+1. ~~Harden the probe mod~~ — done (session 2).
+2. ~~Rust scaffold~~ — done; v1 working (session 2).
+2b. Try `coroh host -- claude` + guest `@claude` for real; implement `seen`.
 3. **Wire the mod↔daemon sidecar** over `$.process` stdio; stream `$.session`
    events out, inject `@claude` via socket.
 4. **Mine claude-share's `protocol.d.ts` + `docs/rules/host.md`** for patterns.
@@ -118,6 +148,5 @@ cat DESIGN.md HANDOFF.md
 cd /home/tarq/agent-multiplayer && claude --plugin-dir /home/tarq/agent-multiplayer/plugin/coroh
 # then /coroh a few times; band appears above the prompt
 ```
-Toolchain: cargo 1.96.1, Claude Code 2.1.349/2.1.350. Working dir is not yet a
-git repo (`git init` when ready; gitignore the plugin's generated types +
-`reference/` if you don't want the clone vendored).
+Toolchain: cargo 1.96.1, Claude Code 2.1.349/2.1.350. Git repo (session 2);
+`reference/` and the plugin's generated types are gitignored.
