@@ -14,7 +14,8 @@
 //! key event, then executes the returned [`UiAction`].
 //!
 //! ## Contract
-//! - The agent pane renders [`coroh_mirror::ScreenMirror::screen`] at the
+//! - The agent pane renders a `vt100::Screen` (from
+//!   `coroh_mirror::ScreenMirror::screen`) at the
 //!   PTY's fixed grid. If the area is smaller, clip (top-left anchored, keep
 //!   the cursor row visible); if larger, letterbox. Never ask for a resize —
 //!   except via [`ChatUi::pane_area`] which reports the pane size so the
@@ -36,7 +37,6 @@
 //!   `\r`, Backspace `\x7f`, Tab, Esc, arrows/home/end/pgup/pgdn (xterm
 //!   sequences), Ctrl-<letter>.
 
-use coroh_mirror::ScreenMirror;
 use coroh_proto::{ChatEntry, DeliveryStatus, Member, MsgId, Role};
 use crossterm::event::KeyEvent;
 use ratatui::{Frame, layout::Rect};
@@ -121,7 +121,7 @@ impl ChatUi {
 }
 
 /// Draw the full composed view.
-pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &ScreenMirror) {
+pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
     let _ = (frame, ui, screen);
     todo!()
 }

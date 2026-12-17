@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 coroh-proto.workspace = true
-coroh-mirror.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 tui-term.workspace = true

@@ -597,7 +597,6 @@ dependencies = [
 name = "coroh-tui"
 version = "0.1.0"
 dependencies = [
- "coroh-mirror",
  "coroh-proto",
  "crossterm",
  "ratatui",
