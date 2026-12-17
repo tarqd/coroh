@@ -666,3 +666,39 @@ fn typed_any(u: &mut ChatUi, s: &str) {
         let _ = u.handle_key(key(KeyCode::Char(c)));
     }
 }
+
+#[test]
+fn guest_hides_agent_prompt_box() {
+    // 8x20: transcript, rule, "❯ " input (2 lines), rule, footer.
+    let rule = "─".repeat(20);
+    let bytes = format!(
+        "hello\r\n● reply\r\n{rule}❯ some input\r\n  line two\r\n{rule}  ? for shortcuts\x1b[4;3H"
+    );
+    let p = parser(7, 20, bytes.as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), Some((2, 5)));
+
+    let mut g = ui(Role::Guest);
+    g.set_collapsed(true);
+    // Pane = 20x5: the 3 remaining rows letterbox (centred) — box gone.
+    let d = render(&mut g, p.screen(), 20, 7);
+    let rows = all_rows(&d.buf);
+    let text = rows.join("\n");
+    assert!(!text.contains('❯') && !text.contains('─'), "{text}");
+    assert!(text.contains("hello") && text.contains("? for shortcuts"));
+
+    // Pane smaller than what's left → clip anchors on the footer side.
+    let d = render(&mut g, p.screen(), 20, 3);
+    assert_eq!(row_text(&d.buf, 0).trim_end(), "  ? for shortcuts");
+
+    // Host shows it; `/promptbox` toggles it for the guest.
+    let mut h = ui(Role::Host);
+    h.set_collapsed(true);
+    assert!(all_rows(&render(&mut h, p.screen(), 20, 9).buf).join("").contains('❯'));
+    typed(&mut g, "/promptbox");
+    assert_eq!(g.handle_key(key(KeyCode::Enter)), None);
+    assert!(!g.hide_prompt_box());
+
+    // A lone rule (markdown hr) or rules without a ❯ row aren't a box.
+    let p = parser(5, 20, format!("a\r\n{rule}b\r\n{rule}").as_bytes());
+    assert_eq!(find_prompt_box(p.screen()), None);
+}

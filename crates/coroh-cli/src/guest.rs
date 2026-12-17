@@ -71,7 +71,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
 
     let mut ui = ChatUi::new(Role::Guest, room_name);
     ui.set_connection_status(format!("connected as {me}"));
-    ui.notice("watching read-only · type to chat · @claude <msg> to ask the agent · Ctrl-\\ collapse · Ctrl-Q quit".into());
+    ui.notice("watching read-only · type to chat · @claude <msg> to ask the agent · /promptbox show agent input · Ctrl-\\ collapse · Ctrl-Q quit".into());
     let mut screen = ScreenMirror::new(grid);
 
     let mut guard = term::TermGuard::enter()?;

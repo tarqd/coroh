@@ -38,6 +38,8 @@ contract.
   Wire protocol is v3.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
 - Mod ↔ daemon sidecar wiring (step 3) not started; mod and binary are separate.
+- Guest pane hides Claude Code's input box by scraping for `─`/`❯`/`─`
+  (`coroh_tui::find_prompt_box`); `/promptbox` toggles. Breaks if CC restyles it.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is
