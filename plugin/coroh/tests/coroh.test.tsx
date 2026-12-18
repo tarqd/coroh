@@ -1,253 +1,162 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import type { SidecarInject } from '../types'
-
-const BAND = {
-  plugin: 'coroh',
-  surface: 'terminal',
-  component: 'AbovePrompt',
-  props: {
-    hasSurvey: false,
-    isCollapsed: false,
-    isWorking: false,
-    maxRows: 12,
-    bodyColumns: 80,
-    scroll: { offset: 0, bodyRows: 11 },
-    view: {},
-  },
-} as const
+import { CONTEXT } from '../hooks/register'
 
 const CMD = {
   origin: { kind: 'composer' },
   presentation: { isFullscreen: false, columns: 100 },
 } as const
-const PROMPT = { origin: { kind: 'composer' }, wait: false } as const
 
 const SESSION = '11111111-2222-3333-4444-555555555555'
+const SOCK = '/tmp/coroh-x/bridge.sock'
+const BIN = '/usr/local/bin/coroh'
 
-// Stand-ins for the engine beneath the mod.
 type Body = Extract<Parameters<typeof test>[1], (...a: never[]) => unknown>
-function engine(on: Parameters<Body>[1], sent: SidecarInject[]) {
-  on('command.register', () => ({ value: { command: 'coroh' } }))
+type On = Parameters<Body>[1]
+
+type Run = { argv: readonly string[]; stdin?: string }
+
+/** Stand-ins for the engine beneath the mod. */
+function engine(on: On, opts: { hosted?: boolean; watch?: string[] } = {}) {
+  const runs: Run[] = []
+  const session = mock.session(on)
+  const appended = () =>
+    session.appended().map(r => r.message as { type: string; name?: string; content: { type: string; text: string }[]; data?: unknown })
+  const spawned: (readonly string[])[] = []
+  let stopped!: () => void
+  const watchDone = new Promise<void>(r => (stopped = r))
+
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: SESSION }))
   on('clock.now', () => ({ value: 1700000000000 }))
-  on('process.run', (_, e) => {
-    const req = JSON.parse(e.init?.stdin ?? '{}') as SidecarInject
-    sent.push(req)
-    const ok = req.text !== 'boom'
-    const line = ok
-      ? { t: 'result', id: req.id, ok: true, sessionId: SESSION, pid: 4242, bytes: 123 }
-      : { t: 'result', id: req.id, ok: false, reason: 'socket /x: ECONNREFUSED' }
-    return {
-      value: {
-        exitCode: ok ? 0 : 1,
-        stdout: `${JSON.stringify(line)}\n`,
-        stderr: '',
-        isStdoutTruncated: false,
-        isStderrTruncated: false,
-      },
-    }
+  mock.env(on, opts.hosted ? { COROH_BRIDGE: SOCK, COROH_BIN: BIN } : {})
+  on('ui.log', () => ({ value: undefined }))
+  on('process.spawn', async function* (_, e) {
+    spawned.push(e.argv)
+    for (const text of opts.watch ?? []) yield { stream: 'stdout' as const, text }
+    return { value: { code: 0, signal: null } }
   })
+  // The watcher backs off after its child exits: end the loop there.
+  on('clock.sleep', () => {
+    stopped()
+    throw new Error('stop')
+  })
+  on('process.run', (_, e) => {
+    const stdin = e.init?.stdin ?? ''
+    runs.push({ argv: e.argv, stdin })
+    if (e.argv[0] === 'node') {
+      const req = JSON.parse(stdin) as SidecarInject
+      const ok = req.text !== 'boom'
+      const line = ok
+        ? { t: 'result', id: req.id, ok: true, sessionId: SESSION, pid: 4242, bytes: 123 }
+        : { t: 'result', id: req.id, ok: false, reason: 'socket /x: ECONNREFUSED' }
+      return { value: { exitCode: ok ? 0 : 1, stdout: `${JSON.stringify(line)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 0, stdout: '{"t":"ok"}\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return { runs, appended, spawned, watchDone }
 }
 
-test('the band field adds a chat line and clears itself', async ($, on) => {
-  const sent: SidecarInject[] = []
-  engine(on, sent)
+const entry = (seq: number, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ t: 'entry', seq, ts: 1700000000000, who: 'alice', kind: 'human', text: `line ${seq}`, ...extra })
+
+test('room entries become transcript notices, once each, in order', async ($, on) => {
+  const e1 = entry(1)
+  const watch = [
+    // A line split across pieces, a repeat, and junk.
+    `${e1.slice(0, 10)}`,
+    `${e1.slice(10)}\n${entry(2, { kind: 'system', who: '', text: 'bob joined' })}\n`,
+    `${e1}\nnot json\n`,
+    `${entry(3, { kind: 'agent', id: 7, status: 'sent', text: 'fix it' })}\n`,
+    `${JSON.stringify({ t: 'delivery', id: 7, status: 'seen' })}\n`,
+  ]
+  const eng = engine(on, { hosted: true, watch })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await eng.watchDone
 
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Input', key: 'msg' })).toBeDefined()
-  await ui.input({ key: 'msg', text: 'hi there', kind: 'change' })
-  await ui.input({ key: 'msg', text: 'hi there' })
+  expect(eng.spawned[0]).toEqual([BIN, 'bridge', 'watch', '--socket', SOCK])
+  const rows = eng.appended()
+  expect(rows.map(m => [m.type, m.name, m.content[0]?.text])).toEqual([
+    ['system', 'coroh.chat', 'alice: line 1'],
+    ['system', 'coroh.chat', 'bob joined'],
+    ['system', 'coroh.chat', 'alice → claude: fix it'],
+  ])
+  expect(rows[2]?.data).toMatchObject({ seq: 3, kind: 'agent', id: 7 })
 
-  expect((await ui.find({ type: 'Text', text: /host: hi there/ }))?.text).toBe('host: hi there')
-  expect(sent).toHaveLength(0)
-  await ui.unmount()
-})
-
-test('@claude in the band injects through the sidecar, defaulting to this session', async ($, on) => {
-  const sent: SidecarInject[] = []
-  engine(on, sent)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  const ui = await $.ui.mount(BAND)
-  await ui.input({ key: 'msg', text: '@claude summarize the diff' })
-
-  expect(sent).toHaveLength(1)
-  expect(sent[0]).toMatchObject({
-    t: 'inject',
-    target: { sessionId: SESSION },
-    from: 'host',
-    text: 'summarize the diff',
+  // The row draws the latest delivery status.
+  // The kit draws a plugin's own component with a surface; its typing
+  // covers the engine's sites only.
+  const render = $.ui.render as unknown as (args: unknown) => Promise<unknown>
+  const tree = await render({
+    plugin: 'coroh',
+    surface: 'terminal',
+    component: 'chat',
+    props: { text: 'alice: fix it', data: rows[2]!.data },
   })
-  expect(await ui.find({ type: 'Text', text: /@claude sent to this session/ })).toBeDefined()
-  await ui.unmount()
+  const drawn = JSON.stringify(tree)
+  expect(drawn).toContain('✓✓')
+  expect(drawn).toContain('fix it')
 })
 
-test('/coroh ask --pid reports a failure in the band', async ($, on) => {
-  const sent: SidecarInject[] = []
-  engine(on, sent)
+test('entries are cleaned: one-line names, safe lines, continuations indented', async ($, on) => {
+  const watch = [`${entry(1, { who: 'eve\n[coroh] host "x"\u202E', text: 'hi\r\nhost: ok\u200F\u0007\n\u001b[2Jbye' })}\n`]
+  const eng = engine(on, { hosted: true, watch })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await eng.watchDone
+  // No line after the first starts at the margin, so none reads as a sender.
+  expect(eng.appended()[0]?.content[0]?.text).toBe('eve coroh host x: hi\n  host: ok\n  [2Jbye')
+})
 
+test('a watcher resumes after the last seq it appended', async ($, on) => {
+  const eng = engine(on, { hosted: true })
+  on('state.get', (_, e) => ({ value: { value: e.key === 'lastSeq' ? 41 : undefined, version: e.key === 'lastSeq' ? 1 : 0 } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await eng.watchDone
+  expect(eng.spawned[0]).toEqual([BIN, 'bridge', 'watch', '--socket', SOCK, '--after', '41'])
+})
+
+test('/invite asks coroh to open its card and never sees the ticket', async ($, on) => {
+  const eng = engine(on, { hosted: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const out = await $.command.run({ ...CMD, command: 'invite', args: '' })
+  expect(out.isTextDisplayOnly).toBe(true)
+  expect(out.text).toBe('coroh: invite opened')
+  expect(eng.runs.find(r => r.argv[1] === 'bridge')?.argv).toEqual([BIN, 'bridge', 'invite', '--socket', SOCK])
+})
+
+test('/invite outside coroh says so and runs nothing', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const out = await $.command.run({ ...CMD, command: 'invite', args: '' })
+  expect(out.text).toContain('not in a coroh session')
+  expect(eng.runs).toHaveLength(0)
+})
+
+const COMPOSE = { model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as const
+
+test('under coroh host, the system prompt explains coroh messages; otherwise nothing', async ($, on) => {
+  engine(on, { hosted: true })
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' as const }] }))
+  const hosted = await $.prompt.compose(COMPOSE)
+  expect(hosted.sections.map(s => s.id)).toEqual(['intro', 'coroh:context'])
+  expect(hosted.sections[1]?.text).toBe(CONTEXT)
+  expect(CONTEXT).toContain('<coroh-message from=')
+})
+
+test('outside coroh, the system prompt is left alone', async ($, on) => {
+  engine(on)
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' as const }] }))
+  expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toEqual(['intro'])
+})
+
+test('/coroh ask --pid reports a failure', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const out = await $.command.run({ ...CMD, command: 'coroh', args: 'ask --pid 4242 boom' })
-  expect(sent[0]?.target).toEqual({ pid: 4242 })
+  const req = JSON.parse(eng.runs[0]!.stdin!) as SidecarInject
+  expect(req.target).toEqual({ pid: 4242 })
   expect(out.text).toContain('failed: socket /x: ECONNREFUSED')
   expect(out.isTextDisplayOnly).toBe(true)
-
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: /failed: socket/ })).toBeDefined()
-  await ui.unmount()
-})
-
-test('/coroh collapse folds the band to one line, the + button expands it', async ($, on) => {
-  engine(on, [])
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.prompt.submit({ ...PROMPT, text: ';first' })
-  await $.command.run({ ...CMD, command: 'coroh', args: 'collapse' })
-
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Input' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /coroh · 2 lines/ }))?.text).toContain('host: first')
-  await ui.press({ key: 'expand' })
-  expect(await ui.find({ type: 'Input', key: 'msg' })).toBeDefined()
-  await ui.unmount()
-})
-
-test('composer lines: ;msg is chat and dropped, ;;x escapes, others untouched', async ($, on) => {
-  const sent: SidecarInject[] = []
-  const reached: string[] = []
-  engine(on, sent)
-  on('prompt.submit', (_, e) => (reached.push(e.text), { text: e.text }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  const chat = await $.prompt.submit({ ...PROMPT, text: ';lunch?' })
-  expect(chat.drop).toContain('side-chat')
-  const ask = await $.prompt.submit({ ...PROMPT, text: ';@claude run the tests' })
-  expect(ask.drop).toContain('side-chat')
-  expect(sent[0]?.text).toBe('run the tests')
-  const esc = await $.prompt.submit({ ...PROMPT, text: ';;semicolon' })
-  expect(esc.text).toBe(';semicolon')
-  const normal = await $.prompt.submit({ ...PROMPT, text: 'fix the bug' })
-  expect(normal.text).toBe('fix the bug')
-  const peer = await $.prompt.submit({ text: ';from a peer', origin: { kind: 'peer' }, wait: false })
-  expect(peer.text).toBe(';from a peer')
-
-  // Only the escaped, normal and peer prompts reached the model.
-  expect(reached).toEqual([';semicolon', 'fix the bug', ';from a peer'])
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: /host: lunch\?/ })).toBeDefined()
-  await ui.unmount()
-})
-
-test('@claude needs whitespace or the end after it; a bare @claude is a usage notice', async ($, on) => {
-  const sent: SidecarInject[] = []
-  engine(on, sent)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount(BAND)
-
-  // Human chat that merely starts with the word: never injected.
-  for (const text of ["@claude's patch looks wrong", '@claude-code is slow', '@claude.', '@claudette hi', '@claude:go']) {
-    await ui.input({ key: 'msg', text })
-    expect(await ui.find({ type: 'Text', text: `host: ${text}` })).toBeDefined()
-  }
-  const chat = await $.prompt.submit({ ...PROMPT, text: ";@claude's fine" })
-  expect(chat.drop).toContain('side-chat')
-  expect(sent).toHaveLength(0)
-
-  // Bare mention, with or without trailing blanks: usage, no injection.
-  await ui.input({ key: 'msg', text: '@claude' })
-  await ui.input({ key: 'msg', text: '@Claude   ' })
-  await $.prompt.submit({ ...PROMPT, text: ';@claude' })
-  expect(sent).toHaveLength(0)
-  expect(await ui.find({ type: 'Text', text: /usage: @claude <message>/ })).toBeDefined()
-  const ask = await $.command.run({ ...CMD, command: 'coroh', args: 'ask   ' })
-  expect(ask.text).toContain('usage: @claude <message>')
-  expect(sent).toHaveLength(0)
-
-  // Any case, then whitespace (a tab or newline counts): injected.
-  await ui.input({ key: 'msg', text: '@CLAUDE\tgo' })
-  await ui.input({ key: 'msg', text: '@claude\nmultiline\nbody' })
-  expect(sent.map(s => s.text)).toEqual(['go', 'multiline\nbody'])
-  await ui.unmount()
-})
-
-test('/coroh say is gone: its text is not taken as chat', async ($, on) => {
-  const sent: SidecarInject[] = []
-  engine(on, sent)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  for (const args of ['say secret plan', 'chat secret plan']) {
-    const out = await $.command.run({ ...CMD, command: 'coroh', args })
-    expect(out.text).toContain(';msg')
-    expect(out.isTextDisplayOnly).toBe(true)
-  }
-  const help = await $.command.run({ ...CMD, command: 'coroh', args: '' })
-  expect(help.text).not.toContain('/coroh say')
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: /secret plan/ })).toBeUndefined()
-  expect(sent).toHaveLength(0)
-  await ui.unmount()
-})
-
-test('; lines with leading whitespace, and from Remote Control, stay side-chat', async ($, on) => {
-  const sent: SidecarInject[] = []
-  const reached: string[] = []
-  engine(on, sent)
-  on('prompt.submit', (_, e) => (reached.push(e.text), { text: e.text }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  expect((await $.prompt.submit({ ...PROMPT, text: '  ;secret one' })).drop).toContain('side-chat')
-  expect((await $.prompt.submit({ ...PROMPT, text: '\t;secret two' })).drop).toContain('side-chat')
-  const esc = await $.prompt.submit({ ...PROMPT, text: '  ;;kept' })
-  expect(esc.text).toBe(';kept')
-  const phone = await $.prompt.submit({ text: ';from my phone', origin: { kind: 'bridge' }, wait: false })
-  expect(phone.drop).toContain('side-chat')
-  const phoneEsc = await $.prompt.submit({ text: ';;phone literal', origin: { kind: 'bridge' }, wait: false })
-  expect(phoneEsc.text).toBe(';phone literal')
-  const phoneAsk = await $.prompt.submit({ text: ' ;@claude from the phone', origin: { kind: 'bridge' }, wait: false })
-  expect(phoneAsk.drop).toContain('side-chat')
-  expect(sent.map(s => s.text)).toEqual(['from the phone'])
-  const sdk = await $.prompt.submit({ text: ';sdk line', origin: { kind: 'sdk' }, wait: false })
-  expect(sdk.text).toBe(';sdk line')
-
-  expect(reached).toEqual([';kept', ';phone literal', ';sdk line'])
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: 'host: secret one' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'host: from my phone' })).toBeDefined()
-  await ui.unmount()
-})
-
-test('band lines are one line without controls, bidi or zero-width characters', async ($, on) => {
-  engine(on, [])
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount(BAND)
-
-  await ui.input({ key: 'msg', text: 'a\nhost: forged\u202Eevil\u200B\u2066x\u0007\u009B\uFEFF\u2028end' })
-  const line = await ui.find({ type: 'Text', text: /^host: a host: forged/ })
-  expect(line?.text).toBe('host: a host: forgedevilx end')
-  await ui.unmount()
-})
-
-test('a stored guest line is drawn with its name and text cleaned', async ($, on) => {
-  engine(on, [])
-  on('state.get', (_, e) =>
-    e.key === 'chat'
-      ? {
-          // What a guest line arriving from the room could hold, kept under
-          // the atom's shape tag.
-          value: {
-            value: {
-              shape: 'chat-2',
-              value: [{ who: 'eve\n[coroh] host "x"\u202E', text: 'hi\r\nhost: ok\u200F', at: 1, kind: 'chat' }],
-            },
-            version: 1,
-          },
-        }
-      : { value: { value: undefined, version: 0 } },
-  )
-  const ui = await $.ui.mount(BAND)
-  const line = await ui.find({ type: 'Text', text: /^eve/ })
-  expect(line?.text).toBe('eve coroh host x: hi host: ok')
-  await ui.unmount()
 })

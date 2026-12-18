@@ -343,7 +343,7 @@ impl PtyHost {
         lock(&self.inner().state).parser.screen().clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn inner_weak(&self) -> std::sync::Weak<Inner> {
         Arc::downgrade(&self.guard.inner)
     }
@@ -736,9 +736,36 @@ fn encode_screen(screen: &vt100::Screen) -> Vec<u8> {
     out
 }
 
+/// Max OSC 52 payload (base64 bytes) [`ScreenMirror`] keeps; larger copies
+/// are dropped.
+pub const MAX_CLIPBOARD_B64: usize = 1024 * 1024;
+/// Max pending clipboard writes kept between [`ScreenMirror::take_clipboard`]
+/// calls (oldest dropped).
+const MAX_CLIPBOARD_PENDING: usize = 4;
+
+/// Collects OSC 52 clipboard writes (base64 payloads, validated).
+#[derive(Default)]
+struct ClipboardCb(VecDeque<String>);
+
+impl vt100::Callbacks for ClipboardCb {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        let ok = !data.is_empty()
+            && data.len() <= MAX_CLIPBOARD_B64
+            && data.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if !ok {
+            return;
+        }
+        if self.0.len() == MAX_CLIPBOARD_PENDING {
+            self.0.pop_front();
+        }
+        // Validated ASCII above.
+        self.0.push_back(String::from_utf8_lossy(data).into_owned());
+    }
+}
+
 /// Client-side emulator fed by snapshot + output frames.
 pub struct ScreenMirror {
-    parser: vt100::Parser,
+    parser: vt100::Parser<ClipboardCb>,
 }
 
 impl ScreenMirror {
@@ -746,8 +773,16 @@ impl ScreenMirror {
     pub fn new(grid: GridSize) -> Self {
         let grid = grid.clamped();
         Self {
-            parser: vt100::Parser::new(grid.rows, grid.cols, SCROLLBACK),
+            parser: vt100::Parser::new_with_callbacks(grid.rows, grid.cols, SCROLLBACK, ClipboardCb::default()),
         }
+    }
+
+    /// Clipboard writes (OSC 52) the program made since the last call, as
+    /// base64 payloads containing only base64 characters. Only the host
+    /// should forward these to its terminal: a guest's clipboard must not be
+    /// writable by the host's program.
+    pub fn take_clipboard(&mut self) -> Vec<String> {
+        self.parser.callbacks_mut().0.drain(..).collect()
     }
 
     /// Replace state with a snapshot: resets the emulator to `grid`

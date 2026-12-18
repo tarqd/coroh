@@ -13,39 +13,34 @@ interop reference and idle-wake result are **verified on this machine**.
 
 ## The shape
 
-**Only the agent pane is mirrored. The chat drawer is local chrome each client
-draws itself.** coroh is not a multiplexer that mirrors one composed screen —
-it is (a) a PTY-mirror service and (b) a chat-log service; the *client* composes
-them locally. (If the drawer were part of the mirror, guests would watch the
-host's chat cursor and no guest could have its own input line or collapse
-state — one shared focus for all. Wrong.)
-
-Here is **what one client renders** (host and every guest the same way):
+**Only the agent pane is mirrored; the room's chat lives in the agent's
+transcript.** The coroh mod inside the hosted Claude appends each room line as
+a transcript row the model never reads (`$.session.append`, `type: "system"`,
+named `coroh.chat`), streamed from the host over a local bridge socket
+(`crates/coroh-cli/src/bridge.rs`). Guests see those rows because they see the
+mirrored pane. Each client adds one local bar row of its own:
 
 ```
 ┌──────────────────────────────────────────┐
 │  agent pane  ── MIRRORED (shared bytes) ── │  host: interactive (drives claude)
-│  (claude running in a PTY, fixed grid)     │  guests: read-only live mirror
-│                                            │
+│  … 10:31 alice: should we cache this?      │  chat rows: drawn by the coroh mod
+│  … 10:32 bob → do the N+1 fix ✓✓           │  in Claude's transcript, never sent
+│                       ┌ notices (local) ─┐ │  to the model
 ├──────────────────────────────────────────┤
-│ 10:31 alice: should we cache this?         │  chat drawer ── LOCAL chrome,
-│ 10:31 bob: yeah the N+1 is brutal          │  drawn per-client from the shared
-│ 10:32 alice → @claude: add a cache ✓seen   │  chat log; own input/cursor/scroll/
-│ > ▊                                        │  collapse. Only @claude → agent.
-└──────────────────────────────────────────┘
+│ coroh ^]  with alice, bob      ^\ invite │  bar ── LOCAL: chip = where Enter
+└──────────────────────────────────────────┘  goes (Ctrl-] switches); status
 ```
 
-- **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes (not
-  any harness's transcript), so the agent UI is never reinvented and it's
-  harness-agnostic. Host keystrokes (when focused here) forward to the PTY;
-  guests' never do. The PTY is **one fixed grid** sized by the host; smaller
-  clients letterbox/scroll.
-- **Chat drawer** — rendered locally by each client from the shared chat log.
-  Bottom, collapsible (hotkey); collapsing just frees local rows to show more of
-  the mirror and never resizes the PTY. Bottom over a right sidebar because
-  terminal agents reflow to width — stealing columns wrecks code/diffs; stealing
-  rows costs far less. "Everyone sees the same chat" = same content, each drawn
-  locally with its own input/scroll/focus.
+- **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes.
+  Host keystrokes (when focused here) forward to the PTY; guests' never do.
+  The PTY is **one fixed grid** sized by the host; smaller clients
+  letterbox/scroll.
+- **Bar** — one local row: the focus chip, the chat input (chat focus, and
+  always for guests), presence, the invite (`Ctrl-\`: ticket + code, `c` to
+  copy). Room replies meant for one person (`/help`, `/who`, code changes) pop
+  over the pane locally and are never mirrored — never put them in the
+  transcript, which guests can see.
+- The session ends when the agent exits.
 
 ## Two channels (the key idea)
 
@@ -55,9 +50,13 @@ problem — most traffic never touches the agent.
 - **Chat channel** — human ↔ human (and host). Free, no tokens, no
   interruptions. Append-only log, ordered by the host daemon (`seq`),
   broadcast to all.
-- **Agent channel** — a chat line addressed **`@claude …`** is the *only* thing
-  routed to the agent (host → inbox socket → agent). Explicit, visible,
-  auditable — and the natural host-veto point.
+- **Agent channel** — a guest's line sent *to the agent* (`GuestMsg::Chat`'s
+  `to: Recipient::Agent`; Ctrl-] mode or the `@claude …` shortcut in the chat
+  box, which the client strips) is the *only* thing routed to the agent. The
+  room never parses `@claude` out of text. A guest's goes host → inbox socket → agent, framed as
+  `<coroh-message from=… peer=…>`; the host's own is typed straight into the
+  agent as the host. Explicit, visible, auditable — and the natural
+  host-veto point.
 
 The agent's replies/work appear in the **agent pane** everyone is watching; chat
 stays human. Each `@claude` message shows a delivery indicator (below).
@@ -78,31 +77,81 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 - `/summon auto|approve|off` (host-only, **default auto**) — who may summon the
   agent: auto = guests' `@claude` messages are delivered; approve = they queue
   for host `/approve`/`/deny`; off = guests can't summon at all (they can
-  still chat). The host's own `@claude` always goes through. This makes the
+  still chat). The host's own `@claude` always goes through (it never
+  enters the room). This makes the
   moderation model a runtime toggle. (`--summon` sets the starting mode.)
-- No per-guest mute: identities are free, so a muted guest could rejoin with a
-  new key. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
+- No per-guest mute: identities are free, so a muted guest could rejoin as a
+  new one. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
 - `/lock` / `/unlock` (host) — keep the session going with the people already
   in, but refuse every new join (even with the right code).
-- `/kick <user>` (host), `/code`, `/rotate` (host), `/who`, `/collapse` (local).
+- `/kick <user>` (host), `/admit <code>` (host), `/invite` (alias `/code`),
+  `/rotate` (host, join-code rooms), `/who`, `/help`.
 - *Later:* `/attach <file>` (host-approved).
 
 ## Networking — iroh
 
 [iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
-separate relay. `coroh host` prints two things:
+separate relay. `coroh host` prints a **ticket** (`iroh-tickets`: host id
+only, ~60 chars; addrs resolve via n0 DNS — `--no-relay` embeds direct addrs
+instead): *where* the room is. The host gets a fresh endpoint every session
+(`--room NAME` hosts a saved room, which keeps its ticket), so the endpoint id
+*is* the room id and several sessions can run side by side.
 
-- a **ticket** (`iroh-tickets`: host id + addrs) — *where* the room is. Not a
-  secret by itself; it never admits anyone.
-- a **join code** (8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) — *that
-  you're invited*. Share it separately. Every `/kick` (and host `/rotate`)
-  invalidates it instantly and mints a new one shown only to the host, so a
-  kicked guest can't rejoin with a fresh identity and a forwarded ticket+code
-  stops working. Guests already in stay. Wrong codes are rate-limited
-  room-wide (30/min), so online guessing is hopeless.
+**Admission by approval (default).** The ticket isn't a secret; holding it
+only lets you ask. A guest connects, the host's room hands it a fresh 4-symbol
+**pairing code** (shown on the guest's screen: "Waiting for tarq to let you
+in. Tell them this code: K7QM"), and the host's bar says "alice is asking to
+join · ^\ let in". Ctrl-\ opens an admit card (who's waiting, a code
+field); typing the 4th symbol admits, a wrong code shows the room's answer in
+the card, Esc leaves them waiting. `/admit CODE` and `/reject <name>` do the
+same from chat. A waiting guest's Ctrl-C withdraws at once. The code comes from the
+host, so it's unique and nobody else can pick it; the host never sees it
+until the guest says it, so approving means "the person I'm talking to", not
+"whoever clicked first". Bounds: 4 waiting (oldest pushed out), 5 min each,
+10 requests/min room-wide; `/lock` turns everyone away. Admitted identities
+skip approval for the session (reconnects and other instances); `/kick` bans
+the identity, every instance (a fresh identity can only ask again).
 
-`coroh join <ticket> [code]` dials it (prompts for the code). Guest identity =
-iroh public key; `--allow` adds an **allowlist** (gate by *who*) on top.
+**Shared join code (`--join-code`)**, for unattended hosts: a **join code**
+(8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) shared alongside the
+ticket. Every `/kick` (and host `/rotate`) invalidates it instantly and mints
+a new one shown only to the host, so a kicked guest can't rejoin with a fresh
+identity and a forwarded ticket+code stops working. Guests already in stay.
+Wrong codes are rate-limited room-wide (30/min), so online guessing is
+hopeless.
+
+`coroh join <ticket> [code]` dials it: it waits for approval, or (when the
+host wants a join code, `HostMsg::NeedCode`) asks for the code.
+
+**Identities, rooms and peers** (full design: [docs/identity.md](docs/identity.md)).
+An **identity** is an ed25519 key that says who (you, or a bot); it only
+signs. Connections use a fresh iroh **endpoint** every session, and an
+identity proves itself for one connection to one room: `Hello` carries an
+`IdentityProof` (signed over guest endpoint, room endpoint and kind), and
+`Welcome` carries the host's `HostProof` (signed over room and guest
+endpoint), which the guest checks before going on. Every chat line is signed
+by its sender (`MsgSig`, counter must go up per endpoint); the room relays
+signatures untouched and refuses text that isn't already clean
+(`coroh_proto::text::clean_chat`, applied by the sender), and guests flag
+any entry that doesn't verify. System lines, delivery status and typing
+aren't signed: they're as trustworthy as the host. Each identity is a
+person or a `bot` (`coroh id new X --bot`; the host's `kind` in
+`peers.toml` wins); bots show `(bot)` and their `@claude` messages carry
+`kind="bot"`.
+
+Files under `~/.config/coroh` (`$COROH_CONFIG_DIR`): `identities/<name>.key`
+plus `identities.toml` (`default = "<name>"`, per identity `name`, `kind`);
+`rooms/<name>.key` (saved rooms, `coroh room new|ls|rm`, one host each, by
+lock); `peers.toml` (`version = 2`, a table per label with an identity `id`
+and optional `kind`). Unknown fields are kept on rewrite, so groups and
+scopes slot in later; `--allow-from-file` refuses properties it doesn't
+know. `coroh host`/`join` use `--as NAME`, else `$COROH_IDENTITY`, else the
+default; with no identity at all they ask on a terminal (prefilled from
+`$USER` and git/OS name) or stop with a hint. `--as` never creates one, so a
+typo is an error listing similar names. Known peers show as the host's
+label, ✓ in join requests; being known grants nothing. `--allow <label|id>`
+(per session, every instance) is the only way in without asking; there's
+no global allowlist. Presence groups instances: "ci (bot) ×3".
 
 Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 `iroh-gossip` 0.103, `iroh-docs` 0.101, `loro` 1.21, `rmcp` 3.15,
@@ -112,7 +161,7 @@ Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 
 - `coroh host [-- <claude args>]` — launches `claude` in a PTY it owns (args
   after `--` pass through to claude), runs the composed TUI for the host,
-  starts the iroh endpoint, prints the ticket + join code.
+  starts the iroh endpoint, prints the invite (`coroh join <ticket>`).
 - `coroh join <ticket>` — connects; renders the same composed TUI (agent pane
   read-only, chat interactive).
 - internal **Claude hook shim** — emits the `seen` ack (`UserPromptSubmit`) and
@@ -208,8 +257,8 @@ editable* state — e.g. a reorderable `@claude` queue guests vote on. Deferred.
   as your user's approval…"). coroh keeps its own label on top.
 - No permission passthrough to guests — socket-delivered messages can't approve
   tool use or run slash commands (verified behavior).
-- Host veto = `/summon approve|off` + `/kick` (kick rotates the join code) +
-  `/lock`;
+- Host veto = approval (`/admit`) + `/summon approve|off` + `/kick` (a
+  session ban; in join-code rooms it also rotates the code) + `/lock`;
   optional allowlist by iroh key.
 - **Caveat:** the mirror shows the whole screen, secrets included, and redaction
   is hard on raw ANSI. Same exposure as any screen-share; redaction is a later

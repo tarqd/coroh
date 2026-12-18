@@ -792,3 +792,11 @@ fn kill_emits_exited() {
     f.until("exit", |f| f.exited.is_some());
     assert_eq!(f.exited, Some(None), "killed by signal -> no code");
 }
+
+#[test]
+fn screen_mirror_collects_valid_osc52_only() {
+    let mut m = ScreenMirror::new(GridSize { rows: 4, cols: 10 });
+    m.apply_output(b"\x1b]52;c;aGk=\x07x\x1b]52;c;not base64!\x07");
+    assert_eq!(m.take_clipboard(), vec!["aGk=".to_string()]);
+    assert!(m.take_clipboard().is_empty());
+}

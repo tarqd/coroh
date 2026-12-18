@@ -19,6 +19,12 @@ fn hello(name: &str) -> GuestMsg {
         proto: coroh_proto::PROTO_VERSION,
         name: name.into(),
         code: Some("ABCD-1234".into()),
+        // Transport only: the room checks proofs, not the net layer.
+        identity: coroh_proto::IdentityProof::Direct {
+            identity: coroh_proto::IdentityId([1; 32]),
+            kind: coroh_proto::Kind::Person,
+            sig: coroh_proto::Sig([0; 64]),
+        },
     }
 }
 
@@ -76,7 +82,9 @@ async fn host_guest_exchange() {
     // guest -> host.
     let chat = GuestMsg::Chat {
         client_ref: 1,
+        to: coroh_proto::Recipient::Room,
         text: "hi".into(),
+        sig: coroh_proto::MsgSig::Direct(coroh_proto::Sig([0; 64])),
     };
     guest.tx.send(&chat).await.unwrap();
     assert_eq!(timed(hc.rx.recv()).await.unwrap().unwrap(), chat);
@@ -246,5 +254,23 @@ async fn stable_identity_via_secret_key() {
     assert_eq!(guest.host, peer_id(&host_key.public()));
 
     guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// Needs the internet (n0 relays + DNS): `cargo test -p coroh-net -- --ignored`.
+#[tokio::test]
+#[ignore = "network: n0 relays + DNS address lookup"]
+async fn id_only_ticket_dials_over_n0() {
+    let online = || NetOptions { secret_key: None, no_relay: false };
+    let host = HostEndpoint::bind(online()).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
+    let s = ticket.to_string();
+    assert!(s.len() < 80, "ticket too long ({}): {s}", s.len());
+    eprintln!("ticket ({} chars): {s}", s.len());
+    assert_eq!(ticket.addr.addrs.len(), 0);
+
+    let guest = timed(dial(&s.parse().unwrap(), hello("alice"), online())).await.unwrap();
+    let hc = timed(host.accept()).await.unwrap();
+    assert_eq!(hc.peer, guest.me);
     host.close().await;
 }

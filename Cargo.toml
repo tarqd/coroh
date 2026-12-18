@@ -14,10 +14,10 @@ coroh-mirror = { path = "crates/coroh-mirror" }
 coroh-room = { path = "crates/coroh-room" }
 coroh-net = { path = "crates/coroh-net" }
 coroh-tui = { path = "crates/coroh-tui" }
+coroh-termtest = { path = "crates/coroh-termtest" }
 
 anyhow = "1"
 thiserror = "2"
-bytes = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1.1", features = ["use-std"] }

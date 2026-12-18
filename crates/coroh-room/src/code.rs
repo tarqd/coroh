@@ -1,4 +1,5 @@
-//! Join codes: the short secret that admits a guest.
+//! Join codes: the short secret that admits a guest (shared-code rooms), and
+//! pairing codes, which tie the host's approval to one waiting guest.
 //!
 //! A ticket says *where* the room is; the join code says you're *invited*.
 //! The host shares both (ideally over different channels) and the room rotates
@@ -78,6 +79,56 @@ impl fmt::Display for JoinCode {
 impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JoinCode(****-****)")
+    }
+}
+
+/// Symbols in a pairing code.
+pub const PAIR_LEN: usize = 4;
+
+/// A pairing code: what a waiting guest's screen shows and the host types
+/// (`/admit K7QM`) to let that guest in. 4 symbols of the same alphabet and
+/// forgiving input as [`JoinCode`]. It isn't a secret against guessing: the
+/// host types it, matching it against the few requests waiting, so it only
+/// has to tell those apart and tie the host's decision to one connection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairCode([u8; PAIR_LEN]);
+
+impl PairCode {
+    pub fn random() -> Self {
+        let mut out = [0u8; PAIR_LEN];
+        for b in &mut out {
+            *b = ALPHABET[(rand::random::<u8>() & 31) as usize];
+        }
+        PairCode(out)
+    }
+
+    /// Whether `input` (as the host typed it) is this code.
+    pub fn matches(&self, input: &str) -> bool {
+        let mut n = 0;
+        for c in input.chars().filter(|c| *c != '-' && !c.is_whitespace()) {
+            let c = match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            };
+            if n == PAIR_LEN || !c.is_ascii() || self.0[n] != c as u8 {
+                return false;
+            }
+            n += 1;
+        }
+        n == PAIR_LEN
+    }
+}
+
+impl fmt::Display for PairCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(std::str::from_utf8(&self.0).expect("alphabet is ascii"))
+    }
+}
+
+impl fmt::Debug for PairCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PairCode({self})")
     }
 }
 

@@ -11,8 +11,5 @@ ratatui.workspace = true
 crossterm.workspace = true
 tui-term.workspace = true
 vt100.workspace = true
-# Local HH:MM for chat timestamps. Already in the lock graph (via iana-time-zone);
-# no default features, only the local clock/tz lookup.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Display width for drawer wrapping / input scrolling (already a ratatui dep).
 unicode-width = "0.2"

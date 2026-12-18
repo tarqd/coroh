@@ -12,10 +12,11 @@ independent reviews found 25 issues (incl. a guest→shell newline injection and
 a host wedge); all fixed and re-verified with a hostile client.
 
 ```
-cargo build && target/debug/coroh host [--summon auto|approve|off] [--allow <peer-hex>] [-- <claude args>]
-target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
-# keys: Ctrl-] pane/chat focus (host) · Ctrl-\ collapse chat · Ctrl-Q quit
-# chat: plain text = human chat · "@claude …" = to agent · /who /summon /approve N /deny N /kick /lock /unlock /code /rotate
+cargo build && target/debug/coroh host [--room <room>] [--as <identity>] [--allow <peer>] [--join-code] [-- <claude args>]
+target/debug/coroh join <ticket> [code]   # waits for the host's approval; `coroh id` → your identity id
+target/debug/coroh id ls | room ls | peer ls  # identities / saved rooms / known peers (docs/identity.md)
+# keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice (chat) quits; the session ends with the agent
+# chat: plain text = human chat · "@claude …" = to agent · /who /summon /approve N /deny N /kick /lock /unlock /invite /rotate /help
 # testing without claude: coroh host --agent bash -- --norc   (hidden flag)
 ```
 Workspace (`crates/`): `coroh-proto` (wire v3, codec) · `coroh-mirror` (PTY +
@@ -24,20 +25,76 @@ adapters) · `coroh-net` (iroh 1.7, tickets) · `coroh-tui` (ratatui view) ·
 `coroh-cli` (binary `coroh`, all IO/wiring). Each crate's lib.rs doc is its
 contract.
 
+### End-to-end tests
+`crates/coroh-cli/tests/e2e_*.rs` drive the real `coroh` (and the real
+Claude Code, against a mock Messages API, no key) in PTYs read through vt100
+and libghostty-vt; the harness is `crates/coroh-termtest` (its lib.rs doc has
+the env knobs). The `e2e` job in `.github/workflows/ci.yml` is the reference
+invocation (Zig + pinned Claude Code). They cover the ClaudeSocket path and
+the mod's chat rows with a real Claude. `--deliver auto` picks the socket
+for `claude`; non-claude agents default to delivery **off** (`--deliver pty`
+to opt in).
+
 ### Not yet verified / open
-- **ClaudeSocket path with a real Claude** inside `coroh host -- claude` (unit +
-  fake-socket tested only). `--deliver auto` picks it for `claude`; non-claude
-  agents default to delivery **off** (`--deliver pty` to opt in).
-- **Mod visual checks** (focusable band, `;` routing, `/coroh ask`, collapse):
-  `claude --plugin-dir plugin/coroh`. Plugin renamed `coroh-probe` → `coroh`
-  (delete any old `~/.claude/dev-mods/*/coroh-probe/`). `/coroh say` removed
-  (args may reach the model); chat = `;msg` or the band field.
-- Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
+- Join = ticket (address) + host approval: the guest is shown a 4-symbol
+  code and the host types `/admit CODE` (proto v6). `--join-code` keeps the
+  old shared code (`/kick` rotates it). Identities are separate from
+  endpoints (docs/identity.md): proofs in Hello/Welcome, signed chat,
+  person/bot kind, saved rooms (`--room`) for stable tickets, known peers
+  and per-session `--allow` keyed by identity; no global allowlist.
   Per-guest mute was dropped (identities are free); `/summon off` stops all
   guests summoning claude, `/lock` keeps the session but refuses new joins.
-  Wire protocol is v3.
+  Wire protocol is v6.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
-- Mod ↔ daemon sidecar wiring (step 3) not started; mod and binary are separate.
+- Guests type in their own Claude-style box drawn over Claude Code's (bottom
+  rule on Claude's, 2 footer rows assumed when none is found; grows upward to
+  Claude's measured cap, rows/2 − 5, then `↑ N more`). `Ctrl-]` picks room vs
+  `@claude`. Char-wrapped (Claude word-wraps).
+- The host gets the same box while chatting (Ctrl-] in and out). Chat is
+  multi-line (Shift/Alt-Enter, Ctrl-J; pasted breaks kept). The room keeps
+  `\n` (max 40 lines). A guest's `@claude` reaches Claude framed as
+  `<coroh-message from=… peer=…>` … `</coroh-message>`, with tag look-alikes in
+  the text escaped as `&lt;` (`escape_tags`); PTY delivery to other agents
+  keeps the one-line `[coroh] guest …` label. The socket only takes a string
+  `content` (block arrays are dropped), so no images that way.
+- The host's `@claude` from chat never goes through the room: it is typed
+  into Claude's prompt (bracketed paste + Enter), and waits with a flash if
+  Claude's box holds a draft (non-dim text; the placeholder is dim). The
+  plugin adds a `coroh:context` system-prompt section under `coroh host`
+  telling Claude how to read coroh messages.
+- The bar's chip says where Enter sends: cyan `coroh ^]` (room) or orange
+  `claude ^]` (host: pane focused; guest: `@claude` mode). The box has no
+  mode label. A guest's Ctrl-] cycles room → `@claude` → watching the host's
+  prompt box (gray `host ^]`: own box put away, typing paused) → room.
+- No member counts: the bar names who else is here (`with alice, bob`, up to
+  3 then `+N`). The invite is a modal, open as soon as hosting starts (a
+  startup question like folder trust just waits under it). Everything but
+  the box sits on a grey scrim and every other key is swallowed (`c` copies and closes, Esc / ^C /
+  `^\` close, `^\` reopens). With no room for the box it takes the bar. `/invite` opens it too: typed in Claude (the mod's
+  command → `coroh bridge invite`) or in coroh's chat; the ticket never
+  enters the transcript.
+- Proto v5: `GuestMsg::Chat { to: Recipient::Room | Agent, … }`. The room
+  routes by `to`, never by text; `@claude …` is a chat-box shortcut that the
+  client turns into `to: Agent` and strips. Entries store the message only;
+  the plugin draws agent rows as `alice → claude  text ✓`.
+- "is typing…" in the bar: `GuestMsg::Typing` / `HostMsg::Typing` (proto v4),
+  state only (idle/room/agent), never text. Room relays to everyone but the
+  sender, a non-idle state at most every 500 ms per person, outside the chat
+  bucket. Clients announce on change (refresh ≤ every 2 s while typing), idle
+  after 4 s without keys; receivers drop a state after 6 s. Bar: "alice is
+  typing…", the name orange if for Claude, yellow if for the room. Host
+  typing in the pane counts as for Claude; a watching guest doesn't get it.
+- Kitty keyboard protocol is requested where supported: Rex otherwise sends
+  Shift-Enter as `ESC[27;2;13~` (modifyOtherKeys), which crossterm drops.
+- Guest pane blanks Claude Code's input box (in place) by scraping for `─`
+  rules with a `❯` row or a `↑/↓ N more` label (`coroh_tui::find_prompt_box`);
+  Ctrl-] cycles to watching it. Breaks if CC restyles it; no match → nothing hidden.
+  Tried mod-painted markers instead (`$.prompt.paint` virtualText): zero-width
+  chars and escape/OSC sequences never reach the terminal (cell renderer,
+  controls stripped); only a cell-taking marker survives (a space with a
+  unique RGB fg is invisible and kept by vt100), at the cost of a 1-col shift
+  per draft line, and trailing markers are trimmed. Not worth it over the
+  border check.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is
@@ -48,8 +105,8 @@ goal. P2P over iroh — no central server.
 
 ## Decisions locked
 - **Name:** coroh.
-- **Networking:** iroh (host = hub, ticket to join, guest identity = iroh key +
-  allowlist). No relay server.
+- **Networking:** iroh (host = hub, ticket to join, fresh endpoint per
+  session; who you are is a separate signing identity). No relay server.
 - **Two channels:** human side-chat (free, p2p, never to the model) vs
   `@claude` (the only thing injected into the agent).
 - **Viewing:** default = our own integrated view from structured events; toggle =

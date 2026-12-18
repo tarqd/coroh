@@ -25,3 +25,12 @@ ratatui.workspace = true
 rand.workspace = true
 hex.workspace = true
 iroh.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+toml_edit = "0.25.22"
+
+[dev-dependencies]
+coroh-termtest.workspace = true
+portable-pty.workspace = true
+serde_json.workspace = true
+tempfile = "3.27.0"

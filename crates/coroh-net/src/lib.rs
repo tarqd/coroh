@@ -7,7 +7,7 @@
 //!
 //! ## Contract
 //! - **Identity**: [`HostConn::peer`] is the remote iroh public key as a
-//!   [`PeerId`] — authenticated by QUIC/TLS, never taken from a frame.
+//!   [`EndpointId`] — authenticated by QUIC/TLS, never taken from a frame.
 //! - **Stream opening**: the guest opens the bi stream and immediately writes
 //!   its `Hello` (QUIC streams are only announced to the acceptor once data is
 //!   sent). The host accepts the first bi stream.
@@ -17,6 +17,8 @@
 //!   integration calls it on `Effect::Disconnect` before dropping the
 //!   connection. `FrameReceiver::recv` returns `Ok(None)` on clean close.
 //! - **Ticket**: `CorohTicket` = host `EndpointAddr` only — the room's *address*.
+//!   With relays it is the bare endpoint ID (addresses resolve via n0 DNS);
+//!   with `no_relay` it carries the direct addrs.
 //!   Admission is a separate short join code (coroh-room) that the host shares
 //!   out of band and rotates on kick; a ticket alone never admits anyone.
 //!   serialized via `iroh-tickets` (`Ticket` trait, kind `"coroh"`), so it
@@ -46,7 +48,7 @@ use std::{
 };
 
 use coroh_proto::{
-    GuestMsg, HostMsg, PeerId,
+    GuestMsg, HostMsg, EndpointId,
     codec::{CodecError, write_frame},
 };
 use iroh::{
@@ -286,7 +288,7 @@ impl HostEndpoint {
         })
     }
 
-    pub fn peer_id(&self) -> PeerId {
+    pub fn peer_id(&self) -> EndpointId {
         peer_id(&self.endpoint.id())
     }
 
@@ -299,8 +301,9 @@ impl HostEndpoint {
     /// endpoint to learn its addresses (relay / direct).
     ///
     /// With relays: waits up to [`TICKET_ONLINE_TIMEOUT`] for a home relay
-    /// connection, then snapshots the current address (relay URL + direct
-    /// addrs). With `no_relay`: returns immediately with the direct addrs
+    /// connection (so our address is published to n0 DNS), then returns the
+    /// endpoint ID alone (~60 chars); guests resolve the rest on dial. With
+    /// `no_relay` (no DNS lookup): returns immediately with the direct addrs
     /// plus loopback addrs for the bound ports (same-host guests).
     pub async fn ticket(&self) -> Result<CorohTicket, NetError> {
         if !self.no_relay
@@ -309,14 +312,18 @@ impl HostEndpoint {
                 .is_err()
         {
             warn!(
-                "endpoint not online after {TICKET_ONLINE_TIMEOUT:?}; ticket may lack a relay URL"
+                "endpoint not online after {TICKET_ONLINE_TIMEOUT:?}; guests may not find it until it is"
             );
         }
+        if !self.no_relay {
+            // ID only: the N0 preset publishes our relay URL + direct addrs
+            // to n0 DNS (pkarr) and the guest's endpoint resolves them on
+            // dial. Embedding them made tickets hundreds of characters long.
+            return Ok(CorohTicket { addr: iroh::EndpointAddr::new(self.endpoint.id()) });
+        }
         let mut addr = self.endpoint.addr();
-        if self.no_relay {
-            for sock in self.endpoint.bound_sockets() {
-                addr = addr.with_ip_addr(loopback_for(sock));
-            }
+        for sock in self.endpoint.bound_sockets() {
+            addr = addr.with_ip_addr(loopback_for(sock));
         }
         if addr.is_empty() {
             return Err(NetError::Ticket("endpoint has no known addresses".into()));
@@ -394,7 +401,7 @@ async fn handshake(incoming: iroh::endpoint::Incoming) -> Result<HostConn, NetEr
 
 /// One accepted guest connection, host's view.
 pub struct HostConn {
-    pub peer: PeerId,
+    pub peer: EndpointId,
     pub tx: FrameSender<HostMsg>,
     pub rx: FrameReceiver<GuestMsg>,
     /// Keep the connection alive while either half is in use.
@@ -405,8 +412,8 @@ pub struct HostConn {
 
 /// Guest side: a dialed connection.
 pub struct GuestConn {
-    pub me: PeerId,
-    pub host: PeerId,
+    pub me: EndpointId,
+    pub host: EndpointId,
     pub tx: FrameSender<GuestMsg>,
     pub rx: FrameReceiver<HostMsg>,
     pub conn: iroh::endpoint::Connection,
@@ -467,7 +474,7 @@ async fn dial_on(
     Ok((conn, tx, FrameReceiver::new(recv)))
 }
 
-/// Convert an iroh public key to a [`PeerId`].
-pub fn peer_id(key: &iroh::PublicKey) -> PeerId {
-    PeerId(*key.as_bytes())
+/// Convert an iroh public key to a [`EndpointId`].
+pub fn peer_id(key: &iroh::PublicKey) -> EndpointId {
+    EndpointId(*key.as_bytes())
 }
