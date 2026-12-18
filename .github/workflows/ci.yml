@@ -64,3 +64,23 @@ jobs:
         with:
           node-version: 24
       - run: node --test plugin/coroh/relay/inject.spec.mts
+
+  plugin:
+    name: plugin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # Pinned: the mod's test API and generated types track the CLI version.
+      CLAUDE_CODE_VERSION: 2.1.352
+      DISABLE_AUTOUPDATER: 1
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+      - run: claude plugin test plugin/coroh
