@@ -133,7 +133,8 @@ const FOOTER_SEARCH: u16 = 8;
 pub fn prompt_box_cap(rows: u16) -> u16 {
     (rows / 2).saturating_sub(5).max(1)
 }
-const CHIP_COROH: Color = Color::Cyan;
+// Match the lavender pixel mark on the website (#b99aff).
+const CHIP_COROH: Color = Color::Rgb(185, 154, 255);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
