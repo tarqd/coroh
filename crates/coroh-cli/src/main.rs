@@ -97,7 +97,8 @@ pub struct HostArgs {
     /// How @claude messages reach the agent.
     #[arg(long, value_enum, default_value_t = DeliverMode::Auto)]
     pub deliver: DeliverMode,
-    /// Claude Code sessions dir (for --deliver claude).
+    /// Claude Code sessions dir (for --deliver claude). Default:
+    /// $CLAUDE_CONFIG_DIR/sessions, else ~/.claude/sessions.
     #[arg(long)]
     pub sessions_dir: Option<PathBuf>,
     /// Host a saved room (`coroh room new standup` first), so it keeps one

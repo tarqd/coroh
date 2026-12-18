@@ -23,9 +23,10 @@
 //!   if larger, letterbox. Never ask for a resize — except via
 //!   [`ChatUi::pane_area`] which reports the pane size so the **host** may
 //!   size the PTY to it.
-//! - The bar is one row. Its left chip names where `Ctrl-]` goes (host): the
-//!   chip reads `coroh ^]` while the agent has the keys, `claude ^]` while the
-//!   bar's chat input has them. Guests always type in the bar.
+//! - The bar is one row. Its left chip names where Enter sends now
+//!   (`Ctrl-]` switches): `claude ^]` while the host's keys go to the agent
+//!   (or a guest's line goes to `@claude`), `coroh ^]` while they go to the
+//!   room's chat, `host ^]` while a guest watches the host's prompt box.
 //! - Host keys: `Ctrl-]` switch focus; `Ctrl-\` show/hide the invite (the
 //!   ticket and join code), and while it shows `c` copies `coroh join <ticket> <code>`
 //!   (via [`ChatUi::take_copied`]) and `Esc` hides it. No quit key of its

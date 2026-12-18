@@ -350,11 +350,15 @@ impl Deliverer {
                 let pid = pty
                     .child_pid()
                     .context("agent pid unknown; use --deliver pty")?;
+                // Claude Code keeps its state in $CLAUDE_CONFIG_DIR when set,
+                // else ~/.claude.
                 let sessions_dir = match sessions_dir {
                     Some(d) => d,
-                    None => PathBuf::from(std::env::var_os("HOME").context("HOME not set")?)
-                        .join(".claude")
-                        .join("sessions"),
+                    None => match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+                        Some(d) => PathBuf::from(d),
+                        None => PathBuf::from(std::env::var_os("HOME").context("HOME not set")?).join(".claude"),
+                    }
+                    .join("sessions"),
                 };
                 Deliverer::Claude { sessions_dir, pid }
             }
@@ -880,7 +884,7 @@ async fn ui_loop(
                 }
                 if dirty {
                     dirty = false;
-                    guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
+                    guard.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
                     if let Some(text) = ui.take_copied() {
                         term::copy_to_clipboard(&text);
                     }

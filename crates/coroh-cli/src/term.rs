@@ -11,6 +11,10 @@
 //! "disambiguate" level, so modified keys like Shift-Enter arrive as such
 //! (otherwise some terminals send them as xterm modifyOtherKeys sequences,
 //! which crossterm drops). Keys for the agent are re-encoded either way.
+//!
+//! Every frame is drawn inside a synchronized update (mode 2026), so
+//! terminals that support it (Ghostty, kitty, WezTerm, iTerm2, …) never show
+//! a half-painted frame; others ignore the mode.
 
 use std::io::Write;
 use std::time::Duration;
@@ -20,7 +24,8 @@ use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use ratatui::DefaultTerminal;
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::mpsc;
 
 /// Restores the terminal on drop (also on early return / error).
@@ -42,6 +47,17 @@ impl TermGuard {
             )
             .is_ok();
         Ok(Self { terminal, kitty_keys })
+    }
+}
+
+impl TermGuard {
+    /// Draw one frame, atomically on terminals with synchronized output.
+    pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> std::io::Result<()> {
+        crossterm::queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let drawn = self.terminal.draw(render).map(drop);
+        // End the update even if the draw failed, or the terminal stays frozen.
+        let ended = crossterm::execute!(self.terminal.backend_mut(), EndSynchronizedUpdate);
+        drawn.and(ended)
     }
 }
 

@@ -199,7 +199,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                     break End::Error(format!("send failed: {e}"));
                 }
                 dirty = false;
-                guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
+                guard.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
                 if let Some(text) = ui.take_copied() {
                     term::copy_to_clipboard(&text);
                 }
