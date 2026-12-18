@@ -809,6 +809,7 @@ fn guest_types_in_its_own_box_where_claudes_is() {
     // The bar is status + keys, not an input; its chip says where Enter goes.
     assert!(rows[24].starts_with(" coroh ^]  no one else here"), "{:?}", rows[24]);
     assert_eq!(d.buf[(2, 24)].bg, CHIP_COROH);
+    assert_eq!(d.buf[(0, 20)].fg, CHIP_COROH);
 
     // Agent mode: the chip turns orange and says claude; the ❯ follows.
     g.handle_key(ctrl(']'));

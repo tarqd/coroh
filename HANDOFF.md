@@ -62,7 +62,7 @@ to opt in).
   Claude's box holds a draft (non-dim text; the placeholder is dim). The
   plugin adds a `coroh:context` system-prompt section under `coroh host`
   telling Claude how to read coroh messages.
-- The bar's chip says where Enter sends: cyan `coroh ^]` (room) or orange
+- The bar's chip says where Enter sends: lavender `coroh ^]` (room) or orange
   `claude ^]` (host: pane focused; guest: `@claude` mode). The box has no
   mode label. A guest's Ctrl-] cycles room → `@claude` → watching the host's
   prompt box (gray `host ^]`: own box put away, typing paused) → room.

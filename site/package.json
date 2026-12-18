@@ -1,0 +1,22 @@
+{
+  "name": "coroh-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node cast.test.mjs && node brand/kit.test.mjs",
+    "dev": "npm run build && python3 -m http.server 8080 --bind 127.0.0.1 --directory dist",
+    "deploy": "npm run build && cf deploy ./dist"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/space-grotesk": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@resvg/resvg-js": "^2.6.2",
+    "@xterm/xterm": "^6.0.0",
+    "cf": "^1.2.0",
+    "fflate": "^0.8.4",
+    "marked": "^18.4.2",
+    "pngjs": "^7.0.0"
+  }
+}
