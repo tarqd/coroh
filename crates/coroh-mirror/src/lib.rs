@@ -343,7 +343,7 @@ impl PtyHost {
         lock(&self.inner().state).parser.screen().clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn inner_weak(&self) -> std::sync::Weak<Inner> {
         Arc::downgrade(&self.guard.inner)
     }
