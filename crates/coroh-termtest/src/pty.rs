@@ -2,6 +2,7 @@
 //! terminal would: output is parsed into a screen and the terminal's query
 //! answers are written back to the program.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -24,6 +25,8 @@ pub struct Term {
     transcript: Vec<u8>,
     started: Instant,
     first_output: Option<Duration>,
+    /// Query answers on their way back (see [`Emulator::reply_delay`]).
+    in_flight: VecDeque<(Instant, Vec<u8>)>,
 }
 
 impl Term {
@@ -70,6 +73,7 @@ impl Term {
             transcript: Vec::new(),
             started: Instant::now(),
             first_output: None,
+            in_flight: VecDeque::new(),
         })
     }
 
@@ -78,13 +82,22 @@ impl Term {
     }
 
     /// Process output for up to `wait` (returns early once something
-    /// arrived and the stream went quiet for a moment).
+    /// arrived and the stream went quiet for a moment). Query answers due by
+    /// now are written back.
     pub fn pump(&mut self, wait: Duration) {
         let deadline = Instant::now() + wait;
         let mut got = false;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let step = if got { left.min(Duration::from_millis(5)) } else { left };
+            self.deliver_replies();
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            let mut step = if got { left.min(Duration::from_millis(5)) } else { left };
+            // Wake up for the next answer due, but don't count it as quiet.
+            let reply_due = self.in_flight.front().map(|(due, _)| due.saturating_duration_since(now));
+            let for_reply = reply_due.is_some_and(|d| d < step);
+            if let Some(d) = reply_due {
+                step = step.min(d);
+            }
             match self.rx.recv_timeout(step) {
                 Ok(chunk) => {
                     got = true;
@@ -93,17 +106,34 @@ impl Term {
                     self.emu.feed(&chunk);
                     let replies = self.emu.take_replies();
                     if !replies.is_empty() {
-                        // The program may be gone; its loss shows elsewhere.
-                        let _ = self.writer.write_all(&replies).and_then(|()| self.writer.flush());
+                        self.in_flight.push_back((Instant::now() + self.emu.reply_delay(), replies));
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) if for_reply => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.deliver_replies();
+                    return;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.eof = true;
                     return;
                 }
             }
         }
+    }
+
+    fn deliver_replies(&mut self) {
+        let now = Instant::now();
+        while self.in_flight.front().is_some_and(|(due, _)| *due <= now) {
+            let (_, replies) = self.in_flight.pop_front().expect("front");
+            // The program may be gone; its loss shows elsewhere.
+            let _ = self.writer.write_all(&replies).and_then(|()| self.writer.flush());
+        }
+    }
+
+    /// Query answers not yet delivered (a laggy terminal's).
+    pub fn replies_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     pub fn screen(&self) -> Screen {
