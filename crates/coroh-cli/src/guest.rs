@@ -124,8 +124,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     ui.set_connection_status(status);
     let mut screen = ScreenMirror::new(grid);
 
-    let mut guard = term::TermGuard::enter()?;
-    let mut input = term::spawn_input();
+    let (mut guard, mut input) = term::TermGuard::enter()?;
     let mut tick = tokio::time::interval(term::FRAME);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;

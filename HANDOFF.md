@@ -33,7 +33,11 @@ the env knobs). The `e2e` job in `.github/workflows/ci.yml` is the reference
 invocation (Zig + pinned Claude Code). They cover the ClaudeSocket path and
 the mod's chat rows with a real Claude. `--deliver auto` picks the socket
 for `claude`; non-claude agents default to delivery **off** (`--deliver pty`
-to opt in).
+to opt in). `e2e_startup` also runs on terminals that answer queries late or
+never (`emu::unresponsive`): the kitty keyboard probe runs on the input
+thread, so the first frame never waits for it, but on a terminal that never
+answers, keys typed in the first 2 s (crossterm's fixed probe timeout) wait
+until it gives up.
 
 ### Not yet verified / open
 - Join = ticket (address) + host approval: the guest is shown a 4-symbol
