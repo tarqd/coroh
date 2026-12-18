@@ -1,0 +1,59 @@
+# Weekly: the Claude-dependent tests against the latest Claude Code release,
+# so drift (screen text, the seeded onboarding config in .claude.json, the
+# inbox socket) shows up before ci.yml's pin is bumped. A scheduled failure
+# opens an issue labelled `claude-latest`, or comments on the open one.
+name: Claude Code latest
+
+on:
+  schedule:
+    - cron: "37 7 * * 1" # Mondays 07:37 UTC
+  workflow_dispatch:
+    inputs:
+      open-issue:
+        description: Open or comment on the claude-latest issue if this run fails
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  claude:
+    uses: ./.github/workflows/claude-code.yml
+    with:
+      claude-code-version: latest
+
+  report:
+    needs: claude
+    if: failure() && (github.event_name == 'schedule' || inputs.open-issue)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TESTED_VERSION: ${{ needs.claude.outputs.claude-code-version }}
+      LABEL: claude-latest
+      TITLE: Tests fail against the latest Claude Code
+    steps:
+      - name: Open or update the claude-latest issue
+        run: |
+          version="${TESTED_VERSION:-$(curl -fsSL https://downloads.claude.ai/claude-code-releases/latest) (current latest; the run did not report its version)}"
+          failed="$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure") | "- [\(.name)](\(.html_url))"')"
+          body="$(printf '%s\n\n%s\n\n%s\n' \
+            "Claude Code **${version}** fails coroh's Claude-dependent tests: ${RUN_URL}" \
+            "Failed jobs (OS in the name):" \
+            "${failed:-"- (none listed; see the run)"}")"
+          gh label create "$LABEL" --color D93F0B \
+            --description "Breakage against the latest Claude Code release" 2>/dev/null || true
+          issue="$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL" --body "$body
+
+          Pinned version: \`claude-code-version\` in .github/workflows/ci.yml. e2e screens and logs are in the run's \`e2e-<os>\` artifacts."
+          fi

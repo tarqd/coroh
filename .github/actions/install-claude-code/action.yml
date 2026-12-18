@@ -1,0 +1,49 @@
+name: Install Claude Code
+description: >
+  Install Claude Code with the native installer (claude.ai/install.sh), put
+  ~/.local/bin on PATH, log the version and, for an exact version, fail if
+  the installed one differs.
+inputs:
+  version:
+    description: An exact version (e.g. 2.1.352), `latest` or `stable`
+    required: true
+outputs:
+  version:
+    description: The installed version, as `claude --version` reports it
+    value: ${{ steps.check.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Install Claude Code ${{ inputs.version }}
+      shell: bash
+      env:
+        WANT: ${{ inputs.version }}
+      run: |
+        # Download to a file (curl retries) rather than piping, so a dropped
+        # connection can't hand bash half a script; retry the install too.
+        # The installer runs without DISABLE_UPDATES/DISABLE_AUTOUPDATER (set
+        # for the tests): with them it skips the install yet reports success.
+        installer="$RUNNER_TEMP/claude-install.sh"
+        for attempt in 1 2 3; do
+          if curl --retry 3 -fsSL -o "$installer" https://claude.ai/install.sh \
+            && env -u DISABLE_UPDATES -u DISABLE_AUTOUPDATER bash "$installer" "$WANT"; then
+            break
+          fi
+          [ "$attempt" = 3 ] && exit 1
+          echo "::warning::Claude Code install attempt $attempt failed; retrying"
+          sleep 10
+        done
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    - id: check
+      name: Check Claude Code version
+      shell: bash
+      env:
+        WANT: ${{ inputs.version }}
+      run: |
+        "$HOME/.local/bin/claude" --version
+        got="$("$HOME/.local/bin/claude" --version | awk '{print $1}')"
+        echo "version=$got" >> "$GITHUB_OUTPUT"
+        if [[ "$WANT" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && [ "$got" != "$WANT" ]; then
+          echo "::error::Wanted Claude Code $WANT, installed $got"
+          exit 1
+        fi

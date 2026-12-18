@@ -29,7 +29,7 @@ contract.
 `crates/coroh-cli/tests/e2e_*.rs` drive the real `coroh` (and the real
 Claude Code, against a mock Messages API, no key) in PTYs read through vt100
 and libghostty-vt; the harness is `crates/coroh-termtest` (its lib.rs doc has
-the env knobs). The `e2e` job in `.github/workflows/ci.yml` is the reference
+the env knobs). The `e2e` job in `.github/workflows/claude-code.yml` is the reference
 invocation (Zig + pinned Claude Code). They cover the ClaudeSocket path and
 the mod's chat rows with a real Claude. `--deliver auto` picks the socket
 for `claude`; non-claude agents default to delivery **off** (`--deliver pty`
