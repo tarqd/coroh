@@ -83,14 +83,18 @@
 //!   [`MAX_LINE_CHARS`] (after sanitizing) is
 //!   refused with a Notice.
 //! - Names (guest Hello names and the configured host name) get the same
-//!   treatment, then `[ ] ( ) : "` are removed, and they are capped at
+//!   treatment, then `[ ] ( ) : " < > &` are removed, and they are capped at
 //!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id. A guest name equal
 //!   (case-insensitive) to the host's name or [`SYSTEM_NAME`] gets
 //!   [`RESERVED_NAME_SUFFIX`] appended.
-//! - [`AgentMessage::labeled`] is therefore unambiguous: the label is on the
-//!   first line, `[coroh] guest "<name>" (<peerhex8>): <text>` or
-//!   `[coroh] host "<name>": <text>`, and every further line of the text is
-//!   indented two spaces, so no line a sender writes can start a label.
+//! - Only guests' `@claude` lines become [`AgentMessage`]s: the host talks to
+//!   the agent directly (its UI types `@claude` lines into the agent), so a
+//!   message from the room is never the host's.
+//! - [`AgentMessage::framed`] wraps the text in
+//!   `<coroh-message from="<name>" peer="<peerhex8>">` … `</coroh-message>`.
+//!   [`escape_tags`] turns the `<` of anything in the text that could read as
+//!   a coroh tag (`<coroh`, `< / CoROH`, `＜coroh`, …) into `&lt;`, so the
+//!   only literal tags are coroh's own.
 //!
 //! ## Resource bounds (hostile guests)
 //! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted
@@ -221,13 +225,11 @@ pub struct RoomConfig {
     pub summon: Summon,
 }
 
-/// An `@claude` message ready for an adapter.
+/// A guest's `@claude` message ready for an adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentMessage {
     pub id: MsgId,
     pub from: PeerId,
-    /// Whether the room's host typed it (vs. a guest).
-    pub from_host: bool,
     pub from_name: String,
     /// The text with the leading `@claude` stripped; may span lines (see the
     /// crate docs' "Sanitizing").
@@ -235,29 +237,73 @@ pub struct AgentMessage {
 }
 
 impl AgentMessage {
-    /// The content actually handed to the agent, with coroh's sender label:
-    /// `[coroh] guest "alice" (1a2b3c4d): add a cache` or
-    /// `[coroh] host "bob": add a cache`.
+    /// The content handed to Claude (`ClaudeSocket`):
     ///
-    /// Always a single line. Name and text are re-sanitized here (defense in
-    /// depth for hand-built messages), so neither can contain a quote,
-    /// newline or control character and the label can't be forged.
-    /// [`labeled`](Self::labeled) on one line (breaks become spaces), for
-    /// adapters where a newline would act as Enter (`PtyStdin`).
-    pub fn labeled_one_line(&self) -> String {
-        self.labeled().replace("\n  ", " ")
+    /// ```text
+    /// <coroh-message from="alice" peer="1a2b3c4d">
+    /// add a cache
+    /// </coroh-message>
+    /// ```
+    ///
+    /// Name and text are re-sanitized here (defense in depth for hand-built
+    /// messages) and the text's tag look-alikes escaped ([`escape_tags`]), so
+    /// the only `<coroh` in it is the frame's own.
+    pub fn framed(&self) -> String {
+        let name = clean_name(&self.from_name);
+        let text = escape_tags(&sanitize_multiline(&self.text));
+        format!("<coroh-message from=\"{name}\" peer=\"{}\">\n{text}\n</coroh-message>", self.from.short())
     }
 
-    pub fn labeled(&self) -> String {
+    /// One line, for adapters where a newline would act as Enter
+    /// (`PtyStdin`): `[coroh] guest "alice" (1a2b3c4d): add a cache`, line
+    /// breaks as spaces.
+    pub fn labeled_one_line(&self) -> String {
         let name = clean_name(&self.from_name);
-        // Continuation lines are indented: only the first line can hold a label.
-        let text = sanitize_multiline(&self.text).replace('\n', "\n  ");
-        if self.from_host {
-            format!("[coroh] host \"{name}\": {text}")
-        } else {
-            format!("[coroh] guest \"{name}\" ({}): {text}", self.from.short())
-        }
+        let text = sanitize_multiline(&self.text).replace('\n', " ");
+        format!("[coroh] guest \"{name}\" ({}): {text}", self.from.short())
     }
+}
+
+/// Characters a reader could take for `<`.
+fn is_lt_like(c: char) -> bool {
+    matches!(
+        c,
+        '<' | '\u{FF1C}' | '\u{FE64}' | '\u{2039}' | '\u{2329}' | '\u{3008}' | '\u{27E8}' | '\u{02C2}'
+            | '\u{276E}' | '\u{276C}' | '\u{29FC}' | '\u{2989}' | '\u{300A}' | '\u{00AB}'
+    )
+}
+
+/// Characters a reader could take for `/`.
+fn is_slash_like(c: char) -> bool {
+    matches!(c, '/' | '／' | '⁄' | '∕' | '⧸' | '\\')
+}
+
+/// Fold full-width ASCII (U+FF01–FF5E) to ASCII, lowercased.
+fn fold(c: char) -> char {
+    let c = match c as u32 {
+        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
+    c.to_ascii_lowercase()
+}
+
+/// Escape every `<`-like character that starts something reading as a coroh
+/// tag — `<coroh…`, `</coroh…`, with any spaces or slash look-alikes between
+/// and any case or full-width letters — as `&lt;`. Nothing else changes.
+pub fn escape_tags(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if is_lt_like(c) {
+            let rest = chars[i + 1..].iter().copied().skip_while(|&d| d.is_whitespace() || is_slash_like(d));
+            if rest.take(5).map(fold).eq("coroh".chars()) {
+                out.push_str("&lt;");
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Inputs from the integration layer.
@@ -829,10 +875,15 @@ impl Room {
                 Self::notice(fx, sender.target(), "usage: @claude <message>");
                 return;
             }
-            let status = match (sender, self.summon) {
-                (Sender::Host, _) | (_, Summon::Auto) => DeliveryStatus::Sent,
-                (_, Summon::Approve) => DeliveryStatus::AwaitingApproval,
-                (_, Summon::Off) => {
+            // The host talks to the agent directly; the room only carries guests'.
+            if sender == Sender::Host {
+                Self::notice(fx, Target::Host, "type to Claude directly (Ctrl-] switches)");
+                return;
+            }
+            let status = match self.summon {
+                Summon::Auto => DeliveryStatus::Sent,
+                Summon::Approve => DeliveryStatus::AwaitingApproval,
+                Summon::Off => {
                     Self::notice(
                         fx,
                         sender.target(),
@@ -846,7 +897,6 @@ impl Room {
             let msg = AgentMessage {
                 id,
                 from: from_peer,
-                from_host: sender == Sender::Host,
                 from_name: from_name.clone(),
                 text: body.to_string(),
             };
@@ -1153,7 +1203,8 @@ pub(crate) fn sanitize_multiline(raw: &str) -> String {
 
 /// [`sanitize_text`] minus the label delimiters `[ ] ( ) : "`.
 fn clean_name(raw: &str) -> String {
-    let stripped: String = raw.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | ':' | '"')).collect();
+    let stripped: String =
+        raw.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | ':' | '"' | '<' | '>' | '&')).collect();
     sanitize_text(&stripped)
 }
 

@@ -1074,3 +1074,35 @@ fn the_bar_names_who_else_is_here() {
     u.set_presence(vec![host_m.clone(), g(1, "alice")]);
     assert!(bar(&mut u).contains("with tarq") && !bar(&mut u).contains("alice"), "{:?}", bar(&mut u));
 }
+
+#[test]
+fn host_at_claude_from_chat_is_typed_into_claude() {
+    let mut u = ui(Role::Host);
+    u.handle_key(ctrl(']'));
+    assert_eq!(u.focus(), Focus::Chat);
+    // Claude's box is empty but for its dim placeholder; bracketed paste on.
+    let empty = claude_screen(24, 60, "\x1b[2mTry \"refactor\"\x1b[0m\x1b[?2004h");
+    render(&mut u, empty.screen(), 60, 24 + BAR_ROWS);
+    typed(&mut u, "@claude fix it");
+    u.handle_key(KeyEvent::new(KeyCode::Enter, M::SHIFT));
+    typed(&mut u, "\x07and this");
+    assert_eq!(
+        u.handle_key(key(KeyCode::Enter)),
+        Some(UiAction::PtyInput(b"\x1b[200~fix it\nand this\x1b[201~\r".to_vec()))
+    );
+    // Room chat stays room chat.
+    typed(&mut u, "hi all");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("hi all".into())));
+
+    // A draft in Claude: it waits (the text stays) rather than landing in it.
+    let draft = claude_screen(24, 60, "half typed\x1b[?2004h");
+    let rows = |u: &mut ChatUi| all_rows(&render(u, draft.screen(), 60, 24 + BAR_ROWS).buf);
+    rows(&mut u);
+    typed(&mut u, "@claude go");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
+    assert!(rows(&mut u)[24].contains("Claude has a draft"));
+    // Without bracketed paste, breaks become spaces.
+    let plain = claude_screen(24, 60, "");
+    render(&mut u, plain.screen(), 60, 24 + BAR_ROWS);
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::PtyInput(b"go\r".to_vec())));
+}

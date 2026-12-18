@@ -51,8 +51,10 @@ problem — most traffic never touches the agent.
   interruptions. Append-only log, ordered by the host daemon (`seq`),
   broadcast to all.
 - **Agent channel** — a chat line addressed **`@claude …`** is the *only* thing
-  routed to the agent (host → inbox socket → agent). Explicit, visible,
-  auditable — and the natural host-veto point.
+  routed to the agent. A guest's goes host → inbox socket → agent, framed as
+  `<coroh-message from=… peer=…>`; the host's own is typed straight into the
+  agent as the host. Explicit, visible, auditable — and the natural
+  host-veto point.
 
 The agent's replies/work appear in the **agent pane** everyone is watching; chat
 stays human. Each `@claude` message shows a delivery indicator (below).
@@ -73,7 +75,8 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 - `/summon auto|approve|off` (host-only, **default auto**) — who may summon the
   agent: auto = guests' `@claude` messages are delivered; approve = they queue
   for host `/approve`/`/deny`; off = guests can't summon at all (they can
-  still chat). The host's own `@claude` always goes through. This makes the
+  still chat). The host's own `@claude` always goes through (it never
+  enters the room). This makes the
   moderation model a runtime toggle. (`--summon` sets the starting mode.)
 - No per-guest mute: identities are free, so a muted guest could rejoin with a
   new key. `/summon off` (everyone) and `/kick` (rotates the code) cover it.

@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import type { SidecarInject } from '../types'
+import { CONTEXT } from '../hooks/register'
 
 const CMD = {
   origin: { kind: 'composer' },
@@ -131,6 +132,23 @@ test('/invite outside coroh says so and runs nothing', async ($, on) => {
   const out = await $.command.run({ ...CMD, command: 'invite', args: '' })
   expect(out.text).toContain('not in a coroh session')
   expect(eng.runs).toHaveLength(0)
+})
+
+const COMPOSE = { model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as const
+
+test('under coroh host, the system prompt explains coroh messages; otherwise nothing', async ($, on) => {
+  engine(on, { hosted: true })
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' as const }] }))
+  const hosted = await $.prompt.compose(COMPOSE)
+  expect(hosted.sections.map(s => s.id)).toEqual(['intro', 'coroh:context'])
+  expect(hosted.sections[1]?.text).toBe(CONTEXT)
+  expect(CONTEXT).toContain('<coroh-message from=')
+})
+
+test('outside coroh, the system prompt is left alone', async ($, on) => {
+  engine(on)
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' as const }] }))
+  expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toEqual(['intro'])
 })
 
 test('/coroh ask --pid reports a failure', async ($, on) => {

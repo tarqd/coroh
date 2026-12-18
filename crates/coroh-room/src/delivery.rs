@@ -10,9 +10,12 @@
 //! together, read nothing back:
 //! ```text
 //! {"type":"auth","token":"<peerToken>"}
-//! {"type":"user","message":{"role":"user","content":"<labeled text>"},"priority":"next","uuid":"<dedupe id>"}
+//! {"type":"user","message":{"role":"user","content":"<framed text>"},"priority":"next","uuid":"<dedupe id>"}
 //! ```
 //! - Body MUST be nested (`message.content`); flat is rejected.
+//! - `content` MUST be a string: a content-block array is dropped ("Ignoring
+//!   user message with missing or non-string content", v2.1.352), so no
+//!   images this way.
 //! - NEVER send a `from-mode` field (that's the hold-gate bypass we reject).
 //! - Discovery: `~/.claude/sessions/<pid>.json` has `messagingSocketPath` and
 //!   `sessionId`; token in `~/.claude/sessions/<pid>.<hex(sha256(lowercase(socketPath)))>.key`
@@ -177,7 +180,7 @@ impl ClaudeSocket {
         }
         // Structs (not `json!`) so key order is fixed and no other field —
         // in particular never `from-mode` — can sneak in.
-        let content = msg.labeled();
+        let content = msg.framed();
         let auth = Auth { r#type: "auth", token: &self.target.token };
         let user = User {
             r#type: "user",
@@ -242,7 +245,7 @@ pub const PASTE_END: &str = "\x1b[201~";
 ///
 /// The whole payload goes out in **one** `write` call so it can't interleave
 /// with other writers (e.g. host keystrokes). The labeled text is always a
-/// single line without control characters (see [`AgentMessage::labeled`]),
+/// single line without control characters (see [`AgentMessage::labeled_one_line`]),
 /// so the only `\r` is the trailing submit and no escape sequence can appear
 /// inside the paste markers.
 pub struct PtyStdin<F>
@@ -293,7 +296,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn msg(id: u64, text: &str) -> AgentMessage {
-        AgentMessage { id, from: PeerId([0xab; 32]), from_host: false, from_name: "alice".into(), text: text.into() }
+        AgentMessage { id, from: PeerId([0xab; 32]), from_name: "alice".into(), text: text.into() }
     }
 
     fn target(socket: PathBuf) -> ClaudeTarget {
@@ -308,7 +311,7 @@ mod tests {
         let uuid = dedupe_uuid(&[7u8; 16], 3);
         let want = format!(
             "{{\"type\":\"auth\",\"token\":\"tok\\\"en\"}}\n\
-             {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"[coroh] guest \\\"alice\\\" (abababab): say \\\"hi\\\"\\n  and \\\\ bye\"}},\"priority\":\"next\",\"uuid\":\"{uuid}\"}}\n"
+             {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<coroh-message from=\\\"alice\\\" peer=\\\"abababab\\\">\\nsay \\\"hi\\\"\\nand \\\\ bye\\n</coroh-message>\"}},\"priority\":\"next\",\"uuid\":\"{uuid}\"}}\n"
         );
         assert_eq!(got, want);
         assert!(!got.contains("from-mode"));
@@ -316,7 +319,7 @@ mod tests {
         let lines: Vec<serde_json::Value> =
             got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["token"], "tok\"en");
-        assert_eq!(lines[1]["message"]["content"], m.labeled());
+        assert_eq!(lines[1]["message"]["content"], m.framed());
     }
 
     #[test]

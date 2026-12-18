@@ -42,8 +42,16 @@ contract.
   `@claude`. Char-wrapped (Claude word-wraps).
 - The host gets the same box while chatting (Ctrl-] in and out). Chat is
   multi-line (Shift/Alt-Enter, Ctrl-J; pasted breaks kept). The room keeps
-  `\n` (max 40 lines) and `labeled()` indents continuation lines so only the
-  first can carry a `[coroh] …` label; PTY delivery flattens to one line.
+  `\n` (max 40 lines). A guest's `@claude` reaches Claude framed as
+  `<coroh-message from=… peer=…>` … `</coroh-message>`, with tag look-alikes in
+  the text escaped as `&lt;` (`escape_tags`); PTY delivery to other agents
+  keeps the one-line `[coroh] guest …` label. The socket only takes a string
+  `content` (block arrays are dropped), so no images that way.
+- The host's `@claude` from chat never goes through the room: it is typed
+  into Claude's prompt (bracketed paste + Enter), and waits with a flash if
+  Claude's box holds a draft (non-dim text; the placeholder is dim). The
+  plugin adds a `coroh:context` system-prompt section under `coroh host`
+  telling Claude how to read coroh messages.
 - The bar's chip says where Enter sends: cyan `coroh ^]` (room) or orange
   `claude ^]` (host: pane focused; guest: `@claude` mode). The box has no
   mode label. A guest's Ctrl-] cycles room → `@claude` → watching the host's

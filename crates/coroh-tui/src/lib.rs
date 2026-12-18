@@ -206,6 +206,11 @@ pub struct ChatUi {
     /// The invite was drawn as a box over the pane this frame (else, with
     /// no room for one, it takes the bar).
     invite_boxed: bool,
+    /// Claude's prompt box holds a draft (as of the last frame): the host's
+    /// `@claude` from chat would land in it, so it waits.
+    agent_draft: bool,
+    /// The agent has bracketed paste on (as of the last frame).
+    agent_bracketed: bool,
     /// This user's own id, if known (a guest's, from the connection).
     me: Option<PeerId>,
     /// Others drafting: (who, name, state, when heard).
@@ -264,6 +269,8 @@ impl ChatUi {
             others_typing: Vec::new(),
             me: None,
             invite_boxed: false,
+            agent_draft: false,
+            agent_bracketed: false,
             to_agent: false,
             overlay_top: None,
             hide_prompt_box: role == Role::Guest,
@@ -687,8 +694,6 @@ impl ChatUi {
         if text.trim().is_empty() {
             return None;
         }
-        self.clear_input();
-        self.history_pos = None;
         // Client-local: never reaches the room.
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
@@ -697,6 +702,25 @@ impl ChatUi {
             }
         }
         let t = text.trim_start();
+        // The host's @claude goes straight into the agent, typed as the host
+        // (never through the room), unless it would land in a draft there.
+        if self.role == Role::Host && addressed_to_agent(t) {
+            let body = t[7..].trim();
+            if body.is_empty() {
+                self.flash("usage: @claude <message>");
+                return None;
+            }
+            if self.agent_draft {
+                self.flash("Claude has a draft: ^] to send or clear it first");
+                return None;
+            }
+            let bytes = paste_and_submit(body, self.agent_bracketed);
+            self.clear_input();
+            self.history_pos = None;
+            return Some(UiAction::PtyInput(bytes));
+        }
+        self.clear_input();
+        self.history_pos = None;
         // The host's /invite opens the card rather than printing the ticket.
         if self.role == Role::Host && self.invite.is_some() && matches!(t.trim_end(), "/invite" | "/code") {
             self.show_invite();
@@ -1050,6 +1074,8 @@ pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
     let area = frame.area();
     let [pane, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(BAR_ROWS)]).areas(area);
 
+    ui.agent_draft = agent_draft(screen);
+    ui.agent_bracketed = screen.bracketed_paste();
     let pane_cursor = draw_pane(frame, ui, screen, pane);
     ui.overlay_top = None;
     let overlay_cursor = if ui.uses_overlay() { draw_overlay(frame, ui, screen) } else { None };
@@ -1345,6 +1371,35 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
 
 /// Does `t` already address the agent (the room's strict `@claude` match:
 /// `@claude` then end, whitespace or punctuation)?
+/// `text` typed into the agent's prompt, then Enter. With bracketed paste
+/// on it goes as one paste, so line breaks stay breaks rather than submits;
+/// without, breaks become spaces. Other control characters are dropped, so
+/// nothing can end the paste early or reach the agent as a key.
+fn paste_and_submit(text: &str, bracketed: bool) -> Vec<u8> {
+    let clean: String = text.chars().filter(|&c| c == '\n' || !c.is_control()).collect();
+    if bracketed {
+        format!("\x1b[200~{clean}\x1b[201~\r").into_bytes()
+    } else {
+        format!("{}\r", clean.replace('\n', " ")).into_bytes()
+    }
+}
+
+/// Whether the agent's prompt box holds a draft: anything typed after its
+/// `❯`, i.e. any visible character inside the box that isn't dim (Claude
+/// draws its placeholder dim).
+pub fn agent_draft(screen: &vt100::Screen) -> bool {
+    let Some((top, bottom)) = find_prompt_box(screen) else { return false };
+    let cols = screen.size().1.min(GridSize::MAX.cols);
+    (top + 1..bottom).any(|row| {
+        (0..cols).any(|col| {
+            screen.cell(row, col).is_some_and(|c| {
+                let t = c.contents();
+                !c.dim() && t != "❯" && t.chars().any(|ch| !ch.is_whitespace())
+            })
+        })
+    })
+}
+
 fn addressed_to_agent(t: &str) -> bool {
     let Some(rest) = t.get(..7).filter(|h| h.eq_ignore_ascii_case("@claude")).map(|_| &t[7..]) else {
         return false;
