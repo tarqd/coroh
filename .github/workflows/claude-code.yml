@@ -1,0 +1,85 @@
+# The Claude-dependent tests: the mod's own test API (`claude plugin test`)
+# and the end-to-end suite (the real coroh binary in a PTY, read through
+# vt100 and libghostty-vt, hosting the real Claude Code against a mock
+# Messages API, no API key). Called by ci.yml with the pinned Claude Code and
+# by claude-latest.yml with the latest release; one definition for both.
+name: Claude Code tests
+
+on:
+  workflow_call:
+    inputs:
+      claude-code-version:
+        description: npm version or dist-tag of @anthropic-ai/claude-code
+        required: true
+        type: string
+    outputs:
+      claude-code-version:
+        description: The Claude Code version the e2e jobs resolved and ran
+        value: ${{ jobs.e2e.outputs.claude-code-version }}
+
+env:
+  ZIG_VERSION: 0.17.1
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+
+jobs:
+  plugin:
+    name: plugin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      DISABLE_AUTOUPDATER: 1
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - run: claude --version
+      - run: claude plugin test plugin/coroh
+
+  e2e:
+    name: e2e (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    outputs:
+      claude-code-version: ${{ steps.claude.outputs.version }}
+    env:
+      COROH_E2E_REQUIRE_GHOSTTY: 1
+      COROH_E2E_REQUIRE_CLAUDE: 1
+      COROH_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
+      DISABLE_AUTOUPDATER: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - id: claude
+        run: |
+          claude --version
+          echo "version=$(claude --version | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ghostty
+      - run: cargo test --locked -p coroh-termtest --features ghostty
+      - run: cargo test --locked -p coroh-cli --features coroh-termtest/ghostty --test 'e2e_*'
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: e2e-artifacts/
+          if-no-files-found: ignore
