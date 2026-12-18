@@ -800,8 +800,7 @@ async fn ui_loop(
     screen.apply_snapshot(snap.grid, &snap.bytes);
     let mut sub = Some(sub);
 
-    let mut guard = term::TermGuard::enter()?;
-    let mut input = term::spawn_input();
+    let (mut guard, mut input) = term::TermGuard::enter()?;
     let mut tick = tokio::time::interval(term::FRAME);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;

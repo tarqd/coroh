@@ -11,6 +11,11 @@
 //! "disambiguate" level, so modified keys like Shift-Enter arrive as such
 //! (otherwise some terminals send them as xterm modifyOtherKeys sequences,
 //! which crossterm drops). Keys for the agent are re-encoded either way.
+//! The question goes out from the input thread, so a terminal that answers
+//! late (slow SSH) or never (serial consoles, some multiplexers) doesn't
+//! hold up the first frame; crossterm gives up on it after 2 s, and keys
+//! typed meanwhile wait, not lost. Answers that arrive after that are parsed
+//! as replies and dropped, never read as keys.
 //!
 //! Every frame is drawn inside a synchronized update (mode 2026), so
 //! terminals that support it (Ghostty, kitty, WezTerm, iTerm2, …) never show
@@ -33,26 +38,61 @@ pub struct TermGuard {
     pub terminal: DefaultTerminal,
     /// We pushed kitty keyboard flags (pop them on drop).
     kitty_keys: bool,
+    /// The input thread's keyboard probe, until it answers.
+    probe: Option<std::sync::mpsc::Receiver<Probe>>,
 }
 
+/// From the input thread's kitty keyboard probe.
+enum Probe {
+    /// About to write the query.
+    Asking,
+    /// Whether the terminal speaks the protocol.
+    Answer(bool),
+}
+
+/// How long [`TermGuard::enter`] waits for the keyboard probe: a terminal
+/// nearby answers well within this, so its first frame already has the
+/// flags pushed, as when the probe was blocking.
+const PROBE_GRACE: Duration = Duration::from_millis(50);
+
 impl TermGuard {
-    pub fn enter() -> Result<Self> {
+    /// Take over the terminal and start the input thread (its events).
+    pub fn enter() -> Result<(Self, mpsc::Receiver<Event>)> {
         // ratatui::init installs a panic hook that restores the terminal too.
         let terminal = ratatui::init();
         crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        let kitty_keys = matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
-            && crossterm::execute!(
-                std::io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok();
-        Ok(Self { terminal, kitty_keys })
+        let (probe_tx, probe) = std::sync::mpsc::channel();
+        let input = spawn_input(probe_tx);
+        let mut guard = Self { terminal, kitty_keys: false, probe: Some(probe) };
+        // The query is written to the tty from the input thread: let it go
+        // out before frames do, so it can't land inside one.
+        if let Some(Ok(Probe::Asking)) = guard.probe.as_ref().map(|p| p.recv_timeout(Duration::from_secs(1))) {
+            guard.settle_probe(PROBE_GRACE);
+        }
+        Ok((guard, input))
     }
-}
 
-impl TermGuard {
+    /// Push the kitty flags once the probe says the terminal has them
+    /// (waiting up to `wait` for its answer).
+    fn settle_probe(&mut self, wait: Duration) {
+        let Some(probe) = &self.probe else { return };
+        match probe.recv_timeout(wait) {
+            Ok(Probe::Answer(true)) => {
+                self.probe = None;
+                self.kitty_keys = crossterm::execute!(
+                    std::io::stdout(),
+                    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                )
+                .is_ok();
+            }
+            Ok(Probe::Answer(false)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.probe = None,
+            Ok(Probe::Asking) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+
     /// Draw one frame, atomically on terminals with synchronized output.
     pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> std::io::Result<()> {
+        self.settle_probe(Duration::ZERO);
         crossterm::queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
         let drawn = self.terminal.draw(render).map(drop);
         // End the update even if the draw failed, or the terminal stays frozen.
@@ -71,12 +111,19 @@ impl Drop for TermGuard {
     }
 }
 
-/// Spawn the input thread. It stops when the receiver is dropped.
-pub fn spawn_input() -> mpsc::Receiver<Event> {
+/// Spawn the input thread: it asks the terminal about the kitty keyboard
+/// protocol (answering on `probe`), then forwards events. It stops when the
+/// receiver is dropped.
+fn spawn_input(probe: std::sync::mpsc::Sender<Probe>) -> mpsc::Receiver<Event> {
     let (tx, rx) = mpsc::channel(256);
     std::thread::Builder::new()
         .name("coroh-input".into())
         .spawn(move || {
+            // Blocks this thread only: until the answer, or 2 s (crossterm's
+            // timeout) on a terminal that never answers. Events that arrive
+            // meanwhile are kept for the loop below.
+            let _ = probe.send(Probe::Asking);
+            let _ = probe.send(Probe::Answer(matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true))));
             loop {
                 if tx.is_closed() {
                     break;

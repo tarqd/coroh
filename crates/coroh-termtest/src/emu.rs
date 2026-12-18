@@ -9,8 +9,12 @@
 //!   DA, sizes). The modern-terminal target.
 //!
 //! Tests run against every backend from [`all`].
+//!
+//! [`unresponsive`] adds terminals whose answers come late or never (serial
+//! consoles, some multiplexer setups, slow SSH links): see [`Unresponsive`].
 
 use std::fmt;
+use std::time::Duration;
 
 /// Terminal modes a well-behaved program restores when it exits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +43,11 @@ pub trait Emulator {
     fn modes(&self) -> Modes;
     /// Extra environment for programs run "inside" this terminal.
     fn env(&self) -> Vec<(&'static str, &'static str)>;
+    /// How long query answers take to reach the program (the link's round
+    /// trip). [`crate::Term`] holds replies back this long.
+    fn reply_delay(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// A constructor for each available backend.
@@ -57,6 +66,79 @@ pub fn all() -> Vec<(&'static str, Make)> {
         panic!("COROH_E2E_REQUIRE_GHOSTTY=1 but coroh-termtest was built without the `ghostty` feature");
     }
     v
+}
+
+/// Terminals that answer queries late or not at all, for the startup tests
+/// only. Not in [`all`]: the only thing they change is query answers, which
+/// matters at startup (and for late replies leaking in as keys), and every
+/// other test would pay the delays for nothing. Each wraps the most capable
+/// backend compiled in (libghostty-vt with `ghostty`, else vt100):
+/// - `silent`: vt100 answering nothing at all (a serial console, a
+///   multiplexer that swallows queries);
+/// - `laggy`: answers 300 ms late (a slow SSH link);
+/// - `late`: answers 2.5 s late, after crossterm's 2 s keyboard probe has
+///   given up, so the answers arrive unasked-for.
+pub fn unresponsive() -> Vec<(&'static str, Make)> {
+    vec![
+        ("silent", |c, r| Box::new(Unresponsive::new("silent", Box::new(Vt100::new(c, r)), None))),
+        ("laggy", |c, r| Box::new(Unresponsive::new("laggy", best(c, r), Some(Duration::from_millis(300))))),
+        ("late", |c, r| Box::new(Unresponsive::new("late", best(c, r), Some(Duration::from_millis(2500))))),
+    ]
+}
+
+/// The most capable backend compiled in.
+fn best(cols: u16, rows: u16) -> Box<dyn Emulator> {
+    #[cfg(feature = "ghostty")]
+    return Box::new(Ghostty::new(cols, rows));
+    #[cfg(not(feature = "ghostty"))]
+    Box::new(Vt100::new(cols, rows))
+}
+
+/// Another backend whose answers are delayed (`Some`) or dropped (`None`).
+pub struct Unresponsive {
+    name: &'static str,
+    inner: Box<dyn Emulator>,
+    delay: Option<Duration>,
+}
+
+impl Unresponsive {
+    pub fn new(name: &'static str, inner: Box<dyn Emulator>, delay: Option<Duration>) -> Self {
+        Self { name, inner, delay }
+    }
+}
+
+impl Emulator for Unresponsive {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        self.inner.feed(bytes);
+    }
+    fn take_replies(&mut self) -> Vec<u8> {
+        let r = self.inner.take_replies();
+        if self.delay.is_some() { r } else { Vec::new() }
+    }
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.inner.resize(cols, rows);
+    }
+    fn size(&self) -> (u16, u16) {
+        self.inner.size()
+    }
+    fn rows(&self) -> Vec<String> {
+        self.inner.rows()
+    }
+    fn cursor(&self) -> (u16, u16) {
+        self.inner.cursor()
+    }
+    fn modes(&self) -> Modes {
+        self.inner.modes()
+    }
+    fn env(&self) -> Vec<(&'static str, &'static str)> {
+        self.inner.env()
+    }
+    fn reply_delay(&self) -> Duration {
+        self.delay.unwrap_or_default()
+    }
 }
 
 /// The screen at one moment, for assertions and failure dumps.
@@ -372,6 +454,21 @@ mod tests {
             assert!(e.modes().alt_screen && e.modes().bracketed_paste, "{name}");
             e.feed(b"\x1b[?1049l");
             assert_eq!(e.rows()[..2], ["hello".to_owned(), "   x".to_owned()], "{name}");
+        }
+    }
+
+    #[test]
+    fn unresponsive_drops_or_delays_replies() {
+        for (name, make) in unresponsive() {
+            let mut e = make(20, 5);
+            e.feed(b"x\x1b[c");
+            let replies = e.take_replies();
+            assert_eq!(e.rows()[0], "x", "{name}");
+            if name == "silent" {
+                assert!(replies.is_empty() && e.reply_delay().is_zero(), "{name}");
+            } else {
+                assert!(!replies.is_empty() && !e.reply_delay().is_zero(), "{name}");
+            }
         }
     }
 
