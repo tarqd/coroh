@@ -1,24 +1,12 @@
 //! Persistent iroh identity: 32-byte secret key stored as hex, mode 0600.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-pub fn default_path() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .context("neither XDG_CONFIG_HOME nor HOME is set")?;
-    Ok(base.join("coroh").join("key"))
-}
-
-pub fn load_or_create(path: Option<&Path>) -> Result<iroh::SecretKey> {
-    let path = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_path()?,
-    };
+pub fn load_or_create(path: &Path) -> Result<iroh::SecretKey> {
     if path.exists() {
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let bytes = hex::decode(text.trim()).with_context(|| format!("{} is not hex", path.display()))?;
         let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
             bail!("{} must hold 32 bytes of hex", path.display());
@@ -29,7 +17,7 @@ pub fn load_or_create(path: Option<&Path>) -> Result<iroh::SecretKey> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    write_private(&path, &hex::encode(key.to_bytes()))?;
+    write_private(path, &hex::encode(key.to_bytes()))?;
     Ok(key)
 }
 

@@ -12,8 +12,9 @@ independent reviews found 25 issues (incl. a guest→shell newline injection and
 a host wedge); all fixed and re-verified with a hostile client.
 
 ```
-cargo build && target/debug/coroh host [--summon auto|approve|off] [--allow <peer-hex>] [-- <claude args>]
-target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
+cargo build && target/debug/coroh host [--room <room>] [--as <identity>] [--allow <peer>] [--join-code] [-- <claude args>]
+target/debug/coroh join <ticket> [code]   # waits for the host's approval; `coroh id` → your identity id
+target/debug/coroh id ls | room ls | peer ls  # identities / saved rooms / known peers (docs/identity.md)
 # keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice (chat) quits; the session ends with the agent
 # chat: plain text = human chat · "@claude …" = to agent · /who /summon /approve N /deny N /kick /lock /unlock /invite /rotate /help
 # testing without claude: coroh host --agent bash -- --norc   (hidden flag)
@@ -33,8 +34,10 @@ contract.
   with a fake agent; not yet watched in a real `coroh host` session.
 - Join = ticket (address) + host approval: the guest is shown a 4-symbol
   code and the host types `/admit CODE` (proto v6). `--join-code` keeps the
-  old shared code (`/kick` rotates it). Hosts get a fresh identity per
-  session unless `--key`. Next: allowlist file with scopes for automations.
+  old shared code (`/kick` rotates it). Identities are separate from
+  endpoints (docs/identity.md): proofs in Hello/Welcome, signed chat,
+  person/bot kind, saved rooms (`--room`) for stable tickets, known peers
+  and per-session `--allow` keyed by identity; no global allowlist.
   Per-guest mute was dropped (identities are free); `/summon off` stops all
   guests summoning claude, `/lock` keeps the session but refuses new joins.
   Wire protocol is v6.
@@ -98,8 +101,8 @@ goal. P2P over iroh — no central server.
 
 ## Decisions locked
 - **Name:** coroh.
-- **Networking:** iroh (host = hub, ticket to join, guest identity = iroh key +
-  allowlist). No relay server.
+- **Networking:** iroh (host = hub, ticket to join, fresh endpoint per
+  session; who you are is a separate signing identity). No relay server.
 - **Two channels:** human side-chat (free, p2p, never to the model) vs
   `@claude` (the only thing injected into the agent).
 - **Viewing:** default = our own integrated view from structured events; toggle =

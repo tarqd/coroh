@@ -3,12 +3,16 @@
 use anyhow::{Context, Result, bail};
 use coroh_mirror::ScreenMirror;
 use coroh_net::{CorohTicket, NetOptions, dial};
-use coroh_proto::{GuestMsg, HostMsg, PROTO_VERSION, Recipient, Role};
+use std::collections::HashMap;
+
+use coroh_proto::crypto::{Verified, verify_entry};
+use coroh_proto::text::clean_chat;
+use coroh_proto::{ChatEntry, EndpointId, GuestMsg, HostMsg, IdentityProof, MsgSig, PROTO_VERSION, Recipient, Role};
 use coroh_tui::{ChatUi, UiAction};
 use crossterm::event::Event;
 use tokio::sync::mpsc;
 
-use crate::{JoinArgs, host::apply_host_msg, keyfile, term};
+use crate::{JoinArgs, host::apply_host_msg, identity, term};
 
 /// Why the session ended, printed after the terminal is restored.
 enum End {
@@ -21,22 +25,29 @@ enum End {
 
 pub async fn run(a: JoinArgs) -> Result<()> {
     let ticket: CorohTicket = a.ticket.trim().parse().context("invalid ticket")?;
-    let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
+    let me_id = identity::resolve(a.identity.as_deref(), a.key.as_deref())?;
+    let name = a.name.clone().unwrap_or_else(|| me_id.display.clone());
+    // A fresh endpoint every session: who you are is the identity, proven
+    // for this connection to this room only.
+    let secret_key = iroh::SecretKey::generate();
+    let me = EndpointId(*secret_key.public().as_bytes());
+    let room = EndpointId(*ticket.addr.id.as_bytes());
 
     let mut code = a.code.clone();
     // Handshake before taking over the terminal, so waiting and denials
     // print plainly. Most hosts let you in by approval (you read them the
     // code you're shown); a host using a join code asks for one, and we
     // connect again with it.
-    let (conn, room_name, grid) = loop {
+    let (conn, grid, host_identity) = loop {
         if let Some(c) = &code
             && coroh_room::JoinCode::parse(c).is_none()
         {
             bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
         }
         eprintln!("coroh: connecting…");
-        let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), code: code.clone() };
-        let mut conn = dial(&ticket, hello, NetOptions { secret_key: secret_key.clone(), no_relay: a.no_relay })
+        let identity = IdentityProof::sign(&me_id.key, me_id.kind, &me, &room);
+        let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: name.clone(), code: code.clone(), identity };
+        let mut conn = dial(&ticket, hello, NetOptions { secret_key: Some(secret_key.clone()), no_relay: a.no_relay })
             .await
             .context("connecting to host")?;
         let mut first = conn.rx.recv().await.context("waiting for the host")?;
@@ -61,11 +72,16 @@ pub async fn run(a: JoinArgs) -> Result<()> {
             };
         }
         match first {
-            Some(HostMsg::Welcome { proto, room_name, grid, .. }) => {
+            Some(HostMsg::Welcome { proto, grid, host_proof, .. }) => {
                 if proto != PROTO_VERSION {
                     bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
                 }
-                break (conn, clean(&room_name), grid.clamped());
+                // Who's hosting, proven to this connection. Without it, hang up.
+                if !host_proof.verify(&room, &me) {
+                    conn.conn.close(0u32.into(), b"bad host proof");
+                    bail!("the host's identity proof doesn't check out; disconnected");
+                }
+                break (conn, grid.clamped(), host_proof.identity);
             }
             Some(HostMsg::NeedCode) if code.is_none() => {
                 eprintln!("coroh: this host lets guests in with a join code.");
@@ -76,7 +92,13 @@ pub async fn run(a: JoinArgs) -> Result<()> {
             None => bail!("host closed the connection"),
         }
     };
-    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, me, .. } = conn;
+    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, .. } = conn;
+    let known = identity::peers().unwrap_or_default();
+    let status = match known.iter().find(|p| p.id == host_identity) {
+        Some(p) => format!("{} ✓ is hosting · as {name}", p.label),
+        None => format!("as {name}"),
+    };
+    let mut checker = EntryChecker { room, last: HashMap::new() };
 
     // FrameReceiver::recv is not cancel-safe; give it its own task.
     let (net_tx, mut net_rx) = mpsc::channel::<Result<HostMsg, String>>(1024);
@@ -99,7 +121,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
 
     let mut ui = ChatUi::new(Role::Guest);
     ui.set_me(me);
-    ui.set_connection_status(format!("in {} as {me}", clean(&room_name)));
+    ui.set_connection_status(status);
     let mut screen = ScreenMirror::new(grid);
 
     let mut guard = term::TermGuard::enter()?;
@@ -123,14 +145,16 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                 match action {
                     Some(UiAction::Quit) => break End::Quit,
                     Some(UiAction::SendLine(text)) => {
-                        client_ref += 1;
-                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, to: Recipient::Room, text }).await {
+                        if let Some(msg) = signed_chat(&me_id.key, &room, &me, &mut client_ref, Recipient::Room, &text)
+                            && let Err(e) = tx.send(&msg).await
+                        {
                             break End::Error(format!("send failed: {e}"));
                         }
                     }
                     Some(UiAction::Ask(text)) => {
-                        client_ref += 1;
-                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, to: Recipient::Agent, text }).await {
+                        if let Some(msg) = signed_chat(&me_id.key, &room, &me, &mut client_ref, Recipient::Agent, &text)
+                            && let Err(e) = tx.send(&msg).await
+                        {
                             break End::Error(format!("send failed: {e}"));
                         }
                     }
@@ -154,6 +178,14 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                         HostMsg::Kicked { reason } => break End::Kicked(reason),
                         HostMsg::Denied { reason } => break End::Kicked(reason),
                         HostMsg::AgentExited { .. } => break End::AgentExited,
+                        HostMsg::Chat(e) => {
+                            checker.check(&mut ui, std::slice::from_ref(&e));
+                            apply_host_msg(&mut ui, HostMsg::Chat(e));
+                        }
+                        HostMsg::ChatHistory(h) => {
+                            checker.check(&mut ui, &h);
+                            apply_host_msg(&mut ui, HostMsg::ChatHistory(h));
+                        }
                         // Resize: a fresh Snapshot follows; nothing to do.
                         other => apply_host_msg(&mut ui, other),
                     },
@@ -198,6 +230,59 @@ pub async fn run(a: JoinArgs) -> Result<()> {
         }
         End::Kicked(r) => bail!("removed from the room: {}", clean(&r)),
         End::Error(e) => bail!("connection lost: {e}"),
+    }
+}
+
+/// Clean, number and sign a chat line, as the room expects it (it refuses
+/// text that isn't already clean, since it can't change signed text).
+/// `None` if nothing's left to send.
+fn signed_chat(
+    key: &coroh_proto::crypto::SigningKey,
+    room: &EndpointId,
+    me: &EndpointId,
+    client_ref: &mut u64,
+    to: Recipient,
+    raw: &str,
+) -> Option<GuestMsg> {
+    let text = clean_chat(to, raw);
+    if text.is_empty() {
+        return None;
+    }
+    *client_ref += 1;
+    let sig = MsgSig::sign(key, room, me, *client_ref, to, &text);
+    Some(GuestMsg::Chat { client_ref: *client_ref, to, text, sig })
+}
+
+/// Checks every chat entry's signature, and that each sender's counter goes
+/// up (a repeat is a replay). Chat shows in the agent's transcript, which
+/// the host draws, so a bad line can only be flagged beside it.
+struct EntryChecker {
+    room: EndpointId,
+    last: HashMap<EndpointId, u64>,
+}
+
+impl EntryChecker {
+    fn check(&mut self, ui: &mut ChatUi, entries: &[ChatEntry]) {
+        for e in entries {
+            let ok = match verify_entry(e, &self.room) {
+                Verified::System => true,
+                Verified::Bad => false,
+                Verified::By(_) => {
+                    let s = e.signed.as_ref().expect("verified entries are signed");
+                    let fresh = self.last.get(&s.endpoint).is_none_or(|l| s.seq > *l);
+                    if fresh {
+                        self.last.insert(s.endpoint, s.seq);
+                    }
+                    fresh
+                }
+            };
+            if !ok {
+                ui.notice(format!(
+                    "unverified message shown as from {}: the host may have changed or made it up",
+                    clean(&e.from_name)
+                ));
+            }
+        }
     }
 }
 

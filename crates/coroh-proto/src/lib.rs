@@ -1,7 +1,10 @@
 //! coroh wire protocol: the frames exchanged between a host daemon and guests.
 //!
 //! This crate is the **seam** every other crate builds on. It owns:
-//! - identity + ordering primitives ([`PeerId`], [`Seq`], [`MsgId`]),
+//! - who's who: [`EndpointId`] (a connection's transport key) and
+//!   [`IdentityId`] (a person's or bot's long-lived key), plus the signed
+//!   proofs that tie them together ([`crypto`]; docs/identity.md),
+//! - ordering primitives ([`Seq`], [`MsgId`]),
 //! - the two directional message enums ([`GuestMsg`] guest→host, [`HostMsg`]
 //!   host→guest),
 //! - the length-prefixed postcard codec ([`codec`]).
@@ -17,6 +20,10 @@
 use serde::{Deserialize, Serialize};
 
 pub mod codec;
+pub mod crypto;
+pub mod text;
+
+pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
 pub const PROTO_VERSION: u16 = 6;
@@ -25,24 +32,65 @@ pub const PROTO_VERSION: u16 = 6;
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
-/// A participant's identity: the 32-byte iroh public key (ed25519).
-/// The host is a peer too. `Display` shows a short hex prefix for UIs.
+/// A connection's transport key: the 32-byte iroh public key (ed25519) that
+/// QUIC/TLS authenticates. Fresh per session (a saved room keeps its own).
+/// Who is behind it is an [`IdentityId`], proven separately.
+/// `Display` shows a short hex prefix for UIs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PeerId(pub [u8; 32]);
+pub struct EndpointId(pub [u8; 32]);
 
-impl PeerId {
+impl EndpointId {
     pub fn short(&self) -> String {
         hex::encode(&self.0[..4])
     }
 }
-impl std::fmt::Display for PeerId {
+impl std::fmt::Display for EndpointId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.short())
     }
 }
-impl std::fmt::Debug for PeerId {
+impl std::fmt::Debug for EndpointId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PeerId({})", self.short())
+        write!(f, "EndpointId({})", self.short())
+    }
+}
+
+/// A person's or bot's long-lived key (ed25519 public key). It never touches
+/// the network: it signs proofs that tie it to endpoints ([`crypto`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IdentityId(pub [u8; 32]);
+
+impl IdentityId {
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..4])
+    }
+}
+impl std::fmt::Display for IdentityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.short())
+    }
+}
+impl std::fmt::Debug for IdentityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IdentityId({})", self.short())
+    }
+}
+
+/// What an identity says it is. Self-declared (signed, so nothing in between
+/// can change it); a host's own setting for a known peer wins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Person,
+    Bot,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Person => "person",
+            Kind::Bot => "bot",
+        }
     }
 }
 
@@ -91,7 +139,10 @@ pub enum Role {
 /// A member as shown in presence lists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
-    pub peer: PeerId,
+    /// This connection. One identity can have several (instances).
+    pub peer: EndpointId,
+    pub identity: IdentityId,
+    pub kind: Kind,
     pub name: String,
     pub role: Role,
 }
@@ -158,11 +209,15 @@ pub struct ChatEntry {
     pub seq: Seq,
     pub ts_ms: TimestampMs,
     /// `None` for system lines.
-    pub from: Option<PeerId>,
+    pub from: Option<EndpointId>,
     /// Display name at time of sending (names aren't unique; `from` is).
     pub from_name: String,
     pub kind: ChatKind,
     pub text: String,
+    /// The sender's signature over this line (chat lines; `None` for system
+    /// lines). Lets anyone check who wrote it without trusting the host:
+    /// [`crypto::verify_entry`].
+    pub signed: Option<Signed>,
 }
 
 /// What someone is drafting, for "is typing" indicators. Sent when it
@@ -190,20 +245,22 @@ pub enum Recipient {
 /// guest → host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuestMsg {
-    /// First frame on a connection. `code` is the room's join code as the
-    /// user typed it (the host normalizes case/dashes/look-alikes). The ticket
-    /// only says where the room is; the code is what admits you, and the host
-    /// rotates it on every kick. Identity comes from the transport (iroh key),
-    /// never from this frame.
+    /// First frame on a connection. `code` is a join code as the user typed
+    /// it, for rooms that use one (the host normalizes case/dashes/
+    /// look-alikes). The endpoint comes from the transport; `identity`
+    /// proves who is behind it, for this room only.
     Hello {
         proto: u16,
         name: String,
         code: Option<String>,
+        identity: IdentityProof,
     },
     /// A line the guest typed, for `to`. A `Room` line starting with `/` is a
-    /// command. `client_ref` is echoed back nowhere today; reserved for
-    /// client-side dedupe.
-    Chat { client_ref: u64, to: Recipient, text: String },
+    /// command. `client_ref` is the sender's own counter on this connection
+    /// (it must go up) and `sig` signs the line ([`crypto::chat_message`]);
+    /// `text` must already be clean ([`text::clean_chat`]): the host refuses
+    /// a line rather than change signed text.
+    Chat { client_ref: u64, to: Recipient, text: String, sig: MsgSig },
     /// Polite leave.
     Bye,
     /// What this guest is drafting (never the text).
@@ -217,9 +274,12 @@ pub enum HostMsg {
     /// and a `Snapshot` before any `Output`.
     Welcome {
         proto: u16,
-        you: PeerId,
-        host: PeerId,
-        room_name: String,
+        you: EndpointId,
+        /// The room's endpoint (the host's member id).
+        host: EndpointId,
+        /// Who is hosting, proven for this connection. A guest must check it
+        /// ([`HostProof::verify`]) and hang up if it fails.
+        host_proof: HostProof,
         grid: GridSize,
     },
     /// Hello rejected (wrong join code, not allowlisted, proto mismatch, kicked).
@@ -252,7 +312,7 @@ pub enum HostMsg {
     /// `locked`: no new guests can join (`/lock`).
     RoomState { summon: Summon, locked: bool },
     /// Someone else's drafting state (relayed, throttled, never the text).
-    Typing { from: PeerId, name: String, typing: Typing },
+    Typing { from: EndpointId, name: String, typing: Typing },
     /// The host lets guests in by approval: show the guest `code` and wait.
     /// The guest tells the host the code (out of band); the host types it to
     /// admit them (`/admit CODE`), and `Welcome` follows. `Denied` if the
@@ -269,8 +329,14 @@ pub enum HostMsg {
 /// A guest waiting for the host's approval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequest {
-    pub peer: PeerId,
+    pub peer: EndpointId,
+    pub identity: IdentityId,
+    /// After the host's own setting for a known peer.
+    pub kind: Kind,
+    /// The host's own label for a known peer, else the name they gave.
     pub name: String,
+    /// A peer the host saved (`coroh peer`): `name` is the host's label.
+    pub known: bool,
 }
 
 #[cfg(test)]
@@ -284,10 +350,11 @@ mod tests {
             HostMsg::Chat(ChatEntry {
                 seq: 1,
                 ts_ms: 2,
-                from: Some(PeerId([7; 32])),
+                from: Some(EndpointId([7; 32])),
                 from_name: "alice".into(),
                 kind: ChatKind::ToAgent { id: 3, status: DeliveryStatus::Sent },
                 text: "@claude add a cache".into(),
+                signed: None,
             }),
         ];
         for m in msgs {
@@ -296,7 +363,9 @@ mod tests {
             assert_eq!(used, b.len());
             assert_eq!(back, m);
         }
-        let g = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), code: Some("K7QM-3XPD".into()) };
+        let key = crypto::SigningKey::from_bytes(&[4; 32]);
+        let identity = IdentityProof::sign(&key, Kind::Person, &EndpointId([1; 32]), &EndpointId([2; 32]));
+        let g = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), code: Some("K7QM-3XPD".into()), identity };
         let b = codec::encode(&g).unwrap();
         assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, g);
     }

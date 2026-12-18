@@ -16,6 +16,7 @@
 mod bridge;
 mod guest;
 mod host;
+mod identity;
 mod keyfile;
 mod plugin;
 mod term;
@@ -41,8 +42,13 @@ enum Cmd {
     Host(HostArgs),
     /// Join a hosted session with a ticket.
     Join(JoinArgs),
-    /// Print this machine's coroh peer id (for a host's --allow list).
+    /// Your identities: `coroh id` prints yours (to give a host); `new`,
+    /// `ls`, `name`, `rm`, `default`.
     Id(IdArgs),
+    /// Saved rooms: a room keeps its ticket across sessions.
+    Room(RoomArgs),
+    /// Known peers: your labels for other people's and bots' identities.
+    Peer(PeerArgs),
     /// Talk to a running host's chat bridge (used by the coroh Claude Code mod).
     #[command(hide = true)]
     Bridge(BridgeArgs),
@@ -71,19 +77,20 @@ pub enum BridgeCmd {
 
 #[derive(clap::Args)]
 pub struct HostArgs {
-    /// Your display name.
-    #[arg(long, default_value_t = default_name())]
-    pub name: String,
+    /// Your display name for this session. Default: your identity's
+    /// (`coroh id name`).
+    #[arg(long)]
+    pub name: Option<String>,
     /// Agent program to run instead of `claude` (testing / other agents).
     #[arg(long, hide = true, default_value = "claude")]
     pub agent: String,
-    /// Room name shown to guests.
-    #[arg(long, default_value = "coroh")]
-    pub room: String,
-    /// Only allow these peer ids (64-hex, from `coroh id`). Repeatable.
-    /// Without it, anyone holding the ticket may join.
-    #[arg(long = "allow", value_name = "PEER_HEX")]
+    /// Let this peer in without asking, this session: a known peer's label
+    /// (`coroh peer ls`) or an identity id. Repeatable. Everyone else asks.
+    #[arg(long = "allow", value_name = "PEER")]
     pub allow: Vec<String>,
+    /// Like --allow, for each line of FILE (label or id; `#` comments).
+    #[arg(long, value_name = "FILE")]
+    pub allow_from_file: Option<PathBuf>,
     /// Who may summon claude with @claude at start (change later with /summon).
     #[arg(long, value_enum, default_value_t = SummonMode::Auto)]
     pub summon: SummonMode,
@@ -93,14 +100,16 @@ pub struct HostArgs {
     /// Claude Code sessions dir (for --deliver claude).
     #[arg(long)]
     pub sessions_dir: Option<PathBuf>,
-    /// Keep this session at a stable address: use (or create) this identity
-    /// key file. Default: a fresh identity, and so a fresh ticket, every
-    /// session (several sessions can run at once).
-    #[arg(long)]
+    /// Host a saved room (`coroh room new standup` first), so it keeps one
+    /// ticket across sessions. Default: a fresh room every session.
+    #[arg(long, value_name = "ROOM")]
+    pub room: Option<String>,
+    /// Host as this identity (`coroh id ls`). Default: your default identity.
+    #[arg(long = "as", value_name = "IDENTITY", env = "COROH_IDENTITY", conflicts_with = "key")]
+    pub identity: Option<String>,
+    /// Host as the identity in this key file, which you manage yourself.
+    #[arg(long, value_name = "FILE")]
     pub key: Option<PathBuf>,
-    /// A fresh identity for this session (the default; kept for scripts).
-    #[arg(long, hide = true, conflicts_with = "key")]
-    pub ephemeral: bool,
     /// Admit guests with a shared join code instead of approving each one
     /// (for when you can't be there to approve, e.g. unattended hosting).
     #[arg(long)]
@@ -165,15 +174,16 @@ pub struct JoinArgs {
     /// Usually not needed: the host lets you in. Asked for if the host
     /// wants one.
     pub code: Option<String>,
-    /// Your display name.
-    #[arg(long, default_value_t = default_name())]
-    pub name: String,
-    /// Identity key file (created if missing). Default: ~/.config/coroh/key.
+    /// Your display name for this session. Default: your identity's
+    /// (`coroh id name`).
     #[arg(long)]
+    pub name: Option<String>,
+    /// Join as this identity (`coroh id ls`). Default: your default identity.
+    #[arg(long = "as", value_name = "IDENTITY", env = "COROH_IDENTITY", conflicts_with = "key")]
+    pub identity: Option<String>,
+    /// Join as the identity in this key file, which you manage yourself.
+    #[arg(long, value_name = "FILE")]
     pub key: Option<PathBuf>,
-    /// Use a fresh throwaway identity instead of the key file.
-    #[arg(long, conflicts_with = "key")]
-    pub ephemeral: bool,
     /// Disable iroh relays/discovery (direct addresses only, e.g. LAN).
     #[arg(long)]
     pub no_relay: bool,
@@ -181,12 +191,79 @@ pub struct JoinArgs {
 
 #[derive(clap::Args)]
 pub struct IdArgs {
-    #[arg(long)]
-    pub key: Option<PathBuf>,
+    #[command(subcommand)]
+    pub cmd: Option<IdCmd>,
 }
 
-fn default_name() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "anon".into())
+#[derive(Subcommand)]
+pub enum IdCmd {
+    /// Print an identity's id (default: your default identity).
+    Show { identity: Option<String> },
+    /// Make a new identity (e.g. one per bot). The first is your default.
+    New {
+        identity: String,
+        /// Its display name. Default: the identity name.
+        #[arg(long)]
+        name: Option<String>,
+        /// It's a bot, not a person: others see it marked (bot).
+        #[arg(long)]
+        bot: bool,
+    },
+    /// List identities: name, display name, kind, id.
+    Ls,
+    /// Set a display name: `coroh id name "Tarq"` (your default identity)
+    /// or `coroh id name ci-bot "CI bot"`.
+    Name {
+        #[arg(num_args = 1..=2, required = true, value_names = ["IDENTITY", "NAME"])]
+        args: Vec<String>,
+    },
+    /// Make this identity the one used without --as.
+    Default { identity: String },
+    /// Delete an identity's key (its id is gone for good).
+    Rm { identity: String },
+}
+
+#[derive(clap::Args)]
+pub struct RoomArgs {
+    #[command(subcommand)]
+    pub cmd: RoomCmd,
+}
+
+#[derive(Subcommand)]
+pub enum RoomCmd {
+    /// Save a new room; host it with `coroh host --room NAME`.
+    New { room: String },
+    /// List saved rooms.
+    Ls,
+    /// Delete a saved room (its ticket stops working for good).
+    Rm { room: String },
+}
+
+#[derive(clap::Args)]
+pub struct PeerArgs {
+    #[command(subcommand)]
+    pub cmd: PeerCmd,
+}
+
+#[derive(Subcommand)]
+pub enum PeerCmd {
+    /// Save an identity id under a label (they get it from `coroh id`).
+    Add {
+        label: String,
+        id: String,
+        /// Mark them a bot, whatever they say they are.
+        #[arg(long)]
+        bot: bool,
+        /// The label already holds another key: replace it with this one
+        /// (only if they told you their key changed). Keeps the label's
+        /// other settings.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List known peers.
+    Ls,
+    /// Forget a known peer.
+    Rm { label: String },
 }
 
 fn init_logging(path: Option<&PathBuf>) -> Result<()> {
@@ -211,12 +288,85 @@ async fn main() -> Result<()> {
         Cmd::Host(a) => host::run(a).await,
         Cmd::Join(a) => guest::run(a).await,
         Cmd::Bridge(a) => bridge::run_client(a).await,
-        Cmd::Id(a) => {
-            let key = keyfile::load_or_create(a.key.as_deref())?;
-            println!("{}", hex::encode(key.public().as_bytes()));
-            Ok(())
-        }
+        Cmd::Id(a) => run_id(a),
+        Cmd::Room(a) => run_room(a),
+        Cmd::Peer(a) => run_peer(a),
     }
+}
+
+fn run_id(a: IdArgs) -> Result<()> {
+    match a.cmd.unwrap_or(IdCmd::Show { identity: None }) {
+        IdCmd::Show { identity: i } => {
+            let id = identity::resolve(i.as_deref(), None)?;
+            println!("{}", identity::hex_id(&id.id()));
+        }
+        IdCmd::New { identity: i, name, bot } => {
+            let kind = if bot { coroh_proto::Kind::Bot } else { coroh_proto::Kind::Person };
+            let id = identity::create(&i, name.as_deref(), kind)?;
+            println!("{}", identity::hex_id(&id.id()));
+        }
+        IdCmd::Ls => {
+            let default = identity::default_name()?;
+            for id in identity::list()? {
+                let mark = if default.as_deref() == Some(id.name.as_str()) { "  (default)" } else { "" };
+                println!(
+                    "{:<16} {:<20} {:<6} {}{mark}",
+                    id.name,
+                    id.display,
+                    id.kind.as_str(),
+                    identity::hex_id(&id.id())
+                );
+            }
+        }
+        IdCmd::Name { args } => {
+            let (i, n) = match args.as_slice() {
+                [n] => (identity::resolve(None, None)?.name, n),
+                [i, n] => (i.clone(), n),
+                _ => unreachable!("clap: 1..=2 args"),
+            };
+            identity::set_display_name(&i, n)?;
+        }
+        IdCmd::Default { identity: i } => identity::set_default(&i)?,
+        IdCmd::Rm { identity: i } => identity::remove(&i)?,
+    }
+    Ok(())
+}
+
+fn run_room(a: RoomArgs) -> Result<()> {
+    match a.cmd {
+        RoomCmd::New { room } => {
+            identity::room_create(&room)?;
+        }
+        RoomCmd::Ls => {
+            for r in identity::room_list()? {
+                println!("{}", r.name);
+            }
+        }
+        RoomCmd::Rm { room } => identity::room_remove(&room)?,
+    }
+    Ok(())
+}
+
+fn run_peer(a: PeerArgs) -> Result<()> {
+    match a.cmd {
+        PeerCmd::Add { label, id, bot, replace } => {
+            let Some(id) = identity::parse_identity_id(&id) else {
+                anyhow::bail!("{id}: an identity id is 64 hex characters (from `coroh id`)");
+            };
+            identity::add_peer(&label, id, replace)?;
+            if bot {
+                identity::set_peer_kind(&label, coroh_proto::Kind::Bot)?;
+            }
+        }
+        PeerCmd::Ls => {
+            for p in identity::peers()? {
+                let kind = p.kind.map(|k| k.as_str()).unwrap_or("");
+                println!("{:<16} {:<6} {}", p.label, kind, identity::hex_id(&p.id));
+            }
+        }
+        PeerCmd::Rm { label } => identity::remove_peer(&label)?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]

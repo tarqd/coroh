@@ -908,11 +908,11 @@ fn multiline_input_shift_enter_and_arrows() {
 #[test]
 fn typing_is_announced_and_shown_where_drafts_are_hidden() {
     use std::time::{Duration as D, Instant};
-    let host_id = PeerId([9; 32]);
-    let alice = PeerId([1; 32]);
+    let host_id = EndpointId([9; 32]);
+    let alice = EndpointId([1; 32]);
     let members = vec![
-        Member { peer: host_id, name: "tarq".into(), role: Role::Host },
-        Member { peer: alice, name: "alice".into(), role: Role::Guest },
+        Member { peer: host_id, identity: coroh_proto::IdentityId(host_id.0), kind: coroh_proto::Kind::Person, name: "tarq".into(), role: Role::Host },
+        Member { peer: alice, identity: coroh_proto::IdentityId(alice.0), kind: coroh_proto::Kind::Person, name: "alice".into(), role: Role::Guest },
     ];
 
     // Outbound: the first key announces, Ctrl-] re-announces the new mode,
@@ -968,7 +968,7 @@ fn typing_is_announced_and_shown_where_drafts_are_hidden() {
     let mut h = ui(Role::Host);
     h.set_presence(members.clone());
     h.set_typing(alice, "alice".into(), Typing::Room);
-    h.set_typing(PeerId([2; 32]), "bob".into(), Typing::Agent);
+    h.set_typing(EndpointId([2; 32]), "bob".into(), Typing::Agent);
     assert!(bar(&mut h).contains("alice and bob are typing…"), "{:?}", bar(&mut h));
     h.set_presence(members.clone()); // bob isn't a member: dropped
     assert!(bar(&mut h).contains("alice is typing…"));
@@ -984,7 +984,7 @@ fn typing_is_announced_and_shown_where_drafts_are_hidden() {
 #[test]
 fn invite_box_opens_on_start_copies_and_closes() {
     let mut u = ui(Role::Host);
-    u.set_presence(vec![Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host }]);
+    u.set_presence(vec![Member { peer: EndpointId([9; 32]), identity: coroh_proto::IdentityId(EndpointId([9; 32]).0), kind: coroh_proto::Kind::Person, name: "tarq".into(), role: Role::Host }]);
     // No invite yet: Ctrl-\ does nothing (and never reaches the agent).
     assert_eq!(u.handle_key(ctrl('\\')), None);
     assert!(!u.invite_shown());
@@ -1068,8 +1068,8 @@ fn invite_box_opens_on_start_copies_and_closes() {
 
 #[test]
 fn the_bar_names_who_else_is_here() {
-    let host_m = Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host };
-    let g = |b: u8, n: &str| Member { peer: PeerId([b; 32]), name: n.into(), role: Role::Guest };
+    let host_m = Member { peer: EndpointId([9; 32]), identity: coroh_proto::IdentityId(EndpointId([9; 32]).0), kind: coroh_proto::Kind::Person, name: "tarq".into(), role: Role::Host };
+    let g = |b: u8, n: &str| Member { peer: EndpointId([b; 32]), identity: coroh_proto::IdentityId(EndpointId([b; 32]).0), kind: coroh_proto::Kind::Person, name: n.into(), role: Role::Guest };
     let p = parser(4, 80, b"");
     let mut h = ui(Role::Host);
     let bar = |u: &mut ChatUi| row_text(&render(u, p.screen(), 80, 4 + BAR_ROWS).buf, 4);
@@ -1081,7 +1081,7 @@ fn the_bar_names_who_else_is_here() {
     assert!(bar(&mut h).contains("with a, b, c +2"), "{:?}", bar(&mut h));
     // A guest: everyone but itself.
     let mut u = ui(Role::Guest);
-    u.set_me(PeerId([1; 32]));
+    u.set_me(EndpointId([1; 32]));
     u.set_presence(vec![host_m.clone(), g(1, "alice")]);
     assert!(bar(&mut u).contains("with tarq") && !bar(&mut u).contains("alice"), "{:?}", bar(&mut u));
 }
@@ -1121,7 +1121,7 @@ fn host_at_claude_from_chat_is_typed_into_claude() {
 #[test]
 fn approval_invite_admit_card_and_join_requests() {
     let mut u = ui(Role::Host);
-    u.set_presence(vec![Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host }]);
+    u.set_presence(vec![Member { peer: EndpointId([9; 32]), identity: coroh_proto::IdentityId(EndpointId([9; 32]).0), kind: coroh_proto::Kind::Person, name: "tarq".into(), role: Role::Host }]);
     // An approval room's invite is just the address, and says how people
     // get in.
     u.set_invite("corohticket".into(), None);
@@ -1134,13 +1134,20 @@ fn approval_invite_admit_card_and_join_requests() {
     assert_eq!(u.take_copied(), Some("coroh join corohticket".into()));
 
     // Someone asks: the bar says so (never their code), keys stay Claude's.
-    let req = |n: &str, b: u8| coroh_proto::JoinRequest { peer: PeerId([b; 32]), name: n.into() };
+    let req = |n: &str, b: u8| coroh_proto::JoinRequest { peer: EndpointId([b; 32]), identity: coroh_proto::IdentityId(EndpointId([b; 32]).0), kind: coroh_proto::Kind::Person, name: n.into(), known: false };
     u.set_requests(vec![req("alice", 1)]);
     let bar = rows(&mut u)[24].clone();
     assert!(bar.contains("alice is asking to join · ^\\ let in") && bar.matches("let in").count() == 1, "{bar:?}");
     assert_eq!(u.handle_key(key(KeyCode::Char('x'))), Some(UiAction::PtyInput(b"x".to_vec())));
     u.set_requests(vec![req("alice", 1), req("bob", 2)]);
     assert!(rows(&mut u)[24].contains("alice and bob are asking to join"));
+    // A known peer (the host's own label) is marked.
+    u.set_requests(vec![coroh_proto::JoinRequest { peer: EndpointId([3; 32]), identity: coroh_proto::IdentityId(EndpointId([3; 32]).0), kind: coroh_proto::Kind::Person, name: "carol".into(), known: true }]);
+    assert!(rows(&mut u)[24].contains("carol ✓ is asking to join"));
+    u.handle_key(ctrl('\\'));
+    assert!(rows(&mut u).join("\n").contains("carol ✓ (known peer, "));
+    u.handle_key(key(KeyCode::Esc));
+    u.set_requests(vec![req("alice", 1), req("bob", 2)]);
 
     // Ctrl-\ opens the admit card (not the invite): who's waiting + a field.
     u.handle_key(ctrl('\\'));
@@ -1178,4 +1185,25 @@ fn approval_invite_admit_card_and_join_requests() {
     // With no one waiting, Ctrl-\ is the invite again.
     u.handle_key(ctrl('\\'));
     assert!(u.invite_shown());
+}
+
+#[test]
+fn presence_groups_instances_and_marks_bots() {
+    use coroh_proto::{IdentityId, Kind};
+    let mut u = ChatUi::new(Role::Host);
+    let m = |b: u8, id: u8, n: &str, kind: Kind, role: Role| Member {
+        peer: EndpointId([b; 32]),
+        identity: IdentityId([id; 32]),
+        kind,
+        name: n.into(),
+        role,
+    };
+    u.set_presence(vec![
+        m(9, 9, "tarq", Kind::Person, Role::Host),
+        m(1, 1, "ci", Kind::Bot, Role::Guest),
+        m(2, 2, "alice", Kind::Person, Role::Guest),
+        m(3, 1, "ci", Kind::Bot, Role::Guest),
+        m(4, 1, "ci", Kind::Bot, Role::Guest),
+    ]);
+    assert_eq!(presence_names(&u), ["ci (bot) ×3", "alice"]);
 }

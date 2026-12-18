@@ -11,6 +11,8 @@ postcard.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+ed25519-dalek = "3"
+serde_bytes = "0.11.19"
 
 [dev-dependencies]
 tokio.workspace = true

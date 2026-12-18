@@ -19,6 +19,12 @@ fn hello(name: &str) -> GuestMsg {
         proto: coroh_proto::PROTO_VERSION,
         name: name.into(),
         code: Some("ABCD-1234".into()),
+        // Transport only: the room checks proofs, not the net layer.
+        identity: coroh_proto::IdentityProof::Direct {
+            identity: coroh_proto::IdentityId([1; 32]),
+            kind: coroh_proto::Kind::Person,
+            sig: coroh_proto::Sig([0; 64]),
+        },
     }
 }
 
@@ -78,6 +84,7 @@ async fn host_guest_exchange() {
         client_ref: 1,
         to: coroh_proto::Recipient::Room,
         text: "hi".into(),
+        sig: coroh_proto::MsgSig::Direct(coroh_proto::Sig([0; 64])),
     };
     guest.tx.send(&chat).await.unwrap();
     assert_eq!(timed(hc.rx.recv()).await.unwrap().unwrap(), chat);

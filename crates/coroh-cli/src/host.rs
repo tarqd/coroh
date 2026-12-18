@@ -26,18 +26,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use coroh_mirror::{CommandSpec, MirrorEvent, PtyHost, ScreenMirror};
 use coroh_net::{FrameSender, HostEndpoint, NetOptions};
-use coroh_proto::{DeliveryStatus, GridSize, GuestMsg, HostMsg, PeerId, Role};
+use coroh_proto::{DeliveryStatus, EndpointId, GridSize, GuestMsg, HostMsg, IdentityId, Role};
 use coroh_room::delivery::{ClaudeSocket, ClaudeTarget, DeliveryAdapter, PtyStdin};
-use coroh_room::{AgentMessage, Effect, JoinCode, Room, RoomConfig, RoomInput, Target};
+use coroh_room::{AgentMessage, Effect, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, Target};
 use coroh_tui::{ChatUi, UiAction};
 use crossterm::event::Event;
 use iroh::endpoint::Connection;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{DeliverMode, HostArgs, bridge, keyfile, plugin, term};
+use crate::{DeliverMode, HostArgs, bridge, identity, keyfile, plugin, term};
 
 /// Rows the TUI reserves below the agent pane before its first draw tells us
 /// the real pane size (the bar).
@@ -65,18 +65,18 @@ const DELIVERY_QUEUE: usize = 64;
 /// Into the room loop.
 enum LoopIn {
     Connected {
-        peer: PeerId,
+        peer: EndpointId,
         generation: u64,
         out: mpsc::Sender<Out>,
         conn: Connection,
     },
     Guest {
-        peer: PeerId,
+        peer: EndpointId,
         generation: u64,
         msg: GuestMsg,
     },
     Disconnected {
-        peer: PeerId,
+        peer: EndpointId,
         generation: u64,
     },
     Input(RoomInput),
@@ -84,6 +84,7 @@ enum LoopIn {
 }
 
 /// Into the host UI.
+#[allow(clippy::large_enum_variant)] // HostMsg is big; these queues are short
 enum UiIn {
     Msg(HostMsg),
     /// The join code changed (`/rotate`, `/kick`).
@@ -93,6 +94,7 @@ enum UiIn {
 }
 
 /// Into a guest writer task.
+#[allow(clippy::large_enum_variant)]
 enum Out {
     Msg(HostMsg),
     /// Start (or restart) the mirror stream: snapshot, then output deltas.
@@ -108,13 +110,30 @@ struct GuestSlot {
 }
 
 pub async fn run(a: HostArgs) -> Result<()> {
-    // A fresh identity per session unless --key: the endpoint id is the
-    // room's address, so sessions never collide.
-    let secret_key = match &a.key {
-        Some(path) => Some(keyfile::load_or_create(Some(path))?),
-        None => None,
+    // Who's hosting (signs for each guest, and the host's chat lines), and
+    // where: a saved room keeps its address (ticket); otherwise a fresh one
+    // every session. A saved room is held for the whole session.
+    let me_id = identity::resolve(a.identity.as_deref(), a.key.as_deref())?;
+    let (room_key, _lock) = match &a.room {
+        Some(name) => {
+            let r = identity::room_load(name)?;
+            let lock = identity::lock_for_hosting(&r.key_path, &format!("room {name}"))?;
+            (Some(r.key), Some(lock))
+        }
+        None => (None, None),
     };
-    let allowlist = parse_allowlist(&a.allow)?;
+    let host_name = a.name.clone().unwrap_or_else(|| me_id.display.clone());
+    let known_peers = identity::peers()?;
+    let mut allow: HashSet<IdentityId> = HashSet::new();
+    for spec in &a.allow {
+        allow.insert(identity::resolve_peer(spec, &known_peers).context("--allow")?);
+    }
+    if let Some(f) = &a.allow_from_file {
+        let text = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        allow.extend(identity::parse_allow_file(&text, &known_peers).with_context(|| f.display().to_string())?);
+    }
+    let known: HashMap<IdentityId, KnownPeer> =
+        known_peers.into_iter().map(|p| (p.id, KnownPeer { label: p.label, kind: p.kind })).collect();
 
     // The coroh mod inside Claude streams the room's chat into its
     // transcript through this socket (see bridge.rs).
@@ -147,7 +166,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
     eprintln!("coroh: starting iroh endpoint…");
     let endpoint = Arc::new(
         HostEndpoint::bind(NetOptions {
-            secret_key,
+            secret_key: room_key,
             no_relay: a.no_relay,
         })
         .await
@@ -179,13 +198,15 @@ pub async fn run(a: HostArgs) -> Result<()> {
 
     let room = Room::new(
         RoomConfig {
-            room_name: a.room.clone(),
             host: me,
-            host_name: a.name.clone(),
+            host_key: me_id.key.clone(),
+            host_kind: me_id.kind,
+            host_name: host_name.clone(),
             code: code.clone(),
             approve: code.is_none(),
             ticket: Some(ticket.clone()),
-            allowlist,
+            allow,
+            known,
             summon: a.summon.into(),
         },
         pty.grid(),
@@ -258,21 +279,6 @@ fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: Option<
         (Some(p), None) => keyfile::write_private(p, &format!("{ticket}\n")),
         (None, _) => Ok(()),
     }
-}
-
-fn parse_allowlist(hexes: &[String]) -> Result<Option<HashSet<PeerId>>> {
-    if hexes.is_empty() {
-        return Ok(None);
-    }
-    let mut set = HashSet::new();
-    for h in hexes {
-        let bytes = hex::decode(h.trim()).with_context(|| format!("--allow {h}: not hex"))?;
-        let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
-            bail!("--allow {h}: a peer id is 64 hex chars (see `coroh id`)");
-        };
-        set.insert(PeerId(arr));
-    }
-    Ok(Some(set))
 }
 
 // ---------------------------------------------------------------- delivery
@@ -420,7 +426,7 @@ async fn delivery_worker(
 // ---------------------------------------------------------------- room loop
 
 struct Ctx {
-    guests: HashMap<PeerId, GuestSlot>,
+    guests: HashMap<EndpointId, GuestSlot>,
     ui_tx: mpsc::UnboundedSender<UiIn>,
     deliver_tx: mpsc::Sender<AgentMessage>,
     ticket: String,
@@ -524,10 +530,10 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
     let effects = room.handle(input, term::now_ms());
     // Broadcasts go to *joined* guests only; pending (pre-Hello) connections
     // are in `guests` too but must not see room traffic.
-    let joined: HashSet<PeerId> = room.members().into_iter().map(|m| m.peer).collect();
+    let joined: HashSet<EndpointId> = room.members().into_iter().map(|m| m.peer).collect();
     let mut overflowed = Vec::new();
 
-    let mut send = |peer: PeerId, out: Out, guests: &HashMap<PeerId, GuestSlot>| {
+    let mut send = |peer: EndpointId, out: Out, guests: &HashMap<EndpointId, GuestSlot>| {
         if let Some(slot) = guests.get(&peer)
             && slot.out.try_send(out).is_err()
         {
@@ -566,6 +572,13 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                 }
                 let _ = ctx.ui_tx.send(UiIn::Code(code.to_string()));
                 apply(room, RoomInput::SetJoinCode(code), ctx);
+            }
+            Effect::SavePeer { label, identity: id, replace } => {
+                let text = match identity::add_peer(&label, id, replace) {
+                    Ok(()) => format!("saved {id} as {label}: they show as {label} from now on"),
+                    Err(e) => format!("couldn't save {label}: {e:#}"),
+                };
+                let _ = ctx.ui_tx.send(UiIn::Msg(HostMsg::Notice(text)));
             }
             Effect::Deliver(msg) => {
                 let id = msg.id;
@@ -676,7 +689,7 @@ async fn accept_loop(
 
 /// Writes room frames and, once started, the mirror stream to one guest.
 async fn guest_writer(
-    peer: PeerId,
+    peer: EndpointId,
     mut tx: FrameSender<HostMsg>,
     mut rx: mpsc::Receiver<Out>,
     pty: PtyHost,

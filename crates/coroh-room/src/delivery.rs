@@ -292,11 +292,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coroh_proto::PeerId;
+    use coroh_proto::EndpointId;
     use std::sync::{Arc, Mutex};
 
     fn msg(id: u64, text: &str) -> AgentMessage {
-        AgentMessage { id, from: PeerId([0xab; 32]), from_name: "alice".into(), text: text.into() }
+        AgentMessage { id, from: EndpointId([0xab; 32]), from_name: "alice".into(), kind: coroh_proto::Kind::Person, text: text.into() }
     }
 
     fn target(socket: PathBuf) -> ClaudeTarget {

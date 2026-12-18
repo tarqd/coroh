@@ -23,7 +23,7 @@ pub fn default_cache_base() -> Result<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("neither XDG_CACHE_HOME nor HOME is set")
+        .context("can't find a cache dir: set HOME or XDG_CACHE_HOME")
 }
 
 /// Write the embedded plugin under `cache_base` (if not already there) and

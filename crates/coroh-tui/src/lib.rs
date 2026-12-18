@@ -76,7 +76,7 @@ use mouse::Selection;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use coroh_proto::{GridSize, JoinRequest, Member, PeerId, Role, Summon, Typing};
+use coroh_proto::{GridSize, JoinRequest, Member, EndpointId, Role, Summon, Typing};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
@@ -235,9 +235,9 @@ pub struct ChatUi {
     /// The agent has bracketed paste on (as of the last frame).
     agent_bracketed: bool,
     /// This user's own id, if known (a guest's, from the connection).
-    me: Option<PeerId>,
+    me: Option<EndpointId>,
     /// Others drafting: (who, name, state, when heard).
-    others_typing: Vec<(PeerId, String, Typing, Instant)>,
+    others_typing: Vec<(EndpointId, String, Typing, Instant)>,
     /// Guest: Enter sends to the agent (`@claude …`) instead of the room.
     to_agent: bool,
     /// Screen row of the guest box's top rule (last draw), for notices.
@@ -320,7 +320,7 @@ impl ChatUi {
     }
 
     /// This user's own id (so presence can leave it out).
-    pub fn set_me(&mut self, me: PeerId) {
+    pub fn set_me(&mut self, me: EndpointId) {
         self.me = Some(me);
     }
 
@@ -425,7 +425,7 @@ impl ChatUi {
     }
 
     /// Someone else's drafting state (`HostMsg::Typing`).
-    pub fn set_typing(&mut self, from: PeerId, name: String, typing: Typing) {
+    pub fn set_typing(&mut self, from: EndpointId, name: String, typing: Typing) {
         self.others_typing.retain(|(p, ..)| *p != from);
         if typing != Typing::Idle {
             if self.others_typing.len() >= MAX_TYPING {
@@ -1330,7 +1330,7 @@ fn chip(ui: &ChatUi) -> (&'static str, Color) {
 /// them, except the host typing to the agent while a guest watches its box.
 /// A name is orange when its draft is for the agent, yellow for the room.
 fn typing_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
-    let is_host = |p: &PeerId| ui.members.iter().any(|m| m.peer == *p && m.role == Role::Host);
+    let is_host = |p: &EndpointId| ui.members.iter().any(|m| m.peer == *p && m.role == Role::Host);
     let who: Vec<Span<'static>> = ui
         .others_typing
         .iter()
@@ -1351,10 +1351,38 @@ fn typing_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
     }
 }
 
+/// Who else is here, one entry per identity: "ci-bot (bot) ×3".
+fn presence_names(ui: &ChatUi) -> Vec<String> {
+    let mut seen: Vec<(coroh_proto::IdentityId, String, usize)> = Vec::new();
+    for m in ui.others() {
+        match seen.iter_mut().find(|(i, ..)| *i == m.identity) {
+            Some((_, _, n)) => *n += 1,
+            None => seen.push((m.identity, display_name(&m.name, m.kind), 1)),
+        }
+    }
+    seen.into_iter().map(|(_, name, n)| if n > 1 { format!("{name} ×{n}") } else { name }).collect()
+}
+
+/// A name as shown, with a plain-text "(bot)" for bots.
+fn display_name(name: &str, kind: coroh_proto::Kind) -> String {
+    match kind {
+        coroh_proto::Kind::Bot => format!("{} (bot)", sanitize(name)),
+        coroh_proto::Kind::Person => sanitize(name),
+    }
+}
+
 /// Host: "alice is asking to join · /admit CODE".
 fn requests_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
     let who: Vec<Span<'static>> =
-        ui.requests.iter().map(|r| Span::styled(sanitize(&r.name), base.fg(Color::Yellow).add_modifier(Modifier::BOLD))).collect();
+        ui.requests
+            .iter()
+            .map(|r| {
+                // A known peer (the host's own label) in green with a check.
+                let name = display_name(&r.name, r.kind);
+                let (name, c) = if r.known { (format!("{name} ✓"), Color::Green) } else { (name, Color::Yellow) };
+                Span::styled(name, base.fg(c).add_modifier(Modifier::BOLD))
+            })
+            .collect();
     let text = |s: &str| Span::styled(s.to_string(), base.fg(Color::Yellow));
     let mut out = match <[Span<'static>; 2]>::try_from(who) {
         Ok([a, b]) => vec![a, text(" and "), b, text(" are asking to join")],
@@ -1396,7 +1424,7 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     let rest = Rect { x: area.x + used, width: area.width - used, ..area };
 
     // Who else is here (not a count that includes you).
-    let names: Vec<String> = ui.others().map(|m| sanitize(&m.name)).collect();
+    let names = presence_names(ui);
     let mut status = Vec::new();
     match names.len() {
         0 if ui.role == Role::Host => status.push("no guests".to_string()),
@@ -1789,9 +1817,15 @@ fn admit_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
     let mut lines: Vec<Line<'static>> =
         vec![Line::styled("let someone in", Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD))];
     for r in ui.requests.iter().take(4) {
+        let name = display_name(&r.name, r.kind);
+        let (who, what) = if r.known {
+            (Span::styled(format!("{name} ✓"), bold.fg(Color::Green)), "known peer, ")
+        } else {
+            (Span::styled(name, bold.fg(Color::Yellow)), "")
+        };
         lines.push(Line::from(vec![
-            Span::styled(sanitize(&r.name), bold.fg(Color::Yellow)),
-            Span::styled(format!(" ({}) is asking to join", r.peer.short()), gray),
+            who,
+            Span::styled(format!(" ({what}{}) is asking to join", r.identity.short()), gray),
         ]));
     }
     lines.push(Line::raw(""));

@@ -199,17 +199,18 @@ pub async fn run_client(a: crate::BridgeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coroh_proto::PeerId;
+    use coroh_proto::EndpointId;
 
     #[test]
     fn wire_shapes() {
         let e = ChatEntry {
             seq: 3,
             ts_ms: 10,
-            from: Some(PeerId([1; 32])),
+            from: Some(EndpointId([1; 32])),
             from_name: "alice".into(),
             kind: ChatKind::ToAgent { id: 7, status: DeliveryStatus::Failed { reason: "nope".into() } },
             text: "fix it".into(),
+            signed: None,
         };
         let v: Value = serde_json::from_str(&entry_line(&e)).unwrap();
         assert_eq!(v["t"], "entry");

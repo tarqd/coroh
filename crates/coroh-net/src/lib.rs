@@ -7,7 +7,7 @@
 //!
 //! ## Contract
 //! - **Identity**: [`HostConn::peer`] is the remote iroh public key as a
-//!   [`PeerId`] — authenticated by QUIC/TLS, never taken from a frame.
+//!   [`EndpointId`] — authenticated by QUIC/TLS, never taken from a frame.
 //! - **Stream opening**: the guest opens the bi stream and immediately writes
 //!   its `Hello` (QUIC streams are only announced to the acceptor once data is
 //!   sent). The host accepts the first bi stream.
@@ -48,7 +48,7 @@ use std::{
 };
 
 use coroh_proto::{
-    GuestMsg, HostMsg, PeerId,
+    GuestMsg, HostMsg, EndpointId,
     codec::{CodecError, write_frame},
 };
 use iroh::{
@@ -288,7 +288,7 @@ impl HostEndpoint {
         })
     }
 
-    pub fn peer_id(&self) -> PeerId {
+    pub fn peer_id(&self) -> EndpointId {
         peer_id(&self.endpoint.id())
     }
 
@@ -401,7 +401,7 @@ async fn handshake(incoming: iroh::endpoint::Incoming) -> Result<HostConn, NetEr
 
 /// One accepted guest connection, host's view.
 pub struct HostConn {
-    pub peer: PeerId,
+    pub peer: EndpointId,
     pub tx: FrameSender<HostMsg>,
     pub rx: FrameReceiver<GuestMsg>,
     /// Keep the connection alive while either half is in use.
@@ -412,8 +412,8 @@ pub struct HostConn {
 
 /// Guest side: a dialed connection.
 pub struct GuestConn {
-    pub me: PeerId,
-    pub host: PeerId,
+    pub me: EndpointId,
+    pub host: EndpointId,
     pub tx: FrameSender<GuestMsg>,
     pub rx: FrameReceiver<HostMsg>,
     pub conn: iroh::endpoint::Connection,
@@ -474,7 +474,7 @@ async fn dial_on(
     Ok((conn, tx, FrameReceiver::new(recv)))
 }
 
-/// Convert an iroh public key to a [`PeerId`].
-pub fn peer_id(key: &iroh::PublicKey) -> PeerId {
-    PeerId(*key.as_bytes())
+/// Convert an iroh public key to a [`EndpointId`].
+pub fn peer_id(key: &iroh::PublicKey) -> EndpointId {
+    EndpointId(*key.as_bytes())
 }

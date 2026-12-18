@@ -80,8 +80,8 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
   still chat). The host's own `@claude` always goes through (it never
   enters the room). This makes the
   moderation model a runtime toggle. (`--summon` sets the starting mode.)
-- No per-guest mute: identities are free, so a muted guest could rejoin with a
-  new key. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
+- No per-guest mute: identities are free, so a muted guest could rejoin as a
+  new one. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
 - `/lock` / `/unlock` (host) — keep the session going with the people already
   in, but refuse every new join (even with the right code).
 - `/kick <user>` (host), `/admit <code>` (host), `/invite` (alias `/code`),
@@ -93,9 +93,9 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
 [iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
 separate relay. `coroh host` prints a **ticket** (`iroh-tickets`: host id
 only, ~60 chars; addrs resolve via n0 DNS — `--no-relay` embeds direct addrs
-instead): *where* the room is. The host gets a fresh identity every session
-(`--key FILE` keeps a stable one), so the endpoint id *is* the room id and
-several sessions can run side by side.
+instead): *where* the room is. The host gets a fresh endpoint every session
+(`--room NAME` hosts a saved room, which keeps its ticket), so the endpoint id
+*is* the room id and several sessions can run side by side.
 
 **Admission by approval (default).** The ticket isn't a secret; holding it
 only lets you ask. A guest connects, the host's room hands it a fresh 4-symbol
@@ -108,9 +108,9 @@ same from chat. A waiting guest's Ctrl-C withdraws at once. The code comes from 
 host, so it's unique and nobody else can pick it; the host never sees it
 until the guest says it, so approving means "the person I'm talking to", not
 "whoever clicked first". Bounds: 4 waiting (oldest pushed out), 5 min each,
-10 requests/min room-wide; `/lock` turns everyone away. Admitted ids skip
-approval on reconnect for the session; `/kick` bans the id (a fresh identity
-can only ask again).
+10 requests/min room-wide; `/lock` turns everyone away. Admitted identities
+skip approval for the session (reconnects and other instances); `/kick` bans
+the identity, every instance (a fresh identity can only ask again).
 
 **Shared join code (`--join-code`)**, for unattended hosts: a **join code**
 (8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) shared alongside the
@@ -121,12 +121,37 @@ Wrong codes are rate-limited room-wide (30/min), so online guessing is
 hopeless.
 
 `coroh join <ticket> [code]` dials it: it waits for approval, or (when the
-host wants a join code, `HostMsg::NeedCode`) asks for the code. Guest
-identity = iroh public key (saved, `~/.config/coroh/key`); `--allow` adds an
-**allowlist** (gate by *who*) on top. *Next:* an allowlist file with scopes
-(`<endpoint-id> name=ci-bot can=ask`) for automations that message Claude
-without approval; endpoint ids are TLS-authenticated keys, so no extra token
-layer is needed.
+host wants a join code, `HostMsg::NeedCode`) asks for the code.
+
+**Identities, rooms and peers** (full design: [docs/identity.md](docs/identity.md)).
+An **identity** is an ed25519 key that says who (you, or a bot); it only
+signs. Connections use a fresh iroh **endpoint** every session, and an
+identity proves itself for one connection to one room: `Hello` carries an
+`IdentityProof` (signed over guest endpoint, room endpoint and kind), and
+`Welcome` carries the host's `HostProof` (signed over room and guest
+endpoint), which the guest checks before going on. Every chat line is signed
+by its sender (`MsgSig`, counter must go up per endpoint); the room relays
+signatures untouched and refuses text that isn't already clean
+(`coroh_proto::text::clean_chat`, applied by the sender), and guests flag
+any entry that doesn't verify. System lines, delivery status and typing
+aren't signed: they're as trustworthy as the host. Each identity is a
+person or a `bot` (`coroh id new X --bot`; the host's `kind` in
+`peers.toml` wins); bots show `(bot)` and their `@claude` messages carry
+`kind="bot"`.
+
+Files under `~/.config/coroh` (`$COROH_CONFIG_DIR`): `identities/<name>.key`
+plus `identities.toml` (`default = "<name>"`, per identity `name`, `kind`);
+`rooms/<name>.key` (saved rooms, `coroh room new|ls|rm`, one host each, by
+lock); `peers.toml` (`version = 2`, a table per label with an identity `id`
+and optional `kind`). Unknown fields are kept on rewrite, so groups and
+scopes slot in later; `--allow-from-file` refuses properties it doesn't
+know. `coroh host`/`join` use `--as NAME`, else `$COROH_IDENTITY`, else the
+default; with no identity at all they ask on a terminal (prefilled from
+`$USER` and git/OS name) or stop with a hint. `--as` never creates one, so a
+typo is an error listing similar names. Known peers show as the host's
+label, ✓ in join requests; being known grants nothing. `--allow <label|id>`
+(per session, every instance) is the only way in without asking; there's
+no global allowlist. Presence groups instances: "ci (bot) ×3".
 
 Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 `iroh-gossip` 0.103, `iroh-docs` 0.101, `loro` 1.21, `rmcp` 3.15,
