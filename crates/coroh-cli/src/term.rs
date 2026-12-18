@@ -6,6 +6,11 @@
 //! drag selects text that [`copy_to_clipboard`] puts on the clipboard).
 //! Without it, terminals turn the wheel into ↑/↓ keys in the alternate
 //! screen, which would scroll the agent's prompt history.
+//!
+//! Where the terminal speaks the kitty keyboard protocol we ask for its
+//! "disambiguate" level, so modified keys like Shift-Enter arrive as such
+//! (otherwise some terminals send them as xterm modifyOtherKeys sequences,
+//! which crossterm drops). Keys for the agent are re-encoded either way.
 
 use std::io::Write;
 use std::time::Duration;
@@ -13,6 +18,7 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc;
@@ -20,6 +26,8 @@ use tokio::sync::mpsc;
 /// Restores the terminal on drop (also on early return / error).
 pub struct TermGuard {
     pub terminal: DefaultTerminal,
+    /// We pushed kitty keyboard flags (pop them on drop).
+    kitty_keys: bool,
 }
 
 impl TermGuard {
@@ -27,12 +35,21 @@ impl TermGuard {
         // ratatui::init installs a panic hook that restores the terminal too.
         let terminal = ratatui::init();
         crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        Ok(Self { terminal })
+        let kitty_keys = matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
+            && crossterm::execute!(
+                std::io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+        Ok(Self { terminal, kitty_keys })
     }
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
+        if self.kitty_keys {
+            let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         ratatui::restore();
     }

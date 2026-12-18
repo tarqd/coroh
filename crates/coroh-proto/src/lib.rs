@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 3;
+pub const PROTO_VERSION: u16 = 4;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -164,6 +164,18 @@ pub struct ChatEntry {
     pub text: String,
 }
 
+/// What someone is drafting, for "is typing" indicators. Sent when it
+/// changes and refreshed every couple of seconds while it lasts; receivers
+/// drop a state that isn't refreshed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Typing {
+    Idle,
+    /// A chat line for the room.
+    Room,
+    /// A line for the agent.
+    Agent,
+}
+
 /// guest → host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuestMsg {
@@ -183,6 +195,8 @@ pub enum GuestMsg {
     Chat { client_ref: u64, text: String },
     /// Polite leave.
     Bye,
+    /// What this guest is drafting (never the text).
+    Typing(Typing),
 }
 
 /// host → guest.
@@ -226,6 +240,8 @@ pub enum HostMsg {
     /// and broadcast whenever a value changes.
     /// `locked`: no new guests can join (`/lock`).
     RoomState { summon: Summon, locked: bool },
+    /// Someone else's drafting state (relayed, throttled, never the text).
+    Typing { from: PeerId, name: String, typing: Typing },
 }
 
 #[cfg(test)]

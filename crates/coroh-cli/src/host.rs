@@ -362,7 +362,6 @@ async fn room_loop(
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
-            LoopIn::Bridge(bridge::BridgeIn::Say(text)) => RoomInput::HostLine { text },
             LoopIn::Bridge(bridge::BridgeIn::Watch { after, tx }) => {
                 let backlog = room.chat_log().iter().filter(|e| after.is_none_or(|a| e.seq > a));
                 if backlog.map(bridge::entry_line).all(|l| tx.try_send(l).is_ok()) {
@@ -655,6 +654,9 @@ async fn ui_loop(
                     }
                     None => {}
                 }
+                if let Some(t) = ui.take_typing() {
+                    let _ = loop_tx.send(LoopIn::Input(RoomInput::HostTyping(t)));
+                }
             }
             msg = ui_rx.recv() => {
                 let Some(msg) = msg else { break };
@@ -692,6 +694,9 @@ async fn ui_loop(
             }
             _ = tick.tick(), if dirty || resize_at.is_some() || ui.has_timers() => {
                 dirty |= ui.expire(std::time::Instant::now());
+                if let Some(t) = ui.take_typing() {
+                    let _ = loop_tx.send(LoopIn::Input(RoomInput::HostTyping(t)));
+                }
                 if dirty {
                     dirty = false;
                     guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
@@ -727,6 +732,7 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         HostMsg::Presence(members) => ui.set_presence(members),
         HostMsg::Notice(text) => ui.notice(text),
         HostMsg::RoomState { summon, locked } => ui.set_room_state(summon, locked),
+        HostMsg::Typing { from, name, typing } => ui.set_typing(from, name, typing),
         HostMsg::AgentExited { code } => {
             ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
         }

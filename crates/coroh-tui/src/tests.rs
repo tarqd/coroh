@@ -24,6 +24,11 @@ fn ui(role: Role) -> ChatUi {
     ChatUi::new(role)
 }
 
+/// A guest typing in the bar: render it on a screen too short for its box.
+fn bar_guest() -> ChatUi {
+    ChatUi::new(Role::Guest)
+}
+
 struct Drawn {
     buf: Buffer,
     cursor: Option<Position>,
@@ -59,21 +64,26 @@ fn pane_content_and_layout_heights() {
     let rows = all_rows(&d.buf);
     assert!(rows[0].starts_with("hello"));
     assert!(rows[1].starts_with("world"));
-    // One bar row; the chip says where Ctrl-] goes.
-    assert!(rows[4].starts_with(" coroh ^] "), "{:?}", rows[4]);
-    assert!(rows[4].contains("^\\ invite") && rows[4].contains("^Q quit"), "{:?}", rows[4]);
+    // One bar row; the chip says where Enter goes (the agent, focused).
+    assert!(rows[4].starts_with(" claude ^] "), "{:?}", rows[4]);
+    assert!(rows[4].contains("^\\ invite") && !rows[4].contains("quit"), "{:?}", rows[4]);
     assert!(!rows[4].contains("PANE"));
     assert_eq!(u.pane_area(), Some(Rect::new(0, 0, 40, 4)));
     // Host starts in Pane focus: cursor at mirrored position (row 1, col 5).
     assert_eq!(u.focus(), Focus::Pane);
     assert_eq!(d.cursor, Some(Position::new(5, 1)));
 
-    // Chat focus: the chip flips and the bar is the input.
+    // Chat focus: the chip flips; the host types in coroh's own box over the
+    // pane (no Claude rules here: it sits above the 2 assumed footer rows,
+    // pushed down so it keeps a text row).
     u.handle_key(ctrl(']'));
     let d = render(&mut u, p.screen(), 40, 4 + BAR_ROWS);
-    let bar = row_text(&d.buf, 4);
-    assert!(bar.starts_with(" claude ^]  > "), "{bar:?}");
-    assert_eq!(d.cursor, Some(Position::new(14, 4)));
+    let rows = all_rows(&d.buf);
+    assert!(rows[4].starts_with(" coroh ^]  no guests"), "{:?}", rows[4]);
+    assert!(rows[0].starts_with("────"), "{rows:?}");
+    assert!(rows[1].starts_with("❯ chat with the room · ^] back to Claude"), "{rows:?}");
+    assert!(rows[2].starts_with("────"), "{rows:?}");
+    assert_eq!(d.cursor, Some(Position::new(2, 1)));
 }
 
 #[test]
@@ -135,10 +145,10 @@ fn host_focus_toggle_send_and_quit() {
     // Empty Enter does nothing.
     assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
 
-    // Quit from either focus.
-    assert_eq!(u.handle_key(ctrl('q')), Some(UiAction::Quit));
+    // No quit key: Ctrl-Q is nothing in chat, and the agent's in the pane.
+    assert_eq!(u.handle_key(ctrl('q')), None);
     u.handle_key(ctrl(']'));
-    assert_eq!(u.handle_key(ctrl('q')), Some(UiAction::Quit));
+    assert_eq!(u.handle_key(ctrl('q')), Some(UiAction::PtyInput(vec![0x11])));
     // Reserved keys never reach the PTY.
     assert_eq!(u.focus(), Focus::Pane);
     assert_eq!(u.handle_key(ctrl('\\')), None);
@@ -157,21 +167,41 @@ fn host_focus_toggle_send_and_quit() {
 }
 
 #[test]
-fn guest_always_chat() {
+fn guest_always_chat_and_ctrl_bracket_picks_the_recipient() {
     let mut u = ui(Role::Guest);
-    assert_eq!(u.focus(), Focus::Chat);
-    assert_eq!(u.handle_key(ctrl(']')), None);
     assert_eq!(u.focus(), Focus::Chat);
     u.set_focus(Focus::Pane);
     assert_eq!(u.focus(), Focus::Chat);
     typed(&mut u, "yo");
     assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("yo".into())));
-    assert_eq!(u.handle_key(ctrl('q')), Some(UiAction::Quit));
+
+    // Ctrl-] (or Ctrl-5): Enter now addresses the agent.
+    assert_eq!(u.handle_key(ctrl(']')), None);
+    assert!(u.sends_to_agent());
+    assert_eq!(u.focus(), Focus::Chat);
+    typed(&mut u, "run the tests");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude run the tests".into())));
+    // Already addressed, or a room command: sent as typed.
+    typed(&mut u, "@Claude hi");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@Claude hi".into())));
+    typed(&mut u, "/who");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("/who".into())));
+    // "@claudex" isn't the agent's name.
+    typed(&mut u, "@claudex x");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude @claudex x".into())));
+    // Ctrl-5 too: on to watching the host's box, then back to the room.
+    u.handle_key(ctrl('5'));
+    assert!(u.watching() && !u.sends_to_agent());
+    u.handle_key(ctrl(']'));
+    assert!(!u.watching() && !u.sends_to_agent());
+    // Leaving is Ctrl-C twice.
+    assert_eq!(u.handle_key(ctrl('c')), None);
+    assert_eq!(u.handle_key(ctrl('c')), Some(UiAction::Quit));
 }
 
 #[test]
 fn input_line_editing_and_cursor() {
-    let mut u = ui(Role::Guest);
+    let mut u = bar_guest();
     typed(&mut u, "helo");
     u.handle_key(key(KeyCode::Left));
     typed(&mut u, "l");
@@ -187,9 +217,10 @@ fn input_line_editing_and_cursor() {
 
     let p = parser(1, 20, b"");
     let d = render(&mut u, p.screen(), 20, 10);
-    // Chat focus: cursor after " coroh  > ellé!" on the bar (row 9).
-    assert_eq!(d.cursor, Some(Position::new(8 + 2 + 5, 9)));
-    assert!(row_text(&d.buf, 9).starts_with(" coroh  > ellé!"), "{:?}", row_text(&d.buf, 9));
+    // No room for its box (1-row screen): the bar is the input; cursor
+    // after " coroh ^]  > ellé!" (row 9).
+    assert_eq!(d.cursor, Some(Position::new(11 + 2 + 5, 9)));
+    assert!(row_text(&d.buf, 9).starts_with(" coroh ^]  > ellé!"), "{:?}", row_text(&d.buf, 9));
 
     u.handle_key(ctrl('u'));
     assert_eq!(u.input(), "");
@@ -228,10 +259,11 @@ fn paste_in_both_focuses() {
         u.handle_paste("x\x1b[201~y".into()),
         Some(UiAction::PtyInput(b"\x1b[200~x[201~y\x1b[201~".to_vec()))
     );
-    // Chat: goes into the input, single line, no control chars.
+    // Chat: goes into the input; line breaks kept (CRLF/CR → LF), tabs →
+    // spaces, other control chars dropped.
     u.handle_key(ctrl(']'));
-    assert_eq!(u.handle_paste("one\ntwo\x1b".into()), None);
-    assert_eq!(u.input(), "one two");
+    assert_eq!(u.handle_paste("one\r\ntwo\rthree\tx\x1b".into()), None);
+    assert_eq!(u.input(), "one\ntwo\nthree x");
 }
 
 #[test]
@@ -357,7 +389,7 @@ fn shift_enter_is_newline_plain_enter_submits() {
 
 #[test]
 fn large_paste_is_truncated_and_draw_stays_fast() {
-    let mut u = ui(Role::Guest);
+    let mut u = bar_guest();
     assert_eq!(u.handle_paste("y".repeat(100_000)), None);
     assert_eq!(u.input.len(), MAX_INPUT_CHARS);
     assert_eq!(u.cursor, MAX_INPUT_CHARS);
@@ -390,28 +422,28 @@ fn large_paste_is_truncated_and_draw_stays_fast() {
     assert!(c.x < 80);
     assert!(row_text(&d.buf, 9).trim_end().ends_with("yz"));
 
-    // The input starts after the chip (" coroh " + a space = 8 cols);
-    // avail = 72 - 2 (prompt) - 1 = 69 cols before the cursor.
-    assert_eq!(c.x, 8 + 2 + 69);
+    // The input starts after the chip (" coroh ^] " + a space = 11 cols);
+    // avail = 69 - 2 (prompt) - 1 = 66 cols before the cursor.
+    assert_eq!(c.x, 11 + 2 + 66);
     // Mid-line cursor: still the rightmost scroll position that fits.
     for _ in 0..10 {
         u.handle_key(key(KeyCode::Left));
     }
     let d = render(&mut u, p.screen(), 80, 10);
-    assert_eq!(d.cursor.unwrap().x, 8 + 2 + 69);
+    assert_eq!(d.cursor.unwrap().x, 11 + 2 + 66);
 }
 
 #[test]
 fn input_hscroll_matches_wide_chars() {
-    let mut u = ui(Role::Guest);
-    // 12 wide chars (24 cols) into a 30-col bar: 30 - 8 (chip) = 22 cols,
-    // 22 - 2 (prompt) - 1 = 19 cols before the cursor.
+    let mut u = bar_guest();
+    // 12 wide chars (24 cols) into a 30-col bar: 30 - 11 (chip) = 19 cols,
+    // 19 - 2 (prompt) - 1 = 16 cols before the cursor.
     typed(&mut u, &"界".repeat(12));
     let p = parser(1, 30, b"");
     let d = render(&mut u, p.screen(), 30, 10);
-    // 9 wide chars (18 cols) fit before the cursor.
-    assert_eq!(d.cursor, Some(Position::new(8 + 2 + 18, 9)));
-    assert_eq!(row_text(&d.buf, 9).matches('界').count(), 9);
+    // 8 wide chars (16 cols) fit before the cursor.
+    assert_eq!(d.cursor, Some(Position::new(11 + 2 + 16, 9)));
+    assert_eq!(row_text(&d.buf, 9).matches('界').count(), 8);
 }
 
 
@@ -429,8 +461,8 @@ fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
                     let mut u = ui(role);
                     u.notice("a notice that is fairly long and has to wrap".into());
                     if invite {
+                        // Opens the invite box.
                         u.set_invite("corohticket".into(), "ABCD-1234".into());
-                        u.handle_key(ctrl('\\'));
                     }
                     typed_any(&mut u, "abc");
                     let _ = render(&mut u, p.screen(), w, h);
@@ -570,51 +602,25 @@ fn click_moves_host_focus() {
 }
 
 #[test]
-fn invite_shows_and_copies_the_join_command() {
-    let mut u = ui(Role::Host);
-    let p = parser(4, 80, b"");
-    // No invite yet: Ctrl-\ does nothing (and never reaches the agent).
-    assert_eq!(u.handle_key(ctrl('\\')), None);
-    assert!(!u.invite_shown());
-    u.set_invite("corohabc".into(), "K7QM-3XPD".into());
-    u.handle_key(ctrl('\\'));
-    assert!(u.invite_shown());
-    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
-    let bar = row_text(&d.buf, 4);
-    assert!(bar.contains("ticket corohabc") && bar.contains("code K7QM-3XPD") && bar.contains("c copy"), "{bar:?}");
-    // `c` copies instead of reaching the agent, and hides the invite.
-    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), None);
-    assert_eq!(u.take_copied().as_deref(), Some("coroh join corohabc K7QM-3XPD"));
-    assert!(!u.invite_shown());
-    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
-    assert!(row_text(&d.buf, 4).contains("copied"));
-    // Esc hides it too; a rotated code shows the new one.
-    u.set_invite("corohabc".into(), "NEW0-CODE".into());
-    u.handle_key(ctrl('\\'));
-    let d = render(&mut u, p.screen(), 80, 4 + BAR_ROWS);
-    assert!(row_text(&d.buf, 4).contains("NEW0-CODE"));
-    assert_eq!(u.handle_key(key(KeyCode::Esc)), None);
-    assert!(!u.invite_shown());
-    // Once hidden, `c` goes to the agent again.
-    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), Some(UiAction::PtyInput(b"c".to_vec())));
-}
-
-#[test]
 fn notices_pop_over_the_pane_and_expire() {
     let mut u = ui(Role::Guest);
-    let p = parser(6, 60, b"");
+    let p = parser(12, 60, b"");
     u.notice("join code is now K7QM-3XPD".into());
     u.notice("2 in room: alice, bob".into());
     assert!(u.has_timers());
-    let d = render(&mut u, p.screen(), 60, 6 + BAR_ROWS);
+    let d = render(&mut u, p.screen(), 60, 12 + BAR_ROWS);
     let rows = all_rows(&d.buf);
     assert!(rows.iter().any(|r| r.contains("join code is now K7QM-3XPD")), "{rows:?}");
     assert!(rows.iter().any(|r| r.contains("only you see this")));
-    // The bar row is untouched by the pop-over.
-    assert!(rows[6].starts_with(" coroh "));
+    // The bar row is untouched by the pop-over, and so is the guest's box
+    // (rows 7-9 with no rule on screen: FOOTER_ROWS above the bottom).
+    assert!(rows[12].starts_with(" coroh "));
+    let box_top = rows.iter().position(|r| r.starts_with("❯ ")).unwrap() - 1;
+    assert!(rows[..box_top].iter().any(|r| r.contains("only you see this")));
+    assert!(!rows[box_top..].iter().any(|r| r.contains("join code")));
     assert!(!u.expire(std::time::Instant::now()));
     assert!(u.expire(std::time::Instant::now() + NOTICE_SECS));
-    let d = render(&mut u, p.screen(), 60, 6 + BAR_ROWS);
+    let d = render(&mut u, p.screen(), 60, 12 + BAR_ROWS);
     assert!(!all_rows(&d.buf).iter().any(|r| r.contains("join code")));
     // Esc in the chat dismisses them early.
     u.notice("x".into());
@@ -632,8 +638,8 @@ fn ctrl_c_clears_then_double_tap_quits() {
     // Empty: first Ctrl-C arms and shows the prompt, second quits.
     assert_eq!(u.handle_key(ctrl('c')), None);
     assert!(u.quit_armed());
-    let p = parser(4, 40, b"");
-    let d = render(&mut u, p.screen(), 40, 4 + BAR_ROWS);
+    let p = parser(10, 40, b"");
+    let d = render(&mut u, p.screen(), 40, 10 + BAR_ROWS);
     assert!(all_rows(&d.buf).iter().any(|r| r.contains("press Ctrl-C again to quit")));
     assert_eq!(u.handle_key(ctrl('c')), Some(UiAction::Quit));
     // Another key disarms.
@@ -666,33 +672,44 @@ fn guest_hides_agent_prompt_box() {
     assert_eq!(find_prompt_box(p.screen()), Some((2, 5)));
 
     let mut g = ui(Role::Guest);
-    // Pane = 20x7: rows keep their places; the box's rows are blank, in the
-    // terminal's own background (no letterbox gray).
+    // Pane = 20x7: rows keep their places. The host's box (rows 2-5) is
+    // blanked, in the terminal's own background (no letterbox gray), and the
+    // guest's own box sits on its bottom rule (rows 3-5).
     let d = render(&mut g, p.screen(), 20, 8);
     let rows = all_rows(&d.buf);
     assert!(rows[0].starts_with("hello") && rows[6].starts_with("  ? for shortcuts"), "{rows:?}");
-    for y in 2..=5u16 {
-        assert_eq!(row_text(&d.buf, y).trim(), "", "row {y}");
-        for x in 0..20 {
-            assert_eq!(d.buf[(x, y)].bg, Color::Reset, "({x},{y})");
-        }
+    assert_eq!(rows[2].trim(), "");
+    for x in 0..20 {
+        assert_eq!(d.buf[(x, 2)].bg, Color::Reset, "({x},2)");
     }
+    assert!(rows[3].starts_with("────") && rows[4].starts_with("❯ ") && rows[5].starts_with("────"), "{rows:?}");
+    assert!(!rows.join("").contains("some input") && !rows.join("").contains("line two"));
 
-    // Pane smaller than the grid, cursor inside the box → clip keeps the
-    // footer in view (bottom row), the box's last row blank above it.
+    // Pane smaller than the grid → the guest's view keeps the bottom: its
+    // box's bottom rule, then the footer.
     let d = render(&mut g, p.screen(), 20, 3);
     assert_eq!(row_text(&d.buf, 1).trim_end(), "  ? for shortcuts");
-    assert_eq!(row_text(&d.buf, 0).trim(), "");
+    assert!(row_text(&d.buf, 0).starts_with("────"));
 
-    // Host shows it; `/promptbox` toggles it for the guest, locally.
+    // Host (agent focused) shows it. A guest's Ctrl-] cycles room →
+    // @claude → watching the host's box (its own put away) → room.
     let mut h = ui(Role::Host);
-    assert!(all_rows(&render(&mut h, p.screen(), 20, 8).buf).join("").contains('❯'));
-    typed(&mut g, "/promptbox");
-    assert_eq!(g.handle_key(key(KeyCode::Enter)), None);
-    assert!(!g.hide_prompt_box());
-    g.dismiss_notices();
+    assert!(all_rows(&render(&mut h, p.screen(), 20, 8).buf).join("").contains("some input"));
+    typed(&mut g, "draft");
+    g.handle_key(ctrl(']'));
+    assert!(g.sends_to_agent() && !g.watching());
+    g.handle_key(ctrl(']'));
+    assert!(g.watching());
     let d = render(&mut g, p.screen(), 20, 8);
-    assert!(all_rows(&d.buf).join("").contains('❯'));
+    let rows = all_rows(&d.buf);
+    assert!(rows[2].starts_with("────") && rows[3].starts_with("❯ some input") && rows[4].starts_with("  line two"), "{rows:?}");
+    assert!(!rows.join("").contains("draft") && rows[7].starts_with(" host ^] "), "{rows:?}");
+    // Watching: typing goes nowhere (the draft waits), no input cursor.
+    assert_eq!(g.handle_key(key(KeyCode::Char('x'))), None);
+    assert_eq!(g.handle_paste("y".into()), None);
+    g.handle_key(ctrl(']'));
+    assert!(!g.watching() && !g.sends_to_agent());
+    assert_eq!(g.input(), "draft");
 
     // A lone rule (markdown hr) or rules without a ❯ row aren't a box.
     let p = parser(5, 20, format!("a\r\n{rule}b\r\n{rule}").as_bytes());
@@ -745,4 +762,304 @@ fn prompt_box_found_when_a_long_draft_scrolls() {
     let text = all_rows(&d.buf).join("\n");
     assert!(!text.contains("secret draft") && !text.contains("more"), "{text}");
     assert!(text.contains("done") && text.contains("footer"));
+}
+
+/// A Claude Code screen `rows` tall: transcript, the prompt box (rules + `❯`
+/// + the host's draft), then a status line and a mode line.
+fn claude_screen(rows: u16, cols: u16, draft: &str) -> vt100::Parser {
+    let rule = "─".repeat(usize::from(cols));
+    let mut out = String::from("\x1b[1;1H● earlier reply");
+    let box_top = rows - 5;
+    out.push_str(&format!("\x1b[{};1H{rule}", box_top + 1));
+    out.push_str(&format!("\x1b[{};1H❯ {draft}", box_top + 2));
+    out.push_str(&format!("\x1b[{};1H{rule}", box_top + 3));
+    out.push_str(&format!("\x1b[{};1H  status line", box_top + 4));
+    out.push_str(&format!("\x1b[{};1H  ⏵⏵ auto mode on\x1b[{};3H", box_top + 5, box_top + 2));
+    parser(rows, cols, out.as_bytes())
+}
+
+#[test]
+fn guest_types_in_its_own_box_where_claudes_is() {
+    let p = claude_screen(24, 40, "host's private draft");
+    let mut g = ui(Role::Guest);
+    typed(&mut g, "hello room");
+    let d = render(&mut g, p.screen(), 40, 24 + BAR_ROWS);
+    let rows = all_rows(&d.buf);
+    // Same rows as Claude's box: top rule 19, "❯ " line 20, bottom rule 21.
+    assert!(rows[19].starts_with("────────"), "{:?}", rows[19]);
+    assert!(rows[20].starts_with("❯ hello room"), "{:?}", rows[20]);
+    assert!(rows[21].starts_with("────"));
+    // The footer under it and the transcript above stay; the draft is gone.
+    assert!(rows[22].contains("status line") && rows[23].contains("auto mode on"));
+    assert!(rows[0].contains("earlier reply"));
+    assert!(!rows.join("").contains("private draft"));
+    // The cursor is in our box, after the text.
+    assert_eq!(d.cursor, Some(Position::new(2 + 10, 20)));
+    // The bar is status + keys, not an input; its chip says where Enter goes.
+    assert!(rows[24].starts_with(" coroh ^]  no one else here"), "{:?}", rows[24]);
+    assert_eq!(d.buf[(2, 24)].bg, CHIP_COROH);
+
+    // Agent mode: the chip turns orange and says claude; the ❯ follows.
+    g.handle_key(ctrl(']'));
+    let d = render(&mut g, p.screen(), 40, 24 + BAR_ROWS);
+    assert!(row_text(&d.buf, 24).starts_with(" claude ^] "));
+    assert_eq!(d.buf[(2, 24)].bg, CHIP_CLAUDE);
+    assert_eq!(d.buf[(0, 20)].fg, CHIP_CLAUDE);
+    assert!(row_text(&d.buf, 19).starts_with("────────"));
+}
+
+#[test]
+fn guest_box_grows_upward_to_claudes_cap_then_scrolls() {
+    // 24 rows → Claude's cap is 7 text rows. Text width = 40 - 2 - 1 = 37.
+    assert_eq!(prompt_box_cap(24), 7);
+    assert_eq!(prompt_box_cap(40), 15);
+    assert_eq!(prompt_box_cap(60), 25);
+    let p = claude_screen(24, 40, "");
+    let mut g = ui(Role::Guest);
+    g.handle_paste("x".repeat(37 * 3));
+    let rows = all_rows(&render(&mut g, p.screen(), 40, 24 + BAR_ROWS).buf);
+    // 3 text rows: top rule moves up to 17; the bottom rule stays at 21.
+    assert!(rows[17].starts_with("────") && rows[16].trim().is_empty(), "{rows:#?}");
+    assert!(rows[18].starts_with("❯ x") && rows[20].starts_with("  x"));
+    assert!(rows[21].starts_with("────") && rows[22].contains("status line"));
+
+    // 10 rows of text: capped at 7, scrolled to the cursor's end.
+    g.handle_paste("y".repeat(37 * 7));
+    let d = render(&mut g, p.screen(), 40, 24 + BAR_ROWS);
+    let rows = all_rows(&d.buf);
+    assert!(rows[13].starts_with("─── ↑ 3 more ───"), "{:?}", rows[13]);
+    assert!(rows[14].starts_with("  ") && rows[20].starts_with("  y"));
+    assert_eq!(d.cursor.map(|c| c.y), Some(20));
+    // Home: the window follows the cursor back to the top.
+    g.handle_key(key(KeyCode::Home));
+    let d = render(&mut g, p.screen(), 40, 24 + BAR_ROWS);
+    assert!(row_text(&d.buf, 14).starts_with("❯ x"));
+    assert_eq!(d.cursor, Some(Position::new(2, 14)));
+}
+
+#[test]
+fn guest_box_without_claudes_rules_sits_above_the_footer_rows() {
+    // No prompt box on screen (another agent, or mid-redraw).
+    let p = parser(10, 30, b"just output");
+    let mut g = ui(Role::Guest);
+    let rows = all_rows(&render(&mut g, p.screen(), 30, 10 + BAR_ROWS).buf);
+    // Bottom rule FOOTER_ROWS above the last row (row 7), box rows 5-7.
+    assert!(rows[5].starts_with("───") && rows[6].starts_with("❯ ") && rows[7].starts_with("───"), "{rows:#?}");
+    assert!(rows[6].contains("chat with the room"));
+}
+
+#[test]
+fn multiline_input_shift_enter_and_arrows() {
+    let mut g = ui(Role::Guest);
+    typed(&mut g, "first");
+    // Shift-Enter, Alt-Enter (ESC CR) and Ctrl-J: a new line, nothing sent.
+    assert_eq!(g.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), None);
+    typed(&mut g, "second line");
+    assert_eq!(g.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)), None);
+    typed(&mut g, "3");
+    assert_eq!(g.handle_key(ctrl('j')), None);
+    typed(&mut g, "four");
+    assert_eq!(g.input(), "first\nsecond line\n3\nfour");
+
+    // ↑/↓ walk lines at the same column (clamped to the line's length).
+    g.handle_key(key(KeyCode::Up)); // "3", col 1 (its end)
+    g.handle_key(key(KeyCode::Up)); // "second line", col 1
+    typed(&mut g, "!");
+    assert_eq!(g.input(), "first\ns!econd line\n3\nfour");
+    g.handle_key(key(KeyCode::Down)); // "3", col 1
+    g.handle_key(key(KeyCode::Down)); // "four", col 1
+    g.handle_key(key(KeyCode::End));
+    typed(&mut g, "?");
+    assert_eq!(g.input(), "first\ns!econd line\n3\nfour?");
+    // Past the last line, ↓ goes to history (none newer: clears), ↑ recalls.
+    let draft = g.input().to_string();
+
+    // The box shows one row per line, under Claude's footer-less bottom.
+    let p = claude_screen(24, 40, "");
+    let d = render(&mut g, p.screen(), 40, 24 + BAR_ROWS);
+    let rows = all_rows(&d.buf);
+    let at = rows.iter().position(|r| r.starts_with("❯ first")).expect("box");
+    assert!(rows[at + 1].starts_with("  s!econd line") && rows[at + 2].starts_with("  3") && rows[at + 3].starts_with("  four?"), "{rows:?}");
+    assert_eq!(d.cursor, Some(Position::new(7, at as u16 + 3)));
+
+    // Enter sends all of it; ↑ on an empty input recalls it.
+    assert_eq!(g.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine(draft.clone())));
+    g.handle_key(key(KeyCode::Up));
+    assert_eq!(g.input(), draft);
+
+    // In the bar (no room for the box), a line break shows as ↵.
+    let mut b = bar_guest();
+    b.handle_paste("a\nb".into());
+    let d = render(&mut b, parser(1, 30, b"").screen(), 30, 4 + BAR_ROWS);
+    assert!(row_text(&d.buf, 4).contains("> a↵b"), "{:?}", row_text(&d.buf, 4));
+}
+
+#[test]
+fn typing_is_announced_and_shown_where_drafts_are_hidden() {
+    use std::time::{Duration as D, Instant};
+    let host_id = PeerId([9; 32]);
+    let alice = PeerId([1; 32]);
+    let members = vec![
+        Member { peer: host_id, name: "tarq".into(), role: Role::Host },
+        Member { peer: alice, name: "alice".into(), role: Role::Guest },
+    ];
+
+    // Outbound: the first key announces, Ctrl-] re-announces the new mode,
+    // clearing goes idle, and so does a pause.
+    let mut g = ui(Role::Guest);
+    assert_eq!(g.take_typing(), None);
+    typed(&mut g, "h");
+    assert_eq!(g.take_typing(), Some(Typing::Room));
+    typed(&mut g, "i");
+    assert_eq!(g.take_typing(), None, "no refresh on every key");
+    g.handle_key(ctrl(']'));
+    assert_eq!(g.take_typing(), Some(Typing::Agent));
+    assert!(g.has_timers());
+    g.expire(Instant::now() + D::from_secs(5));
+    assert_eq!(g.take_typing(), Some(Typing::Idle));
+    typed(&mut g, "!");
+    assert_eq!(g.take_typing(), Some(Typing::Agent));
+    assert_eq!(g.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude hi!".into())));
+    assert_eq!(g.take_typing(), Some(Typing::Idle));
+
+    // The host typing into the agent's pane is drafting for the agent;
+    // Enter ends it.
+    let mut h = ui(Role::Host);
+    h.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(h.take_typing(), Some(Typing::Agent));
+    h.handle_key(key(KeyCode::Enter));
+    assert_eq!(h.take_typing(), Some(Typing::Idle));
+
+    // Inbound, shown in the bar. A guest hides the host's prompt box, so
+    // the host typing to Claude shows; watching it, it doesn't (it's on screen).
+    let p = claude_screen(24, 60, "");
+    let mut g = ui(Role::Guest);
+    g.set_presence(members.clone());
+    g.set_typing(host_id, "tarq".into(), Typing::Agent);
+    let bar = |g: &mut ChatUi| row_text(&render(g, p.screen(), 60, 24 + BAR_ROWS).buf, 24);
+    let d = render(&mut g, p.screen(), 60, 24 + BAR_ROWS);
+    let b = row_text(&d.buf, 24);
+    assert!(b.contains("tarq is typing…"), "{b:?}");
+    // The name's color says for whom: orange for Claude, yellow for the room.
+    let x = b.find("tarq").unwrap() as u16;
+    assert_eq!(d.buf[(x, 24)].fg, CHIP_CLAUDE);
+    g.handle_key(ctrl(']'));
+    g.handle_key(ctrl(']'));
+    assert!(g.watching());
+    assert!(!bar(&mut g).contains("typing"), "{:?}", bar(&mut g));
+    g.set_typing(alice, "alice".into(), Typing::Room);
+    let d = render(&mut g, p.screen(), 60, 24 + BAR_ROWS);
+    let b = row_text(&d.buf, 24);
+    assert!(b.contains("alice is typing…"), "{b:?}");
+    assert_eq!(d.buf[(b.find("alice").unwrap() as u16, 24)].fg, Color::Yellow);
+
+    // The host sees every guest; two at once; idle, leaving or silence clear.
+    let mut h = ui(Role::Host);
+    h.set_presence(members.clone());
+    h.set_typing(alice, "alice".into(), Typing::Room);
+    h.set_typing(PeerId([2; 32]), "bob".into(), Typing::Agent);
+    assert!(bar(&mut h).contains("alice and bob are typing…"), "{:?}", bar(&mut h));
+    h.set_presence(members.clone()); // bob isn't a member: dropped
+    assert!(bar(&mut h).contains("alice is typing…"));
+    h.set_typing(alice, "alice".into(), Typing::Idle);
+    assert!(!bar(&mut h).contains("typing"));
+    h.set_typing(alice, "al\x1b[2Jice".into(), Typing::Room);
+    let b = bar(&mut h);
+    assert!(b.contains("ice is typing…") && !b.contains('\x1b'), "{b:?}");
+    assert!(h.expire(Instant::now() + D::from_secs(7)));
+    assert!(!bar(&mut h).contains("typing"));
+}
+
+#[test]
+fn invite_box_opens_on_start_copies_and_closes() {
+    let mut u = ui(Role::Host);
+    u.set_presence(vec![Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host }]);
+    // No invite yet: Ctrl-\ does nothing (and never reaches the agent).
+    assert_eq!(u.handle_key(ctrl('\\')), None);
+    assert!(!u.invite_shown());
+    // The first invite (hosting started) opens the box straight away, even
+    // over a startup question: it's modal, so that question just waits.
+    let ticket = "coroh".to_string() + &"a".repeat(58);
+    u.set_invite(ticket.clone(), "K7QM-3XPD".into());
+    assert!(u.invite_shown());
+    let p = claude_screen(24, 80, "");
+    let rows = |u: &mut ChatUi| all_rows(&render(u, p.screen(), 80, 24 + BAR_ROWS).buf);
+    let r = rows(&mut u);
+    assert!(u.invite_shown());
+    let all = r.join("\n");
+    // The whole command, never cut: wrapped between words, so the code
+    // stays whole.
+    let trimmed: Vec<&str> = r.iter().map(|l| l.trim()).collect();
+    assert!(["coroh join", ticket.as_str(), "K7QM-3XPD"].iter().all(|w| trimmed.contains(w)), "{all}");
+    assert!(all.contains("join code K7QM-3XPD") && all.contains("c copy   esc close"), "{all}");
+    // The bar stays the bar.
+    assert!(r[24].starts_with(" claude ^]  no guests") && r[24].contains("^\\ invite"), "{:?}", r[24]);
+    // Everything but the box sits on a scrim, the bar included; the box
+    // keeps the terminal's own background.
+    let faded = |u: &mut ChatUi| {
+        let buf = render(u, p.screen(), 80, 24 + BAR_ROWS).buf;
+        let scrim = |x: u16, y: u16| buf[(x, y)].bg == SCRIM_BG && buf[(x, y)].fg == SCRIM_FG;
+        (scrim(0, 0), scrim(1, 24), scrim(40, 12))
+    };
+    assert_eq!(faded(&mut u), (true, true, false));
+
+    // Modal: other keys, Ctrl-] and pastes go nowhere; `c` copies and closes.
+    assert_eq!(u.handle_key(key(KeyCode::Char('x'))), None);
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(u.handle_key(ctrl(']')), None);
+    assert_eq!(u.focus(), Focus::Pane);
+    assert_eq!(u.handle_paste("hi".into()), None);
+    assert!(u.invite_shown());
+    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), None);
+    assert_eq!(u.take_copied(), Some(format!("coroh join {ticket} K7QM-3XPD")));
+    assert!(!u.invite_shown());
+    assert!(!faded(&mut u).0);
+    assert!(rows(&mut u)[24].contains("copied"));
+    assert_eq!(u.handle_key(key(KeyCode::Char('c'))), Some(UiAction::PtyInput(b"c".to_vec())));
+
+    // A rotated code updates it without reopening; Ctrl-\ reopens, Esc or
+    // Ctrl-\ closes.
+    u.set_invite(ticket.clone(), "NEW0-CODE".into());
+    assert!(!u.invite_shown());
+    u.handle_key(ctrl('\\'));
+    assert!(rows(&mut u).join("").contains("NEW0-CODE"));
+    assert_eq!(u.handle_key(key(KeyCode::Esc)), None);
+    assert!(!u.invite_shown());
+    u.handle_key(ctrl('\\'));
+    u.handle_key(ctrl('\\'));
+    assert!(!u.invite_shown());
+    // Ctrl-C closes it too (and doesn't reach the agent).
+    u.handle_key(ctrl('\\'));
+    assert_eq!(u.handle_key(ctrl('c')), None);
+    assert!(!u.invite_shown());
+    assert_eq!(u.handle_key(key(KeyCode::Esc)), Some(UiAction::PtyInput(b"\x1b".to_vec())));
+
+    // Narrow: the command wraps inside the box.
+    u.handle_key(ctrl('\\'));
+    let r = all_rows(&render(&mut u, p.screen(), 40, 24 + BAR_ROWS).buf);
+    let joined: String = r.iter().map(|l| l.trim_matches(|c: char| c == ' ' || c == '│')).collect();
+    assert!(joined.contains(&format!("coroh join{ticket}NEW0-CODE")), "{r:#?}");
+    // No room for a box: it takes the bar instead.
+    let bar = row_text(&render(&mut u, parser(4, 80, b"").screen(), 80, 4 + BAR_ROWS).buf, 4);
+    assert!(bar.contains("code NEW0-CODE") && bar.contains("c copy invite"), "{bar:?}");
+}
+
+#[test]
+fn the_bar_names_who_else_is_here() {
+    let host_m = Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host };
+    let g = |b: u8, n: &str| Member { peer: PeerId([b; 32]), name: n.into(), role: Role::Guest };
+    let p = parser(4, 80, b"");
+    let mut h = ui(Role::Host);
+    let bar = |u: &mut ChatUi| row_text(&render(u, p.screen(), 80, 4 + BAR_ROWS).buf, 4);
+    h.set_presence(vec![host_m.clone()]);
+    assert!(bar(&mut h).contains("no guests"));
+    h.set_presence(vec![host_m.clone(), g(1, "alice")]);
+    assert!(bar(&mut h).contains("with alice"));
+    h.set_presence(vec![host_m.clone(), g(1, "a"), g(2, "b"), g(3, "c"), g(4, "d"), g(5, "e")]);
+    assert!(bar(&mut h).contains("with a, b, c +2"), "{:?}", bar(&mut h));
+    // A guest: everyone but itself.
+    let mut u = ui(Role::Guest);
+    u.set_me(PeerId([1; 32]));
+    u.set_presence(vec![host_m.clone(), g(1, "alice")]);
+    assert!(bar(&mut u).contains("with tarq") && !bar(&mut u).contains("alice"), "{:?}", bar(&mut u));
 }

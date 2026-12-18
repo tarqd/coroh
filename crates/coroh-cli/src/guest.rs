@@ -71,6 +71,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     });
 
     let mut ui = ChatUi::new(Role::Guest);
+    ui.set_me(me);
     ui.set_connection_status(format!("in {} as {me}", clean(&room_name)));
     let mut screen = ScreenMirror::new(grid);
 
@@ -103,6 +104,11 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                     // Guests never drive the agent.
                     Some(UiAction::PtyInput(_)) | None => {}
                 }
+                if let Some(t) = ui.take_typing()
+                    && let Err(e) = tx.send(&GuestMsg::Typing(t)).await
+                {
+                    break End::Error(format!("send failed: {e}"));
+                }
             }
             msg = net_rx.recv() => {
                 dirty = true;
@@ -122,6 +128,11 @@ pub async fn run(a: JoinArgs) -> Result<()> {
             }
             _ = tick.tick(), if dirty || ui.has_timers() => {
                 ui.expire(std::time::Instant::now());
+                if let Some(t) = ui.take_typing()
+                    && let Err(e) = tx.send(&GuestMsg::Typing(t)).await
+                {
+                    break End::Error(format!("send failed: {e}"));
+                }
                 dirty = false;
                 guard.terminal.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
                 if let Some(text) = ui.take_copied() {

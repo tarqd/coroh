@@ -72,21 +72,25 @@
 //!   presence shows both.
 //!
 //! ## Sanitizing (agent-label integrity, terminal safety)
-//! - All chat text (human and `@claude`, guest and host) is made **single
-//!   line**: every C0/C1 control (incl. `\r`, `\n`, `\t`, ESC, NEL) becomes a
-//!   space; bidi/zero-width format characters (U+061C, U+200B–200F,
-//!   U+202A–202E, U+2060–2069, U+FEFF) and U+2028/2029 are removed; runs of
-//!   whitespace collapse to one ASCII space; leading/trailing whitespace is
-//!   trimmed. Lines longer than [`MAX_LINE_CHARS`] (after sanitizing) are
+//! - Chat text (human and `@claude`, guest and host) may span lines: line
+//!   breaks (`\r\n`, `\r`, `\n`) become `\n`; within each line every other
+//!   C0/C1 control (incl. `\t`, ESC, NEL) becomes a space; bidi/zero-width
+//!   format characters (U+061C, U+200B–200F, U+202A–202E, U+2060–2069,
+//!   U+FEFF) and U+2028/2029 are removed; runs of whitespace collapse to one
+//!   ASCII space and each line is trimmed. Blank lines at the ends are
+//!   dropped and inner runs of them become one. At most [`MAX_LINES`] lines.
+//!   Room commands (`/…`) and names are one line. Text longer than
+//!   [`MAX_LINE_CHARS`] (after sanitizing) is
 //!   refused with a Notice.
 //! - Names (guest Hello names and the configured host name) get the same
 //!   treatment, then `[ ] ( ) : "` are removed, and they are capped at
 //!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id. A guest name equal
 //!   (case-insensitive) to the host's name or [`SYSTEM_NAME`] gets
 //!   [`RESERVED_NAME_SUFFIX`] appended.
-//! - [`AgentMessage::labeled`] is therefore unambiguous on its single line:
-//!   `[coroh] guest "<name>" (<peerhex8>): <text>` or
-//!   `[coroh] host "<name>": <text>`.
+//! - [`AgentMessage::labeled`] is therefore unambiguous: the label is on the
+//!   first line, `[coroh] guest "<name>" (<peerhex8>): <text>` or
+//!   `[coroh] host "<name>": <text>`, and every further line of the text is
+//!   indented two spaces, so no line a sender writes can start a label.
 //!
 //! ## Resource bounds (hostile guests)
 //! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted
@@ -140,7 +144,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, Member, MsgId, PROTO_VERSION,
-    PeerId, Role, Seq, Summon, TimestampMs,
+    PeerId, Role, Seq, Summon, TimestampMs, Typing,
 };
 
 pub mod code;
@@ -153,6 +157,10 @@ pub use code::JoinCode;
 pub const MAX_NAME_CHARS: usize = 32;
 /// Max characters in one chat line (after sanitizing).
 pub const MAX_LINE_CHARS: usize = 2000;
+/// Least gap between two relayed non-idle drafting states of one person.
+pub const TYPING_MIN_GAP_MS: u64 = 500;
+/// Most lines in one chat message.
+pub const MAX_LINES: usize = 40;
 /// Max characters kept from a `Rejected`/`Failed` delivery reason.
 pub const MAX_REASON_CHARS: usize = 200;
 /// `from_name` used for System chat lines.
@@ -166,15 +174,17 @@ pub const HISTORY_TAIL: usize = 200;
 
 /// `/help` for guests (one notice per line).
 const GUEST_HELP: &str = "\
+Ctrl-]  cycle: chat with the room → ask Claude (@claude) → watch the host's prompt box
+Shift-Enter  new line (or Alt-Enter, Ctrl-J)
 @claude <msg>  ask the agent (the host may need to approve)
 /who  who's in the room
-/promptbox  show/hide Claude's input box (just for you)
 Ctrl-C twice  leave";
 
 /// `/help` for the host (one notice per line).
 const HOST_HELP: &str = "\
-@claude <msg>  prompt the agent · /aside <msg> in Claude chats too
+@claude <msg>  prompt the agent
 Ctrl-] switch between Claude and chat · Ctrl-\\ invite (ticket + code, c to copy)
+Shift-Enter  new line in chat (or Alt-Enter, Ctrl-J)
 /rotate  new join code (old one stops working; also happens on /kick)
 /summon auto|approve|off  whether guests' @claude lines go straight through
 /lock · /unlock  refuse / allow new joins
@@ -219,7 +229,7 @@ pub struct AgentMessage {
     /// Whether the room's host typed it (vs. a guest).
     pub from_host: bool,
     pub from_name: String,
-    /// The text with the leading `@claude` stripped; single-line (see the
+    /// The text with the leading `@claude` stripped; may span lines (see the
     /// crate docs' "Sanitizing").
     pub text: String,
 }
@@ -232,9 +242,16 @@ impl AgentMessage {
     /// Always a single line. Name and text are re-sanitized here (defense in
     /// depth for hand-built messages), so neither can contain a quote,
     /// newline or control character and the label can't be forged.
+    /// [`labeled`](Self::labeled) on one line (breaks become spaces), for
+    /// adapters where a newline would act as Enter (`PtyStdin`).
+    pub fn labeled_one_line(&self) -> String {
+        self.labeled().replace("\n  ", " ")
+    }
+
     pub fn labeled(&self) -> String {
         let name = clean_name(&self.from_name);
-        let text = sanitize_text(&self.text);
+        // Continuation lines are indented: only the first line can hold a label.
+        let text = sanitize_multiline(&self.text).replace('\n', "\n  ");
         if self.from_host {
             format!("[coroh] host \"{name}\": {text}")
         } else {
@@ -255,6 +272,8 @@ pub enum RoomInput {
     Disconnected { peer: PeerId },
     /// The host typed a line in their own chat drawer.
     HostLine { text: String },
+    /// What the host is drafting (relayed to guests like a guest's).
+    HostTyping(Typing),
     /// A delivery adapter reported progress for an `@claude` message.
     DeliveryUpdate { id: MsgId, status: DeliveryStatus },
     /// The agent screen changed size (for Welcome of future joiners).
@@ -385,6 +404,8 @@ pub struct Room {
     code_fails: VecDeque<TimestampMs>,
     next_seq: Seq,
     next_msg_id: MsgId,
+    /// Last relayed drafting state per person (host included), for throttling.
+    typing: HashMap<PeerId, (Typing, TimestampMs)>,
 }
 
 impl Room {
@@ -411,6 +432,7 @@ impl Room {
             buckets: HashMap::new(),
             next_seq: 1,
             next_msg_id: 1,
+            typing: HashMap::new(),
         }
     }
 
@@ -431,6 +453,7 @@ impl Room {
                 }
             }
             RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, now_ms, &mut fx),
+            RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::DeliveryUpdate { id, status } => self.on_delivery_update(id, status, &mut fx),
             RoomInput::GridChanged(g) => self.grid = g,
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
@@ -529,6 +552,35 @@ impl Room {
             GuestMsg::Bye => {
                 self.leave(peer, "left", now_ms, fx);
                 fx.push(Effect::Disconnect(peer));
+            }
+            GuestMsg::Typing(t) => self.on_typing(Sender::Guest(peer), t, now_ms, fx),
+        }
+    }
+
+    /// Relay a drafting state to everyone but its sender. Throttled per
+    /// sender: a new non-idle state at most every [`TYPING_MIN_GAP_MS`];
+    /// `Idle` only after a non-idle one. Not chat: no log, no rate bucket.
+    fn on_typing(&mut self, sender: Sender, t: Typing, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        let from = match sender {
+            Sender::Host => self.cfg.host,
+            Sender::Guest(p) => p,
+        };
+        let ok = match self.typing.get(&from) {
+            None => t != Typing::Idle,
+            Some(&(_, at)) if t != Typing::Idle => now_ms.saturating_sub(at) >= TYPING_MIN_GAP_MS,
+            Some(&(last, _)) => last != Typing::Idle,
+        };
+        if !ok {
+            return;
+        }
+        self.typing.insert(from, (t, now_ms));
+        let msg = HostMsg::Typing { from, name: self.name_of(sender), typing: t };
+        if let Sender::Guest(_) = sender {
+            fx.push(Effect::SendTo(Target::Host, msg.clone()));
+        }
+        for (p, _) in &self.guests {
+            if *p != from {
+                fx.push(Effect::SendTo(Target::Peer(*p), msg.clone()));
             }
         }
     }
@@ -701,6 +753,7 @@ impl Room {
             return;
         };
         let (_, name) = self.guests.remove(pos);
+        self.typing.remove(&peer);
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
         self.system(format!("{name} ({}) {verb}", peer.short()), now_ms, fx);
     }
@@ -748,12 +801,17 @@ impl Room {
     }
 
     fn on_line(&mut self, sender: Sender, raw: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
-        let text = sanitize_text(raw);
+        // Commands are one line; chat may span lines.
+        let text = if sanitize_text(raw).starts_with('/') { sanitize_text(raw) } else { sanitize_multiline(raw) };
         if text.is_empty() {
             return;
         }
         if text.chars().count() > MAX_LINE_CHARS {
             Self::notice(fx, sender.target(), format!("line too long (max {MAX_LINE_CHARS} chars)"));
+            return;
+        }
+        if text.lines().count() > MAX_LINES {
+            Self::notice(fx, sender.target(), format!("too many lines (max {MAX_LINES})"));
             return;
         }
         if let Some(cmd) = text.strip_prefix('/') {
@@ -1072,6 +1130,25 @@ pub(crate) fn sanitize_text(raw: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Multi-line [`sanitize_text`]: line breaks (`\r\n`, `\r`, `\n`) become
+/// `\n`, each line is [`sanitize_text`]ed, blank lines at
+/// the ends are dropped and inner runs of them become one.
+pub(crate) fn sanitize_multiline(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out: Vec<String> = Vec::new();
+    for line in unified.split('\n') {
+        let line = sanitize_text(line);
+        if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 /// [`sanitize_text`] minus the label delimiters `[ ] ( ) : "`.

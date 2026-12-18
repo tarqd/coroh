@@ -14,7 +14,7 @@ a host wedge); all fixed and re-verified with a hostile client.
 ```
 cargo build && target/debug/coroh host [--summon auto|approve|off] [--allow <peer-hex>] [-- <claude args>]
 target/debug/coroh join <ticket> [code]   # prompts for the code; coroh id → peer id for --allow
-# keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice / Ctrl-Q quit
+# keys: Ctrl-] claude/chat focus (host) · Ctrl-\ invite (c copies) · Ctrl-C twice (chat) quits; the session ends with the agent
 # chat: plain text = human chat · "@claude …" = to agent · /who /summon /approve N /deny N /kick /lock /unlock /invite /rotate /help
 # testing without claude: coroh host --agent bash -- --norc   (hidden flag)
 ```
@@ -28,7 +28,7 @@ contract.
 - **ClaudeSocket path with a real Claude** inside `coroh host -- claude` (unit +
   fake-socket tested only). `--deliver auto` picks it for `claude`; non-claude
   agents default to delivery **off** (`--deliver pty` to opt in).
-- **Mod with a real Claude**: chat rows (`coroh.chat`) and `/aside` are unit
+- **Mod with a real Claude**: chat rows (`coroh.chat`) are unit
   tested (`claude plugin test plugin/coroh`) and the bridge was checked live
   with a fake agent; not yet watched in a real `coroh host` session.
 - Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
@@ -36,19 +36,41 @@ contract.
   guests summoning claude, `/lock` keeps the session but refuses new joins.
   Wire protocol is v3.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
+- Guests type in their own Claude-style box drawn over Claude Code's (bottom
+  rule on Claude's, 2 footer rows assumed when none is found; grows upward to
+  Claude's measured cap, rows/2 − 5, then `↑ N more`). `Ctrl-]` picks room vs
+  `@claude`. Char-wrapped (Claude word-wraps).
+- The host gets the same box while chatting (Ctrl-] in and out). Chat is
+  multi-line (Shift/Alt-Enter, Ctrl-J; pasted breaks kept). The room keeps
+  `\n` (max 40 lines) and `labeled()` indents continuation lines so only the
+  first can carry a `[coroh] …` label; PTY delivery flattens to one line.
+- The bar's chip says where Enter sends: cyan `coroh ^]` (room) or orange
+  `claude ^]` (host: pane focused; guest: `@claude` mode). The box has no
+  mode label. A guest's Ctrl-] cycles room → `@claude` → watching the host's
+  prompt box (gray `host ^]`: own box put away, typing paused) → room.
+- No member counts: the bar names who else is here (`with alice, bob`, up to
+  3 then `+N`). The invite is a modal, open as soon as hosting starts (a
+  startup question like folder trust just waits under it). Everything but
+  the box sits on a grey scrim and every other key is swallowed (`c` copies and closes, Esc / ^C /
+  `^\` close, `^\` reopens). With no room for the box it takes the bar.
+- "is typing…" in the bar: `GuestMsg::Typing` / `HostMsg::Typing` (proto v4),
+  state only (idle/room/agent), never text. Room relays to everyone but the
+  sender, a non-idle state at most every 500 ms per person, outside the chat
+  bucket. Clients announce on change (refresh ≤ every 2 s while typing), idle
+  after 4 s without keys; receivers drop a state after 6 s. Bar: "alice is
+  typing…", the name orange if for Claude, yellow if for the room. Host
+  typing in the pane counts as for Claude; a watching guest doesn't get it.
+- Kitty keyboard protocol is requested where supported: Rex otherwise sends
+  Shift-Enter as `ESC[27;2;13~` (modifyOtherKeys), which crossterm drops.
 - Guest pane blanks Claude Code's input box (in place) by scraping for `─`
   rules with a `❯` row or a `↑/↓ N more` label (`coroh_tui::find_prompt_box`);
-  `/promptbox` toggles. Breaks if CC restyles it; no match → nothing hidden.
+  Ctrl-] cycles to watching it. Breaks if CC restyles it; no match → nothing hidden.
   Tried mod-painted markers instead (`$.prompt.paint` virtualText): zero-width
   chars and escape/OSC sequences never reach the terminal (cell renderer,
   controls stripped); only a cell-taking marker survives (a space with a
   unique RGB fg is invisible and kept by vt100), at the cost of a 1-col shift
   per draft line, and trailing markers are trimmed. Not worth it over the
   border check.
-- `/aside`: the message text never reaches the model, but the harness's
-  local-command record (empty `/aside` + its output row) does;
-  `isTextDisplayOnly` doesn't remove it, and `prompt.submit` never fires for a
-  registered command. See the header of `plugin/coroh/hooks/register.tsx`.
 - Snapshot can't encode scroll regions / charsets (vt100 limits).
 
 ## What coroh is

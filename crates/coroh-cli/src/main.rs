@@ -65,8 +65,6 @@ pub enum BridgeCmd {
         #[arg(long)]
         after: Option<u64>,
     },
-    /// Send stdin as one line, as if the host typed it in coroh.
-    Say,
 }
 
 #[derive(clap::Args)]
@@ -220,8 +218,7 @@ mod tests {
         for argv in [
             &["coroh", "bridge", "watch", "--socket", "/s"][..],
             &["coroh", "bridge", "watch", "--socket", "/s", "--after", "41"],
-            &["coroh", "bridge", "say", "--socket", "/s"],
-            &["coroh", "bridge", "--socket", "/s", "say"],
+            &["coroh", "bridge", "--socket", "/s", "watch"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             let Cmd::Bridge(b) = cli.cmd else { panic!("not bridge") };

@@ -4,7 +4,7 @@
 //! ┌ agent pane: mirrored screen (ScreenMirror), letterboxed ┐
 //! │   … the room's chat shows in the agent's transcript …    │
 //! │                              ┌ notices (this user only)  │
-//! └ bar: [coroh ^]] 2 online · ^\ invite · ^Q quit           ┘
+//! └ bar: [coroh ^]] with alice · ^\ invite                   ┘
 //! ```
 //!
 //! The room's chat is drawn by the coroh mod *inside* Claude Code's
@@ -28,8 +28,8 @@
 //!   bar's chat input has them. Guests always type in the bar.
 //! - Host keys: `Ctrl-]` switch focus; `Ctrl-\` show/hide the invite (the
 //!   ticket and join code), and while it shows `c` copies `coroh join <ticket> <code>`
-//!   (via [`ChatUi::take_copied`]) and `Esc` hides it; `Ctrl-Q` quit (any
-//!   focus). In the chat input: Enter → `UiAction::SendLine`, Up/Down
+//!   (via [`ChatUi::take_copied`]) and `Esc` hides it. No quit key of its
+//!   own: Ctrl-C twice in chat, or the agent exiting, ends it. In the chat input: Enter → `UiAction::SendLine`, Up/Down
 //!   history, Ctrl-C clears the input, then on an empty input arms quit for
 //!   [`QUIT_CONFIRM`] (a second Ctrl-C quits), Esc dismisses notices.
 //! - Notices (room replies to `/help`, `/who`, join-code changes …) are for
@@ -43,7 +43,13 @@
 //! - Guests hide the agent's own prompt box (Claude Code's `─` rule / `❯` /
 //!   `─` rule block, found by [`find_prompt_box`]): those rows are drawn
 //!   blank in place, in the terminal's own background. Best effort, screen-scraped; no
-//!   match → nothing hidden. `/promptbox` (local, never sent) toggles it.
+//!   match → nothing hidden. In its place the guest types in a box of its own
+//!   drawn over the pane, Claude-style: its bottom rule on Claude's (or, with
+//!   none found, [`FOOTER_ROWS`] rows above the bottom), growing upward as the
+//!   text wraps, up to Claude's own cap ([`prompt_box_cap`]), then scrolling
+//!   with `↑ N more`. `Ctrl-]` cycles: Enter to the room, Enter to
+//!   `@claude`, then watching the host's box (shown, the guest's own box put
+//!   away, typing paused). The bar's chip names the mode.
 //! - Key → PTY byte encoding (Pane focus) lives in `keys`.
 //!
 //! ## Implementation notes
@@ -51,7 +57,7 @@
 //!   row-map adapter for the clip and the hidden prompt box); its painted cursor is disabled —
 //!   the *real* terminal cursor is placed by [`draw`] (in the input when
 //!   Chat-focused, at the mirrored cursor when Pane-focused and visible).
-//! - Reserved keys never reach the agent: `Ctrl-]`, `Ctrl-\`, `Ctrl-Q`.
+//! - Reserved keys never reach the agent: `Ctrl-]`, `Ctrl-\`.
 //!   (Legacy terminals report `Ctrl-]`/`Ctrl-\` as `Ctrl-5`/`Ctrl-4`; both
 //!   spellings are recognised.)
 //! - All remote text (names, notices) is sanitised: control chars are
@@ -70,10 +76,11 @@ use mouse::Selection;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use coroh_proto::{GridSize, Member, Role, Summon};
+use coroh_proto::{GridSize, Member, PeerId, Role, Summon, Typing};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -81,6 +88,10 @@ use ratatui::{
 };
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// The faded backdrop behind a modal (xterm-256 greys).
+const SCRIM_BG: Color = Color::Indexed(236);
+const SCRIM_FG: Color = Color::Indexed(243);
 
 /// Rows the bar takes below the pane.
 pub const BAR_ROWS: u16 = 1;
@@ -96,12 +107,31 @@ pub const QUIT_CONFIRM: Duration = Duration::from_secs(2);
 pub const NOTICE_SECS: Duration = Duration::from_secs(8);
 /// How long a bar flash ("copied …") shows.
 const FLASH: Duration = Duration::from_secs(2);
+/// While drafting, re-announce the state at most this often (on keystrokes).
+const TYPING_REFRESH: Duration = Duration::from_secs(2);
+/// No keystroke for this long: announce `Idle`.
+const TYPING_IDLE: Duration = Duration::from_secs(4);
+/// Someone else's state, not refreshed for this long, is dropped.
+const TYPING_SHOW: Duration = Duration::from_secs(6);
+/// Most other people's drafting states kept.
+const MAX_TYPING: usize = 16;
 /// Max notice lines kept for the pop-over.
 const MAX_NOTICES: usize = 12;
 /// Max input-history entries.
 const MAX_HISTORY: usize = 100;
 
 const CHIP_CLAUDE: Color = Color::Indexed(173);
+/// Rows under Claude Code's prompt box (status line + mode line), assumed
+/// when its bottom rule can't be found.
+pub const FOOTER_ROWS: u16 = 2;
+/// How far up from the bottom to look for Claude Code's bottom rule.
+const FOOTER_SEARCH: u16 = 8;
+
+/// Most text rows Claude Code's prompt box shows before it scrolls, for a
+/// screen `rows` tall (measured at 24/40/60 rows: 7/15/25).
+pub fn prompt_box_cap(rows: u16) -> u16 {
+    (rows / 2).saturating_sub(5).max(1)
+}
 const CHIP_COROH: Color = Color::Cyan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +194,29 @@ pub struct ChatUi {
     /// Source row of each drawn pane row (the clip); `None` = blanked (the
     /// hidden prompt box).
     pane_rows: Vec<Option<u16>>,
+    /// First source row the pane shows (the clip).
+    pane_row_off: u16,
+    /// Our drafting state as last announced, and when.
+    typing_out: Typing,
+    typing_sent_at: Option<Instant>,
+    /// Last keystroke that made us "typing".
+    typing_active_at: Option<Instant>,
+    /// A state to announce (see [`take_typing`](Self::take_typing)).
+    typing_queue: Option<Typing>,
+    /// The invite was drawn as a box over the pane this frame (else, with
+    /// no room for one, it takes the bar).
+    invite_boxed: bool,
+    /// This user's own id, if known (a guest's, from the connection).
+    me: Option<PeerId>,
+    /// Others drafting: (who, name, state, when heard).
+    others_typing: Vec<(PeerId, String, Typing, Instant)>,
+    /// Guest: Enter sends to the agent (`@claude …`) instead of the room.
+    to_agent: bool,
+    /// Screen row of the guest box's top rule (last draw), for notices.
+    overlay_top: Option<u16>,
     /// Hide the agent's own prompt box (see [`find_prompt_box`]) in the pane.
-    /// Default on for guests, who can't type into it; `/promptbox` toggles.
+    /// Default on for guests, who can't type into it; off while a guest
+    /// watches it (the third `Ctrl-]` mode).
     hide_prompt_box: bool,
     bar_area: Option<Rect>,
     chip_area: Option<Rect>,
@@ -205,6 +256,16 @@ impl ChatUi {
             pane_area: None,
             pane_grid: None,
             pane_rows: Vec::new(),
+            pane_row_off: 0,
+            typing_out: Typing::Idle,
+            typing_sent_at: None,
+            typing_active_at: None,
+            typing_queue: None,
+            others_typing: Vec::new(),
+            me: None,
+            invite_boxed: false,
+            to_agent: false,
+            overlay_top: None,
             hide_prompt_box: role == Role::Guest,
             bar_area: None,
             chip_area: None,
@@ -222,6 +283,82 @@ impl ChatUi {
 
     pub fn set_presence(&mut self, members: Vec<Member>) {
         self.members = members;
+        let members = &self.members;
+        self.others_typing.retain(|(p, ..)| members.iter().any(|m| m.peer == *p));
+    }
+
+    /// This user's own id (so presence can leave it out).
+    pub fn set_me(&mut self, me: PeerId) {
+        self.me = Some(me);
+    }
+
+    /// Everyone here but this user: the guests, for the host.
+    fn others(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().filter(move |m| match self.role {
+            Role::Host => m.role != Role::Host,
+            Role::Guest => Some(m.peer) != self.me,
+        })
+    }
+
+    fn invite_visible(&self) -> bool {
+        self.invite.is_some() && self.invite_shown
+    }
+
+    fn hide_invite(&mut self) {
+        self.invite_shown = false;
+    }
+
+    fn copy_invite(&mut self) {
+        if let Some((ticket, code)) = &self.invite {
+            self.copied = Some(format!("coroh join {ticket} {code}"));
+            self.flash("copied: coroh join <ticket> <code>");
+        }
+        self.hide_invite();
+    }
+
+    /// Someone else's drafting state (`HostMsg::Typing`).
+    pub fn set_typing(&mut self, from: PeerId, name: String, typing: Typing) {
+        self.others_typing.retain(|(p, ..)| *p != from);
+        if typing != Typing::Idle {
+            if self.others_typing.len() >= MAX_TYPING {
+                self.others_typing.remove(0);
+            }
+            self.others_typing.push((from, name, typing, Instant::now()));
+        }
+    }
+
+    /// Our drafting state to announce, once per change or refresh.
+    pub fn take_typing(&mut self) -> Option<Typing> {
+        self.typing_queue.take()
+    }
+
+    fn want_typing(&mut self, state: Typing, now: Instant) {
+        let stale = self.typing_sent_at.is_none_or(|t| now >= t + TYPING_REFRESH);
+        if state != self.typing_out || (state != Typing::Idle && stale) {
+            self.typing_out = state;
+            self.typing_sent_at = Some(now);
+            self.typing_queue = Some(state);
+        }
+    }
+
+    /// After a key or paste: are we drafting, and for whom? The host typing
+    /// into the agent's pane counts as drafting for the agent (Enter ends it).
+    fn note_typing(&mut self, action: &Option<UiAction>) {
+        let state = match self.focus {
+            Focus::Pane => match action {
+                Some(UiAction::PtyInput(b)) if b.as_slice() == b"\r" => Typing::Idle,
+                Some(UiAction::PtyInput(_)) => Typing::Agent,
+                _ => return,
+            },
+            Focus::Chat if self.input.is_empty() || self.watching() => Typing::Idle,
+            Focus::Chat if self.role == Role::Guest && self.to_agent => Typing::Agent,
+            Focus::Chat => Typing::Room,
+        };
+        let now = Instant::now();
+        if state != Typing::Idle {
+            self.typing_active_at = Some(now);
+        }
+        self.want_typing(state, now);
     }
 
     /// A notice for this user alone: pops over the pane for [`NOTICE_SECS`].
@@ -248,7 +385,10 @@ impl ChatUi {
     }
 
     /// The host's ticket and current join code, for the invite (`Ctrl-\`).
+    /// The room's invite. The first one opens the invite box (hosting just
+    /// started); later ones (a rotated code) update it in place.
     pub fn set_invite(&mut self, ticket: String, code: String) {
+        self.invite_shown |= self.invite.is_none();
         self.invite = Some((ticket, code));
     }
 
@@ -282,7 +422,11 @@ impl ChatUi {
     ///
     /// [`expire`]: Self::expire
     pub fn has_timers(&self) -> bool {
-        self.quit_armed.is_some() || self.notices_until.is_some() || self.flash.is_some()
+        self.quit_armed.is_some()
+            || self.notices_until.is_some()
+            || self.flash.is_some()
+            || self.typing_out != Typing::Idle
+            || !self.others_typing.is_empty()
     }
 
     /// Drop what has timed out by `now`. Returns true if the view changed.
@@ -300,6 +444,12 @@ impl ChatUi {
             self.flash = None;
             changed = true;
         }
+        if self.typing_out != Typing::Idle && self.typing_active_at.is_none_or(|t| now >= t + TYPING_IDLE) {
+            self.want_typing(Typing::Idle, now);
+        }
+        let before = self.others_typing.len();
+        self.others_typing.retain(|(.., at)| now < *at + TYPING_SHOW);
+        changed |= self.others_typing.len() != before;
         changed
     }
 
@@ -323,45 +473,45 @@ impl ChatUi {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return None;
         }
+        let action = self.key(key);
+        self.note_typing(&action);
+        action
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<UiAction> {
         if self.selection.is_some_and(|s| s.done) {
             self.selection = None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && let KeyCode::Char(c) = key.code {
             match c {
-                'q' | 'Q' => return Some(UiAction::Quit),
                 ']' | '5' => {
-                    if self.role == Role::Host {
-                        self.toggle_focus();
+                    if !self.invite_visible() {
+                        self.toggle_target();
                     }
                     return None;
                 }
                 '\\' | '4' => {
-                    if self.invite.is_some() {
-                        self.invite_shown = !self.invite_shown;
+                    if self.invite_visible() {
+                        self.hide_invite();
+                    } else if self.invite.is_some() {
+                        self.invite_shown = true;
                     }
                     return None;
                 }
                 _ => {}
             }
         }
-        // The invite takes `c` (copy) and Esc (hide) while it shows.
-        if self.invite_shown && !ctrl {
+        // The invite box is modal: `c` copies, Esc / Ctrl-C close (Ctrl-\
+        // too, above); every other key is swallowed.
+        if self.invite_visible() {
             match key.code {
-                KeyCode::Char('c' | 'C') => {
-                    if let Some((ticket, code)) = &self.invite {
-                        self.copied = Some(format!("coroh join {ticket} {code}"));
-                    }
-                    self.invite_shown = false;
-                    self.flash("copied: coroh join <ticket> <code>");
-                    return None;
-                }
-                KeyCode::Esc => {
-                    self.invite_shown = false;
-                    return None;
-                }
+                KeyCode::Char('c' | 'C') if ctrl => self.hide_invite(),
+                KeyCode::Char('c' | 'C') => self.copy_invite(),
+                KeyCode::Esc => self.hide_invite(),
                 _ => {}
             }
+            return None;
         }
         // Ctrl-C in the chat: clear the input; on an empty input, arm quit
         // (a second Ctrl-C within QUIT_CONFIRM quits). Any other key disarms.
@@ -379,10 +529,33 @@ impl ChatUi {
             }
             return None;
         }
+        if self.watching() && key.code != KeyCode::Esc {
+            self.flash("^] to type");
+            return None;
+        }
         match self.focus {
             Focus::Pane => key_to_bytes(&key, self.app_cursor).map(UiAction::PtyInput),
             Focus::Chat => self.chat_key(key),
         }
+    }
+
+    /// Ctrl-] / the chip: the host switches focus (agent ↔ room); a guest
+    /// cycles room → `@claude` → watching the host's prompt box → room.
+    fn toggle_target(&mut self) {
+        match self.role {
+            Role::Host => self.toggle_focus(),
+            Role::Guest if self.watching() => {
+                self.hide_prompt_box = true;
+                self.to_agent = false;
+            }
+            Role::Guest if self.to_agent => self.hide_prompt_box = false,
+            Role::Guest => self.to_agent = true,
+        }
+    }
+
+    /// Guest watching the host's prompt box (its own box put away).
+    pub fn watching(&self) -> bool {
+        self.role == Role::Guest && !self.hide_prompt_box
     }
 
     fn toggle_focus(&mut self) {
@@ -395,10 +568,19 @@ impl ChatUi {
     fn chat_key(&mut self, key: KeyEvent) -> Option<UiAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            // Shift/Alt-Enter (ESC CR, what Claude Code reads too) and Ctrl-J:
+            // a new line, not send.
+            KeyCode::Enter if shift || alt => {
+                self.insert_str("\n");
+            }
             KeyCode::Enter => return self.submit(),
             KeyCode::Esc => self.dismiss_notices(),
             KeyCode::Char(c) if ctrl => match c {
+                'j' | 'J' => {
+                    self.insert_str("\n");
+                }
                 'u' | 'U' => self.clear_input(),
                 'a' | 'A' => self.cursor = 0,
                 'e' | 'E' => self.cursor = self.input.len(),
@@ -425,11 +607,67 @@ impl ChatUi {
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
-            KeyCode::Up => self.history_prev(),
-            KeyCode::Down => self.history_next(),
+            // Between lines first (the guard moves the cursor when it can);
+            // past the first/last line, history.
+            KeyCode::Up if !self.move_line(-1) => self.history_prev(),
+            KeyCode::Down if !self.move_line(1) => self.history_next(),
             _ => {}
         }
         None
+    }
+
+    /// Move the cursor to the same column of the previous (`-1`) or next
+    /// (`1`) line of a multi-line input. False when there is no such line.
+    fn move_line(&mut self, dir: i32) -> bool {
+        let start_of = |i: usize| self.input[..i].iter().rposition(|&c| c == '\n').map_or(0, |p| p + 1);
+        let end_of = |i: usize| self.input[i..].iter().position(|&c| c == '\n').map_or(self.input.len(), |p| i + p);
+        let start = start_of(self.cursor);
+        let col = self.cursor - start;
+        let (s, e) = if dir < 0 {
+            if start == 0 {
+                return false;
+            }
+            (start_of(start - 1), start - 1)
+        } else {
+            let end = end_of(self.cursor);
+            if end == self.input.len() {
+                return false;
+            }
+            (end + 1, end_of(end + 1))
+        };
+        self.cursor = (s + col).min(e);
+        true
+    }
+
+    /// Guest: Enter sends to the agent (`Ctrl-]` toggles).
+    pub fn sends_to_agent(&self) -> bool {
+        self.sending_to_agent()
+    }
+    /// Typing in coroh's own box over the pane: a guest unless watching,
+    /// the host while chatting. (The bar takes the input if the box can't be
+    /// drawn.)
+    fn uses_overlay(&self) -> bool {
+        match self.role {
+            Role::Guest => !self.watching(),
+            Role::Host => self.focus == Focus::Chat,
+        }
+    }
+
+    /// Enter goes to the agent: the host's pane, or a guest's `@claude` mode.
+    fn sending_to_agent(&self) -> bool {
+        match self.role {
+            Role::Host => self.focus == Focus::Pane,
+            Role::Guest => self.to_agent && !self.watching(),
+        }
+    }
+
+    /// The agent's prompt box is blanked: a guest not watching it, or the host
+    /// while its own box covers it.
+    fn blanks_prompt_box(&self) -> bool {
+        match self.role {
+            Role::Guest => self.hide_prompt_box,
+            Role::Host => self.focus == Focus::Chat || self.hide_prompt_box,
+        }
     }
 
     pub fn hide_prompt_box(&self) -> bool {
@@ -447,19 +685,17 @@ impl ChatUi {
         self.clear_input();
         self.history_pos = None;
         // Client-local: never reaches the room.
-        if text.trim() == "/promptbox" {
-            self.hide_prompt_box = !self.hide_prompt_box;
-            self.notice(format!(
-                "Claude's prompt box {}",
-                if self.hide_prompt_box { "hidden" } else { "shown" }
-            ));
-            return None;
-        }
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
             if self.history.len() > MAX_HISTORY {
                 self.history.remove(0);
             }
+        }
+        // Guest in agent mode: address the agent, unless it's a room command
+        // or already addressed.
+        let t = text.trim_start();
+        if self.role == Role::Guest && self.to_agent && !t.starts_with('/') && !addressed_to_agent(t) {
+            return Some(UiAction::SendLine(format!("@claude {t}")));
         }
         Some(UiAction::SendLine(text))
     }
@@ -525,7 +761,8 @@ impl ChatUi {
         }
     }
 
-    /// Bracketed paste. Chat: newlines/tabs become spaces, other control
+    /// Bracketed paste. Chat: line breaks are kept (as `\n`), tabs become
+    /// spaces, other control
     /// chars are dropped, and the input is capped at [`MAX_INPUT_CHARS`] (a
     /// notice reports any truncation).
     /// Pane: `\n`/`\r\n` → `\r`, `\t` kept, every other control char (C0
@@ -534,16 +771,27 @@ impl ChatUi {
     /// bracketed paste (as of the last [`draw`]), the result is wrapped in
     /// `ESC[200~ … ESC[201~`; otherwise sent as-is.
     pub fn handle_paste(&mut self, text: String) -> Option<UiAction> {
-        if text.is_empty() {
+        let action = self.paste(text);
+        self.note_typing(&action);
+        action
+    }
+
+    fn paste(&mut self, text: String) -> Option<UiAction> {
+        if text.is_empty() || self.invite_visible() {
+            return None;
+        }
+        if self.watching() {
+            self.flash("^] to type");
             return None;
         }
         match self.focus {
             Focus::Chat => {
                 let cleaned: String = text
-                    .replace("\r\n", " ")
+                    .replace("\r\n", "\n")
                     .chars()
                     .filter_map(|c| match c {
-                        '\n' | '\r' | '\t' => Some(' '),
+                        '\n' | '\r' => Some('\n'),
+                        '\t' => Some(' '),
                         c if c.is_control() => None,
                         c => Some(c),
                     })
@@ -588,9 +836,7 @@ impl ChatUi {
                 self.selection = None;
                 self.drag = Drag::None;
                 if on_chip && button == MouseButton::Left {
-                    if self.role == Role::Host {
-                        self.toggle_focus();
-                    }
+                    self.toggle_target();
                     return None;
                 }
                 if in_bar {
@@ -795,10 +1041,27 @@ pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
     let [pane, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(BAR_ROWS)]).areas(area);
 
     let pane_cursor = draw_pane(frame, ui, screen, pane);
-    let input_cursor = draw_bar(frame, ui, bar);
-    draw_notices(frame, ui, pane);
+    ui.overlay_top = None;
+    let overlay_cursor = if ui.uses_overlay() { draw_overlay(frame, ui, screen) } else { None };
+    let invite = invite_box(ui, pane);
+    ui.invite_boxed = invite.is_some();
+    let bar_cursor = draw_bar(frame, ui, bar);
+    let input_cursor = if ui.overlay_top.is_some() { overlay_cursor } else { bar_cursor };
+    // Notices sit above the guest's box.
+    let notice_area = match ui.overlay_top {
+        Some(t) if t > pane.y => Rect { height: t - pane.y, ..pane },
+        _ => pane,
+    };
+    draw_notices(frame, ui, notice_area);
+    // The invite is modal: everything but its box fades behind it.
+    if let Some((r, body)) = invite {
+        dim(frame.buffer_mut(), area);
+        frame.render_widget(Clear, r);
+        frame.render_widget(body, r);
+    }
 
     let cursor = match ui.focus {
+        _ if ui.invite_boxed => None,
         Focus::Pane => pane_cursor,
         Focus::Chat => input_cursor,
     };
@@ -859,16 +1122,20 @@ fn draw_pane(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen, area: R
     }
     let (crow, ccol) = screen.cursor_position();
     // The agent's prompt box, blanked in place (rows keep their positions).
-    let hidden = if ui.hide_prompt_box { find_prompt_box(screen) } else { None };
+    // coroh's own box covers it too: hide it so a taller draft can't peek out.
+    let hidden = if ui.blanks_prompt_box() { find_prompt_box(screen) } else { None };
     let is_hidden = |r: u16| hidden.is_some_and(|(t, b)| (t..=b).contains(&r));
     // Keep the cursor row in view; if it's inside the hidden box, the row
     // past it (so the footer stays in view).
+    // A guest typing in its own box near the bottom: keep the bottom in view.
     let anchor = match hidden {
+        _ if ui.uses_overlay() => rows - 1,
         Some((_, b)) if is_hidden(crow) => b.saturating_add(1).min(rows - 1),
         _ => crow,
     };
     let row_off = if rows > h && anchor >= h { anchor.saturating_add(1).saturating_sub(h).min(rows - h) } else { 0 };
     ui.pane_rows.extend((row_off..row_off + h).map(|r| (!is_hidden(r)).then_some(r)));
+    ui.pane_row_off = row_off;
     ui.pane_grid = Some(grid);
     let view = MappedScreen { screen, rows: &ui.pane_rows };
     frame.render_widget(PseudoTerminal::new(&view).cursor(Cursor::default().visibility(false)), grid);
@@ -878,12 +1145,39 @@ fn draw_pane(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen, area: R
         .then(|| Position::new(grid.x.saturating_add(ccol), grid.y.saturating_add(vis_row as u16)))
 }
 
-/// The chip's label and color: where `Ctrl-]` goes (host).
+/// The chip: where Enter sends now (`Ctrl-]` or a click switches).
 fn chip(ui: &ChatUi) -> (&'static str, Color) {
-    match (ui.role, ui.focus) {
-        (Role::Guest, _) => (" coroh ", CHIP_COROH),
-        (Role::Host, Focus::Pane) => (" coroh ^] ", CHIP_COROH),
-        (Role::Host, Focus::Chat) => (" claude ^] ", CHIP_CLAUDE),
+    if ui.watching() {
+        (" host ^] ", Color::Gray)
+    } else if ui.sending_to_agent() {
+        (" claude ^] ", CHIP_CLAUDE)
+    } else {
+        (" coroh ^] ", CHIP_COROH)
+    }
+}
+
+/// "alice is typing…" for people whose drafts this user can't see: all of
+/// them, except the host typing to the agent while a guest watches its box.
+/// A name is orange when its draft is for the agent, yellow for the room.
+fn typing_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
+    let is_host = |p: &PeerId| ui.members.iter().any(|m| m.peer == *p && m.role == Role::Host);
+    let who: Vec<Span<'static>> = ui
+        .others_typing
+        .iter()
+        .filter(|(p, _, t, _)| !(ui.watching() && *t == Typing::Agent && is_host(p)))
+        .map(|(_, n, t, _)| {
+            let c = if *t == Typing::Agent { CHIP_CLAUDE } else { Color::Yellow };
+            Span::styled(sanitize(n), base.fg(c))
+        })
+        .collect();
+    let text = |s: &str| Span::styled(s.to_string(), base.fg(Color::Yellow));
+    match <[Span<'static>; 2]>::try_from(who) {
+        Ok([a, b]) => vec![a, text(" and "), b, text(" are typing…")],
+        Err(who) => match who.len() {
+            0 => Vec::new(),
+            1 => who.into_iter().chain([text(" is typing…")]).collect(),
+            n => vec![text(&format!("{n} people are typing…"))],
+        },
     }
 }
 
@@ -912,7 +1206,16 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     let used = (chip_w + 1).min(area.width);
     let rest = Rect { x: area.x + used, width: area.width - used, ..area };
 
-    let mut status = vec![format!("{} online", ui.members.len())];
+    // Who else is here (not a count that includes you).
+    let names: Vec<String> = ui.others().map(|m| sanitize(&m.name)).collect();
+    let mut status = Vec::new();
+    match names.len() {
+        0 if ui.role == Role::Host => status.push("no guests".to_string()),
+        0 => status.push("no one else here".to_string()),
+        1..=3 => status.push(format!("with {}", names.join(", "))),
+        n => status.push(format!("with {} +{}", names[..3].join(", "), n - 3)),
+    }
+    let typing = typing_status(ui, base);
     if ui.summon != Summon::Auto {
         status.push(format!("@claude {}", ui.summon.as_str()));
     }
@@ -922,36 +1225,46 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     if !ui.conn_status.is_empty() {
         status.push(sanitize(&ui.conn_status));
     }
-    let flash = ui.flash.as_ref().map(|(t, _)| Span::styled(format!("{} ", sanitize(t)), base.fg(Color::Green)));
+    let flash = ui.flash.as_ref().map(|(t, _)| Span::styled(format!("{} · ", sanitize(t)), base.fg(Color::Green)));
 
-    // The invite takes the bar while it shows.
-    if ui.invite_shown
+    // The invite takes the bar only when there was no room for its box.
+    if ui.invite_visible()
+        && !ui.invite_boxed
         && let Some((ticket, code)) = &ui.invite
     {
-        spans.extend([
-            Span::styled("ticket ", dim),
-            Span::styled(sanitize(ticket), key),
-            Span::styled("  code ", dim),
-            Span::styled(sanitize(code), key),
-            Span::styled("   c", key),
-            Span::styled(" copy  ", dim),
+        let copy_key = "   c";
+        spans.extend(flash);
+        let keys = [
+            Span::styled(copy_key, key),
+            Span::styled(" copy invite  ", dim),
             Span::styled("esc", key),
             Span::styled(" close", dim),
-        ]);
+        ];
+        let ticket = [Span::styled("ticket ", dim), Span::styled(sanitize(ticket), key), Span::styled("  ", dim)];
+        // The ticket only if the whole line fits (the copy has it anyway).
+        if width_of(&spans) + width_of(&ticket) + 5 + code.width() + width_of(&keys) <= usize::from(area.width) {
+            spans.extend(ticket);
+        }
+        spans.extend([Span::styled("code ", dim), Span::styled(sanitize(code), key)]);
+        spans.extend(keys);
         frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
         return None;
     }
 
-    if ui.focus == Focus::Pane {
-        // Host, agent has the keys: status left, keys right.
+    if ui.focus == Focus::Pane || ui.overlay_top.is_some() || ui.watching() {
+        // Host with the agent focused, or typing in coroh's own box:
+        // status left, keys right.
         spans.extend(flash);
+        if !typing.is_empty() {
+            spans.extend(typing);
+            spans.push(Span::styled(" · ", base));
+        }
         spans.push(Span::styled(status.join(" · "), base));
-        let right = [
-            Span::styled("^\\", key),
-            Span::styled(" invite  ", dim),
-            Span::styled("^Q", key),
-            Span::styled(" quit ", dim),
-        ];
+        let right: Vec<Span<'static>> = if ui.role == Role::Guest {
+            Vec::new()
+        } else {
+            vec![Span::styled("^\\", key), Span::styled(" invite ", dim)]
+        };
         let (lw, rw) = (width_of(&spans), width_of(&right));
         if lw + rw <= usize::from(area.width) {
             spans.push(Span::styled(" ".repeat(usize::from(area.width) - lw - rw), base));
@@ -984,7 +1297,9 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     // Horizontal scroll so the cursor stays visible: walk back from the
     // cursor while the text still fits (O(visible width)).
     let avail = usize::from(rest.width).saturating_sub(prompt.width() + 1);
-    let cw = |c: &char| c.width().unwrap_or(0);
+    // One row: a line break shows as ↵.
+    let shown_char = |c: char| if c == '\n' { '↵' } else { c };
+    let cw = |c: &char| shown_char(*c).width().unwrap_or(0);
     let mut start = ui.cursor;
     let mut before_cursor = 0usize;
     while start > 0 {
@@ -1004,7 +1319,7 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
             break;
         }
         shown_w += cw(c);
-        shown.push(*c);
+        shown.push(shown_char(*c));
     }
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -1016,6 +1331,135 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     );
     let cx = usize::from(rest.x) + prompt.width() + before_cursor;
     (cx < usize::from(rest.right())).then(|| Position::new(cx as u16, rest.y))
+}
+
+/// Does `t` already address the agent (the room's strict `@claude` match:
+/// `@claude` then end, whitespace or punctuation)?
+fn addressed_to_agent(t: &str) -> bool {
+    let Some(rest) = t.get(..7).filter(|h| h.eq_ignore_ascii_case("@claude")).map(|_| &t[7..]) else {
+        return false;
+    };
+    rest.chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
+}
+
+/// `[start, end)` char ranges of `input`'s lines: split at `\n` (not part
+/// of any range), then hard-wrapped to `width` columns.
+fn wrap_ranges(input: &[char], width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let (mut start, mut w) = (0usize, 0usize);
+    for (i, c) in input.iter().enumerate() {
+        if *c == '\n' {
+            out.push((start, i));
+            start = i + 1;
+            w = 0;
+            continue;
+        }
+        let cw = c.width().unwrap_or(0);
+        if w + cw > width && w > 0 {
+            out.push((start, i));
+            start = i;
+            w = 0;
+        }
+        w += cw;
+    }
+    out.push((start, input.len()));
+    out
+}
+
+/// The source row of Claude Code's bottom prompt rule: the host's box if it
+/// was found, else the lowest rule near the bottom, else [`FOOTER_ROWS`]
+/// above the bottom.
+fn overlay_bottom(screen: &vt100::Screen, rows: u16, cols: u16) -> u16 {
+    if let Some((_, b)) = find_prompt_box(screen) {
+        return b;
+    }
+    let lowest = rows.saturating_sub(FOOTER_SEARCH);
+    (lowest..rows)
+        .rev()
+        .find(|&r| rule_label(screen, r, cols).is_some())
+        .unwrap_or(rows.saturating_sub(FOOTER_ROWS + 1))
+}
+
+/// The guest's own input box, drawn over the pane where Claude Code's is.
+/// Returns the terminal cursor's position in it.
+fn draw_overlay(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) -> Option<Position> {
+    let grid = ui.pane_grid?;
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.min(GridSize::MAX.rows), cols.min(GridSize::MAX.cols));
+    if rows < 4 || grid.width < 4 {
+        return None;
+    }
+    let bottom = overlay_bottom(screen, rows, cols);
+    let prefix = 2usize; // "❯ " / continuation indent, as Claude Code draws it
+    let text_w = usize::from(grid.width).saturating_sub(prefix + 1).max(1);
+    let lines = wrap_ranges(&ui.input, text_w);
+    let cursor_line = lines.iter().rposition(|&(s, _)| s <= ui.cursor).unwrap_or(0);
+    let shown = (lines.len() as u16).min(prompt_box_cap(rows)).min(bottom.saturating_sub(1)).max(1);
+    // Room for a top rule and at least one text row above the bottom rule.
+    let bottom = bottom.max(shown + 1).min(rows - 1);
+    // Scroll so the cursor's line shows (the window ends at it, or at the end).
+    let first = (cursor_line + 1).saturating_sub(usize::from(shown)).min(lines.len().saturating_sub(usize::from(shown)));
+    let top = bottom.saturating_sub(shown + 1);
+
+    let rule = Style::new().fg(Color::DarkGray);
+    // The bar's chip says where Enter sends; the ❯ takes its color.
+    let mode_style = Style::new().fg(if ui.sending_to_agent() { CHIP_CLAUDE } else { CHIP_COROH });
+    let label = if first > 0 { format!(" ↑ {first} more ") } else { String::new() };
+    let width = usize::from(grid.width);
+    // Screen y of a source row, if it's on screen.
+    let off = ui.pane_row_off;
+    let y_of = |r: u16| r.checked_sub(off).filter(|&i| i < grid.height).map(|i| grid.y + i);
+    let mut cursor = None;
+    for r in top..=bottom {
+        let Some(y) = y_of(r) else { continue };
+        let area = Rect { x: grid.x, y, width: grid.width, height: 1 };
+        let line = if r == top {
+            let head = format!("───{label}");
+            let fill = width.saturating_sub(head.width());
+            Line::from(vec![
+                Span::styled("───", rule),
+                Span::styled(label.clone(), rule),
+                Span::styled("─".repeat(fill), rule),
+            ])
+        } else if r == bottom {
+            Line::from(Span::styled("─".repeat(width), rule))
+        } else {
+            let i = first + usize::from(r - top - 1);
+            let lead = if i == 0 { Span::styled("❯ ", mode_style.add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+            let body = match lines.get(i) {
+                _ if ui.input.is_empty() => {
+                    if ui.quit_armed.is_some() {
+                        Span::styled("press Ctrl-C again to quit", Style::new().fg(Color::Yellow))
+                    } else if let Some((f, _)) = &ui.flash {
+                        Span::styled(sanitize(f), Style::new().fg(Color::Green))
+                    } else if ui.role == Role::Host {
+                        Span::styled("chat with the room · ^] back to Claude", Style::new().fg(Color::DarkGray))
+                    } else if ui.to_agent {
+                        Span::styled("ask Claude · ^] to watch the host's prompt box", Style::new().fg(Color::DarkGray))
+                    } else {
+                        Span::styled("chat with the room · ^] to ask Claude", Style::new().fg(Color::DarkGray))
+                    }
+                }
+                Some(&(s, e)) => Span::raw(sanitize(&ui.input[s..e].iter().collect::<String>())),
+                None => Span::raw(""),
+            };
+            if i == cursor_line {
+                let before: usize = lines.get(i).map_or(0, |&(s, _)| ui.input[s..ui.cursor].iter().map(|c| c.width().unwrap_or(0)).sum());
+                let x = usize::from(grid.x) + prefix + before;
+                if x < usize::from(grid.right()) {
+                    cursor = Some(Position::new(x as u16, y));
+                }
+            }
+            Line::from(vec![lead, body])
+        };
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(line), area);
+        if r == top {
+            ui.overlay_top = Some(y);
+        }
+    }
+    cursor
 }
 
 /// Hard-wrap `text` to `width` columns (char-based).
@@ -1032,6 +1476,93 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         cur.push(c);
         cur_w += w;
+    }
+    out.push(cur);
+    out
+}
+
+/// The invite, as a box centred over the pane: the join command to send
+/// (wrapped, never cut), the code on its own, and the keys. False when the
+/// pane is too small for it (the bar shows it instead).
+fn invite_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
+    // A plain card on the scrim, no border: a box-drawing border sits in
+    // the middle of its cells, so the card's background would show half a
+    // cell outside it. Padding: 2 each side, 1 above/below; and at least
+    // MARGIN columns / 1 row of scrim around it.
+    const PAD_W: u16 = 4;
+    const PAD_H: u16 = 2;
+    const MARGIN: u16 = 2;
+    let (ticket, code) = ui.invite.as_ref().filter(|_| ui.invite_shown)?;
+    if pane.width < 30 + 2 * MARGIN {
+        return None;
+    }
+    let cmd = sanitize(&format!("coroh join {ticket} {code}"));
+    let inner = (cmd.width().max(44) as u16).min(pane.width - PAD_W - 2 * MARGIN);
+    let wrap = |text: &str, style: Style| {
+        wrap_words(text, usize::from(inner)).into_iter().map(move |l| Line::styled(l, style))
+    };
+    let gray = Style::new().fg(Color::Gray);
+    let faint = Style::new().fg(Color::DarkGray);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> = vec![Line::styled("invite", Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD))];
+    lines.extend(wrap("Send this to whoever should join:", gray));
+    lines.push(Line::raw(""));
+    lines.extend(wrap(&cmd, bold));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled("join code ", gray), Span::styled(sanitize(code), bold)]));
+    lines.push(Line::raw(""));
+    let k = Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD);
+    let mut keys = vec![Span::styled("c", k), Span::styled(" copy   ", faint), Span::styled("esc", k), Span::styled(" close", faint)];
+    if inner >= 37 {
+        keys.extend([Span::styled("   ", faint), Span::styled("^\\", k), Span::styled(" shows it again", faint)]);
+    }
+    lines.push(Line::from(keys));
+    let h = lines.len() as u16 + PAD_H;
+    if h + 2 > pane.height {
+        return None;
+    }
+    let w = inner + PAD_W;
+    let r = Rect { x: pane.x + (pane.width - w) / 2, y: pane.y + (pane.height - h) / 2, width: w, height: h };
+    let body = Paragraph::new(lines).block(Block::new().padding(Padding::new(2, 2, 1, 1)));
+    Some((r, body))
+}
+
+/// Fade everything in `area` so a modal on top reads as the only live thing:
+/// a dark grey scrim with grey text and no emphasis, the same on light and
+/// dark themes. Done by hand rather than with `Modifier::DIM`, which some
+/// terminals ignore and which leaves backgrounds as they are.
+fn dim(buf: &mut Buffer, area: Rect) {
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(Style::reset().fg(SCRIM_FG).bg(SCRIM_BG));
+            }
+        }
+    }
+}
+
+/// Wrap `text` to `width` columns between words; a word wider than a line
+/// is hard-wrapped.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let sep = usize::from(!cur.is_empty());
+        if cur.width() + sep + word.width() <= width {
+            if sep == 1 {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        let mut parts = wrap(word, width);
+        cur = parts.pop().unwrap_or_default();
+        out.extend(parts);
     }
     out.push(cur);
     out

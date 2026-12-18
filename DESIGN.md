@@ -27,8 +27,8 @@ mirrored pane. Each client adds one local bar row of its own:
 │  … 10:32 bob → do the N+1 fix ✓✓           │  in Claude's transcript, never sent
 │                       ┌ notices (local) ─┐ │  to the model
 ├──────────────────────────────────────────┤
-│ coroh ^]  2 online      ^\ invite  ^Q quit │  bar ── LOCAL: chip = where Ctrl-]
-└──────────────────────────────────────────┘  goes; in chat focus it is the input
+│ coroh ^]  with alice, bob      ^\ invite │  bar ── LOCAL: chip = where Enter
+└──────────────────────────────────────────┘  goes (Ctrl-] switches); status
 ```
 
 - **Agent pane** — the agent's actual terminal, mirrored as *screen* bytes.
@@ -40,9 +40,6 @@ mirrored pane. Each client adds one local bar row of its own:
   copy). Room replies meant for one person (`/help`, `/who`, code changes) pop
   over the pane locally and are never mirrored — never put them in the
   transcript, which guests can see.
-- Inside Claude the host can also chat with `/aside <msg>`; the mod blanks the
-  command's arguments before they are stored, so the text never reaches a
-  request (`plugin/coroh/hooks/register.tsx`).
 - The session ends when the agent exits.
 
 ## Two channels (the key idea)

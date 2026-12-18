@@ -13,16 +13,6 @@ import type { BridgeLine, ChatRowData, Delivery, SidecarInject, SidecarResult, I
 //   the model never reads": SessionAppendArgs in the API types), drawn by
 //   this mod's `ui.render` hook for `{ plugin: 'coroh', component: 'chat' }`.
 //   The terminal is mirrored to guests, so they read the chat there too.
-// - `/aside <text>` sends a line to the room as the host (chat, `@claude …`
-//   or a room `/command`); the row comes back through the watcher. The hook
-//   blanks the command's arguments before it runs (`next({ ...e, args: '' })`),
-//   so the stored rows and the history line never hold the text. What the
-//   model does read is the harness's local-command record: a caveat, the
-//   command with empty args, and this hook's answer — `isTextDisplayOnly`
-//   doesn't take those rows out of requests. Avoiding even that would mean a
-//   `prompt.submit` drop, which never fires for a registered command at the
-//   interactive prompt (and an unregistered one shows "Unknown command"
-//   noise). Checked on this build with canaries: the text never reaches it.
 // - `@claude` lines reach the model only through the room's delivery adapter
 //   (the inbox socket), as an untrusted peer message.
 //
@@ -30,6 +20,8 @@ import type { BridgeLine, ChatRowData, Delivery, SidecarInject, SidecarResult, I
 
 /** Max characters in a sender name, as the Rust room's MAX_NAME_CHARS. */
 const MAX_NAME = 32
+/** Max lines in one chat message, as the Rust room's MAX_LINES. */
+const MAX_LINES = 40
 /** Longest back-off between bridge reconnects. */
 const MAX_BACKOFF_MS = 30_000
 
@@ -46,6 +38,17 @@ const NAME_PUNCT = /["'`\[\](){}<>:]/g
 /** One display-safe line: no controls, bidi or zero-width characters. */
 function cleanText(raw: string): string {
   return raw.replace(BREAKS, ' ').replace(UNSAFE, '').trim()
+}
+
+/** Display-safe text that may span lines (room chat can): each line cleaned
+ * as `cleanText`, at most MAX_LINES, joined by `\n`. */
+function cleanLines(raw: string): string {
+  return raw
+    .split(/\r\n|\r|\n/)
+    .map(cleanText)
+    .slice(0, MAX_LINES)
+    .join('\n')
+    .trim()
 }
 
 /** A display- and label-safe sender name, at most MAX_NAME characters. */
@@ -68,12 +71,8 @@ type $ = EngineInterface
 
 const HELP = [
   'coroh (the room\'s chat shows here; Claude never reads it):',
-  '  /aside <msg>                  chat with the room (also @claude <msg>, /who, /help …)',
   '  /coroh ask [--pid N] <text>   inject <text> via the inbox socket (default: this session)',
 ].join('\n')
-
-/** `/aside`'s answer when the line reached the room. */
-export const ASIDE_SENT = 'sent to the room (Claude sees only that /aside ran)'
 
 /** Where the host's bridge is, when this session runs under `coroh host`. */
 async function bridge($: $): Promise<{ bin: string; socket: string } | undefined> {
@@ -109,10 +108,12 @@ async function onBridgeLine($: $, raw: string): Promise<void> {
     ts: m.ts,
     who: cleanName(m.who),
     kind: m.kind,
-    text: cleanText(m.text),
+    text: cleanLines(m.text),
     ...(m.id !== undefined ? { id: m.id } : {}),
   }
-  const text = data.kind === 'system' ? data.text : `${data.who}: ${data.text}`
+  // Continuation lines indented, as the room labels them for the agent.
+  const body = data.text.replace(/\n/g, '\n  ')
+  const text = data.kind === 'system' ? body : `${data.who}: ${body}`
   await $.session.append({
     message: { type: 'system', name: 'coroh.chat', content: [{ type: 'text', text }], data },
   })
@@ -143,22 +144,6 @@ async function watchRoom($: $, bin: string, socket: string): Promise<void> {
     }
     // Outside the try: once the module unloads, sleep rejects and ends this.
     await $.clock.sleep(Math.min(MAX_BACKOFF_MS, 500 * 2 ** Math.min(attempt, 6)))
-  }
-}
-
-/** Send one host line to the room. */
-async function say($: $, text: string): Promise<string | undefined> {
-  const b = await bridge($)
-  if (!b) return 'coroh: not in a coroh session (start Claude with `coroh host`).'
-  try {
-    const run = await $.process.run([b.bin, 'bridge', 'say', '--socket', b.socket], {
-      stdin: `${text}\n`,
-      timeoutMs: 10000,
-    })
-    if (run.exitCode === 0) return undefined
-    return `coroh: could not send: ${run.stderr.trim().split('\n').pop() || `exit ${run.exitCode}`}`
-  } catch (err) {
-    return `coroh: could not send: ${(err as Error).message}`
   }
 }
 
@@ -242,13 +227,6 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({
-      name: 'aside',
-      description: 'chat with the coroh room (Claude never sees it): /aside <msg>, /aside @claude <msg>',
-      argumentHint: '<message>',
-      immediate: true,
-      isWorkspaceFree: true,
-    })
-    await $.command.register({
       name: 'coroh',
       description: 'coroh: ask (@claude via the inbox socket), help',
       argumentHint: '[ask [--pid N] <text>]',
@@ -258,17 +236,6 @@ export const register: Register = on => {
     // Ends with the module (its sleep then rejects); nothing to report.
     if (b) watchRoom($, b.bin, b.socket).catch(() => undefined)
     return started
-  })
-
-  on('command.run', { command: 'aside' }, async ($, e, next) => {
-    const text = e.args.trim()
-    // Keep the text out of the command's stored rows (see the header). The
-    // engine has no command beneath to run; its answer is discarded.
-    await next({ ...e, args: '' }).catch(() => undefined)
-    if (!text) return { text: 'usage: /aside <message>', isTextDisplayOnly: true as const }
-    const err = await say($, text)
-    // The model reads this row too (see the header): say nothing it shouldn't.
-    return { text: err ?? ASIDE_SENT, isTextDisplayOnly: true as const }
   })
 
   // Every answer is display-only.
@@ -286,12 +253,23 @@ export const register: Register = on => {
   on('ui.render', { plugin: 'coroh', component: 'chat' }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const d = e.props.data
-    if (!d) return <Text dimColor>{cleanText(e.props.text)}</Text>
+    if (!d) return <Text dimColor>{cleanLines(e.props.text)}</Text>
     const time = <Text dimColor>{hhmm(d.ts)} </Text>
     const who = cleanName(d.who)
-    const text = cleanText(d.text)
+    const [text = '', ...more] = cleanLines(d.text).split('\n')
+    // Further lines under the first, indented past the time.
+    const rest = more.map((l, i) => <Text key={`l${i}`}>{`      ${l}`}</Text>)
+    const rows = (first: JSX.Element) =>
+      rest.length ? (
+        <Box flexDirection="column">
+          {first}
+          {rest}
+        </Box>
+      ) : (
+        first
+      )
     if (d.kind === 'system') {
-      return (
+      return rows(
         <Box>
           {time}
           <Text dimColor>{text}</Text>
@@ -301,7 +279,7 @@ export const register: Register = on => {
     if (d.kind === 'agent') {
       const all = await read($, deliveries)
       const g = glyph(d.id !== undefined ? all[String(d.id)] : undefined)
-      return (
+      return rows(
         <Box>
           {time}
           <Text bold color={nameColor(who)}>{who} </Text>
@@ -311,7 +289,7 @@ export const register: Register = on => {
         </Box>
       )
     }
-    return (
+    return rows(
       <Box>
         {time}
         <Text bold color={nameColor(who)}>{who}: </Text>

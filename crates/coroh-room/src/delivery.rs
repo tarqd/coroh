@@ -261,7 +261,8 @@ where
 {
     /// The exact bytes written for `msg`. Public for tests.
     pub fn payload(&self, msg: &AgentMessage) -> Vec<u8> {
-        let text = msg.labeled();
+        // A newline typed into the terminal is Enter: one line only.
+        let text = msg.labeled_one_line();
         let mut out = String::with_capacity(text.len() + PASTE_START.len() + PASTE_END.len() + 1);
         if self.bracketed {
             out.push_str(PASTE_START);
@@ -307,7 +308,7 @@ mod tests {
         let uuid = dedupe_uuid(&[7u8; 16], 3);
         let want = format!(
             "{{\"type\":\"auth\",\"token\":\"tok\\\"en\"}}\n\
-             {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"[coroh] guest \\\"alice\\\" (abababab): say \\\"hi\\\" and \\\\ bye\"}},\"priority\":\"next\",\"uuid\":\"{uuid}\"}}\n"
+             {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"[coroh] guest \\\"alice\\\" (abababab): say \\\"hi\\\"\\n  and \\\\ bye\"}},\"priority\":\"next\",\"uuid\":\"{uuid}\"}}\n"
         );
         assert_eq!(got, want);
         assert!(!got.contains("from-mode"));
