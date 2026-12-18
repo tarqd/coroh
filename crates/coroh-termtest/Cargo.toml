@@ -1,0 +1,20 @@
+[package]
+name = "coroh-termtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Test harness: drive coroh in a PTY and read the screen through vt100 or libghostty-vt"
+
+[dependencies]
+anyhow.workspace = true
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640", version = "0.2.1", default-features = false, features = ["vendored"], optional = true }
+portable-pty.workspace = true
+serde_json.workspace = true
+tempfile = "3.27.0"
+vt100.workspace = true
+
+[features]
+# libghostty-vt as a second emulator (needs Zig 0.17 to build; MSRV 1.96).
+ghostty = ["dep:libghostty-vt"]

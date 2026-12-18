@@ -25,13 +25,17 @@ adapters) · `coroh-net` (iroh 1.7, tickets) · `coroh-tui` (ratatui view) ·
 `coroh-cli` (binary `coroh`, all IO/wiring). Each crate's lib.rs doc is its
 contract.
 
+### End-to-end tests
+`crates/coroh-cli/tests/e2e_*.rs` drive the real `coroh` (and the real
+Claude Code, against a mock Messages API, no key) in PTYs read through vt100
+and libghostty-vt; the harness is `crates/coroh-termtest` (its lib.rs doc has
+the env knobs). The `e2e` job in `.github/workflows/ci.yml` is the reference
+invocation (Zig + pinned Claude Code). They cover the ClaudeSocket path and
+the mod's chat rows with a real Claude. `--deliver auto` picks the socket
+for `claude`; non-claude agents default to delivery **off** (`--deliver pty`
+to opt in).
+
 ### Not yet verified / open
-- **ClaudeSocket path with a real Claude** inside `coroh host -- claude` (unit +
-  fake-socket tested only). `--deliver auto` picks it for `claude`; non-claude
-  agents default to delivery **off** (`--deliver pty` to opt in).
-- **Mod with a real Claude**: chat rows (`coroh.chat`) are unit
-  tested (`claude plugin test plugin/coroh`) and the bridge was checked live
-  with a fake agent; not yet watched in a real `coroh host` session.
 - Join = ticket (address) + host approval: the guest is shown a 4-symbol
   code and the host types `/admit CODE` (proto v6). `--join-code` keeps the
   old shared code (`/kick` rotates it). Identities are separate from

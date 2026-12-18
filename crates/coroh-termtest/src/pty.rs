@@ -1,0 +1,213 @@
+//! A program running in a PTY, displayed by an [`Emulator`], the way a user's
+//! terminal would: output is parsed into a screen and the terminal's query
+//! answers are written back to the program.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::emu::{Emulator, Make, Screen};
+
+pub struct Term {
+    label: String,
+    emu: Box<dyn Emulator>,
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    eof: bool,
+    /// Every byte the program wrote, for failure artifacts.
+    transcript: Vec<u8>,
+    started: Instant,
+    first_output: Option<Duration>,
+}
+
+impl Term {
+    /// Run `cmd` at `cols`×`rows` in a fresh emulator from `make`. The
+    /// emulator's environment (TERM, TERM_PROGRAM) is set on `cmd`.
+    pub fn spawn(label: impl Into<String>, mut cmd: CommandBuilder, (cols, rows): (u16, u16), make: Make) -> Result<Self> {
+        let label = label.into();
+        let emu = make(cols, rows);
+        for (k, v) in emu.env() {
+            cmd.env(k, v);
+        }
+        let pair = native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .context("openpty")?;
+        let child = pair.slave.spawn_command(cmd).context("spawn")?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().context("pty reader")?;
+        let writer = pair.master.take_writer().context("pty writer")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("pty-{label}"))
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("reader thread")?;
+        Ok(Self {
+            label,
+            emu,
+            master: pair.master,
+            writer,
+            child,
+            rx,
+            eof: false,
+            transcript: Vec::new(),
+            started: Instant::now(),
+            first_output: None,
+        })
+    }
+
+    pub fn backend(&self) -> &'static str {
+        self.emu.name()
+    }
+
+    /// Process output for up to `wait` (returns early once something
+    /// arrived and the stream went quiet for a moment).
+    pub fn pump(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut got = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let step = if got { left.min(Duration::from_millis(5)) } else { left };
+            match self.rx.recv_timeout(step) {
+                Ok(chunk) => {
+                    got = true;
+                    self.first_output.get_or_insert_with(|| self.started.elapsed());
+                    self.transcript.extend_from_slice(&chunk);
+                    self.emu.feed(&chunk);
+                    let replies = self.emu.take_replies();
+                    if !replies.is_empty() {
+                        // The program may be gone; its loss shows elsewhere.
+                        let _ = self.writer.write_all(&replies).and_then(|()| self.writer.flush());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.eof = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn screen(&self) -> Screen {
+        Screen { backend: self.emu.name(), rows: self.emu.rows(), cursor: self.emu.cursor(), modes: self.emu.modes() }
+    }
+
+    /// Pump until `pred` holds, or panic after `timeout` with the screen and
+    /// a saved transcript.
+    #[track_caller]
+    pub fn wait_until(&mut self, what: &str, timeout: Duration, mut pred: impl FnMut(&Screen) -> bool) -> Screen {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = self.screen();
+            if pred(&s) {
+                return s;
+            }
+            if Instant::now() >= deadline || (self.eof && self.rx.try_recv().is_err()) {
+                self.fail(&format!("timed out waiting for {what}"));
+            }
+            self.pump(Duration::from_millis(50));
+        }
+    }
+
+    #[track_caller]
+    pub fn wait_text(&mut self, needle: &str, timeout: Duration) -> Screen {
+        self.wait_until(&format!("{needle:?} on screen"), timeout, |s| s.contains(needle))
+    }
+
+    /// Panic with everything useful: the screen, and where the raw output
+    /// was saved.
+    #[track_caller]
+    pub fn fail(&mut self, why: &str) -> ! {
+        let saved = self.save_transcript();
+        panic!(
+            "{} [{}]: {why} (after {:.1?})\n{}\nraw output: {}",
+            self.label,
+            self.emu.name(),
+            self.started.elapsed(),
+            self.screen(),
+            saved.map_or_else(|e| format!("not saved: {e}"), |p| p.display().to_string())
+        );
+    }
+
+    /// Write the raw output to `$COROH_E2E_ARTIFACTS` (else the temp dir).
+    pub fn save_transcript(&self) -> Result<PathBuf> {
+        let dir = std::env::var_os("COROH_E2E_ARTIFACTS").map_or_else(|| std::env::temp_dir().join("coroh-e2e"), PathBuf::from);
+        std::fs::create_dir_all(&dir)?;
+        let name: String = self.label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let path = dir.join(format!("{name}-{}.out", self.emu.name()));
+        std::fs::write(&path, &self.transcript)?;
+        Ok(path)
+    }
+
+    pub fn transcript(&self) -> &[u8] {
+        &self.transcript
+    }
+
+    /// Time from spawn to the first byte of output.
+    pub fn first_output(&self) -> Option<Duration> {
+        self.first_output
+    }
+
+    pub fn send(&mut self, bytes: impl AsRef<[u8]>) {
+        self.writer.write_all(bytes.as_ref()).and_then(|()| self.writer.flush()).expect("write to pty");
+    }
+
+    /// Type text one key at a time, with a short gap (as a person would, so
+    /// nothing arrives as a paste).
+    pub fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            let mut b = [0u8; 4];
+            self.send(ch.encode_utf8(&mut b).as_bytes());
+            self.pump(Duration::from_millis(2));
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.emu.resize(cols, rows);
+        self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).expect("resize pty");
+    }
+
+    /// Pump until the program exits; its exit code.
+    #[track_caller]
+    pub fn wait_exit(&mut self, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pump(Duration::from_millis(50));
+            if let Ok(Some(st)) = self.child.try_wait() {
+                // Drain what it wrote on the way out.
+                self.pump(Duration::from_millis(100));
+                return st.exit_code();
+            }
+            if Instant::now() >= deadline {
+                self.fail("timed out waiting for exit");
+            }
+        }
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        if std::thread::panicking() {
+            let _ = self.save_transcript();
+        }
+    }
+}
