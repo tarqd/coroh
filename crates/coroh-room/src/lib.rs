@@ -11,14 +11,13 @@
 //! the room emits [`Effect::Deliver`].
 //!
 //! ## Rules (DESIGN.md)
-//! - Chat line parsing, in order: leading `/` → slash command; leading
-//!   `@claude` (case-insensitive, followed by whitespace or end) → agent
-//!   message; else human chat. Empty/whitespace lines are ignored.
+//! - A guest's line carries its [`Recipient`]. For the room: leading `/` →
+//!   slash command, else human chat. For the agent: an agent message. The
+//!   host's lines are always for the room. Empty/whitespace lines are ignored.
 //! - Every accepted line becomes a [`coroh_proto::ChatEntry`] with the next
 //!   `seq`, appended to the log, and broadcast to **all** members (including
 //!   the sender and the host).
-//! - `@claude`: assign a [`MsgId`]. The host's own lines are always `Sent` +
-//!   `Effect::Deliver`. Guests' lines follow the room's [`Summon`] mode:
+//! - Agent messages: assign a [`MsgId`]. They follow the room's [`Summon`] mode:
 //!   `Auto` → `Sent` + `Deliver`; `Approve` → `AwaitingApproval`, host
 //!   `/approve <id>` or `/deny <id> [reason]`; `Off` → not logged, Notice to
 //!   the sender only (no id consumed). There is no per-guest mute: identities
@@ -111,10 +110,10 @@
 //!   rejoin (so reconnecting doesn't reset them). The host is exempt.
 //!
 //! ## Edge-case decisions (beyond DESIGN.md)
-//! - `@claude` with no body (`@claude`, `@claude   `) → Notice "usage" to the
-//!   sender; nothing is logged or delivered, no id is consumed.
-//! - `@claudette …` is human chat (the mention must be followed by whitespace
-//!   or end of line).
+//! - A guest's line says who it is for ([`Recipient`]); the room never reads
+//!   `@claude` out of the text (that's a chat-box shortcut in `coroh-tui`).
+//!   An empty line is dropped; no id is consumed. A `/…` line for the agent
+//!   is text, not a command.
 //! - A second Hello on an already-joined peer is a protocol error: the peer
 //!   leaves (Presence + System line) and is `Disconnect`ed; nothing is
 //!   re-sent. A legitimate reconnect arrives as `Disconnected` (old
@@ -148,7 +147,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, Member, MsgId, PROTO_VERSION,
-    PeerId, Role, Seq, Summon, TimestampMs, Typing,
+    PeerId, Recipient, Role, Seq, Summon, TimestampMs, Typing,
 };
 
 pub mod code;
@@ -231,8 +230,7 @@ pub struct AgentMessage {
     pub id: MsgId,
     pub from: PeerId,
     pub from_name: String,
-    /// The text with the leading `@claude` stripped; may span lines (see the
-    /// crate docs' "Sanitizing").
+    /// The message; may span lines (see the crate docs' "Sanitizing").
     pub text: String,
 }
 
@@ -498,7 +496,7 @@ impl Room {
                     self.leave(peer, "left", now_ms, &mut fx);
                 }
             }
-            RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, now_ms, &mut fx),
+            RoomInput::HostLine { text } => self.on_line(Sender::Host, Recipient::Room, &text, now_ms, &mut fx),
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::DeliveryUpdate { id, status } => self.on_delivery_update(id, status, &mut fx),
             RoomInput::GridChanged(g) => self.grid = g,
@@ -590,9 +588,9 @@ impl Room {
                 self.leave(peer, "was disconnected (protocol error)", now_ms, fx);
                 fx.push(Effect::Disconnect(peer));
             }
-            GuestMsg::Chat { text, .. } => {
+            GuestMsg::Chat { to, text, .. } => {
                 if self.allow_line(peer, now_ms, fx) {
-                    self.on_line(Sender::Guest(peer), &text, now_ms, fx);
+                    self.on_line(Sender::Guest(peer), to, &text, now_ms, fx);
                 }
             }
             GuestMsg::Bye => {
@@ -846,9 +844,10 @@ impl Room {
         fx.push(Effect::SendTo(to, HostMsg::Notice(text.into())));
     }
 
-    fn on_line(&mut self, sender: Sender, raw: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
-        // Commands are one line; chat may span lines.
-        let text = if sanitize_text(raw).starts_with('/') { sanitize_text(raw) } else { sanitize_multiline(raw) };
+    fn on_line(&mut self, sender: Sender, to: Recipient, raw: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        // Commands (room lines starting `/`) are one line; the rest may span lines.
+        let command = to == Recipient::Room && sanitize_text(raw).starts_with('/');
+        let text = if command { sanitize_text(raw) } else { sanitize_multiline(raw) };
         if text.is_empty() {
             return;
         }
@@ -860,8 +859,8 @@ impl Room {
             Self::notice(fx, sender.target(), format!("too many lines (max {MAX_LINES})"));
             return;
         }
-        if let Some(cmd) = text.strip_prefix('/') {
-            self.on_command(sender, cmd, now_ms, fx);
+        if command {
+            self.on_command(sender, &text[1..], now_ms, fx);
             return;
         }
         let from_peer = match sender {
@@ -870,16 +869,9 @@ impl Room {
         };
         let from_name = self.name_of(sender);
 
-        if let Some(body) = parse_agent(&text) {
-            if body.is_empty() {
-                Self::notice(fx, sender.target(), "usage: @claude <message>");
-                return;
-            }
-            // The host talks to the agent directly; the room only carries guests'.
-            if sender == Sender::Host {
-                Self::notice(fx, Target::Host, "type to Claude directly (Ctrl-] switches)");
-                return;
-            }
+        // Only guests ask the agent through the room: the host's lines are
+        // always for the room (it types to the agent directly).
+        if to == Recipient::Agent && sender != Sender::Host {
             let status = match self.summon {
                 Summon::Auto => DeliveryStatus::Sent,
                 Summon::Approve => DeliveryStatus::AwaitingApproval,
@@ -898,7 +890,7 @@ impl Room {
                 id,
                 from: from_peer,
                 from_name: from_name.clone(),
-                text: body.to_string(),
+                text: text.clone(),
             };
             let seq = self.push_entry(
                 Some(from_peer),
@@ -1125,21 +1117,6 @@ fn summon_help(s: Summon) -> &'static str {
         Summon::Auto => "guests' @claude messages are delivered automatically",
         Summon::Approve => "guests' @claude messages need host approval",
         Summon::Off => "guests can't summon @claude",
-    }
-}
-
-/// If `text` is addressed to the agent, the trimmed body after `@claude`.
-fn parse_agent(text: &str) -> Option<&str> {
-    const TAG: &str = "@claude";
-    let head = text.get(..TAG.len())?;
-    if !head.eq_ignore_ascii_case(TAG) {
-        return None;
-    }
-    let rest = &text[TAG.len()..];
-    match rest.chars().next() {
-        None => Some(""),
-        Some(c) if c.is_whitespace() => Some(rest.trim()),
-        Some(_) => None,
     }
 }
 

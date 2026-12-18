@@ -145,8 +145,12 @@ pub enum Focus {
 /// What the integration layer should do after a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
-    /// Send a chat line (host: to the room as HostLine; guest: GuestMsg::Chat).
+    /// Send a chat line to the room (host: HostLine; guest: GuestMsg::Chat
+    /// to `Recipient::Room`).
     SendLine(String),
+    /// Guest only: a message for the agent (GuestMsg::Chat to
+    /// `Recipient::Agent`), without any `@claude` the user typed.
+    Ask(String),
     /// Host only: bytes for the PTY.
     PtyInput(Vec<u8>),
     Quit,
@@ -726,10 +730,22 @@ impl ChatUi {
             self.show_invite();
             return None;
         }
-        // Guest in agent mode: address the agent, unless it's a room command
-        // or already addressed.
-        if self.role == Role::Guest && self.to_agent && !t.starts_with('/') && !addressed_to_agent(t) {
-            return Some(UiAction::SendLine(format!("@claude {t}")));
+        // Guest: `@claude …` asks the agent from either mode (a shortcut: the
+        // wire says who it's for, not the text); in agent mode so does any
+        // line but a room command.
+        if self.role == Role::Guest {
+            if addressed_to_agent(t) {
+                let body = t[7..].trim();
+                return if body.is_empty() {
+                    self.flash("usage: @claude <message>");
+                    None
+                } else {
+                    Some(UiAction::Ask(body.to_string()))
+                };
+            }
+            if self.to_agent && !t.starts_with('/') {
+                return Some(UiAction::Ask(text.trim().to_string()));
+            }
         }
         Some(UiAction::SendLine(text))
     }

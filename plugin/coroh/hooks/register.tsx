@@ -133,7 +133,12 @@ async function onBridgeLine($: $, raw: string): Promise<void> {
   }
   // Continuation lines indented, as the room labels them for the agent.
   const body = data.text.replace(/\n/g, '\n  ')
-  const text = data.kind === 'system' ? body : `${data.who}: ${body}`
+  const text =
+    data.kind === 'system'
+      ? body
+      : data.kind === 'agent'
+        ? `${data.who} → claude: ${body}`
+        : `${data.who}: ${body}`
   await $.session.append({
     message: { type: 'system', name: 'coroh.chat', content: [{ type: 'text', text }], data },
   })
@@ -305,46 +310,36 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const d = e.props.data
     if (!d) return <Text dimColor>{cleanLines(e.props.text)}</Text>
-    const time = <Text dimColor>{hhmm(d.ts)} </Text>
     const who = cleanName(d.who)
-    const [text = '', ...more] = cleanLines(d.text).split('\n')
-    // Further lines under the first, indented past the time.
-    const rest = more.map((l, i) => <Text key={`l${i}`}>{`      ${l}`}</Text>)
-    const rows = (first: JSX.Element) =>
-      rest.length ? (
-        <Box flexDirection="column">
-          {first}
-          {rest}
-        </Box>
+    const agent = d.kind === 'agent'
+    const lines = cleanLines(d.text).split('\n')
+    const g = agent ? glyph(d.id !== undefined ? (await read($, deliveries))[String(d.id)] : undefined) : undefined
+    // Fixed-width head (time, sender, recipient), then the message in its
+    // own column: long text wraps under itself, never into the head.
+    const head =
+      d.kind === 'system' ? null : agent ? (
+        <Text>
+          <Text bold color={nameColor(who)}>{who}</Text>
+          <Text color="claude"> → claude </Text>
+        </Text>
       ) : (
-        first
+        <Text bold color={nameColor(who)}>{who} </Text>
       )
-    if (d.kind === 'system') {
-      return rows(
-        <Box>
-          {time}
-          <Text dimColor>{text}</Text>
-        </Box>
-      )
-    }
-    if (d.kind === 'agent') {
-      const all = await read($, deliveries)
-      const g = glyph(d.id !== undefined ? all[String(d.id)] : undefined)
-      return rows(
-        <Box>
-          {time}
-          <Text bold color={nameColor(who)}>{who} </Text>
-          <Text color="claude">→ </Text>
-          <Text>{text} </Text>
-          <Text color={g.color}>{g.mark}</Text>
-        </Box>
-      )
-    }
-    return rows(
+    const last = lines.length - 1
+    return (
       <Box>
-        {time}
-        <Text bold color={nameColor(who)}>{who}: </Text>
-        <Text>{text}</Text>
+        <Box flexShrink={0}>
+          <Text dimColor>{hhmm(d.ts)} </Text>
+          {head}
+        </Box>
+        <Box flexDirection="column" flexShrink={1}>
+          {lines.map((l, i) => (
+            <Text key={`l${i}`} dimColor={d.kind === 'system'}>
+              {l}
+              {i === last && g?.mark ? <Text color={g.color}> {g.mark}</Text> : null}
+            </Text>
+          ))}
+        </Box>
       </Box>
     )
   })

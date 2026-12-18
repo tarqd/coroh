@@ -800,6 +800,8 @@ async fn ui_loop(
                     Some(UiAction::SendLine(text)) => {
                         let _ = loop_tx.send(LoopIn::Input(RoomInput::HostLine { text }));
                     }
+                    // Guests only; the host's @claude is PtyInput.
+                    Some(UiAction::Ask(_)) => {}
                     Some(UiAction::PtyInput(bytes)) => {
                         // Non-blocking: queued to the PTY writer thread.
                         if let Err(e) = pty.write_input(&bytes) {

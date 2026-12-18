@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 4;
+pub const PROTO_VERSION: u16 = 5;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -143,8 +143,9 @@ pub enum DeliveryStatus {
 pub enum ChatKind {
     /// Human ↔ human side-chat. Never reaches the agent.
     Human,
-    /// A line addressed `@claude …`: routed to the agent. `status` is the
-    /// latest known delivery status (updates arrive as [`HostMsg::Delivery`]).
+    /// A guest's message for the agent ([`Recipient::Agent`]); `text` is the
+    /// message itself. `status` is the latest known delivery status (updates
+    /// arrive as [`HostMsg::Delivery`]).
     ToAgent { id: MsgId, status: DeliveryStatus },
     /// Host/system notice (joins, leaves, mode changes, command replies that
     /// are meant for everyone).
@@ -176,6 +177,16 @@ pub enum Typing {
     Agent,
 }
 
+/// Who a guest's chat line is for. Explicit, so nothing depends on how the
+/// text starts (`@claude …` is only a chat-box shortcut for `Agent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recipient {
+    /// The room: human side-chat, or a `/command` for the host.
+    Room,
+    /// The agent (subject to the host's `/summon` mode).
+    Agent,
+}
+
 /// guest → host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuestMsg {
@@ -189,10 +200,10 @@ pub enum GuestMsg {
         name: String,
         code: Option<String>,
     },
-    /// A line the guest typed in their chat drawer. The host decides whether
-    /// it is chat, `@claude`, or a slash command. `client_ref` is echoed back
-    /// nowhere today; reserved for client-side dedupe.
-    Chat { client_ref: u64, text: String },
+    /// A line the guest typed, for `to`. A `Room` line starting with `/` is a
+    /// command. `client_ref` is echoed back nowhere today; reserved for
+    /// client-side dedupe.
+    Chat { client_ref: u64, to: Recipient, text: String },
     /// Polite leave.
     Bye,
     /// What this guest is drafting (never the text).

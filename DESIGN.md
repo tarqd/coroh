@@ -50,8 +50,10 @@ problem — most traffic never touches the agent.
 - **Chat channel** — human ↔ human (and host). Free, no tokens, no
   interruptions. Append-only log, ordered by the host daemon (`seq`),
   broadcast to all.
-- **Agent channel** — a chat line addressed **`@claude …`** is the *only* thing
-  routed to the agent. A guest's goes host → inbox socket → agent, framed as
+- **Agent channel** — a guest's line sent *to the agent* (`GuestMsg::Chat`'s
+  `to: Recipient::Agent`; Ctrl-] mode or the `@claude …` shortcut in the chat
+  box, which the client strips) is the *only* thing routed to the agent. The
+  room never parses `@claude` out of text. A guest's goes host → inbox socket → agent, framed as
   `<coroh-message from=… peer=…>`; the host's own is typed straight into the
   agent as the host. Explicit, visible, auditable — and the natural
   host-veto point.

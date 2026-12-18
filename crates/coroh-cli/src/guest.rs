@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use coroh_mirror::ScreenMirror;
 use coroh_net::{CorohTicket, NetOptions, dial};
-use coroh_proto::{GuestMsg, HostMsg, PROTO_VERSION, Role};
+use coroh_proto::{GuestMsg, HostMsg, PROTO_VERSION, Recipient, Role};
 use coroh_tui::{ChatUi, UiAction};
 use crossterm::event::Event;
 use tokio::sync::mpsc;
@@ -97,7 +97,13 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                     Some(UiAction::Quit) => break End::Quit,
                     Some(UiAction::SendLine(text)) => {
                         client_ref += 1;
-                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, text }).await {
+                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, to: Recipient::Room, text }).await {
+                            break End::Error(format!("send failed: {e}"));
+                        }
+                    }
+                    Some(UiAction::Ask(text)) => {
+                        client_ref += 1;
+                        if let Err(e) = tx.send(&GuestMsg::Chat { client_ref, to: Recipient::Agent, text }).await {
                             break End::Error(format!("send failed: {e}"));
                         }
                     }

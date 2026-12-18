@@ -63,6 +63,10 @@ contract.
   `^\` close, `^\` reopens). With no room for the box it takes the bar. `/invite` opens it too: typed in Claude (the mod's
   command → `coroh bridge invite`) or in coroh's chat; the ticket never
   enters the transcript.
+- Proto v5: `GuestMsg::Chat { to: Recipient::Room | Agent, … }`. The room
+  routes by `to`, never by text; `@claude …` is a chat-box shortcut that the
+  client turns into `to: Agent` and strips. Entries store the message only;
+  the plugin draws agent rows as `alice → claude  text ✓`.
 - "is typing…" in the bar: `GuestMsg::Typing` / `HostMsg::Typing` (proto v4),
   state only (idle/room/agent), never text. Room relays to everyone but the
   sender, a non-idle state at most every 500 ms per person, outside the chat

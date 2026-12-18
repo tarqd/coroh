@@ -81,7 +81,7 @@ test('room entries become transcript notices, once each, in order', async ($, on
   expect(rows.map(m => [m.type, m.name, m.content[0]?.text])).toEqual([
     ['system', 'coroh.chat', 'alice: line 1'],
     ['system', 'coroh.chat', 'bob joined'],
-    ['system', 'coroh.chat', 'alice: fix it'],
+    ['system', 'coroh.chat', 'alice → claude: fix it'],
   ])
   expect(rows[2]?.data).toMatchObject({ seq: 3, kind: 'agent', id: 7 })
 

@@ -180,15 +180,26 @@ fn guest_always_chat_and_ctrl_bracket_picks_the_recipient() {
     assert!(u.sends_to_agent());
     assert_eq!(u.focus(), Focus::Chat);
     typed(&mut u, "run the tests");
-    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude run the tests".into())));
-    // Already addressed, or a room command: sent as typed.
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::Ask("run the tests".into())));
+    // A typed @claude is dropped (the wire says who it's for); a room
+    // command stays a room line.
     typed(&mut u, "@Claude hi");
-    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@Claude hi".into())));
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::Ask("hi".into())));
     typed(&mut u, "/who");
     assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("/who".into())));
     // "@claudex" isn't the agent's name.
     typed(&mut u, "@claudex x");
-    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude @claudex x".into())));
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::Ask("@claudex x".into())));
+    // A bare @claude asks nothing.
+    typed(&mut u, "@claude ");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
+    // In room mode, @claude is the shortcut to ask the agent.
+    u.handle_key(ctrl('5'));
+    u.handle_key(ctrl(']'));
+    assert!(!u.sends_to_agent());
+    typed(&mut u, "@claude quick one");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::Ask("quick one".into())));
+    u.handle_key(ctrl(']'));
     // Ctrl-5 too: on to watching the host's box, then back to the room.
     u.handle_key(ctrl('5'));
     assert!(u.watching() && !u.sends_to_agent());
@@ -919,7 +930,7 @@ fn typing_is_announced_and_shown_where_drafts_are_hidden() {
     assert_eq!(g.take_typing(), Some(Typing::Idle));
     typed(&mut g, "!");
     assert_eq!(g.take_typing(), Some(Typing::Agent));
-    assert_eq!(g.handle_key(key(KeyCode::Enter)), Some(UiAction::SendLine("@claude hi!".into())));
+    assert_eq!(g.handle_key(key(KeyCode::Enter)), Some(UiAction::Ask("hi!".into())));
     assert_eq!(g.take_typing(), Some(Typing::Idle));
 
     // The host typing into the agent's pane is drafting for the agent;

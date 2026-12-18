@@ -76,6 +76,7 @@ async fn host_guest_exchange() {
     // guest -> host.
     let chat = GuestMsg::Chat {
         client_ref: 1,
+        to: coroh_proto::Recipient::Room,
         text: "hi".into(),
     };
     guest.tx.send(&chat).await.unwrap();
