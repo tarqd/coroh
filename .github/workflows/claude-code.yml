@@ -9,7 +9,7 @@ on:
   workflow_call:
     inputs:
       claude-code-version:
-        description: npm version or dist-tag of @anthropic-ai/claude-code
+        description: Claude Code version for the native installer (exact, `latest` or `stable`)
         required: true
         type: string
     outputs:
@@ -22,7 +22,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
-  CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+  # Native installs only: the autoupdater would race the tests and swap
+  # versions mid-run.
+  DISABLE_UPDATES: 1
+  DISABLE_AUTOUPDATER: 1
 
 jobs:
   plugin:
@@ -33,15 +36,12 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
-      DISABLE_AUTOUPDATER: 1
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: 1
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/install-claude-code
         with:
-          node-version: 24
-      - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
-      - run: claude --version
+          version: ${{ inputs.claude-code-version }}
       - run: claude plugin test plugin/coroh
 
   e2e:
@@ -57,21 +57,16 @@ jobs:
       COROH_E2E_REQUIRE_GHOSTTY: 1
       COROH_E2E_REQUIRE_CLAUDE: 1
       COROH_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
-      DISABLE_AUTOUPDATER: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
       - id: claude
-        run: |
-          claude --version
-          echo "version=$(claude --version | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/install-claude-code
+        with:
+          version: ${{ inputs.claude-code-version }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ghostty

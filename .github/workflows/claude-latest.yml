@@ -41,7 +41,7 @@ jobs:
     steps:
       - name: Open or update the claude-latest issue
         run: |
-          version="${TESTED_VERSION:-$(npm view @anthropic-ai/claude-code version) (resolved by npm after the run)}"
+          version="${TESTED_VERSION:-$(curl -fsSL https://downloads.claude.ai/claude-code-releases/latest) (current latest; the run did not report its version)}"
           failed="$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
             --jq '.jobs[] | select(.conclusion == "failure") | "- [\(.name)](\(.html_url))"')"
           body="$(printf '%s\n\n%s\n\n%s\n' \
