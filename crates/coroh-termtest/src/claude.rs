@@ -6,6 +6,18 @@
 //! [`ClaudeHome`] writes the answers into `.claude.json` up front. Those keys
 //! are not a documented interface: if a new Claude Code version shows a
 //! dialog here, the tests wait on it and time out with it on screen.
+//!
+//! It also makes Claude's screen deterministic, with documented settings
+//! ([`SETTINGS`], the settings reference) and environment ([`ENV`]): one fixed
+//! spinner word, no animation, no turn duration or clock, UTC, no tips or
+//! suggestions, no cwd in the banner. Two runs of the same flow then give
+//! identical screens; what still differs (version, model line, coroh's chat
+//! clock, ids) is blanked by [`Screen::normalized`](crate::Screen::normalized).
+//! Some keys need recent versions (`timeFormat`/`timeZone` 2.1.257+,
+//! `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` 2.1.319+); older ones ignore them.
+//! No model is pinned: a retired one adds warnings and changes the footer.
+//! No fixed clock either: Claude shows none with these settings, and
+//! macOS can't fake one for the notarized binary.
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +52,42 @@ pub fn require() -> Option<PathBuf> {
     b
 }
 
+/// `$CLAUDE_CONFIG_DIR/settings.json`.
+pub const SETTINGS: &str = r#"{
+  "spinnerVerbs": {"mode": "replace", "verbs": ["Working"]},
+  "spinnerTipsEnabled": false,
+  "prefersReducedMotion": true,
+  "showTurnDuration": false,
+  "timeFormat": "24-hour",
+  "timeZone": "UTC",
+  "promptSuggestionEnabled": false,
+  "awaySummaryEnabled": false,
+  "terminalProgressBarEnabled": false,
+  "terminalTitleFromRename": false,
+  "companyAnnouncements": []
+}"#;
+
+/// Environment for Claude (on top of the mock's URL and key).
+pub const ENV: &[(&str, &str)] = &[
+    ("TZ", "UTC"),
+    ("LANG", "C.UTF-8"),
+    ("LC_ALL", "C.UTF-8"),
+    ("CLAUDE_CODE_HIDE_CWD", "1"),
+    ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+    ("CLAUDE_CODE_DISABLE_FEATURE_FLAGS", "1"),
+    ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false"),
+    ("CLAUDE_CODE_ENABLE_AWAY_SUMMARY", "0"),
+    ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_COST_WARNINGS", "1"),
+    ("DISABLE_INSTALLATION_CHECKS", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_UPDATES", "1"),
+];
+
 pub struct ClaudeHome {
     dir: TempDir,
     api_url: String,
@@ -62,6 +110,7 @@ impl ClaudeHome {
             "projects": {work.to_string_lossy(): {"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true}},
         });
         std::fs::write(home.config_dir().join(".claude.json"), serde_json::to_vec_pretty(&config).unwrap()).expect("write config");
+        std::fs::write(home.config_dir().join("settings.json"), SETTINGS).expect("write settings");
         home
     }
 
@@ -88,11 +137,11 @@ impl ClaudeHome {
         cmd.env("CLAUDE_CONFIG_DIR", self.config_dir());
         cmd.env("ANTHROPIC_BASE_URL", &self.api_url);
         cmd.env("ANTHROPIC_API_KEY", API_KEY);
-        cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-        cmd.env("DISABLE_AUTOUPDATER", "1");
-        cmd.env("DISABLE_TELEMETRY", "1");
-        for k in ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"] {
-            cmd.env_remove(k);
+        for (k, v) in ENV {
+            cmd.env(k, v);
         }
+        // The outer environment (a developer's login token, an enclosing
+        // Claude Code session's variables) never reaches the child:
+        // `Term::spawn` passes only what's set here plus `pty::PASS_ENV`.
     }
 }

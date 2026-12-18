@@ -650,6 +650,7 @@ dependencies = [
  "anyhow",
  "libghostty-vt",
  "portable-pty",
+ "regex",
  "serde_json",
  "tempfile",
  "vt100",

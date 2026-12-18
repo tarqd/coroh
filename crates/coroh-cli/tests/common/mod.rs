@@ -58,14 +58,16 @@ impl Person {
 }
 
 impl Drop for Person {
-    /// On failure, keep this person's coroh log next to the raw output.
+    /// On failure, keep this person's coroh log next to the raw output, with
+    /// IP addresses and tickets blanked (iroh logs every address it tries).
     fn drop(&mut self) {
         if std::thread::panicking() {
             let dir = std::env::var_os("COROH_E2E_ARTIFACTS")
                 .map_or_else(|| std::env::temp_dir().join("coroh-e2e"), PathBuf::from);
             let _ = std::fs::create_dir_all(&dir);
             let to = dir.join(format!("{}.log", self.name));
-            if std::fs::copy(self.log(), &to).is_ok() {
+            let log = std::fs::read(self.log()).map(|b| coroh_termtest::norm::private_text(&String::from_utf8_lossy(&b)));
+            if log.and_then(|l| std::fs::write(&to, l)).is_ok() {
                 eprintln!("{} log: {}", self.name, to.display());
             }
         }

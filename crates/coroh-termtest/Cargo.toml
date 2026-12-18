@@ -11,6 +11,7 @@ description = "Test harness: drive coroh in a PTY and read the screen through vt
 anyhow.workspace = true
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640", version = "0.2.1", default-features = false, features = ["vendored"], optional = true }
 portable-pty.workspace = true
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl"] }
 serde_json.workspace = true
 tempfile = "3.27.0"
 vt100.workspace = true
