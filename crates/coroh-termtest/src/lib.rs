@@ -11,6 +11,10 @@
 //!   (`$COROH_E2E_ARTIFACTS`).
 //! - [`mock::MockApi`] + [`claude::ClaudeHome`]: the real Claude Code against
 //!   a scripted Messages API with a dummy key, in a throwaway home.
+//! - [`norm`]: blanking what varies between runs (for comparing screens),
+//!   and IP addresses and tickets in everything saved to disk.
+//! - Children get a clean environment: what the test sets, plus
+//!   [`pty::PASS_ENV`].
 //! - [`vt`]: checks on the raw output (frames drawn outside synchronized
 //!   output).
 //!
@@ -21,6 +25,7 @@
 pub mod claude;
 pub mod emu;
 pub mod mock;
+pub mod norm;
 pub mod pty;
 pub mod vt;
 

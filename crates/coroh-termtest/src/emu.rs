@@ -161,6 +161,12 @@ impl Screen {
     pub fn text(&self) -> String {
         self.rows.join("\n")
     }
+
+    /// The rows with whatever varies between runs and versions blanked
+    /// ([`crate::norm`]), for comparing screens. Cursor and modes are kept.
+    pub fn normalized(&self) -> Screen {
+        Screen { rows: self.rows.iter().map(|r| crate::norm::screen_row(r)).collect(), ..self.clone() }
+    }
 }
 
 impl fmt::Display for Screen {

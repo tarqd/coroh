@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::emu::{Emulator, Make, Screen};
+use crate::norm;
 
 pub struct Term {
     label: String,
@@ -30,11 +31,15 @@ pub struct Term {
 }
 
 impl Term {
-    /// Run `cmd` at `cols`×`rows` in a fresh emulator from `make`. The
-    /// emulator's environment (TERM, TERM_PROGRAM) is set on `cmd`.
+    /// Run `cmd` at `cols`×`rows` in a fresh emulator from `make`. Its
+    /// environment is what the caller set on `cmd`, the emulator's (TERM,
+    /// TERM_PROGRAM) and [`PASS_ENV`] from the test's own; nothing else
+    /// leaks in (tests often run inside Claude Code, whose session variables
+    /// would otherwise reach the Claude under test).
     pub fn spawn(label: impl Into<String>, mut cmd: CommandBuilder, (cols, rows): (u16, u16), make: Make) -> Result<Self> {
         let label = label.into();
         let emu = make(cols, rows);
+        isolate_env(&mut cmd);
         for (k, v) in emu.env() {
             cmd.env(k, v);
         }
@@ -177,18 +182,37 @@ impl Term {
         );
     }
 
-    /// Write the raw output to `$COROH_E2E_ARTIFACTS` (else the temp dir).
+    /// Write the raw output to `$COROH_E2E_ARTIFACTS` (else the temp dir),
+    /// with IP addresses and tickets blanked ([`norm::private_bytes`]): safe
+    /// to attach to an issue or keep as a baseline.
     pub fn save_transcript(&self) -> Result<PathBuf> {
         let dir = std::env::var_os("COROH_E2E_ARTIFACTS").map_or_else(|| std::env::temp_dir().join("coroh-e2e"), PathBuf::from);
         std::fs::create_dir_all(&dir)?;
         let name: String = self.label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
         let path = dir.join(format!("{name}-{}.out", self.emu.name()));
-        std::fs::write(&path, &self.transcript)?;
+        std::fs::write(&path, norm::private_bytes(&self.transcript))?;
         Ok(path)
     }
 
     pub fn transcript(&self) -> &[u8] {
         &self.transcript
+    }
+
+    /// Pump until the screen hasn't changed for `quiet` (at most `max`), and
+    /// return it: for snapshots, after spinners and late redraws are done.
+    pub fn settle(&mut self, quiet: Duration, max: Duration) -> Screen {
+        let deadline = Instant::now() + max;
+        let mut last = self.screen();
+        let mut since = Instant::now();
+        while Instant::now() < deadline && since.elapsed() < quiet {
+            self.pump(Duration::from_millis(50));
+            let s = self.screen();
+            if s != last {
+                last = s;
+                since = Instant::now();
+            }
+        }
+        last
     }
 
     /// Time from spawn to the first byte of output.
@@ -230,6 +254,23 @@ impl Term {
                 self.fail("timed out waiting for exit");
             }
         }
+    }
+}
+
+/// Variables a child inherits from the test's environment.
+pub const PASS_ENV: &[&str] = &["PATH", "TMPDIR", "SHELL", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "RUST_LOG", "RUST_BACKTRACE"];
+
+/// Keep only what the caller set on `cmd`, plus [`PASS_ENV`].
+fn isolate_env(cmd: &mut CommandBuilder) {
+    let set: Vec<(String, String)> = cmd.iter_extra_env_as_str().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    cmd.env_clear();
+    for k in PASS_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in set {
+        cmd.env(k, v);
     }
 }
 
