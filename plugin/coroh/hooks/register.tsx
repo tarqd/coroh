@@ -16,6 +16,10 @@ import type { BridgeLine, ChatRowData, Delivery, SidecarInject, SidecarResult, I
 // - `@claude` lines reach the model only through the room's delivery adapter
 //   (the inbox socket), as an untrusted peer message.
 //
+// - `/invite` opens coroh's invite card over the screen (`coroh bridge
+//   invite`). The card is drawn by coroh, never mirrored, so the ticket and
+//   code stay off the transcript the model and the guests read.
+//
 // `/coroh ask [--pid N] <text>` (inject via the socket sidecar) stays.
 
 /** Max characters in a sender name, as the Rust room's MAX_NAME_CHARS. */
@@ -71,6 +75,7 @@ type $ = EngineInterface
 
 const HELP = [
   'coroh (the room\'s chat shows here; Claude never reads it):',
+  '  /invite                       show the invite (ticket + join code)',
   '  /coroh ask [--pid N] <text>   inject <text> via the inbox socket (default: this session)',
 ].join('\n')
 
@@ -144,6 +149,19 @@ async function watchRoom($: $, bin: string, socket: string): Promise<void> {
     }
     // Outside the try: once the module unloads, sleep rejects and ends this.
     await $.clock.sleep(Math.min(MAX_BACKOFF_MS, 500 * 2 ** Math.min(attempt, 6)))
+  }
+}
+
+/** Ask `coroh host` to open its invite card. */
+async function showInvite($: $): Promise<string | undefined> {
+  const b = await bridge($)
+  if (!b) return 'coroh: not in a coroh session (start Claude with `coroh host`).'
+  try {
+    const run = await $.process.run([b.bin, 'bridge', 'invite', '--socket', b.socket], { timeoutMs: 10000 })
+    if (run.exitCode === 0) return undefined
+    return `coroh: could not open the invite: ${run.stderr.trim().split('\n').pop() || `exit ${run.exitCode}`}`
+  } catch (err) {
+    return `coroh: could not open the invite: ${(err as Error).message}`
   }
 }
 
@@ -227,6 +245,12 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({
+      name: 'invite',
+      description: 'coroh: show the invite (ticket + join code) to copy',
+      immediate: true,
+      isWorkspaceFree: true,
+    })
+    await $.command.register({
       name: 'coroh',
       description: 'coroh: ask (@claude via the inbox socket), help',
       argumentHint: '[ask [--pid N] <text>]',
@@ -236,6 +260,12 @@ export const register: Register = on => {
     // Ends with the module (its sleep then rejects); nothing to report.
     if (b) watchRoom($, b.bin, b.socket).catch(() => undefined)
     return started
+  })
+
+  // The ticket never passes through here: coroh draws the card itself.
+  on('command.run', { command: 'invite' }, async $ => {
+    const err = await showInvite($)
+    return { text: err ?? 'coroh: invite opened', isTextDisplayOnly: true as const }
   })
 
   // Every answer is display-only.

@@ -52,7 +52,9 @@ contract.
   3 then `+N`). The invite is a modal, open as soon as hosting starts (a
   startup question like folder trust just waits under it). Everything but
   the box sits on a grey scrim and every other key is swallowed (`c` copies and closes, Esc / ^C /
-  `^\` close, `^\` reopens). With no room for the box it takes the bar.
+  `^\` close, `^\` reopens). With no room for the box it takes the bar. `/invite` opens it too: typed in Claude (the mod's
+  command → `coroh bridge invite`) or in coroh's chat; the ticket never
+  enters the transcript.
 - "is typing…" in the bar: `GuestMsg::Typing` / `HostMsg::Typing` (proto v4),
   state only (idle/room/agent), never text. Room relays to everyone but the
   sender, a non-idle state at most every 500 ms per person, outside the chat

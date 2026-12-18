@@ -116,6 +116,23 @@ test('a watcher resumes after the last seq it appended', async ($, on) => {
   expect(eng.spawned[0]).toEqual([BIN, 'bridge', 'watch', '--socket', SOCK, '--after', '41'])
 })
 
+test('/invite asks coroh to open its card and never sees the ticket', async ($, on) => {
+  const eng = engine(on, { hosted: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const out = await $.command.run({ ...CMD, command: 'invite', args: '' })
+  expect(out.isTextDisplayOnly).toBe(true)
+  expect(out.text).toBe('coroh: invite opened')
+  expect(eng.runs.find(r => r.argv[1] === 'bridge')?.argv).toEqual([BIN, 'bridge', 'invite', '--socket', SOCK])
+})
+
+test('/invite outside coroh says so and runs nothing', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const out = await $.command.run({ ...CMD, command: 'invite', args: '' })
+  expect(out.text).toContain('not in a coroh session')
+  expect(eng.runs).toHaveLength(0)
+})
+
 test('/coroh ask --pid reports a failure', async ($, on) => {
   const eng = engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })

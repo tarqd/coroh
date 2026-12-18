@@ -4,7 +4,7 @@
 //!
 //! `coroh host` listens on a Unix socket in a fresh 0700 directory and hands
 //! its path to Claude as `$COROH_BRIDGE` (and its own binary as
-//! `$COROH_BIN`). The mod talks to it through `coroh bridge watch`.
+//! `$COROH_BIN`). The mod talks to it through `coroh bridge watch|invite`.
 //!
 //! Protocol: newline-delimited JSON, one object per line, `t` its type. The
 //! client's first line is its request:
@@ -15,6 +15,8 @@
 //!     `human|agent|system`; an `agent` entry also has `id` and `status`
 //!     (and `reason` for `rejected|failed`).
 //!   - `{"t":"delivery","id","status"[,"reason"]}`.
+//! - `{"t":"invite"}`: open the invite card on the host's screen (it is
+//!   drawn locally, never mirrored); answered `{"t":"ok"}`.
 //!
 //! Only broadcast traffic (what every guest sees) crosses the bridge, never
 //! host-only notices: the transcript is mirrored to guests.
@@ -37,6 +39,8 @@ pub const WATCH_QUEUE: usize = 1024;
 
 /// What the room loop needs to hear from the bridge.
 pub enum BridgeIn {
+    /// Open the invite card (`/invite` in Claude).
+    Invite,
     /// A new watcher: send it history after `after`, then live lines.
     Watch { after: Option<u64>, tx: mpsc::Sender<String> },
 }
@@ -92,6 +96,10 @@ async fn client(stream: UnixStream, to_room: mpsc::UnboundedSender<BridgeIn>) ->
     }
     let req: Value = serde_json::from_slice(&line).context("request is not JSON")?;
     match req["t"].as_str() {
+        Some("invite") => {
+            to_room.send(BridgeIn::Invite).ok().context("room closed")?;
+            wr.write_all(b"{\"t\":\"ok\"}\n").await?;
+        }
         Some("watch") => {
             let (tx, mut rx) = mpsc::channel(WATCH_QUEUE);
             to_room
@@ -166,7 +174,7 @@ pub fn broadcast_line(msg: &HostMsg) -> Option<String> {
 
 // ------------------------------------------------------------- client side
 
-/// `coroh bridge watch`, run by the mod.
+/// `coroh bridge watch|invite`, run by the mod.
 pub async fn run_client(a: crate::BridgeArgs) -> Result<()> {
     let socket = a.socket.context("no bridge socket: pass --socket or set $COROH_BRIDGE")?;
     let stream = UnixStream::connect(&socket)
@@ -175,6 +183,7 @@ pub async fn run_client(a: crate::BridgeArgs) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
     let req = match a.cmd {
         crate::BridgeCmd::Watch { after } => json!({ "t": "watch", "after": after }),
+        crate::BridgeCmd::Invite => json!({ "t": "invite" }),
     };
     wr.write_all(format!("{req}\n").as_bytes()).await?;
     let mut out = tokio::io::stdout();
@@ -212,10 +221,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_over_the_socket() {
+    async fn invite_and_watch_over_the_socket() {
         let dir = BridgeDir::create().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let server = serve(&dir.socket, tx).unwrap();
+
+        let mut s = UnixStream::connect(&dir.socket).await.unwrap();
+        s.write_all(b"{\"t\":\"invite\"}\n").await.unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "{\"t\":\"ok\"}\n");
+        assert!(matches!(rx.recv().await, Some(BridgeIn::Invite)));
 
         let mut w = UnixStream::connect(&dir.socket).await.unwrap();
         w.write_all(b"{\"t\":\"watch\",\"after\":2}\n").await.unwrap();

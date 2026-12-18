@@ -304,6 +304,11 @@ impl ChatUi {
         self.invite.is_some() && self.invite_shown
     }
 
+    /// Open the invite card (the host's `/invite`), if there is one.
+    pub fn show_invite(&mut self) {
+        self.invite_shown |= self.invite.is_some();
+    }
+
     fn hide_invite(&mut self) {
         self.invite_shown = false;
     }
@@ -691,9 +696,14 @@ impl ChatUi {
                 self.history.remove(0);
             }
         }
+        let t = text.trim_start();
+        // The host's /invite opens the card rather than printing the ticket.
+        if self.role == Role::Host && self.invite.is_some() && matches!(t.trim_end(), "/invite" | "/code") {
+            self.show_invite();
+            return None;
+        }
         // Guest in agent mode: address the agent, unless it's a room command
         // or already addressed.
-        let t = text.trim_start();
         if self.role == Role::Guest && self.to_agent && !t.starts_with('/') && !addressed_to_agent(t) {
             return Some(UiAction::SendLine(format!("@claude {t}")));
         }

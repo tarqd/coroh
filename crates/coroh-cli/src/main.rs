@@ -65,6 +65,8 @@ pub enum BridgeCmd {
         #[arg(long)]
         after: Option<u64>,
     },
+    /// Open the invite card on the host's screen.
+    Invite,
 }
 
 #[derive(clap::Args)]
@@ -219,6 +221,7 @@ mod tests {
             &["coroh", "bridge", "watch", "--socket", "/s"][..],
             &["coroh", "bridge", "watch", "--socket", "/s", "--after", "41"],
             &["coroh", "bridge", "--socket", "/s", "watch"],
+            &["coroh", "bridge", "invite", "--socket", "/s"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             let Cmd::Bridge(b) = cli.cmd else { panic!("not bridge") };

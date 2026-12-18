@@ -1028,6 +1028,17 @@ fn invite_box_opens_on_start_copies_and_closes() {
     u.handle_key(ctrl('\\'));
     u.handle_key(ctrl('\\'));
     assert!(!u.invite_shown());
+    // The host's /invite in chat opens the card instead of reaching the room.
+    u.handle_key(ctrl(']'));
+    typed(&mut u, "/invite");
+    assert_eq!(u.handle_key(key(KeyCode::Enter)), None);
+    assert!(u.invite_shown());
+    u.handle_key(key(KeyCode::Esc));
+    u.handle_key(ctrl(']'));
+    // And so does /invite from Claude (through the bridge).
+    u.show_invite();
+    assert!(u.invite_shown());
+    u.handle_key(key(KeyCode::Esc));
     // Ctrl-C closes it too (and doesn't reach the agent).
     u.handle_key(ctrl('\\'));
     assert_eq!(u.handle_key(ctrl('c')), None);

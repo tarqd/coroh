@@ -37,7 +37,7 @@ use crossterm::event::Event;
 use iroh::endpoint::Connection;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{bridge, DeliverMode, HostArgs, keyfile, plugin, term};
+use crate::{DeliverMode, HostArgs, bridge, keyfile, plugin, term};
 
 /// Rows the TUI reserves below the agent pane before its first draw tells us
 /// the real pane size (the bar).
@@ -64,9 +64,21 @@ const DELIVERY_QUEUE: usize = 64;
 
 /// Into the room loop.
 enum LoopIn {
-    Connected { peer: PeerId, generation: u64, out: mpsc::Sender<Out>, conn: Connection },
-    Guest { peer: PeerId, generation: u64, msg: GuestMsg },
-    Disconnected { peer: PeerId, generation: u64 },
+    Connected {
+        peer: PeerId,
+        generation: u64,
+        out: mpsc::Sender<Out>,
+        conn: Connection,
+    },
+    Guest {
+        peer: PeerId,
+        generation: u64,
+        msg: GuestMsg,
+    },
+    Disconnected {
+        peer: PeerId,
+        generation: u64,
+    },
     Input(RoomInput),
     Bridge(bridge::BridgeIn),
 }
@@ -76,6 +88,8 @@ enum UiIn {
     Msg(HostMsg),
     /// The join code changed (`/rotate`, `/kick`).
     Code(String),
+    /// Open the invite card (`/invite` in Claude).
+    ShowInvite,
 }
 
 /// Into a guest writer task.
@@ -94,30 +108,56 @@ struct GuestSlot {
 }
 
 pub async fn run(a: HostArgs) -> Result<()> {
-    let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
+    let secret_key = if a.ephemeral {
+        None
+    } else {
+        Some(keyfile::load_or_create(a.key.as_deref())?)
+    };
     let allowlist = parse_allowlist(&a.allow)?;
 
     // The coroh mod inside Claude streams the room's chat into its
     // transcript through this socket (see bridge.rs).
     let bridge_dir = bridge::BridgeDir::create()?;
-    let mut env = vec![("COROH".into(), "1".into()), ("TERM".into(), "xterm-256color".into())];
-    env.push(("COROH_BRIDGE".into(), bridge_dir.socket.to_string_lossy().into_owned()));
+    let mut env = vec![
+        ("COROH".into(), "1".into()),
+        ("TERM".into(), "xterm-256color".into()),
+    ];
+    env.push((
+        "COROH_BRIDGE".into(),
+        bridge_dir.socket.to_string_lossy().into_owned(),
+    ));
     if let Ok(exe) = std::env::current_exe() {
         env.push(("COROH_BIN".into(), exe.to_string_lossy().into_owned()));
     }
-    let spec = CommandSpec { program: a.agent.clone(), args: agent_args(&a)?, cwd: None, env };
+    let spec = CommandSpec {
+        program: a.agent.clone(),
+        args: agent_args(&a)?,
+        cwd: Some(std::env::current_dir().context("reading current directory")?),
+        env,
+    };
 
     let (cols, rows) = crossterm::terminal::size().context("reading terminal size")?;
-    let grid = GridSize { rows: rows.saturating_sub(RESERVED_ROWS), cols }.clamped();
+    let grid = GridSize {
+        rows: rows.saturating_sub(RESERVED_ROWS),
+        cols,
+    }
+    .clamped();
 
     eprintln!("coroh: starting iroh endpoint…");
     let endpoint = Arc::new(
-        HostEndpoint::bind(NetOptions { secret_key, no_relay: a.no_relay })
-            .await
-            .context("binding iroh endpoint")?,
+        HostEndpoint::bind(NetOptions {
+            secret_key,
+            no_relay: a.no_relay,
+        })
+        .await
+        .context("binding iroh endpoint")?,
     );
     let me = endpoint.peer_id();
-    let ticket = endpoint.ticket().await.context("building ticket")?.to_string();
+    let ticket = endpoint
+        .ticket()
+        .await
+        .context("building ticket")?
+        .to_string();
     let code = JoinCode::random();
     let ticket_file = a.ticket_file.clone();
     write_ticket_file(ticket_file.as_deref(), &ticket, &code)?;
@@ -159,10 +199,26 @@ pub async fn run(a: HostArgs) -> Result<()> {
         })
     };
     let delivery_task = tokio::spawn(delivery_worker(deliverer, deliver_rx, loop_tx.clone()));
-    let room_task = tokio::spawn(room_loop(room, loop_rx, ui_tx, deliver_tx, ticket.clone(), ticket_file));
+    let room_task = tokio::spawn(room_loop(
+        room,
+        loop_rx,
+        ui_tx,
+        deliver_tx,
+        ticket.clone(),
+        ticket_file,
+    ));
     let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
 
-    let result = ui_loop(pty.clone(), loop_tx, ui_rx, &ticket, &code, members, a.summon.into()).await;
+    let result = ui_loop(
+        pty.clone(),
+        loop_tx,
+        ui_rx,
+        &ticket,
+        &code,
+        members,
+        a.summon.into(),
+    )
+    .await;
 
     pty.kill();
     bridge_task.abort();
@@ -171,7 +227,10 @@ pub async fn run(a: HostArgs) -> Result<()> {
     accept_task.abort();
     room_task.abort();
     delivery_task.abort();
-    if tokio::time::timeout(Duration::from_secs(3), endpoint.close()).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(3), endpoint.close())
+        .await
+        .is_err()
+    {
         tracing::warn!("endpoint close timed out");
     }
     // The terminal is restored by now: say why the session ended.
@@ -210,7 +269,9 @@ fn parse_allowlist(hexes: &[String]) -> Result<Option<HashSet<PeerId>>> {
 type PtyWriter = Box<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>;
 
 fn is_claude(program: &str) -> bool {
-    std::path::Path::new(program).file_name().is_some_and(|n| n == "claude")
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|n| n == "claude")
 }
 
 /// The agent's argv: for `claude`, `--plugin-dir <coroh plugin>` first, then
@@ -219,10 +280,16 @@ fn agent_args(a: &HostArgs) -> Result<Vec<String>> {
     let mut args = Vec::new();
     if is_claude(&a.agent) && !a.no_plugin {
         let dir = match &a.plugin_dir {
-            Some(d) => d.canonicalize().with_context(|| format!("plugin dir {}", d.display()))?,
-            None => plugin::materialize(&plugin::default_cache_base()?).context("installing the coroh plugin")?,
+            Some(d) => d
+                .canonicalize()
+                .with_context(|| format!("plugin dir {}", d.display()))?,
+            None => plugin::materialize(&plugin::default_cache_base()?)
+                .context("installing the coroh plugin")?,
         };
-        let dir = dir.into_os_string().into_string().map_err(|d| anyhow::anyhow!("plugin dir is not UTF-8: {d:?}"))?;
+        let dir = dir
+            .into_os_string()
+            .into_string()
+            .map_err(|d| anyhow::anyhow!("plugin dir is not UTF-8: {d:?}"))?;
         args.extend(["--plugin-dir".to_string(), dir]);
     }
     args.extend(a.claude_args.iter().cloned());
@@ -233,13 +300,21 @@ fn agent_args(a: &HostArgs) -> Result<Vec<String>> {
 enum Deliverer {
     /// Resolve the Claude session lazily: its registry file appears only once
     /// Claude Code has started inside our PTY.
-    Claude { sessions_dir: PathBuf, pid: u32 },
+    Claude {
+        sessions_dir: PathBuf,
+        pid: u32,
+    },
     Pty(PtyStdin<PtyWriter>),
     None,
 }
 
 impl Deliverer {
-    fn new(mode: DeliverMode, spec: &CommandSpec, pty: &PtyHost, sessions_dir: Option<PathBuf>) -> Result<Self> {
+    fn new(
+        mode: DeliverMode,
+        spec: &CommandSpec,
+        pty: &PtyHost,
+        sessions_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let mode = match mode {
             DeliverMode::Auto if is_claude(&spec.program) => DeliverMode::Claude,
             // PtyStdin lets guests type into the agent's terminal; never the
@@ -255,7 +330,9 @@ impl Deliverer {
         };
         Ok(match mode {
             DeliverMode::Claude => {
-                let pid = pty.child_pid().context("agent pid unknown; use --deliver pty")?;
+                let pid = pty
+                    .child_pid()
+                    .context("agent pid unknown; use --deliver pty")?;
                 let sessions_dir = match sessions_dir {
                     Some(d) => d,
                     None => PathBuf::from(std::env::var_os("HOME").context("HOME not set")?)
@@ -271,7 +348,9 @@ impl Deliverer {
                 );
                 let pty = pty.clone();
                 Deliverer::Pty(PtyStdin {
-                    write: Box::new(move |b: &[u8]| pty.write_input(b).map_err(std::io::Error::other)),
+                    write: Box::new(move |b: &[u8]| {
+                        pty.write_input(b).map_err(std::io::Error::other)
+                    }),
                     bracketed: false,
                 })
             }
@@ -282,20 +361,26 @@ impl Deliverer {
 
     async fn deliver(&self, msg: &AgentMessage) -> DeliveryStatus {
         let res = match self {
-            Deliverer::Claude { sessions_dir, pid } => match ClaudeTarget::discover(sessions_dir, *pid) {
-                Ok(target) => ClaudeSocket::new(target).deliver(msg).await,
-                Err(e) => Err(e),
-            },
+            Deliverer::Claude { sessions_dir, pid } => {
+                match ClaudeTarget::discover(sessions_dir, *pid) {
+                    Ok(target) => ClaudeSocket::new(target).deliver(msg).await,
+                    Err(e) => Err(e),
+                }
+            }
             Deliverer::Pty(p) => p.deliver(msg).await,
             Deliverer::None => {
-                return DeliveryStatus::Failed { reason: "delivery disabled in this room".into() };
+                return DeliveryStatus::Failed {
+                    reason: "delivery disabled in this room".into(),
+                };
             }
         };
         match res {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(id = msg.id, "delivery failed: {e}");
-                DeliveryStatus::Failed { reason: e.to_string() }
+                DeliveryStatus::Failed {
+                    reason: e.to_string(),
+                }
             }
         }
     }
@@ -309,7 +394,13 @@ async fn delivery_worker(
 ) {
     while let Some(msg) = rx.recv().await {
         let status = deliverer.deliver(&msg).await;
-        if loop_tx.send(LoopIn::Input(RoomInput::DeliveryUpdate { id: msg.id, status })).is_err() {
+        if loop_tx
+            .send(LoopIn::Input(RoomInput::DeliveryUpdate {
+                id: msg.id,
+                status,
+            }))
+            .is_err()
+        {
             break;
         }
     }
@@ -335,12 +426,31 @@ async fn room_loop(
     ticket: String,
     ticket_file: Option<PathBuf>,
 ) {
-    let mut ctx = Ctx { guests: HashMap::new(), ui_tx, deliver_tx, ticket, ticket_file, watchers: Vec::new() };
+    let mut ctx = Ctx {
+        guests: HashMap::new(),
+        ui_tx,
+        deliver_tx,
+        ticket,
+        ticket_file,
+        watchers: Vec::new(),
+    };
 
     while let Some(inp) = rx.recv().await {
         let input = match inp {
-            LoopIn::Connected { peer, generation, out, conn } => {
-                if let Some(old) = ctx.guests.insert(peer, GuestSlot { generation, out, conn }) {
+            LoopIn::Connected {
+                peer,
+                generation,
+                out,
+                conn,
+            } => {
+                if let Some(old) = ctx.guests.insert(
+                    peer,
+                    GuestSlot {
+                        generation,
+                        out,
+                        conn,
+                    },
+                ) {
                     tracing::info!(%peer, "peer reconnected; closing older connection");
                     close_slot(old);
                     // Let the room forget the old session before the new one.
@@ -348,7 +458,11 @@ async fn room_loop(
                 }
                 RoomInput::Connected { peer }
             }
-            LoopIn::Guest { peer, generation, msg } => {
+            LoopIn::Guest {
+                peer,
+                generation,
+                msg,
+            } => {
                 if ctx.guests.get(&peer).map(|g| g.generation) != Some(generation) {
                     continue;
                 }
@@ -362,9 +476,19 @@ async fn room_loop(
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
+            LoopIn::Bridge(bridge::BridgeIn::Invite) => {
+                let _ = ctx.ui_tx.send(UiIn::ShowInvite);
+                continue;
+            }
             LoopIn::Bridge(bridge::BridgeIn::Watch { after, tx }) => {
-                let backlog = room.chat_log().iter().filter(|e| after.is_none_or(|a| e.seq > a));
-                if backlog.map(bridge::entry_line).all(|l| tx.try_send(l).is_ok()) {
+                let backlog = room
+                    .chat_log()
+                    .iter()
+                    .filter(|e| after.is_none_or(|a| e.seq > a));
+                if backlog
+                    .map(bridge::entry_line)
+                    .all(|l| tx.try_send(l).is_ok())
+                {
                     ctx.watchers.push(tx);
                 }
                 continue;
@@ -457,13 +581,19 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
 
 fn overflowed_delivery(room: &mut Room, id: u64, ctx: &mut Ctx) {
     tracing::warn!(id, "delivery queue full");
-    let status = DeliveryStatus::Failed { reason: "delivery queue full".into() };
+    let status = DeliveryStatus::Failed {
+        reason: "delivery queue full".into(),
+    };
     apply(room, RoomInput::DeliveryUpdate { id, status }, ctx);
 }
 
 // ---------------------------------------------------------------- network
 
-async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender<LoopIn>, pty: PtyHost) {
+async fn accept_loop(
+    endpoint: Arc<HostEndpoint>,
+    loop_tx: mpsc::UnboundedSender<LoopIn>,
+    pty: PtyHost,
+) {
     let pending = Arc::new(AtomicUsize::new(0));
     let mut generation = 0u64;
     while let Some(conn) = endpoint.accept().await {
@@ -477,9 +607,19 @@ async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender
         generation += 1;
         tracing::info!(%peer, generation, "guest connected");
         let (out_tx, out_rx) = mpsc::channel(GUEST_QUEUE);
-        let coroh_net::HostConn { tx, mut rx, conn, .. } = conn;
+        let coroh_net::HostConn {
+            tx, mut rx, conn, ..
+        } = conn;
         // Register before the reader can forward anything (same channel ⇒ ordered).
-        if loop_tx.send(LoopIn::Connected { peer, generation, out: out_tx, conn: conn.clone() }).is_err() {
+        if loop_tx
+            .send(LoopIn::Connected {
+                peer,
+                generation,
+                out: out_tx,
+                conn: conn.clone(),
+            })
+            .is_err()
+        {
             break;
         }
         tokio::spawn(guest_writer(peer, tx, out_rx, pty.clone(), conn.clone()));
@@ -502,7 +642,14 @@ async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender
                 }
             };
             while let Some(msg) = next.take() {
-                if loop_tx.send(LoopIn::Guest { peer, generation, msg }).is_err() {
+                if loop_tx
+                    .send(LoopIn::Guest {
+                        peer,
+                        generation,
+                        msg,
+                    })
+                    .is_err()
+                {
                     break;
                 }
                 match rx.recv_max(GUEST_FRAME_MAX).await {
@@ -576,7 +723,14 @@ async fn send_snapshot(
     tx: &mut FrameSender<HostMsg>,
 ) -> Result<broadcast::Receiver<MirrorEvent>, String> {
     let (snap, sub) = pty.snapshot_and_subscribe();
-    send(tx, &HostMsg::Snapshot { grid: snap.grid, bytes: snap.bytes }).await?;
+    send(
+        tx,
+        &HostMsg::Snapshot {
+            grid: snap.grid,
+            bytes: snap.bytes,
+        },
+    )
+    .await?;
     // A subscription made after exit never sees `Exited`; report it directly.
     if let Some(code) = pty.exit_status() {
         send(tx, &HostMsg::AgentExited { code }).await?;
@@ -664,6 +818,7 @@ async fn ui_loop(
                 match msg {
                     UiIn::Msg(m) => apply_host_msg(&mut ui, m),
                     UiIn::Code(c) => ui.set_invite(ticket.to_string(), c),
+                    UiIn::ShowInvite => ui.show_invite(),
                 }
             }
             ev = recv_mirror(&mut sub) => {
@@ -733,9 +888,10 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         HostMsg::Notice(text) => ui.notice(text),
         HostMsg::RoomState { summon, locked } => ui.set_room_state(summon, locked),
         HostMsg::Typing { from, name, typing } => ui.set_typing(from, name, typing),
-        HostMsg::AgentExited { code } => {
-            ui.notice(format!("agent exited ({})", code.map_or("?".into(), |c| c.to_string())))
-        }
+        HostMsg::AgentExited { code } => ui.notice(format!(
+            "agent exited ({})",
+            code.map_or("?".into(), |c| c.to_string())
+        )),
         // The room's chat shows in the agent's transcript (the coroh mod).
         HostMsg::ChatHistory(_) | HostMsg::Chat(_) | HostMsg::Delivery { .. } => {}
         HostMsg::Welcome { .. }
