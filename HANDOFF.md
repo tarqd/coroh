@@ -31,10 +31,13 @@ contract.
 - **Mod with a real Claude**: chat rows (`coroh.chat`) are unit
   tested (`claude plugin test plugin/coroh`) and the bridge was checked live
   with a fake agent; not yet watched in a real `coroh host` session.
-- Join = ticket (address) + join code; `/kick` rotates the code (done, session 2).
+- Join = ticket (address) + host approval: the guest is shown a 4-symbol
+  code and the host types `/admit CODE` (proto v6). `--join-code` keeps the
+  old shared code (`/kick` rotates it). Hosts get a fresh identity per
+  session unless `--key`. Next: allowlist file with scopes for automations.
   Per-guest mute was dropped (identities are free); `/summon off` stops all
   guests summoning claude, `/lock` keeps the session but refuses new joins.
-  Wire protocol is v3.
+  Wire protocol is v6.
 - `seen` ack (UserPromptSubmit hook) not implemented; status stops at ✓.
 - Guests type in their own Claude-style box drawn over Claude Code's (bottom
   rule on Claude's, 2 footer rows assumed when none is found; grows upward to

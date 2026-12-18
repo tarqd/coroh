@@ -90,7 +90,7 @@ export const CONTEXT = [
 
 const HELP = [
   'coroh (the room\'s chat shows here; Claude never reads it):',
-  '  /invite                       show the invite (ticket + join code)',
+  '  /invite                       show the invite to copy',
   '  /coroh ask [--pid N] <text>   inject <text> via the inbox socket (default: this session)',
 ].join('\n')
 
@@ -272,7 +272,7 @@ export const register: Register = on => {
     const started = await next(e)
     await $.command.register({
       name: 'invite',
-      description: 'coroh: show the invite (ticket + join code) to copy',
+      description: 'coroh: show the invite to copy',
       immediate: true,
       isWorkspaceFree: true,
     })

@@ -108,10 +108,11 @@ struct GuestSlot {
 }
 
 pub async fn run(a: HostArgs) -> Result<()> {
-    let secret_key = if a.ephemeral {
-        None
-    } else {
-        Some(keyfile::load_or_create(a.key.as_deref())?)
+    // A fresh identity per session unless --key: the endpoint id is the
+    // room's address, so sessions never collide.
+    let secret_key = match &a.key {
+        Some(path) => Some(keyfile::load_or_create(Some(path))?),
+        None => None,
     };
     let allowlist = parse_allowlist(&a.allow)?;
 
@@ -158,11 +159,19 @@ pub async fn run(a: HostArgs) -> Result<()> {
         .await
         .context("building ticket")?
         .to_string();
-    let code = JoinCode::random();
+    let code = a.join_code.then(JoinCode::random);
     let ticket_file = a.ticket_file.clone();
-    write_ticket_file(ticket_file.as_deref(), &ticket, &code)?;
-    eprintln!("coroh: share the ticket and the join code (ideally over different channels):\n");
-    eprintln!("  ticket: {ticket}\n  code:   {code}\n");
+    write_ticket_file(ticket_file.as_deref(), &ticket, code.as_ref())?;
+    match &code {
+        Some(code) => {
+            eprintln!("coroh: share the ticket and the join code (ideally over different channels):\n");
+            eprintln!("  ticket: {ticket}\n  code:   {code}\n");
+        }
+        None => {
+            eprintln!("coroh: share this; guests show you a code, and you /admit it:\n");
+            eprintln!("  coroh join {ticket}\n");
+        }
+    }
 
     let pty = PtyHost::spawn(spec.clone(), grid, 1024)
         .with_context(|| format!("starting `{}` (is it installed and on PATH?)", spec.program))?;
@@ -173,7 +182,8 @@ pub async fn run(a: HostArgs) -> Result<()> {
             room_name: a.room.clone(),
             host: me,
             host_name: a.name.clone(),
-            code: Some(code.clone()),
+            code: code.clone(),
+            approve: code.is_none(),
             ticket: Some(ticket.clone()),
             allowlist,
             summon: a.summon.into(),
@@ -214,7 +224,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
         loop_tx,
         ui_rx,
         &ticket,
-        &code,
+        code.as_ref(),
         members,
         a.summon.into(),
     )
@@ -242,10 +252,11 @@ pub async fn run(a: HostArgs) -> Result<()> {
 }
 
 /// `--ticket-file`: ticket on line 1, current join code on line 2.
-fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: &JoinCode) -> Result<()> {
-    match path {
-        Some(p) => keyfile::write_private(p, &format!("{ticket}\n{code}\n")),
-        None => Ok(()),
+fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: Option<&JoinCode>) -> Result<()> {
+    match (path, code) {
+        (Some(p), Some(code)) => keyfile::write_private(p, &format!("{ticket}\n{code}\n")),
+        (Some(p), None) => keyfile::write_private(p, &format!("{ticket}\n")),
+        (None, _) => Ok(()),
     }
 }
 
@@ -550,7 +561,7 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                 // Answer inline: the room denies every join until it has a
                 // new code, so there's no window where the old one works.
                 let code = JoinCode::random();
-                if let Err(e) = write_ticket_file(ctx.ticket_file.as_deref(), &ctx.ticket, &code) {
+                if let Err(e) = write_ticket_file(ctx.ticket_file.as_deref(), &ctx.ticket, Some(&code)) {
                     tracing::warn!("updating ticket file: {e:#}");
                 }
                 let _ = ctx.ui_tx.send(UiIn::Code(code.to_string()));
@@ -757,14 +768,14 @@ async fn ui_loop(
     loop_tx: mpsc::UnboundedSender<LoopIn>,
     mut ui_rx: mpsc::UnboundedReceiver<UiIn>,
     ticket: &str,
-    code: &JoinCode,
+    code: Option<&JoinCode>,
     members: Vec<coroh_proto::Member>,
     summon: coroh_proto::Summon,
 ) -> Result<Option<String>> {
     let mut ui = ChatUi::new(Role::Host);
     ui.set_presence(members);
     ui.set_room_state(summon, false);
-    ui.set_invite(ticket.to_string(), code.to_string());
+    ui.set_invite(ticket.to_string(), code.map(ToString::to_string));
     let mut ended = None;
 
     let (snap, sub) = pty.snapshot_and_subscribe();
@@ -819,7 +830,7 @@ async fn ui_loop(
                 dirty = true;
                 match msg {
                     UiIn::Msg(m) => apply_host_msg(&mut ui, m),
-                    UiIn::Code(c) => ui.set_invite(ticket.to_string(), c),
+                    UiIn::Code(c) => ui.set_invite(ticket.to_string(), Some(c)),
                     UiIn::ShowInvite => ui.show_invite(),
                 }
             }
@@ -890,6 +901,7 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         HostMsg::Notice(text) => ui.notice(text),
         HostMsg::RoomState { summon, locked } => ui.set_room_state(summon, locked),
         HostMsg::Typing { from, name, typing } => ui.set_typing(from, name, typing),
+        HostMsg::JoinRequests(list) => ui.set_requests(list),
         HostMsg::AgentExited { code } => ui.notice(format!(
             "agent exited ({})",
             code.map_or("?".into(), |c| c.to_string())
@@ -901,6 +913,8 @@ pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
         | HostMsg::Kicked { .. }
         | HostMsg::Snapshot { .. }
         | HostMsg::Output(_)
-        | HostMsg::Resize(_) => {}
+        | HostMsg::Resize(_)
+        | HostMsg::Pending { .. }
+        | HostMsg::NeedCode => {}
     }
 }

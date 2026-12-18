@@ -15,6 +15,7 @@ fn cfg() -> RoomConfig {
         host: HOST,
         host_name: "hosty".into(),
         code: Some(code()),
+        approve: false,
         ticket: Some("corohticket".into()),
         allowlist: None,
         summon: Summon::Auto,
@@ -173,12 +174,17 @@ fn deny_bad_proto() {
 #[test]
 fn deny_wrong_or_missing_code() {
     let mut r = room();
-    for (b, c, want) in [(1u8, Some("K7QM-3XPE"), "wrong join code"), (2, None, "needs a join code"), (3, Some("junk"), "wrong")] {
+    for (b, c, want) in [(1u8, Some("K7QM-3XPE"), "wrong join code"), (3, Some("junk"), "wrong")] {
         let p = pid(b);
         r.handle(RoomInput::Connected { peer: p }, 0);
         let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("x", c) }, 0);
         assert!(denied(&fx, p).contains(want), "{c:?}");
     }
+    // No code at all: asked for one (NeedCode), not counted as a wrong code.
+    let p = pid(2);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("x", None) }, 0);
+    assert_eq!(fx, vec![Effect::SendTo(Target::Peer(p), HostMsg::NeedCode), Effect::Disconnect(p)]);
     assert_eq!(r.members().len(), 1);
 }
 
@@ -1247,4 +1253,126 @@ fn typing_is_relayed_to_everyone_else_and_throttled() {
         typing(&mut r, if i % 2 == 0 { Typing::Room } else { Typing::Idle }, 2000 + i);
     }
     assert_eq!(chats(&say(&mut r, a, "still here")).len(), 1);
+}
+
+
+// ---- approval ------------------------------------------------------------
+
+fn approve_room() -> Room {
+    let mut c = cfg();
+    c.code = None;
+    c.approve = true;
+    Room::new(c, GRID)
+}
+
+/// Connect + Hello with no code; returns the pairing code the guest was shown.
+fn ask(r: &mut Room, p: PeerId, name: &str, now: TimestampMs) -> String {
+    r.handle(RoomInput::Connected { peer: p }, now);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with(name, None) }, now);
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), HostMsg::Pending { code, host_name }) if *q == p => {
+                assert_eq!(host_name, "hosty");
+                Some(code.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Pending: {fx:?}"))
+}
+
+fn requests(fx: &[Effect]) -> Option<Vec<String>> {
+    fx.iter().rev().find_map(|e| match e {
+        Effect::SendTo(Target::Host, HostMsg::JoinRequests(l)) => Some(l.iter().map(|r| r.name.clone()).collect()),
+        _ => None,
+    })
+}
+
+#[test]
+fn approval_guest_waits_until_the_host_types_its_code() {
+    let mut r = approve_room();
+    let a = pid(1);
+    r.handle(RoomInput::Connected { peer: a }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_with("alice", None) }, 0);
+    // Shown a 4-symbol code; the host sees who is waiting, never the code.
+    let code = match &fx[0] {
+        Effect::SendTo(_, HostMsg::Pending { code, .. }) => code.clone(),
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(code.len(), 4);
+    assert_eq!(requests(&fx), Some(vec!["alice".to_string()]));
+    assert!(!format!("{:?}", fx.iter().filter(|e| matches!(e, Effect::SendTo(Target::Host, _))).collect::<Vec<_>>()).contains(&code));
+    assert_eq!(r.members().len(), 1);
+    // Waiting guests can't chat or anything else; their frames just wait.
+    assert!(say(&mut r, a, "hi").is_empty());
+
+    // A wrong code admits no one; the right one (any case) lets alice in.
+    assert!(notices(&host(&mut r, "/admit UUUU"), Target::Host)[0].contains("no one waiting"));
+    let fx = host(&mut r, &format!("/admit {}", code.to_lowercase()));
+    assert_eq!(requests(&fx), Some(vec![]));
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Welcome { .. }) if *p == a)));
+    assert_eq!(r.members().len(), 2);
+    // Back after a drop: no second approval this session.
+    r.handle(RoomInput::Disconnected { peer: a }, 1);
+    r.handle(RoomInput::Connected { peer: a }, 2);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_with("alice", None) }, 2);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+    // Kicked: out for good, whatever code they show later.
+    host(&mut r, "/kick alice");
+    r.handle(RoomInput::Connected { peer: a }, 3);
+    assert!(denied(&r.handle(RoomInput::Guest { peer: a, msg: hello_with("alice", None) }, 3), a).contains("kicked"));
+}
+
+#[test]
+fn approval_requests_are_bounded_and_expire() {
+    let mut r = approve_room();
+    // /admit with no code lists who is waiting.
+    assert!(notices(&host(&mut r, "/admit"), Target::Host)[0].contains("no one"));
+    for b in 1..=MAX_REQUESTS as u8 {
+        ask(&mut r, pid(b), &format!("g{b}"), 0);
+    }
+    assert!(notices(&host(&mut r, "/admit"), Target::Host)[0].contains("g1 ("));
+    // One more pushes the oldest out.
+    let p = pid(50);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with("late", None) }, 0);
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(q), HostMsg::Denied { .. }) if *q == pid(1))));
+    assert_eq!(requests(&fx).unwrap().len(), MAX_REQUESTS);
+    // Unanswered requests time out on the next input.
+    let fx = host(&mut r, "hi");
+    assert_eq!(requests(&fx), None);
+    let fx = r.handle(RoomInput::HostLine { text: "later".into() }, REQUEST_TTL_MS);
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::SendTo(_, HostMsg::Denied { .. }))).count(), MAX_REQUESTS);
+    assert_eq!(requests(&fx), Some(vec![]));
+    // Room-wide request limit: fresh identities don't get around it.
+    let mut r = approve_room();
+    for b in 0..REQUEST_RATE_MAX as u8 {
+        ask(&mut r, pid(100 + b), "x", 1000);
+    }
+    let p = pid(200);
+    r.handle(RoomInput::Connected { peer: p }, 1000);
+    assert!(denied(&r.handle(RoomInput::Guest { peer: p, msg: hello_with("x", None) }, 1000), p).contains("too many"));
+}
+
+#[test]
+fn approval_lock_turns_waiting_guests_away_and_bye_withdraws() {
+    let mut r = approve_room();
+    ask(&mut r, pid(1), "a", 0);
+    ask(&mut r, pid(2), "b", 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(2), msg: GuestMsg::Bye }, 0);
+    assert_eq!(requests(&fx), Some(vec!["a".to_string()]));
+    let fx = host(&mut r, "/lock");
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(q), HostMsg::Denied { reason }) if *q == pid(1) && reason.contains("locked"))));
+    assert_eq!(requests(&fx), Some(vec![]));
+    r.handle(RoomInput::Connected { peer: pid(3) }, 0);
+    assert!(denied(&r.handle(RoomInput::Guest { peer: pid(3), msg: hello_with("c", None) }, 0), pid(3)).contains("locked"));
+    // /reject turns one waiting guest away, by name.
+    let mut r = approve_room();
+    ask(&mut r, pid(4), "dave", 0);
+    assert!(notices(&host(&mut r, "/reject erin"), Target::Host)[0].contains("no one waiting"));
+    let fx = host(&mut r, "/reject Dave");
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(q), HostMsg::Denied { reason }) if *q == pid(4) && reason.contains("turned down"))));
+    assert!(fx.contains(&Effect::Disconnect(pid(4))));
+    assert_eq!(requests(&fx), Some(vec![]));
+    // Shared-code rooms have no /admit.
+    assert!(notices(&host(&mut room(), "/admit K7QM"), Target::Host)[0].contains("join code"));
 }

@@ -76,7 +76,7 @@ use mouse::Selection;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use coroh_proto::{GridSize, Member, PeerId, Role, Summon, Typing};
+use coroh_proto::{GridSize, JoinRequest, Member, PeerId, Role, Summon, Typing};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
@@ -156,6 +156,20 @@ pub enum UiAction {
     Quit,
 }
 
+/// The host's admit card: type the code a waiting guest's screen shows.
+#[derive(Default)]
+struct Admit {
+    /// What the host has typed so far (normalized, at most [`PAIR_LEN`]).
+    input: String,
+    /// The code sent as `/admit`, awaiting the room's answer.
+    sent: Option<String>,
+    /// The room's answer to a code that admitted no one.
+    error: Option<String>,
+}
+
+/// Symbols in a pairing code (`coroh_room::PairCode`).
+const PAIR_LEN: usize = 4;
+
 /// Who gets the rest of a mouse drag (decided on button-down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Drag {
@@ -184,7 +198,12 @@ pub struct ChatUi {
     notices: VecDeque<String>,
     notices_until: Option<Instant>,
     /// Ticket and current join code (host).
-    invite: Option<(String, String)>,
+    /// The room's ticket and, for a shared-code room, its join code.
+    invite: Option<(String, Option<String>)>,
+    /// Host: guests waiting to be let in (`/admit`).
+    requests: Vec<JoinRequest>,
+    /// Host: the admit card (Ctrl-\ while someone is waiting), if open.
+    admit: Option<Admit>,
     invite_shown: bool,
     flash: Option<(String, Instant)>,
     /// Ctrl-C on an empty chat input armed quit until this instant.
@@ -271,6 +290,8 @@ impl ChatUi {
             typing_active_at: None,
             typing_queue: None,
             others_typing: Vec::new(),
+            requests: Vec::new(),
+            admit: None,
             me: None,
             invite_boxed: false,
             agent_draft: false,
@@ -324,12 +345,83 @@ impl ChatUi {
         self.invite_shown = false;
     }
 
+    /// The command a guest runs: `coroh join <ticket>` (plus the code, for a
+    /// shared-code room).
+    fn invite_command(&self) -> Option<String> {
+        let (ticket, code) = self.invite.as_ref()?;
+        Some(match code {
+            Some(code) => format!("coroh join {ticket} {code}"),
+            None => format!("coroh join {ticket}"),
+        })
+    }
+
     fn copy_invite(&mut self) {
-        if let Some((ticket, code)) = &self.invite {
-            self.copied = Some(format!("coroh join {ticket} {code}"));
-            self.flash("copied: coroh join <ticket> <code>");
+        if let Some(cmd) = self.invite_command() {
+            self.copied = Some(cmd);
+            self.flash("copied the invite");
         }
         self.hide_invite();
+    }
+
+    /// Host: who is waiting to be let in (`HostMsg::JoinRequests`).
+    pub fn set_requests(&mut self, list: Vec<JoinRequest>) {
+        let gone: Vec<String> =
+            self.requests.iter().filter(|r| !list.iter().any(|n| n.peer == r.peer)).map(|r| sanitize(&r.name)).collect();
+        self.requests = list;
+        let Some(admit) = &mut self.admit else { return };
+        // A request leaving while a code is out: that's the one admitted.
+        if admit.sent.take().is_some()
+            && let [name] = gone.as_slice()
+        {
+            admit.input.clear();
+            self.flash(format!("let {name} in"));
+        }
+        if self.requests.is_empty() {
+            self.admit = None;
+        }
+    }
+
+    /// Open the admit card (if anyone is waiting).
+    fn open_admit(&mut self) {
+        if !self.requests.is_empty() {
+            self.admit = Some(Admit::default());
+            self.invite_shown = false;
+        }
+    }
+
+    /// A key typed into the admit card. Sends `/admit CODE` once the code is
+    /// complete.
+    fn admit_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        let admit = self.admit.as_mut()?;
+        match key.code {
+            KeyCode::Esc => self.admit = None,
+            KeyCode::Backspace => {
+                admit.input.pop();
+                admit.error = None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => return self.admit_type(&c.to_string()),
+            _ => {}
+        }
+        None
+    }
+
+    fn admit_type(&mut self, text: &str) -> Option<UiAction> {
+        let admit = self.admit.as_mut()?;
+        if admit.sent.is_some() {
+            return None;
+        }
+        for c in text.chars().filter(char::is_ascii_alphanumeric) {
+            if admit.input.len() < PAIR_LEN {
+                admit.input.push(c.to_ascii_uppercase());
+                admit.error = None;
+            }
+        }
+        if admit.input.len() < PAIR_LEN {
+            return None;
+        }
+        let code = admit.input.clone();
+        admit.sent = Some(code.clone());
+        Some(UiAction::SendLine(format!("/admit {code}")))
     }
 
     /// Someone else's drafting state (`HostMsg::Typing`).
@@ -379,6 +471,14 @@ impl ChatUi {
 
     /// A notice for this user alone: pops over the pane for [`NOTICE_SECS`].
     pub fn notice(&mut self, text: String) {
+        // The room's answer to the admit card's code goes in the card.
+        if let Some(admit) = &mut self.admit
+            && admit.sent.take().is_some()
+        {
+            admit.input.clear();
+            admit.error = Some(text);
+            return;
+        }
         self.notices.push_back(text);
         while self.notices.len() > MAX_NOTICES {
             self.notices.pop_front();
@@ -403,7 +503,7 @@ impl ChatUi {
     /// The host's ticket and current join code, for the invite (`Ctrl-\`).
     /// The room's invite. The first one opens the invite box (hosting just
     /// started); later ones (a rotated code) update it in place.
-    pub fn set_invite(&mut self, ticket: String, code: String) {
+    pub fn set_invite(&mut self, ticket: String, code: Option<String>) {
         self.invite_shown |= self.invite.is_none();
         self.invite = Some((ticket, code));
     }
@@ -502,14 +602,20 @@ impl ChatUi {
         if ctrl && let KeyCode::Char(c) = key.code {
             match c {
                 ']' | '5' => {
-                    if !self.invite_visible() {
+                    if !self.invite_visible() && self.admit.is_none() {
                         self.toggle_target();
                     }
                     return None;
                 }
+                // Ctrl-\: the admit card while someone is waiting, else
+                // the invite; again closes it.
                 '\\' | '4' => {
-                    if self.invite_visible() {
+                    if self.admit.is_some() {
+                        self.admit = None;
+                    } else if self.invite_visible() {
                         self.hide_invite();
+                    } else if !self.requests.is_empty() {
+                        self.open_admit();
                     } else if self.invite.is_some() {
                         self.invite_shown = true;
                     }
@@ -517,6 +623,15 @@ impl ChatUi {
                 }
                 _ => {}
             }
+        }
+        // The admit card is modal too: it takes the code; Esc / Ctrl-C
+        // close it (the guest keeps waiting).
+        if self.admit.is_some() {
+            if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+                self.admit = None;
+                return None;
+            }
+            return self.admit_key(key);
         }
         // The invite box is modal: `c` copies, Esc / Ctrl-C close (Ctrl-\
         // too, above); every other key is swallowed.
@@ -827,6 +942,9 @@ impl ChatUi {
     }
 
     fn paste(&mut self, text: String) -> Option<UiAction> {
+        if self.admit.is_some() {
+            return self.admit_type(&text);
+        }
         if text.is_empty() || self.invite_visible() {
             return None;
         }
@@ -1095,7 +1213,7 @@ pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
     let pane_cursor = draw_pane(frame, ui, screen, pane);
     ui.overlay_top = None;
     let overlay_cursor = if ui.uses_overlay() { draw_overlay(frame, ui, screen) } else { None };
-    let invite = invite_box(ui, pane);
+    let invite = admit_box(ui, pane).or_else(|| invite_box(ui, pane));
     ui.invite_boxed = invite.is_some();
     let bar_cursor = draw_bar(frame, ui, bar);
     let input_cursor = if ui.overlay_top.is_some() { overlay_cursor } else { bar_cursor };
@@ -1105,7 +1223,7 @@ pub fn draw(frame: &mut Frame, ui: &mut ChatUi, screen: &vt100::Screen) {
         _ => pane,
     };
     draw_notices(frame, ui, notice_area);
-    // The invite is modal: everything but its box fades behind it.
+    // The invite / admit card is modal: everything but it fades behind it.
     if let Some((r, body)) = invite {
         dim(frame.buffer_mut(), area);
         frame.render_widget(Clear, r);
@@ -1233,6 +1351,25 @@ fn typing_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
     }
 }
 
+/// Host: "alice is asking to join · /admit CODE".
+fn requests_status(ui: &ChatUi, base: Style) -> Vec<Span<'static>> {
+    let who: Vec<Span<'static>> =
+        ui.requests.iter().map(|r| Span::styled(sanitize(&r.name), base.fg(Color::Yellow).add_modifier(Modifier::BOLD))).collect();
+    let text = |s: &str| Span::styled(s.to_string(), base.fg(Color::Yellow));
+    let mut out = match <[Span<'static>; 2]>::try_from(who) {
+        Ok([a, b]) => vec![a, text(" and "), b, text(" are asking to join")],
+        Err(who) => match who.len() {
+            0 => return Vec::new(),
+            1 => who.into_iter().chain([text(" is asking to join")]).collect(),
+            n => vec![text(&format!("{n} people are asking to join"))],
+        },
+    };
+    out.push(text(" · "));
+    out.push(Span::styled("^\\", base.fg(Color::White).add_modifier(Modifier::BOLD)));
+    out.push(text(" let in"));
+    out
+}
+
 fn width_of(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| s.content.width()).sum()
 }
@@ -1267,7 +1404,12 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
         1..=3 => status.push(format!("with {}", names.join(", "))),
         n => status.push(format!("with {} +{}", names[..3].join(", "), n - 3)),
     }
-    let typing = typing_status(ui, base);
+    let mut typing = requests_status(ui, base);
+    let drafting = typing_status(ui, base);
+    if !typing.is_empty() && !drafting.is_empty() {
+        typing.push(Span::styled(" · ", base));
+    }
+    typing.extend(drafting);
     if ui.summon != Summon::Auto {
         status.push(format!("@claude {}", ui.summon.as_str()));
     }
@@ -1279,10 +1421,22 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
     }
     let flash = ui.flash.as_ref().map(|(t, _)| Span::styled(format!("{} · ", sanitize(t)), base.fg(Color::Green)));
 
+    // The admit field takes the bar when there was no room for its card.
+    if let Some(admit) = ui.admit.as_ref().filter(|_| !ui.invite_boxed) {
+        spans.extend(flash);
+        spans.push(Span::styled("code on their screen: ", base));
+        spans.push(Span::styled(admit_field(admit), key));
+        if let Some(e) = &admit.error {
+            spans.push(Span::styled(format!("  {}", sanitize(e)), base.fg(Color::Red)));
+        }
+        spans.extend([Span::styled("   esc", key), Span::styled(" later", dim)]);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+        return None;
+    }
     // The invite takes the bar only when there was no room for its box.
     if ui.invite_visible()
         && !ui.invite_boxed
-        && let Some((ticket, code)) = &ui.invite
+        && let Some((ticket, code)) = ui.invite.clone()
     {
         let copy_key = "   c";
         spans.extend(flash);
@@ -1292,12 +1446,14 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
             Span::styled("esc", key),
             Span::styled(" close", dim),
         ];
-        let ticket = [Span::styled("ticket ", dim), Span::styled(sanitize(ticket), key), Span::styled("  ", dim)];
+        let ticket = [Span::styled("ticket ", dim), Span::styled(sanitize(&ticket), key), Span::styled("  ", dim)];
+        let code = code.map(|c| [Span::styled("code ", dim), Span::styled(sanitize(&c), key)]);
+        let code_w = code.as_ref().map_or(0, |c| width_of(c));
         // The ticket only if the whole line fits (the copy has it anyway).
-        if width_of(&spans) + width_of(&ticket) + 5 + code.width() + width_of(&keys) <= usize::from(area.width) {
+        if width_of(&spans) + width_of(&ticket) + code_w + width_of(&keys) <= usize::from(area.width) {
             spans.extend(ticket);
         }
-        spans.extend([Span::styled("code ", dim), Span::styled(sanitize(code), key)]);
+        spans.extend(code.into_iter().flatten());
         spans.extend(keys);
         frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
         return None;
@@ -1312,7 +1468,8 @@ fn draw_bar(frame: &mut Frame, ui: &mut ChatUi, area: Rect) -> Option<Position> 
             spans.push(Span::styled(" · ", base));
         }
         spans.push(Span::styled(status.join(" · "), base));
-        let right: Vec<Span<'static>> = if ui.role == Role::Guest {
+        // (While someone is waiting the status already says "^\ let in".)
+        let right: Vec<Span<'static>> = if ui.role == Role::Guest || !ui.requests.is_empty() {
             Vec::new()
         } else {
             vec![Span::styled("^\\", key), Span::styled(" invite ", dim)]
@@ -1573,11 +1730,11 @@ fn invite_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
     const PAD_W: u16 = 4;
     const PAD_H: u16 = 2;
     const MARGIN: u16 = 2;
-    let (ticket, code) = ui.invite.as_ref().filter(|_| ui.invite_shown)?;
+    let (_, code) = ui.invite.as_ref().filter(|_| ui.invite_shown)?;
     if pane.width < 30 + 2 * MARGIN {
         return None;
     }
-    let cmd = sanitize(&format!("coroh join {ticket} {code}"));
+    let cmd = sanitize(&ui.invite_command()?);
     let inner = (cmd.width().max(44) as u16).min(pane.width - PAD_W - 2 * MARGIN);
     let wrap = |text: &str, style: Style| {
         wrap_words(text, usize::from(inner)).into_iter().map(move |l| Line::styled(l, style))
@@ -1590,7 +1747,10 @@ fn invite_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
     lines.push(Line::raw(""));
     lines.extend(wrap(&cmd, bold));
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![Span::styled("join code ", gray), Span::styled(sanitize(code), bold)]));
+    match code {
+        Some(code) => lines.push(Line::from(vec![Span::styled("join code ", gray), Span::styled(sanitize(code), bold)])),
+        None => lines.extend(wrap("When someone asks to join, the bar below says so: press ^\\ and type the code their screen shows.", gray)),
+    }
     lines.push(Line::raw(""));
     let k = Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD);
     let mut keys = vec![Span::styled("c", k), Span::styled(" copy   ", faint), Span::styled("esc", k), Span::styled(" close", faint)];
@@ -1606,6 +1766,65 @@ fn invite_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
     let r = Rect { x: pane.x + (pane.width - w) / 2, y: pane.y + (pane.height - h) / 2, width: w, height: h };
     let body = Paragraph::new(lines).block(Block::new().padding(Padding::new(2, 2, 1, 1)));
     Some((r, body))
+}
+
+/// The admit card: who is waiting, and a field for the code their screen
+/// shows. Without room for it, the bar shows the field.
+fn admit_box(ui: &ChatUi, pane: Rect) -> Option<(Rect, Paragraph<'static>)> {
+    const PAD_W: u16 = 4;
+    const PAD_H: u16 = 2;
+    const MARGIN: u16 = 2;
+    let admit = ui.admit.as_ref()?;
+    if pane.width < 34 + 2 * MARGIN {
+        return None;
+    }
+    let inner = 44u16.min(pane.width - PAD_W - 2 * MARGIN);
+    let wrap = |text: &str, style: Style| {
+        wrap_words(text, usize::from(inner)).into_iter().map(move |l| Line::styled(l, style))
+    };
+    let gray = Style::new().fg(Color::Gray);
+    let faint = Style::new().fg(Color::DarkGray);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let k = Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> =
+        vec![Line::styled("let someone in", Style::new().fg(CHIP_COROH).add_modifier(Modifier::BOLD))];
+    for r in ui.requests.iter().take(4) {
+        lines.push(Line::from(vec![
+            Span::styled(sanitize(&r.name), bold.fg(Color::Yellow)),
+            Span::styled(format!(" ({}) is asking to join", r.peer.short()), gray),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.extend(wrap("Ask them for the code on their screen and type it. Only let in people you know.", gray));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled("code  ", gray), Span::styled(admit_field(admit), bold)]));
+    match &admit.error {
+        Some(e) => lines.extend(wrap(&sanitize(e), Style::new().fg(Color::Red))),
+        None if admit.sent.is_some() => lines.push(Line::styled("checking…", faint)),
+        None => lines.push(Line::raw("")),
+    }
+    lines.push(Line::raw(""));
+    let mut keys = vec![Span::styled("esc", k), Span::styled(" later", faint)];
+    if inner >= 40 {
+        keys.extend([Span::styled("   /reject <name>", k), Span::styled(" turns them away", faint)]);
+    }
+    lines.push(Line::from(keys));
+    let h = lines.len() as u16 + PAD_H;
+    if h + 2 > pane.height {
+        return None;
+    }
+    let w = inner + PAD_W;
+    let r = Rect { x: pane.x + (pane.width - w) / 2, y: pane.y + (pane.height - h) / 2, width: w, height: h };
+    Some((r, Paragraph::new(lines).block(Block::new().padding(Padding::new(2, 2, 1, 1)))))
+}
+
+/// The code typed so far, padded with `_`: `K7__`.
+fn admit_field(admit: &Admit) -> String {
+    let mut s: String = admit.input.chars().flat_map(|c| [c, ' ']).collect();
+    for _ in admit.input.len()..PAIR_LEN {
+        s.push_str("_ ");
+    }
+    s.trim_end().to_string()
 }
 
 /// Fade everything in `area` so a modal on top reads as the only live thing:

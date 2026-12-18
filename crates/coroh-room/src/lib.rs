@@ -28,12 +28,15 @@
 //! - Commands. Anyone: `/who` (Notice to sender), `/help`. Host only:
 //!   `/summon auto|approve|off`, `/lock`, `/unlock`, `/kick <name|peer-prefix>
 //!   [reason]`, `/approve <id>`, `/deny <id> [reason]`, `/invite` (alias
-//!   `/code`), `/rotate`. Non-host using host commands → Notice "host only".
+//!   `/code`), `/rotate`, `/admit <code>`. Non-host using host commands →
+//!   Notice "host only".
 //!   Mode changes / locks / kicks produce a System chat line. Unknown command →
 //!   Notice.
 //! - Join: `GuestMsg::Hello` validated against proto version, the kicked
-//!   set, the lock (`/lock`), the **join code** (see "Join codes"), and the allowlist (if set). Reject → `SendTo` Denied +
-//!   `Disconnect`. Accept → the effects below, **in this order** (the
+//!   set, the lock (`/lock`), the **join code** (see "Join codes"), and the
+//!   allowlist (if set). Reject → `SendTo` Denied (or `NeedCode`, for a
+//!   missing code) + `Disconnect`. In an approval room the guest then waits
+//!   for the host (see "Approval"). Accept → the effects below, **in this order** (the
 //!   integration layer relies on `Welcome` being the first frame a joiner
 //!   gets, and must treat the peer as joined for `Broadcast` from then on):
 //!   1. `SendTo(joiner, Welcome)`
@@ -51,6 +54,23 @@
 //! - Leave / Bye → remove, broadcast Presence + System line.
 //! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set,
 //!   and **rotate the join code** (below).
+//!
+//! ## Approval (`RoomConfig::approve`)
+//! The ticket is only the room's address, and it's fine to share openly:
+//! holding it only lets you ask. A guest's Hello (no code) gets
+//! `HostMsg::Pending` with a fresh 4-symbol [`PairCode`] and waits; the host
+//! gets `JoinRequests` (names and ids, never codes). The guest tells the host
+//! its code out of band and the host types `/admit CODE`, which admits exactly
+//! that connection (the usual join effects). Codes are unique among waiting
+//! requests.
+//! - Admitted ids are remembered for the session: a reconnect skips
+//!   approval. `/kick` bans the id instead (no code to rotate); a fresh
+//!   identity can only ask again.
+//! - Bounds: at most [`MAX_REQUESTS`] waiting (a new one pushes out the
+//!   oldest), each dropped after [`REQUEST_TTL_MS`] (checked on every input),
+//!   and at most [`REQUEST_RATE_MAX`] requests per [`REQUEST_RATE_WINDOW_MS`]
+//!   room-wide. `/lock` turns away everyone waiting. Frames from a waiting
+//!   guest are ignored, except `Bye`, which withdraws.
 //!
 //! ## Join codes
 //! The ticket is only the room's address; a guest also needs the current
@@ -146,14 +166,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
-    ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, Member, MsgId, PROTO_VERSION,
+    ChatEntry, ChatKind, DeliveryStatus, GridSize, GuestMsg, HostMsg, JoinRequest, Member, MsgId, PROTO_VERSION,
     PeerId, Recipient, Role, Seq, Summon, TimestampMs, Typing,
 };
 
 pub mod code;
 pub mod delivery;
 
-pub use code::JoinCode;
+pub use code::{JoinCode, PairCode};
 
 /// Max characters kept from a guest's Hello name (before any
 /// [`RESERVED_NAME_SUFFIX`]).
@@ -186,12 +206,14 @@ Ctrl-C twice  leave";
 /// `/help` for the host (one notice per line).
 const HOST_HELP: &str = "\
 @claude <msg>  prompt the agent
-Ctrl-] switch between Claude and chat · Ctrl-\\ invite (ticket + code, c to copy)
+Ctrl-] switch between Claude and chat · Ctrl-\\ invite (c to copy)
 Shift-Enter  new line in chat (or Alt-Enter, Ctrl-J)
-/rotate  new join code (old one stops working; also happens on /kick)
+Ctrl-\\ while someone is asking to join: type the code their screen shows to let them in
+/admit <code> · /reject <name>  let in / turn away someone asking to join
+/rotate  new join code, for rooms that use one (old one stops working; also on /kick)
 /summon auto|approve|off  whether guests' @claude lines go straight through
-/lock · /unlock  refuse / allow new joins
-/kick <name> [reason]
+/lock · /unlock  refuse / allow new joins (and join requests)
+/kick <name> [reason]  remove them; they can't come back this session
 /approve <id> · /deny <id> [reason]  for held @claude lines
 /who · /invite · /help";
 
@@ -205,6 +227,19 @@ pub const RATE_NOTICE_INTERVAL_MS: u64 = 1000;
 pub const CODE_FAIL_MAX: usize = 30;
 /// Room-wide wrong-join-code limiter window.
 pub const CODE_FAIL_WINDOW_MS: u64 = 60_000;
+/// Approval rooms: join requests waiting at once; a new one pushes out the
+/// oldest.
+pub const MAX_REQUESTS: usize = 4;
+/// Approval rooms: a request the host hasn't answered by then is dropped.
+pub const REQUEST_TTL_MS: u64 = 5 * 60_000;
+/// Approval rooms: room-wide join requests per window (identities are free,
+/// so per-peer limits don't hold).
+pub const REQUEST_RATE_MAX: usize = 10;
+/// Approval rooms: the request limiter's window.
+pub const REQUEST_RATE_WINDOW_MS: u64 = 60_000;
+/// Said for a Hello without a code in a room that needs one (sent as
+/// `HostMsg::NeedCode`, not `Denied`, and not counted as a wrong code).
+const NEED_CODE: &str = "this room needs a join code";
 /// Prune idle rate buckets of absent peers once the map reaches this size.
 const BUCKET_PRUNE_AT: usize = 4096;
 
@@ -216,6 +251,10 @@ pub struct RoomConfig {
     pub host_name: String,
     /// Join code guests must present. `None` = no code required.
     pub code: Option<JoinCode>,
+    /// Guests wait for the host to admit them (`/admit CODE`, the code shown
+    /// on the guest's screen) instead of presenting a join code. Use with
+    /// `code: None`.
+    pub approve: bool,
     /// The room's ticket, shown to the host by `/invite`. Display only.
     pub ticket: Option<String>,
     /// If `Some`, only these peers (plus the host) may join.
@@ -427,6 +466,14 @@ enum CodeState {
     Rotating,
 }
 
+/// A guest waiting for the host's approval.
+struct Request {
+    peer: PeerId,
+    name: String,
+    code: PairCode,
+    at: TimestampMs,
+}
+
 /// The room state machine.
 pub struct Room {
     cfg: RoomConfig,
@@ -450,6 +497,12 @@ pub struct Room {
     next_msg_id: MsgId,
     /// Last relayed drafting state per person (host included), for throttling.
     typing: HashMap<PeerId, (Typing, TimestampMs)>,
+    /// Approval rooms: guests waiting to be let in, oldest first.
+    requests: Vec<Request>,
+    /// Approval rooms: let in this session; a reconnect skips approval.
+    admitted: HashSet<PeerId>,
+    /// Approval rooms: times of recent join requests (room-wide).
+    request_times: VecDeque<TimestampMs>,
 }
 
 impl Room {
@@ -477,12 +530,16 @@ impl Room {
             next_seq: 1,
             next_msg_id: 1,
             typing: HashMap::new(),
+            requests: Vec::new(),
+            admitted: HashSet::new(),
+            request_times: VecDeque::new(),
         }
     }
 
     /// Feed one input; returns effects in execution order.
     pub fn handle(&mut self, input: RoomInput, now_ms: TimestampMs) -> Vec<Effect> {
         let mut fx = Vec::new();
+        self.expire_requests(now_ms, &mut fx);
         match input {
             RoomInput::Connected { peer } => {
                 if !self.is_joined(&peer) {
@@ -492,6 +549,7 @@ impl Room {
             RoomInput::Guest { peer, msg } => self.on_guest(peer, msg, now_ms, &mut fx),
             RoomInput::Disconnected { peer } => {
                 self.pending.remove(&peer);
+                self.drop_request(peer, None, &mut fx);
                 if self.is_joined(&peer) {
                     self.leave(peer, "left", now_ms, &mut fx);
                 }
@@ -573,10 +631,17 @@ impl Room {
     fn on_guest(&mut self, peer: PeerId, msg: GuestMsg, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         let joined = self.is_joined(&peer);
         let pending = self.pending.contains(&peer);
+        let waiting = self.requests.iter().any(|r| r.peer == peer);
         match msg {
             GuestMsg::Hello { proto, name, code } if pending && !joined => {
                 self.on_hello(peer, proto, &name, code.as_deref(), now_ms, fx)
             }
+            // Waiting for the host: a Bye withdraws; anything else waits too.
+            GuestMsg::Bye if waiting => {
+                self.drop_request(peer, None, fx);
+                fx.push(Effect::Disconnect(peer));
+            }
+            _ if waiting => {}
             _ if !joined => {
                 // Pre-Hello frame, or a peer we don't know (left / kicked).
                 self.pending.remove(&peer);
@@ -707,7 +772,8 @@ impl Room {
                 .then(|| "joining too fast; try again in a few seconds".to_string())
         });
         if let Some(reason) = reason {
-            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason }));
+            let msg = if reason == NEED_CODE { HostMsg::NeedCode } else { HostMsg::Denied { reason } };
+            fx.push(Effect::SendTo(Target::Peer(peer), msg));
             fx.push(Effect::Disconnect(peer));
             return;
         }
@@ -716,6 +782,16 @@ impl Room {
         if lc == self.cfg.host_name.to_lowercase() || lc == SYSTEM_NAME {
             name.push_str(RESERVED_NAME_SUFFIX);
         }
+        if self.cfg.approve && !self.admitted.contains(&peer) {
+            self.request(peer, name, now_ms, fx);
+            return;
+        }
+        self.admit(peer, name, now_ms, fx);
+    }
+
+    /// Let `peer` in as `name` (already sanitized): the join effects in the
+    /// crate docs' order.
+    fn admit(&mut self, peer: PeerId, name: String, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         self.guests.push((peer, name.clone()));
 
         let to = Target::Peer(peer);
@@ -738,6 +814,114 @@ impl Room {
         fx.push(Effect::SendSnapshot(peer));
     }
 
+    // ---- approval -------------------------------------------------------
+
+    /// Queue `peer` for the host's approval and show it its pairing code.
+    fn request(&mut self, peer: PeerId, name: String, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        while self.request_times.front().is_some_and(|t| now_ms.saturating_sub(*t) >= REQUEST_RATE_WINDOW_MS) {
+            self.request_times.pop_front();
+        }
+        if self.request_times.len() >= REQUEST_RATE_MAX {
+            let reason = "too many people are asking to join right now; try again in a minute".to_string();
+            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason }));
+            fx.push(Effect::Disconnect(peer));
+            return;
+        }
+        self.request_times.push_back(now_ms);
+        if self.requests.len() >= MAX_REQUESTS {
+            let oldest = self.requests[0].peer;
+            self.drop_request(oldest, Some("the host has too many join requests waiting; try again"), fx);
+        }
+        let code = loop {
+            let c = PairCode::random();
+            if !self.requests.iter().any(|r| r.code == c) {
+                break c;
+            }
+        };
+        fx.push(Effect::SendTo(
+            Target::Peer(peer),
+            HostMsg::Pending { code: code.to_string(), host_name: self.cfg.host_name.clone() },
+        ));
+        self.requests.push(Request { peer, name, code, at: now_ms });
+        self.send_requests(fx);
+    }
+
+    /// Remove `peer`'s request, if any; with a reason, tell it and hang up.
+    fn drop_request(&mut self, peer: PeerId, reason: Option<&str>, fx: &mut Vec<Effect>) {
+        let Some(pos) = self.requests.iter().position(|r| r.peer == peer) else { return };
+        self.requests.remove(pos);
+        if let Some(reason) = reason {
+            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: reason.into() }));
+            fx.push(Effect::Disconnect(peer));
+        }
+        self.send_requests(fx);
+    }
+
+    fn expire_requests(&mut self, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        let old: Vec<PeerId> = self
+            .requests
+            .iter()
+            .filter(|r| now_ms.saturating_sub(r.at) >= REQUEST_TTL_MS)
+            .map(|r| r.peer)
+            .collect();
+        for peer in old {
+            self.drop_request(peer, Some("the host didn't let you in in time; ask them and try again"), fx);
+        }
+    }
+
+    /// The host's view of who is waiting (never their codes).
+    fn send_requests(&self, fx: &mut Vec<Effect>) {
+        let list = self.requests.iter().map(|r| JoinRequest { peer: r.peer, name: r.name.clone() }).collect();
+        fx.push(Effect::SendTo(Target::Host, HostMsg::JoinRequests(list)));
+    }
+
+    /// `/admit CODE`.
+    fn on_admit(&mut self, code: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        let to = Target::Host;
+        if !self.cfg.approve {
+            return Self::notice(fx, to, "this room uses a join code; guests don't need /admit");
+        }
+        if code.is_empty() {
+            if self.requests.is_empty() {
+                return Self::notice(fx, to, "no one is waiting to join");
+            }
+            let names: Vec<String> = self.requests.iter().map(|r| format!("{} ({})", r.name, r.peer.short())).collect();
+            return Self::notice(fx, to, format!("waiting: {}. /admit the code their screen shows", names.join(", ")));
+        }
+        let Some(pos) = self.requests.iter().position(|r| r.code.matches(code)) else {
+            return Self::notice(fx, to, format!("no one waiting has code {code}"));
+        };
+        let r = self.requests.remove(pos);
+        self.send_requests(fx);
+        self.admitted.insert(r.peer);
+        self.admit(r.peer, r.name, now_ms, fx);
+    }
+
+    /// `/reject <name|peer-id-prefix>`: turn a waiting guest away.
+    fn on_reject(&mut self, who: &str, fx: &mut Vec<Effect>) {
+        let to = Target::Host;
+        let who = who.trim();
+        if who.is_empty() {
+            return Self::notice(fx, to, "usage: /reject <name|peer-id-prefix>");
+        }
+        let lc = who.to_lowercase();
+        let hits: Vec<PeerId> = self
+            .requests
+            .iter()
+            .filter(|r| r.name.to_lowercase() == lc || hex::encode(r.peer.0).starts_with(&lc))
+            .map(|r| r.peer)
+            .collect();
+        match hits.as_slice() {
+            [] => Self::notice(fx, to, format!("no one waiting matches {who}")),
+            [peer] => {
+                let name = self.requests.iter().find(|r| r.peer == *peer).map(|r| r.name.clone()).unwrap_or_default();
+                self.drop_request(*peer, Some("the host turned down your request"), fx);
+                Self::notice(fx, to, format!("turned {name} away"));
+            }
+            _ => Self::notice(fx, to, format!("several people waiting match {who}; use their id")),
+        }
+    }
+
     // ---- join codes -----------------------------------------------------
 
     fn check_code(&mut self, input: Option<&str>, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> Option<String> {
@@ -754,7 +938,8 @@ impl Room {
         if self.code_fails.len() >= CODE_FAIL_MAX {
             return Some("too many wrong join codes recently; try again in a minute".into());
         }
-        if input.is_some_and(|i| code.matches(i)) {
+        let Some(input) = input else { return Some(NEED_CODE.into()) };
+        if code.matches(input) {
             return None;
         }
         self.code_fails.push_back(now_ms);
@@ -768,7 +953,7 @@ impl Room {
                 ),
             );
         }
-        Some(if input.is_some() { "wrong join code" } else { "this room needs a join code" }.into())
+        Some("wrong join code".into())
     }
 
     /// Invalidate the current code now and ask the integration layer for a
@@ -955,7 +1140,7 @@ impl Room {
         let name = name.to_ascii_lowercase();
         let host_only = matches!(
             name.as_str(),
-            "summon" | "lock" | "unlock" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate"
+            "summon" | "lock" | "unlock" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate" | "admit" | "reject"
         );
         if host_only && sender != Sender::Host {
             Self::notice(fx, to, format!("host only: /{name}"));
@@ -1000,10 +1185,15 @@ impl Room {
                     return Self::notice(fx, to, format!("the room is already {name}ed"));
                 }
                 self.locked = want;
-                let text = if want {
-                    "the room is locked: no new guests can join"
-                } else {
-                    "the room is unlocked: guests with the join code can join"
+                if want {
+                    for peer in self.requests.iter().map(|r| r.peer).collect::<Vec<_>>() {
+                        self.drop_request(peer, Some("the room is locked; no new guests right now"), fx);
+                    }
+                }
+                let text = match (want, self.cfg.approve) {
+                    (true, _) => "the room is locked: no new guests can join",
+                    (false, true) => "the room is unlocked: guests can ask to join",
+                    (false, false) => "the room is unlocked: guests with the join code can join",
                 };
                 self.system(text.into(), now_ms, fx);
                 fx.push(Effect::Broadcast(self.room_state()));
@@ -1027,6 +1217,7 @@ impl Room {
                 fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Kicked { reason }));
                 fx.push(Effect::Disconnect(peer));
                 self.kicked.insert(peer);
+                self.admitted.remove(&peer);
                 self.leave(peer, "was kicked by the host", now_ms, fx);
                 // They may have shared ticket + code; a fresh identity
                 // must not get back in.
@@ -1043,14 +1234,20 @@ impl Room {
                     Self::notice(fx, to, format!("ticket: {t}"));
                 }
                 match &self.code {
+                    CodeState::Open if self.cfg.approve => {
+                        Self::notice(fx, to, "guests ask to join; /admit the code their screen shows")
+                    }
                     CodeState::Open => Self::notice(fx, to, "this room has no join code"),
                     CodeState::Rotating => Self::notice(fx, to, "the join code is being changed"),
                     CodeState::Active(c) => Self::notice(fx, to, format!("join code: {c}")),
                 }
             }
+            "admit" => self.on_admit(rest, now_ms, fx),
+            "reject" => self.on_reject(rest, fx),
             "rotate" => {
                 if matches!(self.code, CodeState::Open) {
-                    Self::notice(fx, to, "this room has no join code");
+                    let why = if self.cfg.approve { " (guests ask to join; you /admit them)" } else { "" };
+                    Self::notice(fx, to, format!("this room has no join code{why}"));
                 } else {
                     self.start_rotation(fx);
                 }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 5;
+pub const PROTO_VERSION: u16 = 6;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
@@ -253,6 +253,24 @@ pub enum HostMsg {
     RoomState { summon: Summon, locked: bool },
     /// Someone else's drafting state (relayed, throttled, never the text).
     Typing { from: PeerId, name: String, typing: Typing },
+    /// The host lets guests in by approval: show the guest `code` and wait.
+    /// The guest tells the host the code (out of band); the host types it to
+    /// admit them (`/admit CODE`), and `Welcome` follows. `Denied` if the
+    /// request is turned down, times out or is pushed out.
+    Pending { code: String, host_name: String },
+    /// The room wants a join code and the Hello had none: ask the user for
+    /// one and connect again. The host closes the connection after this.
+    NeedCode,
+    /// Host only (never sent to guests): who is waiting to be let in. Never
+    /// carries their codes; the host has to hear those from the guest.
+    JoinRequests(Vec<JoinRequest>),
+}
+
+/// A guest waiting for the host's approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub peer: PeerId,
+    pub name: String,
 }
 
 #[cfg(test)]

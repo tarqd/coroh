@@ -84,26 +84,49 @@ Progress isn't needed (visible in the mirror); a *delivery* indicator is. Per
   new key. `/summon off` (everyone) and `/kick` (rotates the code) cover it.
 - `/lock` / `/unlock` (host) — keep the session going with the people already
   in, but refuse every new join (even with the right code).
-- `/kick <user>` (host), `/invite` (alias `/code`), `/rotate` (host), `/who`, `/help`.
+- `/kick <user>` (host), `/admit <code>` (host), `/invite` (alias `/code`),
+  `/rotate` (host, join-code rooms), `/who`, `/help`.
 - *Later:* `/attach <file>` (host-approved).
 
 ## Networking — iroh
 
 [iroh](https://crates.io/crates/iroh): the host's machine is the hub, no
-separate relay. `coroh host` prints two things:
+separate relay. `coroh host` prints a **ticket** (`iroh-tickets`: host id
+only, ~60 chars; addrs resolve via n0 DNS — `--no-relay` embeds direct addrs
+instead): *where* the room is. The host gets a fresh identity every session
+(`--key FILE` keeps a stable one), so the endpoint id *is* the room id and
+several sessions can run side by side.
 
-- a **ticket** (`iroh-tickets`: host id only, ~60 chars; addrs resolve via n0
-  DNS — `--no-relay` embeds direct addrs instead) — *where* the room is. Not a
-  secret by itself; it never admits anyone.
-- a **join code** (8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) — *that
-  you're invited*. Share it separately. Every `/kick` (and host `/rotate`)
-  invalidates it instantly and mints a new one shown only to the host, so a
-  kicked guest can't rejoin with a fresh identity and a forwarded ticket+code
-  stops working. Guests already in stay. Wrong codes are rate-limited
-  room-wide (30/min), so online guessing is hopeless.
+**Admission by approval (default).** The ticket isn't a secret; holding it
+only lets you ask. A guest connects, the host's room hands it a fresh 4-symbol
+**pairing code** (shown on the guest's screen: "Waiting for tarq to let you
+in. Tell them this code: K7QM"), and the host's bar says "alice is asking to
+join · ^\ let in". Ctrl-\ opens an admit card (who's waiting, a code
+field); typing the 4th symbol admits, a wrong code shows the room's answer in
+the card, Esc leaves them waiting. `/admit CODE` and `/reject <name>` do the
+same from chat. A waiting guest's Ctrl-C withdraws at once. The code comes from the
+host, so it's unique and nobody else can pick it; the host never sees it
+until the guest says it, so approving means "the person I'm talking to", not
+"whoever clicked first". Bounds: 4 waiting (oldest pushed out), 5 min each,
+10 requests/min room-wide; `/lock` turns everyone away. Admitted ids skip
+approval on reconnect for the session; `/kick` bans the id (a fresh identity
+can only ask again).
 
-`coroh join <ticket> [code]` dials it (prompts for the code). Guest identity =
-iroh public key; `--allow` adds an **allowlist** (gate by *who*) on top.
+**Shared join code (`--join-code`)**, for unattended hosts: a **join code**
+(8 Crockford-base32 symbols, `K7QM-3XPD`, ~40 bits) shared alongside the
+ticket. Every `/kick` (and host `/rotate`) invalidates it instantly and mints
+a new one shown only to the host, so a kicked guest can't rejoin with a fresh
+identity and a forwarded ticket+code stops working. Guests already in stay.
+Wrong codes are rate-limited room-wide (30/min), so online guessing is
+hopeless.
+
+`coroh join <ticket> [code]` dials it: it waits for approval, or (when the
+host wants a join code, `HostMsg::NeedCode`) asks for the code. Guest
+identity = iroh public key (saved, `~/.config/coroh/key`); `--allow` adds an
+**allowlist** (gate by *who*) on top. *Next:* an allowlist file with scopes
+(`<endpoint-id> name=ci-bot can=ask`) for automations that message Claude
+without approval; endpoint ids are TLS-authenticated keys, so no extra token
+layer is needed.
 
 Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 `iroh-gossip` 0.103, `iroh-docs` 0.101, `loro` 1.21, `rmcp` 3.15,
@@ -113,7 +136,7 @@ Crate versions (crates.io, 2026-12-16): `iroh` 1.7, `iroh-tickets` 1.0,
 
 - `coroh host [-- <claude args>]` — launches `claude` in a PTY it owns (args
   after `--` pass through to claude), runs the composed TUI for the host,
-  starts the iroh endpoint, prints the ticket + join code.
+  starts the iroh endpoint, prints the invite (`coroh join <ticket>`).
 - `coroh join <ticket>` — connects; renders the same composed TUI (agent pane
   read-only, chat interactive).
 - internal **Claude hook shim** — emits the `seen` ack (`UserPromptSubmit`) and
@@ -209,8 +232,8 @@ editable* state — e.g. a reorderable `@claude` queue guests vote on. Deferred.
   as your user's approval…"). coroh keeps its own label on top.
 - No permission passthrough to guests — socket-delivered messages can't approve
   tool use or run slash commands (verified behavior).
-- Host veto = `/summon approve|off` + `/kick` (kick rotates the join code) +
-  `/lock`;
+- Host veto = approval (`/admit`) + `/summon approve|off` + `/kick` (a
+  session ban; in join-code rooms it also rotates the code) + `/lock`;
   optional allowlist by iroh key.
 - **Caveat:** the mirror shows the whole screen, secrets included, and redaction
   is hard on raw ANSI. Same exposure as any screen-share; redaction is a later

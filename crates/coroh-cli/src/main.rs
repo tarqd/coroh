@@ -93,17 +93,24 @@ pub struct HostArgs {
     /// Claude Code sessions dir (for --deliver claude).
     #[arg(long)]
     pub sessions_dir: Option<PathBuf>,
-    /// Identity key file (created if missing). Default: ~/.config/coroh/key.
+    /// Keep this session at a stable address: use (or create) this identity
+    /// key file. Default: a fresh identity, and so a fresh ticket, every
+    /// session (several sessions can run at once).
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Use a fresh throwaway identity instead of the key file.
-    #[arg(long, conflicts_with = "key")]
+    /// A fresh identity for this session (the default; kept for scripts).
+    #[arg(long, hide = true, conflicts_with = "key")]
     pub ephemeral: bool,
+    /// Admit guests with a shared join code instead of approving each one
+    /// (for when you can't be there to approve, e.g. unattended hosting).
+    #[arg(long)]
+    pub join_code: bool,
     /// Disable iroh relays/discovery (direct addresses only, e.g. LAN).
     #[arg(long)]
     pub no_relay: bool,
-    /// Also write the ticket and join code to this file, one per line
-    /// (scripts, tests). Created 0600; the code line is updated on rotation.
+    /// Also write the ticket (and, with --join-code, the join code) to this
+    /// file, one per line (scripts, tests). Created 0600; the code line is
+    /// updated on rotation.
     #[arg(long)]
     pub ticket_file: Option<PathBuf>,
     /// Don't load the coroh Claude Code plugin into `claude`.
@@ -154,7 +161,9 @@ pub enum DeliverMode {
 pub struct JoinArgs {
     /// Ticket printed by `coroh host` (where the room is).
     pub ticket: String,
-    /// Join code from the host (e.g. K7QM-3XPD). Prompted for if omitted.
+    /// Join code, for a host that uses one (`--join-code`; e.g. K7QM-3XPD).
+    /// Usually not needed: the host lets you in. Asked for if the host
+    /// wants one.
     pub code: Option<String>,
     /// Your display name.
     #[arg(long, default_value_t = default_name())]

@@ -23,33 +23,60 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     let ticket: CorohTicket = a.ticket.trim().parse().context("invalid ticket")?;
     let secret_key = if a.ephemeral { None } else { Some(keyfile::load_or_create(a.key.as_deref())?) };
 
-    let code = match &a.code {
-        Some(c) => c.clone(),
-        None => prompt_code()?,
-    };
-    if coroh_room::JoinCode::parse(&code).is_none() {
-        bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
-    }
-
-    eprintln!("coroh: connecting…");
-    let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), code: Some(code) };
-    let conn = dial(&ticket, hello, NetOptions { secret_key, no_relay: a.no_relay })
-        .await
-        .context("connecting to host")?;
-    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, me, .. } = conn;
-
-    // Handshake before taking over the terminal, so a denial prints plainly.
-    let (room_name, grid) = match rx.recv().await.context("waiting for welcome")? {
-        Some(HostMsg::Welcome { proto, room_name, grid, .. }) => {
-            if proto != PROTO_VERSION {
-                bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
-            }
-            (clean(&room_name), grid.clamped())
+    let mut code = a.code.clone();
+    // Handshake before taking over the terminal, so waiting and denials
+    // print plainly. Most hosts let you in by approval (you read them the
+    // code you're shown); a host using a join code asks for one, and we
+    // connect again with it.
+    let (conn, room_name, grid) = loop {
+        if let Some(c) = &code
+            && coroh_room::JoinCode::parse(c).is_none()
+        {
+            bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
         }
-        Some(HostMsg::Denied { reason }) => bail!("host refused: {}", clean(&reason)),
-        Some(other) => bail!("unexpected first frame from host: {other:?}"),
-        None => bail!("host closed the connection"),
+        eprintln!("coroh: connecting…");
+        let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: a.name.clone(), code: code.clone() };
+        let mut conn = dial(&ticket, hello, NetOptions { secret_key: secret_key.clone(), no_relay: a.no_relay })
+            .await
+            .context("connecting to host")?;
+        let mut first = conn.rx.recv().await.context("waiting for the host")?;
+        if let Some(HostMsg::Pending { code: pair, host_name }) = &first {
+            eprintln!(
+                "\ncoroh: waiting for {} to let you in. Tell them this code:\n\n    {}\n",
+                clean(host_name),
+                clean(pair)
+            );
+            // Ctrl-C while waiting: withdraw properly, so the host's list
+            // clears now rather than at the connection's idle timeout.
+            first = tokio::select! {
+                r = conn.rx.recv() => r.context("waiting for the host")?,
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = conn.tx.send(&GuestMsg::Bye).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.tx.finish()).await;
+                    conn.conn.close(0u32.into(), b"bye");
+                    conn.endpoint.close().await;
+                    eprintln!("coroh: stopped waiting");
+                    return Ok(());
+                }
+            };
+        }
+        match first {
+            Some(HostMsg::Welcome { proto, room_name, grid, .. }) => {
+                if proto != PROTO_VERSION {
+                    bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
+                }
+                break (conn, clean(&room_name), grid.clamped());
+            }
+            Some(HostMsg::NeedCode) if code.is_none() => {
+                eprintln!("coroh: this host lets guests in with a join code.");
+                code = Some(prompt_code()?);
+            }
+            Some(HostMsg::Denied { reason }) => bail!("host refused: {}", clean(&reason)),
+            Some(other) => bail!("unexpected frame from host: {other:?}"),
+            None => bail!("host closed the connection"),
+        }
     };
+    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, me, .. } = conn;
 
     // FrameReceiver::recv is not cancel-safe; give it its own task.
     let (net_tx, mut net_rx) = mpsc::channel::<Result<HostMsg, String>>(1024);

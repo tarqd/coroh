@@ -473,7 +473,7 @@ fn pane_draw_tolerates_degenerate_areas_and_large_screens() {
                     u.notice("a notice that is fairly long and has to wrap".into());
                     if invite {
                         // Opens the invite box.
-                        u.set_invite("corohticket".into(), "ABCD-1234".into());
+                        u.set_invite("corohticket".into(), Some("ABCD-1234".into()));
                     }
                     typed_any(&mut u, "abc");
                     let _ = render(&mut u, p.screen(), w, h);
@@ -991,7 +991,7 @@ fn invite_box_opens_on_start_copies_and_closes() {
     // The first invite (hosting started) opens the box straight away, even
     // over a startup question: it's modal, so that question just waits.
     let ticket = "coroh".to_string() + &"a".repeat(58);
-    u.set_invite(ticket.clone(), "K7QM-3XPD".into());
+    u.set_invite(ticket.clone(), Some("K7QM-3XPD".into()));
     assert!(u.invite_shown());
     let p = claude_screen(24, 80, "");
     let rows = |u: &mut ChatUi| all_rows(&render(u, p.screen(), 80, 24 + BAR_ROWS).buf);
@@ -1030,7 +1030,7 @@ fn invite_box_opens_on_start_copies_and_closes() {
 
     // A rotated code updates it without reopening; Ctrl-\ reopens, Esc or
     // Ctrl-\ closes.
-    u.set_invite(ticket.clone(), "NEW0-CODE".into());
+    u.set_invite(ticket.clone(), Some("NEW0-CODE".into()));
     assert!(!u.invite_shown());
     u.handle_key(ctrl('\\'));
     assert!(rows(&mut u).join("").contains("NEW0-CODE"));
@@ -1116,4 +1116,66 @@ fn host_at_claude_from_chat_is_typed_into_claude() {
     let plain = claude_screen(24, 60, "");
     render(&mut u, plain.screen(), 60, 24 + BAR_ROWS);
     assert_eq!(u.handle_key(key(KeyCode::Enter)), Some(UiAction::PtyInput(b"go\r".to_vec())));
+}
+
+#[test]
+fn approval_invite_admit_card_and_join_requests() {
+    let mut u = ui(Role::Host);
+    u.set_presence(vec![Member { peer: PeerId([9; 32]), name: "tarq".into(), role: Role::Host }]);
+    // An approval room's invite is just the address, and says how people
+    // get in.
+    u.set_invite("corohticket".into(), None);
+    let p = claude_screen(24, 80, "");
+    let rows = |u: &mut ChatUi| all_rows(&render(u, p.screen(), 80, 24 + BAR_ROWS).buf);
+    let all = rows(&mut u).join("\n");
+    assert!(all.contains("coroh join corohticket") && !all.contains("join code"), "{all}");
+    assert!(all.contains("press ^\\ and type the code their"), "{all}");
+    u.handle_key(key(KeyCode::Char('c')));
+    assert_eq!(u.take_copied(), Some("coroh join corohticket".into()));
+
+    // Someone asks: the bar says so (never their code), keys stay Claude's.
+    let req = |n: &str, b: u8| coroh_proto::JoinRequest { peer: PeerId([b; 32]), name: n.into() };
+    u.set_requests(vec![req("alice", 1)]);
+    let bar = rows(&mut u)[24].clone();
+    assert!(bar.contains("alice is asking to join · ^\\ let in") && bar.matches("let in").count() == 1, "{bar:?}");
+    assert_eq!(u.handle_key(key(KeyCode::Char('x'))), Some(UiAction::PtyInput(b"x".to_vec())));
+    u.set_requests(vec![req("alice", 1), req("bob", 2)]);
+    assert!(rows(&mut u)[24].contains("alice and bob are asking to join"));
+
+    // Ctrl-\ opens the admit card (not the invite): who's waiting + a field.
+    u.handle_key(ctrl('\\'));
+    assert!(!u.invite_shown());
+    let all = rows(&mut u).join("\n");
+    assert!(all.contains("let someone in") && all.contains("alice (") && all.contains("bob ("), "{all}");
+    assert!(all.contains("code  _ _ _ _"), "{all}");
+    // Typing fills it (any case, dashes ignored); Backspace fixes; the 4th
+    // symbol sends /admit.
+    assert_eq!(u.handle_key(key(KeyCode::Char('k'))), None);
+    assert_eq!(u.handle_key(key(KeyCode::Char('-'))), None);
+    assert_eq!(u.handle_key(key(KeyCode::Char('x'))), None);
+    u.handle_key(key(KeyCode::Backspace));
+    assert!(rows(&mut u).join("\n").contains("code  K _ _ _"));
+    u.handle_key(key(KeyCode::Char('7')));
+    u.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(u.handle_key(key(KeyCode::Char('m'))), Some(UiAction::SendLine("/admit K7QM".into())));
+    assert!(rows(&mut u).join("\n").contains("checking…"));
+    // A code no one has: the room's answer shows in the card, field cleared.
+    u.notice("no one waiting has code K7QM".into());
+    let all = rows(&mut u).join("\n");
+    assert!(all.contains("no one waiting has code K7QM") && all.contains("code  _ _ _ _"), "{all}");
+    // A pasted code works too; alice leaving the list = admitted.
+    assert_eq!(u.handle_paste("p4zt".into()), Some(UiAction::SendLine("/admit P4ZT".into())));
+    u.set_requests(vec![req("bob", 2)]);
+    let all = rows(&mut u).join("\n");
+    assert!(all.contains("let alice in") && all.contains("let someone in") && !all.contains("alice ("), "{all}");
+    // Esc: later (bob keeps waiting); the card closes by itself once no one is.
+    u.handle_key(key(KeyCode::Esc));
+    assert!(!rows(&mut u).join("\n").contains("let someone in"));
+    u.handle_key(ctrl('\\'));
+    u.set_requests(vec![]);
+    let r = rows(&mut u);
+    assert!(!r.join("\n").contains("let someone in") && !r[24].contains("asking"));
+    // With no one waiting, Ctrl-\ is the invite again.
+    u.handle_key(ctrl('\\'));
+    assert!(u.invite_shown());
 }
