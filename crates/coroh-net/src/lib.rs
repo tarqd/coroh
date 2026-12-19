@@ -19,8 +19,9 @@
 //! - **Ticket**: `CorohTicket` = host `EndpointAddr` only — the room's *address*.
 //!   With relays it is the bare endpoint ID (addresses resolve via n0 DNS);
 //!   with `no_relay` it carries the direct addrs.
-//!   Admission is a separate short join code (coroh-room) that the host shares
-//!   out of band and rotates on kick; a ticket alone never admits anyone.
+//!   Admission is separate (coroh-room: the host's approval, or a join code
+//!   shared out of band that rotates on kick); a ticket alone never admits
+//!   anyone.
 //!   serialized via `iroh-tickets` (`Ticket` trait, kind `"coroh"`), so it
 //!   round-trips through `Display`/`FromStr`.
 //! - **Relays**: default iroh discovery/relays are acceptable (they only help

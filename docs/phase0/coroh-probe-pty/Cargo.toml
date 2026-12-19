@@ -1,0 +1,12 @@
+[package]
+name = "coroh-probe-pty"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+coroh-termtest = { path = "../../../crates/coroh-testkit", package = "coroh-testkit" }
+portable-pty = "0.9"
+serde_json = "1"

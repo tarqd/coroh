@@ -1,0 +1,10 @@
+[package]
+name = "gixspike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+gix = { version = "0.91.0", features = ["blocking-network-client", "status", "worktree-mutation", "index", "credentials", "dirwalk", "sha1"] }
+gix-odb = "0.88.0"
+gix-pack = "0.78.0"

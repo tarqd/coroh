@@ -1,0 +1,5 @@
+#!/bin/sh
+# Probe 5: stands in for the coroh daemon binary.
+echo "coroh-probe-helper ran: argv0=$0 pid=$$ ppid=$PPID"
+echo "PATH=$PATH"
+echo "CLAUDE_PLUGIN_DATA=${CLAUDE_PLUGIN_DATA:-<unset>}"

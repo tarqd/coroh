@@ -1,9 +1,0 @@
-{
-  "name": "coroh",
-  "version": "0.3.0",
-  "description": "coroh host mod: the room's chat as transcript rows Claude never reads, and @claude via the inbox socket",
-  "author": {
-    "name": "coroh"
-  },
-  "types": "./types/index.d.ts"
-}

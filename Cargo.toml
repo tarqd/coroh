@@ -10,11 +10,9 @@ rust-version = "1.91"
 
 [workspace.dependencies]
 coroh-proto = { path = "crates/coroh-proto" }
-coroh-mirror = { path = "crates/coroh-mirror" }
 coroh-room = { path = "crates/coroh-room" }
 coroh-net = { path = "crates/coroh-net" }
-coroh-tui = { path = "crates/coroh-tui" }
-coroh-termtest = { path = "crates/coroh-termtest" }
+coroh-testkit = { path = "crates/coroh-testkit" }
 
 anyhow = "1"
 thiserror = "2"
@@ -31,7 +29,4 @@ iroh = "1.7"
 iroh-tickets = "1.0"
 portable-pty = "0.9"
 vt100 = "0.16"
-ratatui = "0.30"
-crossterm = "0.29"
-tui-term = "0.3"
 clap = { version = "4.6", features = ["derive"] }

@@ -1,0 +1,17 @@
+[package]
+name = "coroh-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Test kit: a mock Messages API, a throwaway Claude Code home, and a PTY driver"
+
+[dependencies]
+anyhow.workspace = true
+portable-pty.workspace = true
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl"] }
+serde_json.workspace = true
+tempfile = "3.27.0"
+vt100.workspace = true
+

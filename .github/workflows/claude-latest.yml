@@ -1,5 +1,5 @@
 # Weekly: the Claude-dependent tests against the latest Claude Code release,
-# so drift (screen text, the seeded onboarding config in .claude.json, the
+# so drift (the seeded onboarding config in .claude.json, headless mode, the
 # inbox socket) shows up before ci.yml's pin is bumped. A scheduled failure
 # opens an issue labelled `claude-latest`, or comments on the open one.
 name: Claude Code latest
@@ -55,5 +55,5 @@ jobs:
           else
             gh issue create --title "$TITLE" --label "$LABEL" --body "$body
 
-          Pinned version: \`claude-code-version\` in .github/workflows/ci.yml. e2e screens and logs are in the run's \`e2e-<os>\` artifacts."
+          Pinned version: \`claude-code-version\` in .github/workflows/ci.yml."
           fi

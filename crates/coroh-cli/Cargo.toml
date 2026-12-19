@@ -11,26 +11,19 @@ path = "src/main.rs"
 
 [dependencies]
 coroh-proto.workspace = true
-coroh-mirror.workspace = true
 coroh-room.workspace = true
 coroh-net.workspace = true
-coroh-tui.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-crossterm.workspace = true
-ratatui.workspace = true
 rand.workspace = true
 hex.workspace = true
 iroh.workspace = true
-sha2.workspace = true
 serde_json.workspace = true
 toml_edit = "0.25.22"
 
 [dev-dependencies]
-coroh-termtest.workspace = true
-portable-pty.workspace = true
 serde_json.workspace = true
 tempfile = "3.27.0"

@@ -1,59 +1,47 @@
 //! coroh-room: the host's room logic, **sans-IO**.
 //!
 //! [`Room`] is a pure state machine: feed it [`RoomInput`]s, get back
-//! [`Effect`]s. It never touches the network, the PTY, or the clock (the
-//! caller passes `now_ms`). The integration layer (coroh-cli) owns the IO and
-//! executes effects. This keeps every moderation rule unit-testable.
+//! [`Effect`]s. It never touches the network or the clock (the caller passes
+//! `now_ms`). The integration layer (coroh-cli) owns the IO and executes
+//! effects. This keeps every moderation rule unit-testable.
 //!
-//! Also here: [`delivery`] — the harness-agnostic `@claude` delivery adapters
-//! (ClaudeSocket primary, PtyStdin fallback). Those *do* IO, but behind the
-//! [`delivery::DeliveryAdapter`] trait, driven by the integration layer when
-//! the room emits [`Effect::Deliver`].
+//! Also here: [`delivery`], the Claude Code inbox-socket adapter. It is
+//! parked: nothing in the workspace calls it (see its module docs).
 //!
-//! ## Rules (DESIGN.md)
-//! - A guest's line carries its [`Recipient`]. For the room: leading `/` →
-//!   slash command, else human chat. For the agent: an agent message. The
-//!   host's lines are always for the room. Empty/whitespace lines are ignored.
+//! ## Rules (DESIGN.md "Rooms and admission")
+//! - A line starting with `/` is a slash command, anything else is human
+//!   chat. Empty/whitespace lines are ignored.
 //! - Every accepted line becomes a [`coroh_proto::ChatEntry`] with the next
 //!   `seq`, appended to the log, and broadcast to **all** members (including
 //!   the sender and the host).
-//! - Agent messages: assign a [`MsgId`]. They follow the room's [`Summon`] mode:
-//!   `Auto` → `Sent` + `Deliver`; `Approve` → `AwaitingApproval`, host
-//!   `/approve <id>` or `/deny <id> [reason]`; `Off` → not logged, Notice to
-//!   the sender only (no id consumed). There is no per-guest mute: identities
-//!   are free, so a muted guest could just rejoin. `/summon off` (everyone)
-//!   and `/kick` (rotates the code) are the levers.
-//! - Status changes are broadcast as `HostMsg::Delivery` and update the stored
-//!   entry so late joiners' `ChatHistory` shows the latest status.
+//! - There is no per-guest mute: identities are free, so a muted guest could
+//!   just rejoin. `/kick` (which rotates the code) and `/lock` are the levers.
 //! - Commands. Anyone: `/who` (Notice to sender), `/help`. Host only:
-//!   `/summon auto|approve|off`, `/lock`, `/unlock`, `/kick <name|peer-prefix>
-//!   [reason]`, `/approve <id>`, `/deny <id> [reason]`, `/invite` (alias
-//!   `/code`), `/rotate`, `/admit <code>`. Non-host using host commands →
-//!   Notice "host only".
-//!   Mode changes / locks / kicks produce a System chat line. Unknown command →
-//!   Notice.
+//!   `/lock`, `/unlock`, `/kick <name|peer-prefix> [reason]`, `/invite`
+//!   (alias `/code`), `/rotate`, `/admit <code>`, `/reject <name>`,
+//!   `/peer add …`. Non-host using host commands → Notice "host only".
+//!   Locks and kicks produce a System chat line. Unknown command → Notice.
 //! - Join: `GuestMsg::Hello` validated against proto version, the kicked
 //!   set, the lock (`/lock`), the **join code** (see "Join codes"), and the
-//!   Reject → `SendTo` Denied (or `NeedCode`, for a
-//!   missing code) + `Disconnect`. In an approval room the guest then waits
-//!   for the host (see "Approval"). Accept → the effects below, **in this order** (the
+//!   rate limit. Reject → `SendTo` Denied (or `NeedCode`, for a missing
+//!   code), then `Disconnect`. In an approval room the guest then waits for
+//!   the host (see "Approval"). Accept → the effects below, **in this order** (the
 //!   integration layer relies on `Welcome` being the first frame a joiner
 //!   gets, and must treat the peer as joined for `Broadcast` from then on):
-//!   1. `SendTo(joiner, Welcome)`
-//!   2. `SendTo(joiner, ChatHistory)` — the last [`HISTORY_TAIL`] entries
-//!   3. `Broadcast(Presence)` — the joiner's (only) copy of Presence
-//!   4. `SendTo(joiner, RoomState { summon, locked })`
-//!   5. `Broadcast(Chat)` — the System "x joined" line
-//!   6. `SendSnapshot(joiner)` (integration layer owns the screen)
-//! - `/summon`, `/lock`, `/unlock` changing a value → System line +
+//!   1. `SendTo(joiner, Welcome)`, carrying the room's [`RoomKind`]
+//!   2. `SendTo(joiner, ChatHistory)`: the last [`HISTORY_TAIL`] entries
+//!   3. `Broadcast(Presence)`: the joiner's (only) copy of Presence
+//!   4. `SendTo(joiner, RoomState { locked })`
+//!   5. `Broadcast(Chat)`: the System "x joined" line
+//! - `/lock`, `/unlock` changing the value → System line +
 //!   `Broadcast(RoomState)`.
 //! - `/lock`: guests already in stay; every new Hello is denied ("the room is
 //!   locked") until `/unlock`. Checked before the join code, so locked-room
 //!   attempts don't count toward the wrong-code limiter.
 //! - Any GuestMsg from a peer that hasn't completed Hello → Disconnect.
 //! - Leave / Bye → remove, broadcast Presence + System line.
-//! - Kick → `SendTo` Kicked + `Disconnect`, remember peer in the kicked set,
-//!   and **rotate the join code** (below).
+//! - Kick → `SendTo` Kicked + `Disconnect`, remember the identity in the
+//!   kicked set, and **rotate the join code** (below).
 //!
 //! ## Approval (`RoomConfig::approve`)
 //! The ticket is only the room's address, and it's fine to share openly:
@@ -90,54 +78,41 @@
 //! - Name collisions between guests are allowed (identity is the EndpointId);
 //!   presence shows both.
 //!
-//! ## Sanitizing (agent-label integrity, terminal safety)
-//! - Chat text (human and `@claude`, guest and host) may span lines: line
-//!   breaks (`\r\n`, `\r`, `\n`) become `\n`; within each line every other
-//!   C0/C1 control (incl. `\t`, ESC, NEL) becomes a space; bidi/zero-width
-//!   format characters (U+061C, U+200B–200F, U+202A–202E, U+2060–2069,
-//!   U+FEFF) and U+2028/2029 are removed; runs of whitespace collapse to one
-//!   ASCII space and each line is trimmed. Blank lines at the ends are
-//!   dropped and inner runs of them become one. At most [`MAX_LINES`] lines.
-//!   Room commands (`/…`) and names are one line. Text longer than
-//!   [`MAX_LINE_CHARS`] (after sanitizing) is
-//!   refused with a Notice. These rules live in [`coroh_proto::text`]: a
-//!   guest's line is signed, so its client applies them before signing and
-//!   the room refuses a line that isn't already clean (it can't change
-//!   signed text). The host's lines are cleaned and signed here.
+//! ## Sanitizing (terminal safety)
+//! - Chat text (guest and host) may span lines: line breaks (`\r\n`, `\r`,
+//!   `\n`) become `\n`; within each line every other C0/C1 control (incl.
+//!   `\t`, ESC, NEL) becomes a space; bidi/zero-width format characters
+//!   (U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF) and U+2028/2029
+//!   are removed; runs of whitespace collapse to one ASCII space and each
+//!   line is trimmed. Blank lines at the ends are dropped and inner runs of
+//!   them become one. At most [`MAX_LINES`] lines. Room commands (`/…`) and
+//!   names are one line. Text longer than [`MAX_LINE_CHARS`] (after
+//!   sanitizing) is refused with a Notice. These rules live in
+//!   [`coroh_proto::text`]: a guest's line is signed, so its client applies
+//!   them before signing and the room refuses a line that isn't already
+//!   clean (it can't change signed text). The host's lines are cleaned and
+//!   signed here.
 //! - Names (guest Hello names and the configured host name) get the same
 //!   treatment, then `[ ] ( ) : " < > &` are removed, and they are capped at
 //!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id. A guest name equal
 //!   (case-insensitive) to the host's name or [`SYSTEM_NAME`] gets
 //!   [`RESERVED_NAME_SUFFIX`] appended.
-//! - Only guests' `@claude` lines become [`AgentMessage`]s: the host talks to
-//!   the agent directly (its UI types `@claude` lines into the agent), so a
-//!   message from the room is never the host's.
-//! - [`AgentMessage::framed`] wraps the text in
-//!   `<coroh-message from="<name>" peer="<peerhex8>">` … `</coroh-message>`
-//!   (with `kind="bot"` after `peer` for a bot).
-//!   [`escape_tags`] turns the `<` of anything in the text that could read as
-//!   a coroh tag (`<coroh`, `< / CoROH`, `＜coroh`, …) into `&lt;`, so the
-//!   only literal tags are coroh's own.
 //!
 //! ## Resource bounds (hostile guests)
-//! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted
-//!   together with their `@claude` bookkeeping (a later `/approve` of an
-//!   evicted id gets "unknown id"). `ChatHistory` carries only the last
-//!   [`HISTORY_TAIL`]. Delivery-status reasons are capped at
-//!   [`MAX_REASON_CHARS`]. Together these keep the worst-case `ChatHistory`
-//!   frame well under `MAX_FRAME` (see the `worst_case_history_frame` test).
+//! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted.
+//!   `ChatHistory` carries only the last [`HISTORY_TAIL`]. Together with the
+//!   line and name caps this keeps the worst-case `ChatHistory` frame well
+//!   under `MAX_FRAME` (see the `worst_case_history_frame` test).
 //! - Per-guest token bucket ([`RATE_BURST`] lines, refilled at
 //!   [`RATE_PER_SEC`]/s, clocked by `now_ms`): every `Chat` frame and every
 //!   accepted Hello costs one token. A Chat over the limit is dropped and the
 //!   guest gets a Notice, at most one per [`RATE_NOTICE_INTERVAL_MS`]. A Hello
 //!   over the limit is Denied ("joining too fast"). Buckets survive leave /
 //!   rejoin (so reconnecting doesn't reset them). The host is exempt.
+//! - Connection-level bounds (frame size, queue lengths, timeouts) live in
+//!   the integration layer (`coroh-cli/src/host.rs`).
 //!
-//! ## Edge-case decisions (beyond DESIGN.md)
-//! - A guest's line says who it is for ([`Recipient`]); the room never reads
-//!   `@claude` out of the text (that's a chat-box shortcut in `coroh-tui`).
-//!   An empty line is dropped; no id is consumed. A `/…` line for the agent
-//!   is text, not a command.
+//! ## Edge-case decisions
 //! - A second Hello on an already-joined peer is a protocol error: the peer
 //!   leaves (Presence + System line) and is `Disconnect`ed; nothing is
 //!   re-sent. A legitimate reconnect arrives as `Disconnected` (old
@@ -152,19 +127,9 @@
 //!   `Disconnect` only. `Disconnected` for unknown peers → no effects.
 //! - `Bye` → leave handling followed by `Disconnect`.
 //! - The host can never be kicked (Notice).
-//! - `/summon` without argument reports the current mode; setting the
-//!   current mode again → Notice, no System line. Leaving `approve` does
-//!   **not** flush messages awaiting approval (host still decides).
 //! - `/lock` when locked / `/unlock` when unlocked → Notice, no System line.
-//! - `/approve` / `/deny` accept `<id>` or `#<id>`. Unknown (or evicted) id
-//!   or an id not in `AwaitingApproval` → Notice. Approval delivers even if the sender was
-//!   kicked/left meanwhile, or `/summon` changed (the host explicitly chose to).
-//! - In `approve` mode, the host additionally gets a Notice per held message.
-//! - `DeliveryUpdate`: unknown id ignored. Terminal states (`Seen`,
-//!   `Rejected`, `Failed`) never change. A message in `AwaitingApproval`
-//!   only changes through `/approve`/`/deny`. Otherwise `Failed`/`Rejected`
-//!   are accepted, and progress statuses only move forward
-//!   (`Sent < Delivered < Seen`); regressions/duplicates are ignored.
+//! - Typing states are relayed whatever their value; the room doesn't
+//!   interpret them.
 //! - Peer matching for `/kick`: exact name (case-insensitive) among
 //!   joined members (host included, to give a clear "can't kick the host");
 //!   if no name matches, hex prefix of the full peer id. >1 match → Notice
@@ -173,9 +138,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
-    ChatEntry, ChatKind, DeliveryStatus, EndpointId, GridSize, GuestMsg, HostMsg, HostProof, IdentityId,
-    IdentityProof, JoinRequest, Kind, Member, MsgId, MsgSig, PROTO_VERSION, Recipient, Role, Seq, Signed, Summon,
-    TimestampMs, Typing,
+    ChatEntry, ChatKind, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest, Kind,
+    Member, MsgSig, PROTO_VERSION, Role, RoomKind, Seq, Signed, TimestampMs, Typing,
     crypto::SigningKey,
     text::clean_chat,
 };
@@ -196,8 +160,6 @@ pub const MAX_LINE_CHARS: usize = 2000;
 pub const TYPING_MIN_GAP_MS: u64 = 500;
 /// Most lines in one chat message.
 pub const MAX_LINES: usize = 40;
-/// Max characters kept from a `Rejected`/`Failed` delivery reason.
-pub const MAX_REASON_CHARS: usize = 200;
 /// `from_name` used for System chat lines.
 pub const SYSTEM_NAME: &str = "coroh";
 /// Appended to a guest name that would impersonate the host or the system.
@@ -209,25 +171,16 @@ pub const HISTORY_TAIL: usize = 200;
 
 /// `/help` for guests (one notice per line).
 const GUEST_HELP: &str = "\
-Ctrl-]  cycle: chat with the room → ask Claude (@claude) → watch the host's prompt box
-Shift-Enter  new line (or Alt-Enter, Ctrl-J)
-@claude <msg>  ask the agent (the host may need to approve)
 /who  who's in the room
-Ctrl-C twice  leave";
+/help  this list";
 
 /// `/help` for the host (one notice per line).
 const HOST_HELP: &str = "\
-@claude <msg>  prompt the agent
-Ctrl-] switch between Claude and chat · Ctrl-\\ invite (c to copy)
-Shift-Enter  new line in chat (or Alt-Enter, Ctrl-J)
-Ctrl-\\ while someone is asking to join: type the code their screen shows to let them in
 /admit <code> · /reject <name>  let in / turn away someone asking to join
 /peer add <label> [name]  save a guest as a known peer (shown as <label> from now on)
 /rotate  new join code, for rooms that use one (old one stops working; also on /kick)
-/summon auto|approve|off  whether guests' @claude lines go straight through
 /lock · /unlock  refuse / allow new joins (and join requests)
 /kick <name> [reason]  remove them; they can't come back this session
-/approve <id> · /deny <id> [reason]  for held @claude lines
 /who · /invite · /help";
 
 /// Per-guest token bucket: burst size (lines).
@@ -281,8 +234,8 @@ pub struct RoomConfig {
     /// whatever name they give, and the host's `kind` (if set) wins over
     /// theirs. Grants nothing by itself.
     pub known: HashMap<IdentityId, KnownPeer>,
-    /// Initial `/summon` mode (default: auto).
-    pub summon: Summon,
+    /// What this room shares, told to every guest in `Welcome`.
+    pub kind: RoomKind,
 }
 
 /// The host's own record of a known peer.
@@ -291,89 +244,6 @@ pub struct KnownPeer {
     pub label: String,
     /// Overrides what the peer says it is.
     pub kind: Option<Kind>,
-}
-
-/// A guest's `@claude` message ready for an adapter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentMessage {
-    pub id: MsgId,
-    pub from: EndpointId,
-    pub from_name: String,
-    pub kind: Kind,
-    /// The message; may span lines (see the crate docs' "Sanitizing").
-    pub text: String,
-}
-
-impl AgentMessage {
-    /// The content handed to Claude (`ClaudeSocket`):
-    ///
-    /// ```text
-    /// <coroh-message from="alice" peer="1a2b3c4d">
-    /// add a cache
-    /// </coroh-message>
-    /// ```
-    ///
-    /// Name and text are re-sanitized here (defense in depth for hand-built
-    /// messages) and the text's tag look-alikes escaped ([`escape_tags`]), so
-    /// the only `<coroh` in it is the frame's own.
-    pub fn framed(&self) -> String {
-        let name = clean_name(&self.from_name);
-        let text = escape_tags(&sanitize_multiline(&self.text));
-        let kind = if self.kind == Kind::Bot { " kind=\"bot\"" } else { "" };
-        format!("<coroh-message from=\"{name}\" peer=\"{}\"{kind}>\n{text}\n</coroh-message>", self.from.short())
-    }
-
-    /// One line, for adapters where a newline would act as Enter
-    /// (`PtyStdin`): `[coroh] guest "alice" (1a2b3c4d): add a cache`, line
-    /// breaks as spaces.
-    pub fn labeled_one_line(&self) -> String {
-        let name = clean_name(&self.from_name);
-        let text = sanitize_multiline(&self.text).replace('\n', " ");
-        let who = if self.kind == Kind::Bot { "bot" } else { "guest" };
-        format!("[coroh] {who} \"{name}\" ({}): {text}", self.from.short())
-    }
-}
-
-/// Characters a reader could take for `<`.
-fn is_lt_like(c: char) -> bool {
-    matches!(
-        c,
-        '<' | '\u{FF1C}' | '\u{FE64}' | '\u{2039}' | '\u{2329}' | '\u{3008}' | '\u{27E8}' | '\u{02C2}'
-            | '\u{276E}' | '\u{276C}' | '\u{29FC}' | '\u{2989}' | '\u{300A}' | '\u{00AB}'
-    )
-}
-
-/// Characters a reader could take for `/`.
-fn is_slash_like(c: char) -> bool {
-    matches!(c, '/' | '／' | '⁄' | '∕' | '⧸' | '\\')
-}
-
-/// Fold full-width ASCII (U+FF01–FF5E) to ASCII, lowercased.
-fn fold(c: char) -> char {
-    let c = match c as u32 {
-        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        _ => c,
-    };
-    c.to_ascii_lowercase()
-}
-
-/// Escape every `<`-like character that starts something reading as a coroh
-/// tag — `<coroh…`, `</coroh…`, with any spaces or slash look-alikes between
-/// and any case or full-width letters — as `&lt;`. Nothing else changes.
-pub fn escape_tags(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
-        if is_lt_like(c) {
-            let rest = chars[i + 1..].iter().copied().skip_while(|&d| d.is_whitespace() || is_slash_like(d));
-            if rest.take(5).map(fold).eq("coroh".chars()) {
-                out.push_str("&lt;");
-                continue;
-            }
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Inputs from the integration layer.
@@ -390,40 +260,30 @@ pub enum RoomInput {
     HostLine { text: String },
     /// What the host is drafting (relayed to guests like a guest's).
     HostTyping(Typing),
-    /// A delivery adapter reported progress for an `@claude` message.
-    DeliveryUpdate { id: MsgId, status: DeliveryStatus },
-    /// The agent screen changed size (for Welcome of future joiners).
-    GridChanged(GridSize),
     /// A fresh join code, in answer to [`Effect::RotateCode`] (or to replace
     /// the code at any time).
     SetJoinCode(JoinCode),
 }
 
-/// Who a frame goes to. The host's own TUI is a recipient too, so the host
-/// sees the same chat log as everyone (the integration layer routes
-/// `Host`-addressed frames to its local UI instead of the network).
+/// Who a frame goes to. The host's own client is a recipient too, so the
+/// host sees the same chat log as everyone (the integration layer routes
+/// `Host`-addressed frames to the host's own client instead of the network).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Peer(EndpointId),
-    /// The host's own UI.
+    /// The host's own client.
     Host,
 }
 
 /// Outputs for the integration layer to execute, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// Send to every joined guest **and** the host UI.
+    /// Send to every joined guest **and** the host's own client.
     Broadcast(HostMsg),
     /// Send to one recipient.
     SendTo(Target, HostMsg),
-    /// Send the current screen snapshot to this peer (integration layer owns
-    /// the PtyHost; it must use `snapshot_and_subscribe` for this peer).
-    SendSnapshot(EndpointId),
     /// Close this peer's connection (after flushing prior frames to it).
     Disconnect(EndpointId),
-    /// Hand this message to the delivery adapter. Results come back as
-    /// `RoomInput::DeliveryUpdate`.
-    Deliver(AgentMessage),
     /// The join code was invalidated (kick or `/rotate`); all joins are denied
     /// until the integration layer answers with `RoomInput::SetJoinCode`.
     RotateCode,
@@ -448,13 +308,6 @@ impl Sender {
             Sender::Guest(p) => Target::Peer(p),
         }
     }
-}
-
-/// Bookkeeping for one `@claude` message.
-struct AgentRecord {
-    /// `seq` of its entry in `Room::log` (seqs in the log are contiguous).
-    seq: Seq,
-    msg: AgentMessage,
 }
 
 /// Per-guest token bucket, in milli-lines so integer refill is exact.
@@ -527,8 +380,6 @@ struct Request {
 /// The room state machine.
 pub struct Room {
     cfg: RoomConfig,
-    grid: GridSize,
-    summon: Summon,
     /// `/lock`: no new guests.
     locked: bool,
     /// Connected, Hello not yet received.
@@ -539,14 +390,12 @@ pub struct Room {
     kicked: HashSet<IdentityId>,
     /// At most [`LOG_CAP`] entries, contiguous ascending seqs.
     log: Vec<ChatEntry>,
-    agent: HashMap<MsgId, AgentRecord>,
     /// Line rate limits, per identity (instances share one).
     buckets: HashMap<IdentityId, Bucket>,
     code: CodeState,
     /// Timestamps of recent wrong-code attempts (room-wide).
     code_fails: VecDeque<TimestampMs>,
     next_seq: Seq,
-    next_msg_id: MsgId,
     /// Last relayed drafting state per person (host included), for throttling.
     typing: HashMap<EndpointId, (Typing, TimestampMs)>,
     /// Approval rooms: guests waiting to be let in, oldest first.
@@ -562,9 +411,8 @@ pub struct Room {
 
 impl Room {
     /// `cfg.host_name` is sanitized like a guest name (see crate docs).
-    pub fn new(mut cfg: RoomConfig, grid: GridSize) -> Self {
+    pub fn new(mut cfg: RoomConfig) -> Self {
         cfg.host_name = sanitize_name(&cfg.host_name, &cfg.host);
-        let summon = cfg.summon;
         let code = match cfg.code.take() {
             Some(c) => CodeState::Active(c),
             None => CodeState::Open,
@@ -573,17 +421,13 @@ impl Room {
             code,
             code_fails: VecDeque::new(),
             cfg,
-            grid,
-            summon,
             locked: false,
             pending: HashSet::new(),
             guests: Vec::new(),
             kicked: HashSet::new(),
             log: Vec::new(),
-            agent: HashMap::new(),
             buckets: HashMap::new(),
             next_seq: 1,
-            next_msg_id: 1,
             typing: HashMap::new(),
             requests: Vec::new(),
             admitted: HashSet::new(),
@@ -610,17 +454,11 @@ impl Room {
                     self.leave(peer, "left", now_ms, &mut fx);
                 }
             }
-            RoomInput::HostLine { text } => self.on_line(Sender::Host, Recipient::Room, &text, None, now_ms, &mut fx),
+            RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, None, now_ms, &mut fx),
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
-            RoomInput::DeliveryUpdate { id, status } => self.on_delivery_update(id, status, &mut fx),
-            RoomInput::GridChanged(g) => self.grid = g,
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
         }
         fx
-    }
-
-    pub fn summon(&self) -> Summon {
-        self.summon
     }
 
     pub fn locked(&self) -> bool {
@@ -628,7 +466,7 @@ impl Room {
     }
 
     fn room_state(&self) -> HostMsg {
-        HostMsg::RoomState { summon: self.summon, locked: self.locked }
+        HostMsg::RoomState { locked: self.locked }
     }
 
     /// Currently joined members, host first.
@@ -651,8 +489,7 @@ impl Room {
         out
     }
 
-    /// The retained chat log (last [`LOG_CAP`] entries, ascending by seq),
-    /// with latest delivery statuses.
+    /// The retained chat log (last [`LOG_CAP`] entries, ascending by seq).
     pub fn chat_log(&self) -> &[ChatEntry] {
         &self.log
     }
@@ -663,11 +500,6 @@ impl Room {
             CodeState::Active(c) => Some(c),
             _ => None,
         }
-    }
-
-    /// Current agent grid (as sent in Welcome).
-    pub fn grid(&self) -> GridSize {
-        self.grid
     }
 
     // ---- joins / leaves -------------------------------------------------
@@ -712,11 +544,11 @@ impl Room {
                 self.leave(peer, "was disconnected (protocol error)", now_ms, fx);
                 fx.push(Effect::Disconnect(peer));
             }
-            GuestMsg::Chat { client_ref, to, text, sig } => {
-                if let Some(signed) = self.check_signed(peer, client_ref, to, &text, sig, fx)
+            GuestMsg::Chat { client_ref, text, sig } => {
+                if let Some(signed) = self.check_signed(peer, client_ref, &text, sig, fx)
                     && self.allow_line(peer, now_ms, fx)
                 {
-                    self.on_line(Sender::Guest(peer), to, &text, Some(signed), now_ms, fx);
+                    self.on_line(Sender::Guest(peer), &text, Some(signed), now_ms, fx);
                 }
             }
             GuestMsg::Bye => {
@@ -883,7 +715,7 @@ impl Room {
         let host_proof = HostProof::sign(&self.cfg.host_key, self.cfg.host_kind, &self.cfg.host, &peer);
         fx.push(Effect::SendTo(
             to,
-            HostMsg::Welcome { proto: PROTO_VERSION, you: peer, host: self.cfg.host, host_proof, grid: self.grid },
+            HostMsg::Welcome { proto: PROTO_VERSION, you: peer, host: self.cfg.host, host_proof, kind: self.cfg.kind },
         ));
         let tail = &self.log[self.log.len().saturating_sub(HISTORY_TAIL)..];
         fx.push(Effect::SendTo(to, HostMsg::ChatHistory(tail.to_vec())));
@@ -891,7 +723,6 @@ impl Room {
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
         fx.push(Effect::SendTo(to, self.room_state()));
         self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
-        fx.push(Effect::SendSnapshot(peer));
     }
 
     // ---- approval -------------------------------------------------------
@@ -1190,28 +1021,16 @@ impl Room {
         signed: Option<Signed>,
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
-    ) -> Seq {
+    ) {
         let seq = self.next_seq;
         let entry = ChatEntry { seq, ts_ms: now_ms, from, from_name, kind, text, signed };
         self.next_seq += 1;
         self.log.push(entry.clone());
         if self.log.len() > LOG_CAP {
             let excess = self.log.len() - LOG_CAP;
-            for old in self.log.drain(..excess) {
-                if let ChatKind::ToAgent { id, .. } = old.kind {
-                    self.agent.remove(&id);
-                }
-            }
+            self.log.drain(..excess);
         }
         fx.push(Effect::Broadcast(HostMsg::Chat(entry)));
-        seq
-    }
-
-    /// Log entry with this seq, if still retained.
-    fn entry_mut(&mut self, seq: Seq) -> Option<&mut ChatEntry> {
-        let first = self.log.first()?.seq;
-        let idx = usize::try_from(seq.checked_sub(first)?).ok()?;
-        self.log.get_mut(idx)
     }
 
     fn system(&mut self, text: String, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
@@ -1228,7 +1047,6 @@ impl Room {
         &mut self,
         peer: EndpointId,
         seq: u64,
-        to: Recipient,
         text: &str,
         sig: MsgSig,
         fx: &mut Vec<Effect>,
@@ -1240,32 +1058,24 @@ impl Room {
             Self::notice(fx, target, "message out of order; dropped");
             return None;
         }
-        if clean_chat(to, text) != text {
+        if clean_chat(text) != text {
             Self::notice(fx, target, "message text wasn't cleaned up before signing; dropped (update coroh)");
             return None;
         }
-        if !sig.verify(&g.identity, &room, &peer, seq, to, text) {
+        if !sig.verify(&g.identity, &room, &peer, seq, text) {
             Self::notice(fx, target, "message signature doesn't check out; dropped");
             return None;
         }
         g.last_seq = Some(seq);
-        Some(Signed { identity: g.identity, endpoint: peer, seq, to, sig })
+        Some(Signed { identity: g.identity, endpoint: peer, seq, sig })
     }
 
     /// One chat line. A guest's arrives checked and `signed`; the host's
     /// arrives raw, and the room cleans and signs it with the host's key.
-    fn on_line(
-        &mut self,
-        sender: Sender,
-        to: Recipient,
-        raw: &str,
-        signed: Option<Signed>,
-        now_ms: TimestampMs,
-        fx: &mut Vec<Effect>,
-    ) {
-        // Commands (room lines starting `/`) are one line; the rest may span lines.
-        let command = coroh_proto::text::is_command(to, raw);
-        let text = clean_chat(to, raw);
+    fn on_line(&mut self, sender: Sender, raw: &str, signed: Option<Signed>, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        // Commands (lines starting `/`) are one line; the rest may span lines.
+        let command = coroh_proto::text::is_command(raw);
+        let text = clean_chat(raw);
         if text.is_empty() {
             return;
         }
@@ -1294,85 +1104,11 @@ impl Room {
                     identity: self.cfg.host_key.identity(),
                     endpoint: self.cfg.host,
                     seq: self.host_seq,
-                    to,
-                    sig: MsgSig::sign(&self.cfg.host_key, &self.cfg.host, &self.cfg.host, self.host_seq, to, &text),
+                    sig: MsgSig::sign(&self.cfg.host_key, &self.cfg.host, &self.cfg.host, self.host_seq, &text),
                 }
             }
         };
-        let kind = match sender {
-            Sender::Host => self.cfg.host_kind,
-            Sender::Guest(p) => self.guest(p).map(|g| g.kind).unwrap_or_default(),
-        };
-
-        // Only guests ask the agent through the room: the host's lines are
-        // always for the room (it types to the agent directly).
-        if to == Recipient::Agent && sender != Sender::Host {
-            let status = match self.summon {
-                Summon::Auto => DeliveryStatus::Sent,
-                Summon::Approve => DeliveryStatus::AwaitingApproval,
-                Summon::Off => {
-                    Self::notice(
-                        fx,
-                        sender.target(),
-                        "the host has turned off @claude for guests; your message was not sent",
-                    );
-                    return;
-                }
-            };
-            let id = self.next_msg_id;
-            self.next_msg_id += 1;
-            let msg = AgentMessage { id, from: from_peer, from_name: from_name.clone(), kind, text: text.clone() };
-            let seq = self.push_entry(
-                Some(from_peer),
-                from_name.clone(),
-                ChatKind::ToAgent { id, status: status.clone() },
-                text.clone(),
-                Some(signed),
-                now_ms,
-                fx,
-            );
-            self.agent.insert(id, AgentRecord { seq, msg: msg.clone() });
-            match status {
-                DeliveryStatus::Sent => fx.push(Effect::Deliver(msg)),
-                DeliveryStatus::AwaitingApproval => Self::notice(
-                    fx,
-                    Target::Host,
-                    format!("@claude #{id} from {from_name} awaits approval: /approve {id} or /deny {id} [reason]"),
-                ),
-                _ => {}
-            }
-            return;
-        }
-
         self.push_entry(Some(from_peer), from_name, ChatKind::Human, text, Some(signed), now_ms, fx);
-    }
-
-    // ---- delivery status ------------------------------------------------
-
-    fn set_status(&mut self, id: MsgId, status: DeliveryStatus, fx: &mut Vec<Effect>) {
-        let Some(seq) = self.agent.get(&id).map(|r| r.seq) else { return };
-        let status = bound_reason(status);
-        if let Some(ChatEntry { kind: ChatKind::ToAgent { status: s, .. }, .. }) = self.entry_mut(seq) {
-            *s = status.clone();
-        }
-        fx.push(Effect::Broadcast(HostMsg::Delivery { id, status }));
-    }
-
-    fn status_of(&self, id: MsgId) -> Option<&DeliveryStatus> {
-        let rec = self.agent.get(&id)?;
-        let first = self.log.first()?.seq;
-        let idx = usize::try_from(rec.seq.checked_sub(first)?).ok()?;
-        match &self.log.get(idx)?.kind {
-            ChatKind::ToAgent { status, .. } => Some(status),
-            _ => None,
-        }
-    }
-
-    fn on_delivery_update(&mut self, id: MsgId, new: DeliveryStatus, fx: &mut Vec<Effect>) {
-        let Some(cur) = self.status_of(id) else { return };
-        if transition_allowed(cur, &new) {
-            self.set_status(id, new, fx);
-        }
     }
 
     // ---- commands -------------------------------------------------------
@@ -1386,7 +1122,7 @@ impl Room {
         let name = name.to_ascii_lowercase();
         let host_only = matches!(
             name.as_str(),
-            "summon" | "lock" | "unlock" | "kick" | "approve" | "deny" | "invite" | "code" | "rotate" | "admit" | "reject" | "peer"
+            "lock" | "unlock" | "kick" | "invite" | "code" | "rotate" | "admit" | "reject" | "peer"
         );
         if host_only && sender != Sender::Host {
             Self::notice(fx, to, format!("host only: /{name}"));
@@ -1407,23 +1143,6 @@ impl Room {
                     })
                     .collect();
                 Self::notice(fx, to, format!("{} in room: {}", list.len(), list.join(", ")));
-            }
-            "summon" => {
-                let want = match rest.to_ascii_lowercase().as_str() {
-                    "" => {
-                        return Self::notice(fx, to, format!("summon is {} ({})", self.summon.as_str(), summon_help(self.summon)));
-                    }
-                    "auto" | "on" => Summon::Auto,
-                    "approve" => Summon::Approve,
-                    "off" => Summon::Off,
-                    _ => return Self::notice(fx, to, "usage: /summon auto|approve|off"),
-                };
-                if want == self.summon {
-                    return Self::notice(fx, to, format!("summon is already {}", want.as_str()));
-                }
-                self.summon = want;
-                self.system(format!("summon {}: {}", want.as_str(), summon_help(want)), now_ms, fx);
-                fx.push(Effect::Broadcast(self.room_state()));
             }
             "lock" | "unlock" => {
                 let want = name == "lock";
@@ -1505,33 +1224,6 @@ impl Room {
                     self.start_rotation(fx);
                 }
             }
-            "approve" | "deny" => {
-                let (id_s, reason) = match rest.split_once(char::is_whitespace) {
-                    Some((i, r)) => (i, r.trim()),
-                    None => (rest, ""),
-                };
-                let Ok(id) = id_s.trim_start_matches('#').parse::<MsgId>() else {
-                    let extra = if name == "deny" { " [reason]" } else { "" };
-                    return Self::notice(fx, to, format!("usage: /{name} <id>{extra}"));
-                };
-                match self.status_of(id) {
-                    None => {
-                        return Self::notice(fx, to, format!("unknown id: no @claude message #{id} (or it was evicted)"));
-                    }
-                    Some(DeliveryStatus::AwaitingApproval) => {}
-                    Some(s) => {
-                        return Self::notice(fx, to, format!("#{id} is not awaiting approval (status: {})", status_label(s)));
-                    }
-                }
-                if name == "approve" {
-                    self.set_status(id, DeliveryStatus::Sent, fx);
-                    let msg = self.agent[&id].msg.clone();
-                    fx.push(Effect::Deliver(msg));
-                } else {
-                    let reason = if reason.is_empty() { "denied by host".to_string() } else { reason.to_string() };
-                    self.set_status(id, DeliveryStatus::Rejected { reason }, fx);
-                }
-            }
             _ => Self::notice(fx, to, format!("unknown command: /{name}")),
         }
     }
@@ -1567,16 +1259,8 @@ impl Room {
 
 // ---- helpers ------------------------------------------------------------
 
-fn summon_help(s: Summon) -> &'static str {
-    match s {
-        Summon::Auto => "guest @claude messages go straight to claude",
-        Summon::Approve => "guests' @claude messages need host approval",
-        Summon::Off => "guests can't summon @claude",
-    }
-}
-
 /// [`sanitize_text`] minus the label delimiters `[ ] ( ) : "`.
-fn clean_name(raw: &str) -> String {
+pub(crate) fn clean_name(raw: &str) -> String {
     let stripped: String =
         raw.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | ':' | '"' | '<' | '>' | '&')).collect();
     sanitize_text(&stripped)
@@ -1594,50 +1278,6 @@ fn sanitize_name(raw: &str, peer: &EndpointId) -> String {
     let name: String = clean_name(raw).chars().take(MAX_NAME_CHARS).collect();
     let name = name.trim_end().to_string();
     if name.is_empty() { peer.short() } else { name }
-}
-
-/// Sanitize and cap a `Rejected`/`Failed` reason (it is stored in the log).
-fn bound_reason(status: DeliveryStatus) -> DeliveryStatus {
-    let cap = |r: String| sanitize_text(&r).chars().take(MAX_REASON_CHARS).collect::<String>();
-    match status {
-        DeliveryStatus::Rejected { reason } => DeliveryStatus::Rejected { reason: cap(reason) },
-        DeliveryStatus::Failed { reason } => DeliveryStatus::Failed { reason: cap(reason) },
-        s => s,
-    }
-}
-
-
-
-fn status_label(s: &DeliveryStatus) -> String {
-    match s {
-        DeliveryStatus::AwaitingApproval => "awaiting approval".into(),
-        DeliveryStatus::Sent => "sent".into(),
-        DeliveryStatus::Delivered => "delivered".into(),
-        DeliveryStatus::Seen => "seen".into(),
-        DeliveryStatus::Rejected { reason } => format!("rejected: {reason}"),
-        DeliveryStatus::Failed { reason } => format!("failed: {reason}"),
-    }
-}
-
-/// Whether an adapter-reported `DeliveryUpdate` may move `cur` to `new`.
-fn transition_allowed(cur: &DeliveryStatus, new: &DeliveryStatus) -> bool {
-    use DeliveryStatus::*;
-    fn rank(s: &DeliveryStatus) -> u8 {
-        match s {
-            Sent => 1,
-            Delivered => 2,
-            Seen => 3,
-            _ => 0,
-        }
-    }
-    match cur {
-        Seen | Rejected { .. } | Failed { .. } | AwaitingApproval => false,
-        Sent | Delivered => match new {
-            Failed { .. } | Rejected { .. } => true,
-            AwaitingApproval => false,
-            _ => rank(new) > rank(cur),
-        },
-    }
 }
 
 #[cfg(test)]

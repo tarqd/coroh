@@ -1,0 +1,5 @@
+{
+  "name": "coroh-probe-local",
+  "owner": { "name": "coroh" },
+  "plugins": [{ "name": "coroh-probe", "source": "./" }]
+}

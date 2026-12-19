@@ -1,33 +1,44 @@
-//! `coroh` binary — the integration layer.
+//! `coroh` binary: the integration layer.
 //!
 //! Owns all IO and wires the crates together:
-//! - `coroh host [opts] [-- <claude args…>]` — run `claude` in a PTY
-//!   (coroh-mirror), run the room (coroh-room), accept guests over iroh
-//!   (coroh-net), draw the composed TUI (coroh-tui). Prints a **ticket** (where
-//!   the room is) and a **join code** (what admits you; rotates on `/kick`).
-//!   The coroh Claude Code plugin is embedded in the binary and passed to
-//!   `claude` as `--plugin-dir` (see `plugin.rs`; `--no-plugin` to skip).
-//! - `coroh join <ticket> [code]` — dial a host and draw the same TUI with a
-//!   read-only agent pane. Prompts for the code if not given.
+//! - `coroh host [opts]`: run the room (coroh-room) and accept guests over
+//!   iroh (coroh-net). Prints a **ticket** (where the room is); guests are
+//!   let in by approval (`/admit CODE`) or, with `--join-code`, by a shared
+//!   code that rotates on `/kick`. Chat is plain lines: stdin in, stdout
+//!   out (`lineio.rs`).
+//! - `coroh join <ticket> [code]`: dial a host, wait to be let in, then
+//!   chat the same way.
+//! - `coroh id|room|peer`: identities, saved rooms, known peers.
+//! - `coroh bridge watch` (hidden): stream a running host's chat as JSON
+//!   lines from its bridge socket.
 //!
-//! The terminal is in raw/alternate-screen mode while running, so logs go to a
-//! file (`--log <path>` or `$COROH_LOG`), never stderr.
+//! Line mode is the interim interface: the Claude Code mod becomes the
+//! interface in Phase 2 (docs/co-clauding-plan.md). The binary never
+//! launches Claude and never touches the terminal beyond line IO. Status
+//! lines go to stderr; tracing logs go to a file (`--log <path>` or
+//! `$COROH_LOG`).
 
 mod bridge;
 mod guest;
 mod host;
 mod identity;
 mod keyfile;
-mod plugin;
-mod term;
+mod lineio;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "coroh", version, about = "Share a coding agent's session: watch, chat, summon with @claude")]
+#[command(
+    name = "coroh",
+    version,
+    about = "Rooms over iroh for co-clauding: identities, admission, chat",
+    long_about = "Rooms over iroh for co-clauding: identities, admission, chat.\n\n\
+                  `host` and `join` are a plain line-mode room (stdin lines in, stdout lines out); \
+                  the Claude Code mod becomes the interface in Phase 2."
+)]
 struct Cli {
     /// Write tracing logs here (or set $COROH_LOG). Default: no logs.
     #[arg(long, global = true, env = "COROH_LOG")]
@@ -38,9 +49,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Host a session: run claude and share it. Args after `--` go to claude.
+    /// Host a room: chat over stdin/stdout, guests join with the ticket.
     Host(HostArgs),
-    /// Join a hosted session with a ticket.
+    /// Join a hosted room with a ticket.
     Join(JoinArgs),
     /// Your identities: `coroh id` prints yours (to give a host); `new`,
     /// `ls`, `name`, `rm`, `default`.
@@ -49,15 +60,15 @@ enum Cmd {
     Room(RoomArgs),
     /// Known peers: your labels for other people's and bots' identities.
     Peer(PeerArgs),
-    /// Talk to a running host's chat bridge (used by the coroh Claude Code mod).
+    /// Talk to a running host's bridge socket (printed by `coroh host`).
     #[command(hide = true)]
     Bridge(BridgeArgs),
 }
 
 #[derive(clap::Args)]
 pub struct BridgeArgs {
-    /// The host's bridge socket. Accepted before or after the subcommand
-    /// (the coroh mod passes `bridge watch --socket …`).
+    /// The host's bridge socket (`coroh host` prints it). Accepted before or
+    /// after the subcommand.
     #[arg(long, env = "COROH_BRIDGE", global = true)]
     pub socket: Option<PathBuf>,
     #[command(subcommand)]
@@ -71,8 +82,6 @@ pub enum BridgeCmd {
         #[arg(long)]
         after: Option<u64>,
     },
-    /// Open the invite card on the host's screen.
-    Invite,
 }
 
 #[derive(clap::Args)]
@@ -81,9 +90,6 @@ pub struct HostArgs {
     /// (`coroh id name`).
     #[arg(long)]
     pub name: Option<String>,
-    /// Agent program to run instead of `claude` (testing / other agents).
-    #[arg(long, hide = true, default_value = "claude")]
-    pub agent: String,
     /// Let this peer in without asking, this session: a known peer's label
     /// (`coroh peer ls`) or an identity id. Repeatable. Everyone else asks.
     #[arg(long = "allow", value_name = "PEER")]
@@ -91,16 +97,6 @@ pub struct HostArgs {
     /// Like --allow, for each line of FILE (label or id; `#` comments).
     #[arg(long, value_name = "FILE")]
     pub allow_from_file: Option<PathBuf>,
-    /// Who may summon claude with @claude at start (change later with /summon).
-    #[arg(long, value_enum, default_value_t = SummonMode::Auto)]
-    pub summon: SummonMode,
-    /// How @claude messages reach the agent.
-    #[arg(long, value_enum, default_value_t = DeliverMode::Auto)]
-    pub deliver: DeliverMode,
-    /// Claude Code sessions dir (for --deliver claude). Default:
-    /// $CLAUDE_CONFIG_DIR/sessions, else ~/.claude/sessions.
-    #[arg(long)]
-    pub sessions_dir: Option<PathBuf>,
     /// Host a saved room (`coroh room new standup` first), so it keeps one
     /// ticket across sessions. Default: a fresh room every session.
     #[arg(long, value_name = "ROOM")]
@@ -123,48 +119,6 @@ pub struct HostArgs {
     /// updated on rotation.
     #[arg(long)]
     pub ticket_file: Option<PathBuf>,
-    /// Don't load the coroh Claude Code plugin into `claude`.
-    #[arg(long, conflicts_with = "plugin_dir")]
-    pub no_plugin: bool,
-    /// Load the coroh plugin from this dir (e.g. a checkout's plugin/coroh)
-    /// instead of the copy embedded in this binary.
-    #[arg(long, env = "COROH_PLUGIN_DIR", value_name = "DIR")]
-    pub plugin_dir: Option<PathBuf>,
-    /// Arguments passed through to `claude` (everything after `--`).
-    #[arg(last = true, value_name = "CLAUDE_ARGS")]
-    pub claude_args: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum SummonMode {
-    /// Guests' @claude messages are delivered right away.
-    Auto,
-    /// Guests' @claude messages wait for /approve.
-    Approve,
-    /// Guests can't summon claude.
-    Off,
-}
-
-impl From<SummonMode> for coroh_proto::Summon {
-    fn from(m: SummonMode) -> Self {
-        match m {
-            SummonMode::Auto => Self::Auto,
-            SummonMode::Approve => Self::Approve,
-            SummonMode::Off => Self::Off,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum DeliverMode {
-    /// `claude` → Claude inbox socket; other agents → off.
-    Auto,
-    /// Claude Code cross-session inbox socket.
-    Claude,
-    /// Type into the agent's terminal.
-    Pty,
-    /// Never deliver (chat-only room).
-    None,
 }
 
 #[derive(clap::Args)]
@@ -374,18 +328,31 @@ fn run_peer(a: PeerArgs) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The exact argv the coroh mod spawns (plugin/coroh/hooks/register.tsx).
     #[test]
-    fn bridge_argv_from_the_mod_parses() {
+    fn bridge_argv_parses() {
         for argv in [
             &["coroh", "bridge", "watch", "--socket", "/s"][..],
             &["coroh", "bridge", "watch", "--socket", "/s", "--after", "41"],
             &["coroh", "bridge", "--socket", "/s", "watch"],
-            &["coroh", "bridge", "invite", "--socket", "/s"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             let Cmd::Bridge(b) = cli.cmd else { panic!("not bridge") };
             assert_eq!(b.socket.as_deref(), Some(std::path::Path::new("/s")));
         }
+    }
+
+    /// Terminal-sharing flags are gone, not silently ignored.
+    #[test]
+    fn removed_host_flags_are_errors() {
+        for argv in [
+            &["coroh", "host", "--summon", "off"][..],
+            &["coroh", "host", "--", "x"],
+            &["coroh", "host", "--agent", "bash"],
+            &["coroh", "host", "--no-plugin"],
+            &["coroh", "bridge", "invite", "--socket", "/s"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} parsed");
+        }
+        assert!(Cli::try_parse_from(["coroh", "host", "--no-relay", "--join-code"]).is_ok());
     }
 }

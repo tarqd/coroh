@@ -1,31 +1,33 @@
-//! Host ↔ Claude Code mod bridge: the room's chat, streamed to the coroh mod
-//! running inside the hosted Claude, which appends each line to the
-//! transcript as a row the model never reads.
+//! The bridge: a running `coroh host`'s link to local clients. Today it
+//! streams the room's chat; Phase 2 makes it the Claude Code mod's link to
+//! the daemon (docs/co-clauding-plan.md), adding write requests (send a
+//! line, admit, kick, …) and maybe HTTP framing, since a mod can reach a
+//! Unix socket with `$.http`.
 //!
-//! `coroh host` listens on a Unix socket in a fresh 0700 directory and hands
-//! its path to Claude as `$COROH_BRIDGE` (and its own binary as
-//! `$COROH_BIN`). The mod talks to it through `coroh bridge watch|invite`.
+//! `coroh host` listens on a Unix socket in a fresh 0700 directory (removed
+//! when the session ends) and prints its path on stderr (`coroh: bridge
+//! socket: <path>`). The directory's mode is the only access control.
+//! `coroh bridge watch` is the client; `$COROH_BRIDGE` is only the default
+//! for its `--socket`.
 //!
 //! Protocol: newline-delimited JSON, one object per line, `t` its type. The
 //! client's first line is its request:
 //! - `{"t":"watch","after":N}` (`after` optional): the host answers with every
-//!   kept entry whose `seq > after`, then each new entry and delivery update
-//!   as it happens, until either side closes.
-//!   - `{"t":"entry","seq","ts","who","kind","text"}`, `kind` one of
-//!     `human|agent|system`; an `agent` entry also has `id` and `status`
-//!     (and `reason` for `rejected|failed`).
-//!   - `{"t":"delivery","id","status"[,"reason"]}`.
-//! - `{"t":"invite"}`: open the invite card on the host's screen (it is
-//!   drawn locally, never mirrored); answered `{"t":"ok"}`.
+//!   kept entry whose `seq > after`, then each new entry as it happens, until
+//!   either side closes. Each is
+//!   `{"t":"entry","seq","ts","who","kind","text"}`, `kind` one of
+//!   `human|system`.
+//!
+//! Any other request gets no reply: the host closes the connection.
 //!
 //! Only broadcast traffic (what every guest sees) crosses the bridge, never
-//! host-only notices: the transcript is mirrored to guests.
+//! host-only notices (join requests, codes).
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use coroh_proto::{ChatEntry, ChatKind, DeliveryStatus, HostMsg, MsgId};
+use coroh_proto::{ChatEntry, ChatKind, HostMsg};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -34,13 +36,11 @@ use tokio::sync::mpsc;
 /// Max bytes in a client's request line.
 const MAX_REQUEST: usize = 64 * 1024;
 /// Lines queued per watcher; a watcher that falls this far behind is dropped
-/// (the mod re-watches from its last seq).
+/// (it can watch again from its last seq).
 pub const WATCH_QUEUE: usize = 1024;
 
 /// What the room loop needs to hear from the bridge.
 pub enum BridgeIn {
-    /// Open the invite card (`/invite` in Claude).
-    Invite,
     /// A new watcher: send it history after `after`, then live lines.
     Watch { after: Option<u64>, tx: mpsc::Sender<String> },
 }
@@ -95,11 +95,8 @@ async fn client(stream: UnixStream, to_room: mpsc::UnboundedSender<BridgeIn>) ->
         return Ok(());
     }
     let req: Value = serde_json::from_slice(&line).context("request is not JSON")?;
+    // One arm today; Phase 2 adds write requests here.
     match req["t"].as_str() {
-        Some("invite") => {
-            to_room.send(BridgeIn::Invite).ok().context("room closed")?;
-            wr.write_all(b"{\"t\":\"ok\"}\n").await?;
-        }
         Some("watch") => {
             let (tx, mut rx) = mpsc::channel(WATCH_QUEUE);
             to_room
@@ -116,65 +113,35 @@ async fn client(stream: UnixStream, to_room: mpsc::UnboundedSender<BridgeIn>) ->
     Ok(())
 }
 
-
 // ------------------------------------------------------------- wire shapes
 
-fn status_fields(status: &DeliveryStatus) -> (&'static str, Option<&str>) {
-    match status {
-        DeliveryStatus::AwaitingApproval => ("awaiting", None),
-        DeliveryStatus::Sent => ("sent", None),
-        DeliveryStatus::Delivered => ("delivered", None),
-        DeliveryStatus::Seen => ("seen", None),
-        DeliveryStatus::Rejected { reason } => ("rejected", Some(reason)),
-        DeliveryStatus::Failed { reason } => ("failed", Some(reason)),
-    }
-}
-
 pub fn entry_line(e: &ChatEntry) -> String {
-    let mut v = json!({
+    let kind = match e.kind {
+        ChatKind::Human => "human",
+        ChatKind::System => "system",
+    };
+    json!({
         "t": "entry",
         "seq": e.seq,
         "ts": e.ts_ms,
         "who": e.from_name,
+        "kind": kind,
         "text": e.text,
-    });
-    match &e.kind {
-        ChatKind::Human => v["kind"] = "human".into(),
-        ChatKind::System => v["kind"] = "system".into(),
-        ChatKind::ToAgent { id, status } => {
-            let (s, reason) = status_fields(status);
-            v["kind"] = "agent".into();
-            v["id"] = (*id).into();
-            v["status"] = s.into();
-            if let Some(r) = reason {
-                v["reason"] = r.into();
-            }
-        }
-    }
-    v.to_string()
-}
-
-pub fn delivery_line(id: MsgId, status: &DeliveryStatus) -> String {
-    let (s, reason) = status_fields(status);
-    let mut v = json!({ "t": "delivery", "id": id, "status": s });
-    if let Some(r) = reason {
-        v["reason"] = r.into();
-    }
-    v.to_string()
+    })
+    .to_string()
 }
 
 /// The bridge line for a broadcast, if it is chat traffic.
 pub fn broadcast_line(msg: &HostMsg) -> Option<String> {
     match msg {
         HostMsg::Chat(e) => Some(entry_line(e)),
-        HostMsg::Delivery { id, status } => Some(delivery_line(*id, status)),
         _ => None,
     }
 }
 
 // ------------------------------------------------------------- client side
 
-/// `coroh bridge watch|invite`, run by the mod.
+/// `coroh bridge watch`: print the host's chat as JSON lines until it closes.
 pub async fn run_client(a: crate::BridgeArgs) -> Result<()> {
     let socket = a.socket.context("no bridge socket: pass --socket or set $COROH_BRIDGE")?;
     let stream = UnixStream::connect(&socket)
@@ -183,7 +150,6 @@ pub async fn run_client(a: crate::BridgeArgs) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
     let req = match a.cmd {
         crate::BridgeCmd::Watch { after } => json!({ "t": "watch", "after": after }),
-        crate::BridgeCmd::Invite => json!({ "t": "invite" }),
     };
     wr.write_all(format!("{req}\n").as_bytes()).await?;
     let mut out = tokio::io::stdout();
@@ -203,36 +169,32 @@ mod tests {
 
     #[test]
     fn wire_shapes() {
-        let e = ChatEntry {
+        let mut e = ChatEntry {
             seq: 3,
             ts_ms: 10,
             from: Some(EndpointId([1; 32])),
             from_name: "alice".into(),
-            kind: ChatKind::ToAgent { id: 7, status: DeliveryStatus::Failed { reason: "nope".into() } },
+            kind: ChatKind::Human,
             text: "fix it".into(),
             signed: None,
         };
         let v: Value = serde_json::from_str(&entry_line(&e)).unwrap();
-        assert_eq!(v["t"], "entry");
-        assert_eq!(v["kind"], "agent");
-        assert_eq!((v["id"].as_u64(), v["status"].as_str(), v["reason"].as_str()), (Some(7), Some("failed"), Some("nope")));
-        let d: Value = serde_json::from_str(&delivery_line(7, &DeliveryStatus::Seen)).unwrap();
-        assert_eq!((d["t"].as_str(), d["status"].as_str()), (Some("delivery"), Some("seen")));
+        assert_eq!(v, json!({ "t": "entry", "seq": 3, "ts": 10, "who": "alice", "kind": "human", "text": "fix it" }));
+        e.kind = ChatKind::System;
+        let v: Value = serde_json::from_str(&entry_line(&e)).unwrap();
+        assert_eq!(v["kind"], "system");
+        for gone in ["id", "status", "reason"] {
+            assert!(v.get(gone).is_none(), "{gone}");
+        }
+        assert_eq!(broadcast_line(&HostMsg::Chat(e.clone())), Some(entry_line(&e)));
         assert!(broadcast_line(&HostMsg::Notice("x".into())).is_none());
     }
 
     #[tokio::test]
-    async fn invite_and_watch_over_the_socket() {
+    async fn watch_over_the_socket() {
         let dir = BridgeDir::create().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let server = serve(&dir.socket, tx).unwrap();
-
-        let mut s = UnixStream::connect(&dir.socket).await.unwrap();
-        s.write_all(b"{\"t\":\"invite\"}\n").await.unwrap();
-        let mut reply = String::new();
-        s.read_to_string(&mut reply).await.unwrap();
-        assert_eq!(reply, "{\"t\":\"ok\"}\n");
-        assert!(matches!(rx.recv().await, Some(BridgeIn::Invite)));
 
         let mut w = UnixStream::connect(&dir.socket).await.unwrap();
         w.write_all(b"{\"t\":\"watch\",\"after\":2}\n").await.unwrap();
@@ -243,6 +205,21 @@ mod tests {
         let mut got = String::new();
         w.read_to_string(&mut got).await.unwrap();
         assert_eq!(got, "{\"t\":\"x\"}\n");
+
+        // Anything else (the old `invite` included): no reply, closed socket.
+        let mut u = UnixStream::connect(&dir.socket).await.unwrap();
+        u.write_all(b"{\"t\":\"invite\"}\n").await.unwrap();
+        let mut got = String::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), u.read_to_string(&mut got)).await;
+        assert!(matches!(read, Ok(Ok(0))), "{read:?} {got:?}");
+        assert!(rx.try_recv().is_err(), "nothing reached the room");
+
+        // The directory is private, and goes away with the session.
+        use std::os::unix::fs::PermissionsExt;
+        let parent = dir.socket.parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o700);
         server.abort();
+        drop(dir);
+        assert!(!parent.exists());
     }
 }

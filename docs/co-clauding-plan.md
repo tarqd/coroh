@@ -1,12 +1,14 @@
 # Plan: co-clauding
 
-Status: proposed, 2026-12-18. Nothing here is built or prototyped. Claims
-about the Claude Code mod API come from reading the generated types for
-2.1.353; each one that the design depends on is listed under
-[Phase 0](#phase-0-probes) to be checked before code is written.
+Status: Phase 0 and Phase 1 done (results in `DESIGN.md` §9); Phases 2-4
+proposed. Claims about the Claude Code mod API came from reading the
+generated types for 2.1.353; the ones the design depends on were checked by
+the [Phase 0](#phase-0-probes) probes.
 
-This replaces the terminal-sharing design in `DESIGN.md` and `HANDOFF.md`.
-Those files stay until Phase 1 rewrites them.
+This replaces the terminal-sharing design (in git history at commit
+89485ba). Phase 1 rewrote `DESIGN.md` around this plan and retired
+`HANDOFF.md`; Phase 0's results are in `DESIGN.md` and its probe sources in
+`docs/phase0/`.
 
 ## What it is
 
@@ -63,11 +65,11 @@ answer decides something below.
 
 | # | Question | If the answer is no |
 | --- | --- | --- |
-| 1 | Does a pane with an `Input` work well enough on desktop to be the chat box? | Chat input moves to a slash command or the prompt box on desktop. |
-| 2 | Can the mod hold a long-lived stream from the daemon without later prompts being held? | Keep the spawned `coroh bridge watch` child, as today. |
-| 3 | Does a mod's own call to EnterWorktree go through, including in auto mode, when it answers the guest's `/coroh join`? | Add the worktree as an extra directory instead of moving the session. |
-| 4 | Does the desktop app follow a session that moved into a worktree, and does resume find it again? | Same fallback as 3. |
-| 5 | Can a marketplace install deliver or fetch the daemon binary, and can the desktop app run it without the shell's PATH? | The mod downloads a release pinned by hash into its data folder on first use. |
+| 1 | Does a pane with an `Input` work well enough on desktop to be the chat box? | Chat input moves to a slash command or the prompt box on desktop. Result: works on desktop (docked tab, typed chat). On the terminal the field takes keys only after a click, so a typed command is needed beside it. |
+| 2 | Can the mod hold a long-lived stream from the daemon without later prompts being held? | Keep the spawned `coroh bridge watch` child, as today. Result: yes, with a limit. A mod's `$.http` stream ends at its `timeoutMs` (ten minutes at most), so the mod re-watches with `after` or keeps `coroh bridge watch`. |
+| 3 | Does a mod's own call to EnterWorktree go through, including in auto mode, when it answers the guest's `/coroh join`? | Add the worktree as an extra directory instead of moving the session. Result: yes, terminal and desktop, no dialog. The mod must report the copy's real branch. |
+| 4 | Does the desktop app follow a session that moved into a worktree, and does resume find it again? | Same fallback as 3. Result: partly. Claude's tools move; on desktop the person's own `!` shell and the Changes panel stay on the original checkout, so the mod tells the guest to `cd` into the worktree. Terminal resume needs `claude --worktree NAME --resume ID`; desktop resume is untested. |
+| 5 | Can a marketplace install deliver or fetch the daemon binary, and can the desktop app run it without the shell's PATH? | The mod downloads a release pinned by hash into its data folder on first use. Result: the fallback applies. A plugin's `bin/` is not on the mod's PATH and a copied file loses its exec bit; the desktop app can run processes. |
 | 6 | Does `gix` cover what we need: pack creation with deltas on a large repo, ingesting a pack, adding and checking out a worktree, status that matches git's ignore rules? | Shell out to git for the missing piece and require git for that feature. |
 
 ## Phase 1: clear the ground
@@ -86,7 +88,9 @@ identities, the bridge and the parked socket adapter.
 
 1. **Daemon.** `coroh daemon` runs detached, so a mod reload doesn't end the
    room. It listens on a Unix socket in a private directory; the mod
-   re-attaches after a reload.
+   re-attaches after a reload. A mod's `$.http` stream ends at its
+   `timeoutMs` (ten minutes at most; probe 2), so the mod re-watches with
+   `after` before then, or keeps the spawned `coroh bridge watch`.
 2. **Binary delivery**, per probe 5.
 3. **Host mod.**
    - `/coroh share` starts the daemon and opens the room pane.

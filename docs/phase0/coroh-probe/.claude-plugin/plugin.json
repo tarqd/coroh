@@ -1,0 +1,7 @@
+{
+  "name": "coroh-probe",
+  "version": "0.0.1",
+  "description": "Throwaway Phase 0 probes for co-clauding: a chat pane, long-lived streams, a mod-made session copy, resume, and where a helper binary can live",
+  "author": { "name": "coroh" },
+  "types": "./types/index.d.ts"
+}

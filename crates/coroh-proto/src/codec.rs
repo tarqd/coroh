@@ -107,11 +107,11 @@ mod tests {
     async fn async_roundtrip_over_duplex() {
         let (mut a, mut b) = tokio::io::duplex(64);
         let writer = tokio::spawn(async move {
-            write_frame(&mut a, &HostMsg::Output(vec![9; 1000])).await.unwrap();
+            write_frame(&mut a, &HostMsg::Notice("x".repeat(1000))).await.unwrap();
             write_frame(&mut a, &GuestMsg::Bye).await.unwrap();
         });
         let m: HostMsg = read_frame(&mut b).await.unwrap().unwrap();
-        assert_eq!(m, HostMsg::Output(vec![9; 1000]));
+        assert_eq!(m, HostMsg::Notice("x".repeat(1000)));
         let g: GuestMsg = read_frame(&mut b).await.unwrap().unwrap();
         assert_eq!(g, GuestMsg::Bye);
         writer.await.unwrap();
@@ -121,17 +121,8 @@ mod tests {
     #[tokio::test]
     async fn max_rejects_before_reading_body() {
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
-        write_frame(&mut a, &HostMsg::Output(vec![1; 5000])).await.unwrap();
+        write_frame(&mut a, &HostMsg::Notice("y".repeat(5000))).await.unwrap();
         let err = read_frame_max::<HostMsg, _>(&mut b, 4096).await.unwrap_err();
         assert!(matches!(err, CodecError::TooLarge(_)));
-    }
-
-    #[test]
-    fn grid_clamp() {
-        use crate::GridSize;
-        assert_eq!(GridSize { rows: 0, cols: 0 }.clamped(), GridSize::MIN);
-        assert_eq!(GridSize { rows: 65535, cols: 65535 }.clamped(), GridSize::MAX);
-        let g = GridSize { rows: 30, cols: 100 };
-        assert_eq!(g.clamped(), g);
     }
 }

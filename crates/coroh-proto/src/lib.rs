@@ -1,21 +1,28 @@
-//! coroh wire protocol: the frames exchanged between a host daemon and guests.
+//! coroh wire protocol: the frames exchanged between a host and guests.
 //!
 //! This crate is the **seam** every other crate builds on. It owns:
 //! - who's who: [`EndpointId`] (a connection's transport key) and
 //!   [`IdentityId`] (a person's or bot's long-lived key), plus the signed
 //!   proofs that tie them together ([`crypto`]; docs/identity.md),
-//! - ordering primitives ([`Seq`], [`MsgId`]),
+//! - the ordering primitive [`Seq`],
 //! - the two directional message enums ([`GuestMsg`] guest→host, [`HostMsg`]
 //!   host→guest),
 //! - the length-prefixed postcard codec ([`codec`]).
 //!
-//! Model (see DESIGN.md): the host is the single ordering point. Two shared
-//! things travel on the wire: the agent **screen** (snapshot, then raw PTY
-//! output deltas a guest feeds into its own terminal emulator) and the **chat
-//! log** (append-only, host-sequenced). The chat drawer is never mirrored.
+//! Model (DESIGN.md "Wire protocol"): the host is the single ordering point.
+//! One shared thing travels on the wire: the **chat log** (append-only,
+//! host-sequenced, each line signed by its sender), plus presence and
+//! admission. Each room says what it shares ([`RoomKind`] in `Welcome`).
+//! Later phases add frames (transcript rows, code sync, port forwarding);
+//! none exist yet.
 //!
 //! Compatibility: bump [`PROTO_VERSION`] on any breaking change to these enums
-//! (postcard is not self-describing; variant order matters — append only).
+//! (postcard is not self-describing; variant order matters). Both sides
+//! refuse a version that isn't exactly theirs. [`GuestMsg::Hello`] (variant
+//! 0, `proto` its first field) and [`HostMsg::Denied`] (variant 1) never move
+//! or change shape, so any version can say why it refuses another; every
+//! other variant may be renumbered on a bump. The `refusal_frames_are_pinned`
+//! test holds the first two to that.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +33,11 @@ pub mod text;
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 6;
+pub const PROTO_VERSION: u16 = 7;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
-/// Snapshots are the largest frames; a 500x200 screen with SGR fits easily.
+/// `ChatHistory` is the largest frame; see coroh-room's
+/// `worst_case_history_frame` test.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 /// A connection's transport key: the 32-byte iroh public key (ed25519) that
@@ -97,37 +105,8 @@ impl Kind {
 /// Host-assigned, strictly increasing position in the chat log (starts at 1).
 pub type Seq = u64;
 
-/// Host-assigned id of an `@claude` message (unique per room). Used to track
-/// its delivery status and as the approve/deny handle (`/approve <id>`).
-pub type MsgId = u64;
-
 /// Unix time in milliseconds.
 pub type TimestampMs = u64;
-
-/// Terminal grid size of the agent PTY. One fixed grid, sized by the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GridSize {
-    pub rows: u16,
-    pub cols: u16,
-}
-
-impl GridSize {
-    /// Smallest grid any coroh component will create (vt100 panics on tiny
-    /// grids with wide characters).
-    pub const MIN: GridSize = GridSize { rows: 4, cols: 10 };
-    /// Largest grid any coroh component will create (bounds allocation from a
-    /// hostile peer's `Welcome`/`Snapshot`/`Resize`).
-    pub const MAX: GridSize = GridSize { rows: 500, cols: 1000 };
-
-    /// Clamp each dimension into `[MIN, MAX]`. Every component that creates
-    /// an emulator or PTY from a size it didn't choose itself must call this.
-    pub fn clamped(self) -> GridSize {
-        GridSize {
-            rows: self.rows.clamp(Self::MIN.rows, Self::MAX.rows),
-            cols: self.cols.clamp(Self::MIN.cols, Self::MAX.cols),
-        }
-    }
-}
 
 /// Room-level role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,59 +126,25 @@ pub struct Member {
     pub role: Role,
 }
 
-/// Who may summon the agent with `@claude` (host's `/summon`). The host's own
-/// `@claude` lines are always delivered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Summon {
-    /// Guests' `@claude` lines are delivered right away.
-    #[default]
-    Auto,
-    /// Guests' `@claude` lines wait for the host's `/approve`.
-    Approve,
-    /// Guests can't summon the agent (they can still chat).
-    Off,
-}
-
-impl Summon {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Summon::Auto => "auto",
-            Summon::Approve => "approve",
-            Summon::Off => "off",
-        }
-    }
-}
-
-/// Delivery lifecycle of an `@claude` message (DESIGN.md "seen indicator").
-/// Normal path: `Sent → Delivered → Seen`. With `/summon approve`:
-/// `AwaitingApproval → (Sent → …) | Rejected`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeliveryStatus {
-    /// Host received it; held for host approval (`/summon approve`).
-    AwaitingApproval,
-    /// Host received it and is handing it to the delivery adapter.
-    Sent,
-    /// The adapter accepted it (socket write succeeded / stdin written).
-    Delivered,
-    /// The agent actually ingested it (Claude: `UserPromptSubmit` hook).
-    Seen,
-    /// Host denied it.
-    Rejected { reason: String },
-    /// The adapter failed.
-    Failed { reason: String },
+/// What a room shares, said in [`HostMsg::Welcome`] so a client knows what
+/// it joined and can refuse a kind it can't show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomKind {
+    /// Admission, chat and presence only. This is what this version hosts.
+    Chat,
+    /// A host sharing a Claude Code session. Nothing hosts it yet; it is
+    /// defined so a chat-only client can refuse such a room with a clear
+    /// message (docs/co-clauding-plan.md, Phase 2).
+    CoClaude,
 }
 
 /// What kind of chat line this is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatKind {
-    /// Human ↔ human side-chat. Never reaches the agent.
+    /// A person's (or bot's) line, signed by its sender.
     Human,
-    /// A guest's message for the agent ([`Recipient::Agent`]); `text` is the
-    /// message itself. `status` is the latest known delivery status (updates
-    /// arrive as [`HostMsg::Delivery`]).
-    ToAgent { id: MsgId, status: DeliveryStatus },
-    /// Host/system notice (joins, leaves, mode changes, command replies that
-    /// are meant for everyone).
+    /// Host/system notice (joins, leaves, room changes, command replies that
+    /// are meant for everyone). Unsigned: as trustworthy as the host.
     System,
 }
 
@@ -228,18 +173,6 @@ pub enum Typing {
     Idle,
     /// A chat line for the room.
     Room,
-    /// A line for the agent.
-    Agent,
-}
-
-/// Who a guest's chat line is for. Explicit, so nothing depends on how the
-/// text starts (`@claude …` is only a chat-box shortcut for `Agent`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Recipient {
-    /// The room: human side-chat, or a `/command` for the host.
-    Room,
-    /// The agent (subject to the host's `/summon` mode).
-    Agent,
 }
 
 /// guest → host.
@@ -255,12 +188,12 @@ pub enum GuestMsg {
         code: Option<String>,
         identity: IdentityProof,
     },
-    /// A line the guest typed, for `to`. A `Room` line starting with `/` is a
-    /// command. `client_ref` is the sender's own counter on this connection
-    /// (it must go up) and `sig` signs the line ([`crypto::chat_message`]);
-    /// `text` must already be clean ([`text::clean_chat`]): the host refuses
-    /// a line rather than change signed text.
-    Chat { client_ref: u64, to: Recipient, text: String, sig: MsgSig },
+    /// A line the guest typed. A line starting with `/` is a command.
+    /// `client_ref` is the sender's own counter on this connection (it must
+    /// go up) and `sig` signs the line ([`crypto::chat_message`]); `text`
+    /// must already be clean ([`text::clean_chat`]): the host refuses a line
+    /// rather than change signed text.
+    Chat { client_ref: u64, text: String, sig: MsgSig },
     /// Polite leave.
     Bye,
     /// What this guest is drafting (never the text).
@@ -270,8 +203,8 @@ pub enum GuestMsg {
 /// host → guest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
-    /// Reply to a valid Hello. Always followed by `ChatHistory`, `Presence`,
-    /// and a `Snapshot` before any `Output`.
+    /// Reply to a valid Hello. Always followed by `ChatHistory`, `Presence`
+    /// and `RoomState`.
     Welcome {
         proto: u16,
         you: EndpointId,
@@ -280,7 +213,8 @@ pub enum HostMsg {
         /// Who is hosting, proven for this connection. A guest must check it
         /// ([`HostProof::verify`]) and hang up if it fails.
         host_proof: HostProof,
-        grid: GridSize,
+        /// What this room shares. A client that can't show it hangs up.
+        kind: RoomKind,
     },
     /// Hello rejected (wrong join code, not allowlisted, proto mismatch, kicked).
     /// The host closes the connection after sending this.
@@ -289,28 +223,16 @@ pub enum HostMsg {
     ChatHistory(Vec<ChatEntry>),
     /// One new chat entry.
     Chat(ChatEntry),
-    /// Delivery status changed for an `@claude` message.
-    Delivery { id: MsgId, status: DeliveryStatus },
     /// Full presence list (sent on every membership change).
     Presence(Vec<Member>),
     /// A reply meant only for this guest (e.g. `/who`, command errors).
     Notice(String),
-    /// Full screen state: feed `bytes` into a *fresh* emulator of size `grid`.
-    /// `bytes` is a self-contained ANSI rendering (vt100 `state_formatted`).
-    /// Every `Output` after it applies on top of it, in order.
-    Snapshot { grid: GridSize, bytes: Vec<u8> },
-    /// Raw PTY output since the previous Snapshot/Output.
-    Output(Vec<u8>),
-    /// PTY grid changed. A fresh `Snapshot` follows immediately.
-    Resize(GridSize),
-    /// The agent process exited.
-    AgentExited { code: Option<i32> },
     /// You were removed. The host closes the connection after this.
     Kicked { reason: String },
     /// Room-wide settings guests display. Sent to a joiner after `Presence`
     /// and broadcast whenever a value changes.
     /// `locked`: no new guests can join (`/lock`).
-    RoomState { summon: Summon, locked: bool },
+    RoomState { locked: bool },
     /// Someone else's drafting state (relayed, throttled, never the text).
     Typing { from: EndpointId, name: String, typing: Typing },
     /// The host lets guests in by approval: show the guest `code` and wait.
@@ -345,15 +267,23 @@ mod tests {
 
     #[test]
     fn roundtrip_host_and_guest() {
+        let key = crypto::SigningKey::from_bytes(&[4; 32]);
+        let host_proof = HostProof::sign(&key, Kind::Person, &EndpointId([2; 32]), &EndpointId([1; 32]));
         let msgs = vec![
-            HostMsg::Output(b"\x1b[31mhi".to_vec()),
+            HostMsg::Welcome {
+                proto: PROTO_VERSION,
+                you: EndpointId([1; 32]),
+                host: EndpointId([2; 32]),
+                host_proof,
+                kind: RoomKind::Chat,
+            },
             HostMsg::Chat(ChatEntry {
                 seq: 1,
                 ts_ms: 2,
                 from: Some(EndpointId([7; 32])),
                 from_name: "alice".into(),
-                kind: ChatKind::ToAgent { id: 3, status: DeliveryStatus::Sent },
-                text: "@claude add a cache".into(),
+                kind: ChatKind::Human,
+                text: "add a cache\nplease".into(),
                 signed: None,
             }),
         ];
@@ -363,11 +293,31 @@ mod tests {
             assert_eq!(used, b.len());
             assert_eq!(back, m);
         }
-        let key = crypto::SigningKey::from_bytes(&[4; 32]);
         let identity = IdentityProof::sign(&key, Kind::Person, &EndpointId([1; 32]), &EndpointId([2; 32]));
         let g = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), code: Some("K7QM-3XPD".into()), identity };
         let b = codec::encode(&g).unwrap();
         assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, g);
+    }
+
+    /// A host of any version must decode any guest's Hello far enough to
+    /// read `proto`, and any guest must decode the host's `Denied`; see the
+    /// compatibility rule in the crate docs. Postcard writes the variant
+    /// index as a varint, then the fields in order.
+    #[test]
+    fn refusal_frames_are_pinned() {
+        let key = crypto::SigningKey::from_bytes(&[4; 32]);
+        let identity = IdentityProof::sign(&key, Kind::Person, &EndpointId([1; 32]), &EndpointId([2; 32]));
+        let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: "bob".into(), code: None, identity: identity.clone() };
+        let b = codec::encode(&hello).unwrap();
+        let mut want = vec![0x00];
+        want.extend_from_slice(&postcard::to_allocvec(&PROTO_VERSION).unwrap());
+        assert_eq!(&b[4..4 + want.len()], &want[..], "Hello must be variant 0 with proto first");
+        // The rest of its shape: name, optional code, identity proof, in order.
+        let fields = postcard::to_allocvec(&(PROTO_VERSION, "bob", None::<String>, &identity)).unwrap();
+        assert_eq!(&b[5..], &fields[..], "Hello's fields must not change");
+
+        let b = codec::encode(&HostMsg::Denied { reason: "no".into() }).unwrap();
+        assert_eq!(&b[4..], &[0x01, 2, b'n', b'o'], "Denied must be variant 1 with only a reason");
     }
 
     #[test]

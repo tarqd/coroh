@@ -67,7 +67,7 @@ async fn host_guest_exchange() {
     assert_eq!(first, hello("alice"));
 
     // host -> guest, including a large frame.
-    let big = HostMsg::Output(vec![0xAB; 1_000_000]);
+    let big = HostMsg::Notice("x".repeat(1_000_000));
     hc.tx
         .send(&HostMsg::Denied { reason: "x".into() })
         .await
@@ -82,7 +82,6 @@ async fn host_guest_exchange() {
     // guest -> host.
     let chat = GuestMsg::Chat {
         client_ref: 1,
-        to: coroh_proto::Recipient::Room,
         text: "hi".into(),
         sig: coroh_proto::MsgSig::Direct(coroh_proto::Sig([0; 64])),
     };

@@ -1,14 +1,19 @@
-//! `coroh host`: PTY + room + iroh accept loop + host TUI.
+//! `coroh host`: the room, the iroh accept loop, the bridge, and a
+//! line-mode client for the host.
 //!
 //! Task layout:
 //! - **room loop** (one task) owns the [`Room`] state machine and the map of
 //!   guest connections; every input funnels through one channel so ordering
 //!   is total. It executes the room's effects and never blocks.
-//! - **delivery worker** (one task) delivers `@claude` messages strictly in
-//!   order, one at a time, and reports status back to the room loop.
 //! - **accept loop** turns each iroh connection into a reader task (frames →
-//!   room loop) and a writer task (room frames + mirror stream → guest).
-//! - **UI loop** (this task) draws the host TUI, feeds keys to the PTY / room.
+//!   room loop) and a writer task (room frames → guest).
+//! - **line loop** (this task) is the host's own client: stdin lines become
+//!   [`RoomInput::HostLine`], frames for the host are printed (`lineio`).
+//!
+//! The room and accept loops do no line IO: the line loop talks to them only
+//! through channels (`LoopIn` in, `HostMsg` out), so Phase 2's daemon can
+//! replace the line loop alone. Stdin EOF stops input but keeps hosting;
+//! Ctrl-C or SIGTERM ends the session.
 //!
 //! Hostile-guest bounds: Hello must arrive within [`HELLO_TIMEOUT`] and fit in
 //! [`HELLO_MAX`] bytes; later guest frames are capped at [`GUEST_FRAME_MAX`];
@@ -27,25 +32,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use coroh_mirror::{CommandSpec, MirrorEvent, PtyHost, ScreenMirror};
 use coroh_net::{FrameSender, HostEndpoint, NetOptions};
-use coroh_proto::{DeliveryStatus, EndpointId, GridSize, GuestMsg, HostMsg, IdentityId, Role};
-use coroh_room::delivery::{ClaudeSocket, ClaudeTarget, DeliveryAdapter, PtyStdin};
-use coroh_room::{AgentMessage, Effect, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, Target};
-use coroh_tui::{ChatUi, UiAction};
-use crossterm::event::Event;
+use coroh_proto::{EndpointId, GuestMsg, HostMsg, IdentityId, JoinRequest, RoomKind};
+use coroh_room::{Effect, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, Target};
 use iroh::endpoint::Connection;
-use tokio::sync::{broadcast, mpsc};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 
-use crate::{DeliverMode, HostArgs, bridge, identity, keyfile, plugin, term};
+use crate::{HostArgs, bridge, identity, keyfile, lineio};
 
-/// Rows the TUI reserves below the agent pane before its first draw tells us
-/// the real pane size (the bar).
-const RESERVED_ROWS: u16 = coroh_tui::BAR_ROWS;
-/// Wait for terminal resizes to settle before resizing the PTY.
-const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Per-guest outbound queue (frames). A guest that falls this far behind on
-/// room frames is evicted (the mirror stream has its own lag/resync path).
+/// room frames is evicted.
 const GUEST_QUEUE: usize = 256;
 /// Max time for one frame write to a guest before we give up on it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,8 +56,6 @@ const HELLO_MAX: usize = 4 * 1024;
 const GUEST_FRAME_MAX: usize = 64 * 1024;
 /// Max connections that haven't sent Hello yet.
 const MAX_PENDING: usize = 32;
-/// Max queued `@claude` deliveries.
-const DELIVERY_QUEUE: usize = 64;
 
 /// Into the room loop.
 enum LoopIn {
@@ -83,22 +78,10 @@ enum LoopIn {
     Bridge(bridge::BridgeIn),
 }
 
-/// Into the host UI.
-#[allow(clippy::large_enum_variant)] // HostMsg is big; these queues are short
-enum UiIn {
-    Msg(HostMsg),
-    /// The join code changed (`/rotate`, `/kick`).
-    Code(String),
-    /// Open the invite card (`/invite` in Claude).
-    ShowInvite,
-}
-
 /// Into a guest writer task.
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)] // HostMsg is big; these queues are short
 enum Out {
     Msg(HostMsg),
-    /// Start (or restart) the mirror stream: snapshot, then output deltas.
-    Mirror,
     /// Finish the stream and close.
     Close,
 }
@@ -135,33 +118,13 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let known: HashMap<IdentityId, KnownPeer> =
         known_peers.into_iter().map(|p| (p.id, KnownPeer { label: p.label, kind: p.kind })).collect();
 
-    // The coroh mod inside Claude streams the room's chat into its
-    // transcript through this socket (see bridge.rs).
-    let bridge_dir = bridge::BridgeDir::create()?;
-    let mut env = vec![
-        ("COROH".into(), "1".into()),
-        ("TERM".into(), "xterm-256color".into()),
-    ];
-    env.push((
-        "COROH_BRIDGE".into(),
-        bridge_dir.socket.to_string_lossy().into_owned(),
-    ));
-    if let Ok(exe) = std::env::current_exe() {
-        env.push(("COROH_BIN".into(), exe.to_string_lossy().into_owned()));
-    }
-    let spec = CommandSpec {
-        program: a.agent.clone(),
-        args: agent_args(&a)?,
-        cwd: Some(std::env::current_dir().context("reading current directory")?),
-        env,
-    };
+    // Ctrl-C and SIGTERM end the session. Listen before announcing
+    // anything, so a signal can't arrive before we handle it.
+    let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
 
-    let (cols, rows) = crossterm::terminal::size().context("reading terminal size")?;
-    let grid = GridSize {
-        rows: rows.saturating_sub(RESERVED_ROWS),
-        cols,
-    }
-    .clamped();
+    // Broadcast chat as JSON lines to local clients (see bridge.rs).
+    let bridge_dir = bridge::BridgeDir::create()?;
 
     eprintln!("coroh: starting iroh endpoint…");
     let endpoint = Arc::new(
@@ -192,33 +155,25 @@ pub async fn run(a: HostArgs) -> Result<()> {
         }
     }
 
-    let pty = PtyHost::spawn(spec.clone(), grid, 1024)
-        .with_context(|| format!("starting `{}` (is it installed and on PATH?)", spec.program))?;
-    let deliverer = Deliverer::new(a.deliver, &spec, &pty, a.sessions_dir.clone())?;
+    let room = Room::new(RoomConfig {
+        host: me,
+        host_key: me_id.key.clone(),
+        host_kind: me_id.kind,
+        host_name: host_name.clone(),
+        code: code.clone(),
+        approve: code.is_none(),
+        ticket: Some(ticket.clone()),
+        allow,
+        known,
+        kind: RoomKind::Chat,
+    });
 
-    let room = Room::new(
-        RoomConfig {
-            host: me,
-            host_key: me_id.key.clone(),
-            host_kind: me_id.kind,
-            host_name: host_name.clone(),
-            code: code.clone(),
-            approve: code.is_none(),
-            ticket: Some(ticket.clone()),
-            allow,
-            known,
-            summon: a.summon.into(),
-        },
-        pty.grid(),
-    );
-
-    let members = room.members();
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopIn>();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiIn>();
-    let (deliver_tx, deliver_rx) = mpsc::channel::<AgentMessage>(DELIVERY_QUEUE);
+    let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMsg>();
 
     let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel();
     let bridge_task = bridge::serve(&bridge_dir.socket, bridge_tx)?;
+    eprintln!("coroh: bridge socket: {}", bridge_dir.socket.display());
     let bridge_fwd = {
         let loop_tx = loop_tx.clone();
         tokio::spawn(async move {
@@ -229,44 +184,22 @@ pub async fn run(a: HostArgs) -> Result<()> {
             }
         })
     };
-    let delivery_task = tokio::spawn(delivery_worker(deliverer, deliver_rx, loop_tx.clone()));
-    let room_task = tokio::spawn(room_loop(
-        room,
-        loop_rx,
-        ui_tx,
-        deliver_tx,
-        ticket.clone(),
-        ticket_file,
-    ));
-    let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), pty.clone()));
+    let room_task = tokio::spawn(room_loop(room, loop_rx, host_tx, ticket.clone(), ticket_file));
+    let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone()));
 
-    let result = ui_loop(
-        pty.clone(),
-        loop_tx,
-        ui_rx,
-        &ticket,
-        code.as_ref(),
-        members,
-        a.summon.into(),
-    )
-    .await;
+    eprintln!("coroh: hosting as {host_name}. Type to chat; /help lists commands; Ctrl-C ends the session.");
+    line_loop(loop_tx, host_rx, &mut sigint, &mut sigterm).await;
 
-    pty.kill();
     bridge_task.abort();
     bridge_fwd.abort();
     drop(bridge_dir);
     accept_task.abort();
     room_task.abort();
-    delivery_task.abort();
     if tokio::time::timeout(Duration::from_secs(3), endpoint.close())
         .await
         .is_err()
     {
         tracing::warn!("endpoint close timed out");
-    }
-    // The terminal is restored by now: say why the session ended.
-    if let Some(why) = result? {
-        eprintln!("coroh: {why}");
     }
     eprintln!("coroh: session ended.");
     Ok(())
@@ -281,176 +214,28 @@ fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: Option<
     }
 }
 
-// ---------------------------------------------------------------- delivery
-
-type PtyWriter = Box<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>;
-
-fn is_claude(program: &str) -> bool {
-    std::path::Path::new(program)
-        .file_name()
-        .is_some_and(|n| n == "claude")
-}
-
-/// The agent's argv: for `claude`, `--plugin-dir <coroh plugin>` first, then
-/// the user's pass-through args.
-fn agent_args(a: &HostArgs) -> Result<Vec<String>> {
-    let mut args = Vec::new();
-    if is_claude(&a.agent) && !a.no_plugin {
-        let dir = match &a.plugin_dir {
-            Some(d) => d
-                .canonicalize()
-                .with_context(|| format!("plugin dir {}", d.display()))?,
-            None => plugin::materialize(&plugin::default_cache_base()?)
-                .context("installing the coroh plugin")?,
-        };
-        let dir = dir
-            .into_os_string()
-            .into_string()
-            .map_err(|d| anyhow::anyhow!("plugin dir is not UTF-8: {d:?}"))?;
-        args.extend(["--plugin-dir".to_string(), dir]);
-    }
-    args.extend(a.claude_args.iter().cloned());
-    Ok(args)
-}
-
-/// Enum dispatch over the delivery adapters (the trait isn't dyn-safe).
-enum Deliverer {
-    /// Resolve the Claude session lazily: its registry file appears only once
-    /// Claude Code has started inside our PTY.
-    Claude {
-        sessions_dir: PathBuf,
-        pid: u32,
-    },
-    Pty(PtyStdin<PtyWriter>),
-    None,
-}
-
-impl Deliverer {
-    fn new(
-        mode: DeliverMode,
-        spec: &CommandSpec,
-        pty: &PtyHost,
-        sessions_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let mode = match mode {
-            DeliverMode::Auto if is_claude(&spec.program) => DeliverMode::Claude,
-            // PtyStdin lets guests type into the agent's terminal; never the
-            // silent default for an unknown program.
-            DeliverMode::Auto => {
-                eprintln!(
-                    "coroh: agent is not `claude`; @claude delivery is off. \
-                     Use --deliver pty to type messages into its terminal."
-                );
-                DeliverMode::None
-            }
-            m => m,
-        };
-        Ok(match mode {
-            DeliverMode::Claude => {
-                let pid = pty
-                    .child_pid()
-                    .context("agent pid unknown; use --deliver pty")?;
-                // Claude Code keeps its state in $CLAUDE_CONFIG_DIR when set,
-                // else ~/.claude.
-                let sessions_dir = match sessions_dir {
-                    Some(d) => d,
-                    None => match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-                        Some(d) => PathBuf::from(d),
-                        None => PathBuf::from(std::env::var_os("HOME").context("HOME not set")?).join(".claude"),
-                    }
-                    .join("sessions"),
-                };
-                Deliverer::Claude { sessions_dir, pid }
-            }
-            DeliverMode::Pty => {
-                eprintln!(
-                    "coroh: --deliver pty: approved @claude lines are TYPED into the agent's terminal \
-                     (no untrusted-peer tagging). Consider --summon approve."
-                );
-                let pty = pty.clone();
-                Deliverer::Pty(PtyStdin {
-                    write: Box::new(move |b: &[u8]| {
-                        pty.write_input(b).map_err(std::io::Error::other)
-                    }),
-                    bracketed: false,
-                })
-            }
-            DeliverMode::None => Deliverer::None,
-            DeliverMode::Auto => unreachable!(),
-        })
-    }
-
-    async fn deliver(&self, msg: &AgentMessage) -> DeliveryStatus {
-        let res = match self {
-            Deliverer::Claude { sessions_dir, pid } => {
-                match ClaudeTarget::discover(sessions_dir, *pid) {
-                    Ok(target) => ClaudeSocket::new(target).deliver(msg).await,
-                    Err(e) => Err(e),
-                }
-            }
-            Deliverer::Pty(p) => p.deliver(msg).await,
-            Deliverer::None => {
-                return DeliveryStatus::Failed {
-                    reason: "delivery disabled in this room".into(),
-                };
-            }
-        };
-        match res {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(id = msg.id, "delivery failed: {e}");
-                DeliveryStatus::Failed {
-                    reason: e.to_string(),
-                }
-            }
-        }
-    }
-}
-
-/// One message at a time, in room order.
-async fn delivery_worker(
-    deliverer: Deliverer,
-    mut rx: mpsc::Receiver<AgentMessage>,
-    loop_tx: mpsc::UnboundedSender<LoopIn>,
-) {
-    while let Some(msg) = rx.recv().await {
-        let status = deliverer.deliver(&msg).await;
-        if loop_tx
-            .send(LoopIn::Input(RoomInput::DeliveryUpdate {
-                id: msg.id,
-                status,
-            }))
-            .is_err()
-        {
-            break;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- room loop
 
 struct Ctx {
     guests: HashMap<EndpointId, GuestSlot>,
-    ui_tx: mpsc::UnboundedSender<UiIn>,
-    deliver_tx: mpsc::Sender<AgentMessage>,
+    /// Frames for the host's own client.
+    host_tx: mpsc::UnboundedSender<HostMsg>,
     ticket: String,
     ticket_file: Option<PathBuf>,
-    /// Bridge watchers (the mod's `coroh bridge watch`): broadcast chat lines.
+    /// Bridge watchers (`coroh bridge watch`): broadcast chat lines.
     watchers: Vec<mpsc::Sender<String>>,
 }
 
 async fn room_loop(
     mut room: Room,
     mut rx: mpsc::UnboundedReceiver<LoopIn>,
-    ui_tx: mpsc::UnboundedSender<UiIn>,
-    deliver_tx: mpsc::Sender<AgentMessage>,
+    host_tx: mpsc::UnboundedSender<HostMsg>,
     ticket: String,
     ticket_file: Option<PathBuf>,
 ) {
     let mut ctx = Ctx {
         guests: HashMap::new(),
-        ui_tx,
-        deliver_tx,
+        host_tx,
         ticket,
         ticket_file,
         watchers: Vec::new(),
@@ -497,10 +282,6 @@ async fn room_loop(
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
-            LoopIn::Bridge(bridge::BridgeIn::Invite) => {
-                let _ = ctx.ui_tx.send(UiIn::ShowInvite);
-                continue;
-            }
             LoopIn::Bridge(bridge::BridgeIn::Watch { after, tx }) => {
                 let backlog = room
                     .chat_log()
@@ -531,7 +312,7 @@ fn close_slot(slot: GuestSlot) {
 }
 
 fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
-    let effects = room.handle(input, term::now_ms());
+    let effects = room.handle(input, lineio::now_ms());
     // Broadcasts go to *joined* guests only; pending (pre-Hello) connections
     // are in `guests` too but must not see room traffic.
     let joined: HashSet<EndpointId> = room.members().into_iter().map(|m| m.peer).collect();
@@ -552,16 +333,16 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                     send(*p, Out::Msg(msg.clone()), &ctx.guests);
                 }
                 if let Some(line) = bridge::broadcast_line(&msg) {
-                    // A full or gone watcher is dropped; the mod re-watches.
+                    // A full or gone watcher is dropped; it can watch again
+                    // from its last seq.
                     ctx.watchers.retain(|w| w.try_send(line.clone()).is_ok());
                 }
-                let _ = ctx.ui_tx.send(UiIn::Msg(msg));
+                let _ = ctx.host_tx.send(msg);
             }
             Effect::SendTo(Target::Host, msg) => {
-                let _ = ctx.ui_tx.send(UiIn::Msg(msg));
+                let _ = ctx.host_tx.send(msg);
             }
             Effect::SendTo(Target::Peer(p), msg) => send(p, Out::Msg(msg), &ctx.guests),
-            Effect::SendSnapshot(p) => send(p, Out::Mirror, &ctx.guests),
             Effect::Disconnect(p) => {
                 if let Some(slot) = ctx.guests.remove(&p) {
                     close_slot(slot);
@@ -570,11 +351,11 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
             Effect::RotateCode => {
                 // Answer inline: the room denies every join until it has a
                 // new code, so there's no window where the old one works.
+                // The room tells the host the new code.
                 let code = JoinCode::random();
                 if let Err(e) = write_ticket_file(ctx.ticket_file.as_deref(), &ctx.ticket, Some(&code)) {
                     tracing::warn!("updating ticket file: {e:#}");
                 }
-                let _ = ctx.ui_tx.send(UiIn::Code(code.to_string()));
                 apply(room, RoomInput::SetJoinCode(code), ctx);
             }
             Effect::SavePeer { label, identity: id, replace } => {
@@ -582,14 +363,7 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
                     Ok(()) => format!("saved {id} as {label}: they show as {label} from now on"),
                     Err(e) => format!("couldn't save {label}: {e:#}"),
                 };
-                let _ = ctx.ui_tx.send(UiIn::Msg(HostMsg::Notice(text)));
-            }
-            Effect::Deliver(msg) => {
-                let id = msg.id;
-                if ctx.deliver_tx.try_send(msg).is_err() {
-                    // Resolve inline after this batch (re-entrancy below).
-                    overflowed_delivery(room, id, ctx);
-                }
+                let _ = ctx.host_tx.send(HostMsg::Notice(text));
             }
         }
     }
@@ -607,21 +381,9 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
     }
 }
 
-fn overflowed_delivery(room: &mut Room, id: u64, ctx: &mut Ctx) {
-    tracing::warn!(id, "delivery queue full");
-    let status = DeliveryStatus::Failed {
-        reason: "delivery queue full".into(),
-    };
-    apply(room, RoomInput::DeliveryUpdate { id, status }, ctx);
-}
-
 // ---------------------------------------------------------------- network
 
-async fn accept_loop(
-    endpoint: Arc<HostEndpoint>,
-    loop_tx: mpsc::UnboundedSender<LoopIn>,
-    pty: PtyHost,
-) {
+async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender<LoopIn>) {
     let pending = Arc::new(AtomicUsize::new(0));
     let mut generation = 0u64;
     while let Some(conn) = endpoint.accept().await {
@@ -650,7 +412,7 @@ async fn accept_loop(
         {
             break;
         }
-        tokio::spawn(guest_writer(peer, tx, out_rx, pty.clone(), conn.clone()));
+        tokio::spawn(guest_writer(peer, tx, out_rx, conn.clone()));
         let loop_tx = loop_tx.clone();
         let pending = pending.clone();
         tokio::spawn(async move {
@@ -691,42 +453,16 @@ async fn accept_loop(
     }
 }
 
-/// Writes room frames and, once started, the mirror stream to one guest.
-async fn guest_writer(
-    peer: EndpointId,
-    mut tx: FrameSender<HostMsg>,
-    mut rx: mpsc::Receiver<Out>,
-    pty: PtyHost,
-    conn: Connection,
-) {
-    let mut mirror: Option<broadcast::Receiver<MirrorEvent>> = None;
+/// Writes room frames to one guest.
+async fn guest_writer(peer: EndpointId, mut tx: FrameSender<HostMsg>, mut rx: mpsc::Receiver<Out>, conn: Connection) {
     let res: Result<(), String> = async {
         loop {
-            tokio::select! {
-                out = rx.recv() => match out {
-                    None | Some(Out::Close) => {
-                        let _ = tokio::time::timeout(SEND_TIMEOUT, tx.finish()).await;
-                        return Ok(());
-                    }
-                    Some(Out::Msg(m)) => send(&mut tx, &m).await?,
-                    Some(Out::Mirror) => mirror = Some(send_snapshot(&pty, &mut tx).await?),
-                },
-                ev = recv_mirror(&mut mirror) => match ev {
-                    Ok(MirrorEvent::Output(b)) => send(&mut tx, &HostMsg::Output(b.to_vec())).await?,
-                    Ok(MirrorEvent::Resized(g)) => {
-                        send(&mut tx, &HostMsg::Resize(g)).await?;
-                        mirror = Some(send_snapshot(&pty, &mut tx).await?);
-                    }
-                    Ok(MirrorEvent::Exited(code)) => {
-                        send(&mut tx, &HostMsg::AgentExited { code }).await?;
-                        mirror = None;
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::debug!(%peer, n, "mirror lagged; resyncing");
-                        mirror = Some(send_snapshot(&pty, &mut tx).await?);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => mirror = None,
-                },
+            match rx.recv().await {
+                None | Some(Out::Close) => {
+                    let _ = tokio::time::timeout(SEND_TIMEOUT, tx.finish()).await;
+                    return Ok(());
+                }
+                Some(Out::Msg(m)) => send(&mut tx, &m).await?,
             }
         }
     }
@@ -746,191 +482,88 @@ async fn send(tx: &mut FrameSender<HostMsg>, m: &HostMsg) -> Result<(), String> 
     }
 }
 
-async fn send_snapshot(
-    pty: &PtyHost,
-    tx: &mut FrameSender<HostMsg>,
-) -> Result<broadcast::Receiver<MirrorEvent>, String> {
-    let (snap, sub) = pty.snapshot_and_subscribe();
-    send(
-        tx,
-        &HostMsg::Snapshot {
-            grid: snap.grid,
-            bytes: snap.bytes,
-        },
-    )
-    .await?;
-    // A subscription made after exit never sees `Exited`; report it directly.
-    if let Some(code) = pty.exit_status() {
-        send(tx, &HostMsg::AgentExited { code }).await?;
+// ---------------------------------------------------------------- host client
+
+/// The host's own line-mode client. Returns on Ctrl-C or SIGTERM (or if the
+/// room loop is gone). Stdin EOF only stops input.
+async fn line_loop(
+    loop_tx: mpsc::UnboundedSender<LoopIn>,
+    mut host_rx: mpsc::UnboundedReceiver<HostMsg>,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+) {
+    let mut lines = Some(lineio::stdin_lines());
+    loop {
+        tokio::select! {
+            line = next_line(&mut lines) => match line {
+                Some(text) => {
+                    if loop_tx.send(LoopIn::Input(RoomInput::HostLine { text })).is_err() {
+                        break;
+                    }
+                }
+                None => lines = None,
+            },
+            msg = host_rx.recv() => match msg {
+                Some(m) => show(m),
+                None => break,
+            },
+            _ = sigint.recv() => break,
+            _ = sigterm.recv() => break,
+        }
     }
-    Ok(sub)
 }
 
-/// Pending forever when there's no subscription (keeps `select!` simple).
-async fn recv_mirror(
-    rx: &mut Option<broadcast::Receiver<MirrorEvent>>,
-) -> Result<MirrorEvent, broadcast::error::RecvError> {
-    match rx {
-        Some(r) => r.recv().await,
+/// The next stdin line; pending forever once stdin is closed.
+async fn next_line(lines: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
+    match lines {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
 
-// ---------------------------------------------------------------- host UI
-
-/// Runs until the host quits (`Ok(None)`) or the agent exits
-/// (`Ok(Some(why))`, printed once the terminal is restored).
-async fn ui_loop(
-    pty: PtyHost,
-    loop_tx: mpsc::UnboundedSender<LoopIn>,
-    mut ui_rx: mpsc::UnboundedReceiver<UiIn>,
-    ticket: &str,
-    code: Option<&JoinCode>,
-    members: Vec<coroh_proto::Member>,
-    summon: coroh_proto::Summon,
-) -> Result<Option<String>> {
-    let mut ui = ChatUi::new(Role::Host);
-    ui.set_presence(members);
-    ui.set_room_state(summon, false);
-    ui.set_invite(ticket.to_string(), code.map(ToString::to_string));
-    let mut ended = None;
-
-    let (snap, sub) = pty.snapshot_and_subscribe();
-    let mut screen = ScreenMirror::new(snap.grid);
-    screen.apply_snapshot(snap.grid, &snap.bytes);
-    let mut sub = Some(sub);
-
-    let (mut guard, mut input) = term::TermGuard::enter()?;
-    let mut tick = tokio::time::interval(term::FRAME);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dirty = true;
-    // The PTY follows the pane's size.
-    let mut resize_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
-
-    loop {
-        tokio::select! {
-            ev = input.recv() => {
-                let Some(ev) = ev else { break };
-                let action = match ev {
-                    Event::Key(k) => ui.handle_key(k),
-                    Event::Paste(s) => ui.handle_paste(s),
-                    Event::Mouse(m) => ui.handle_mouse(m),
-                    Event::Resize(..) => {
-                        resize_at = Some(tokio::time::Instant::now() + RESIZE_DEBOUNCE);
-                        None
-                    }
-                    _ => None,
-                };
-                dirty = true;
-                match action {
-                    Some(UiAction::Quit) => break,
-                    Some(UiAction::SendLine(text)) => {
-                        let _ = loop_tx.send(LoopIn::Input(RoomInput::HostLine { text }));
-                    }
-                    // Guests only; the host's @claude is PtyInput.
-                    Some(UiAction::Ask(_)) => {}
-                    Some(UiAction::PtyInput(bytes)) => {
-                        // Non-blocking: queued to the PTY writer thread.
-                        if let Err(e) = pty.write_input(&bytes) {
-                            ui.notice(format!("agent input dropped: {e}"));
-                        }
-                    }
-                    None => {}
-                }
-                if let Some(t) = ui.take_typing() {
-                    let _ = loop_tx.send(LoopIn::Input(RoomInput::HostTyping(t)));
-                }
-            }
-            msg = ui_rx.recv() => {
-                let Some(msg) = msg else { break };
-                dirty = true;
-                match msg {
-                    UiIn::Msg(m) => apply_host_msg(&mut ui, m),
-                    UiIn::Code(c) => ui.set_invite(ticket.to_string(), Some(c)),
-                    UiIn::ShowInvite => ui.show_invite(),
-                }
-            }
-            ev = recv_mirror(&mut sub) => {
-                dirty = true;
-                match ev {
-                    Ok(MirrorEvent::Output(b)) => {
-                        screen.apply_output(&b);
-                        // The agent's own copy (e.g. its select-to-copy).
-                        for b64 in screen.take_clipboard() {
-                            term::copy_base64_to_clipboard(&b64);
-                        }
-                    }
-                    Ok(MirrorEvent::Resized(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (snap, s) = pty.snapshot_and_subscribe();
-                        screen.apply_snapshot(snap.grid, &snap.bytes);
-                        sub = Some(s);
-                    }
-                    Ok(MirrorEvent::Exited(code)) => {
-                        // The session is the agent: end it with the agent.
-                        ended = Some(match code {
-                            Some(0) | None => "the agent exited".to_string(),
-                            Some(c) => format!("the agent exited with code {c}"),
-                        });
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => sub = None,
-                }
-            }
-            _ = tick.tick(), if dirty || resize_at.is_some() || ui.has_timers() => {
-                dirty |= ui.expire(std::time::Instant::now());
-                if let Some(t) = ui.take_typing() {
-                    let _ = loop_tx.send(LoopIn::Input(RoomInput::HostTyping(t)));
-                }
-                if dirty {
-                    dirty = false;
-                    guard.draw(|f| coroh_tui::draw(f, &mut ui, screen.screen()))?;
-                    if let Some(text) = ui.take_copied() {
-                        term::copy_to_clipboard(&text);
-                    }
-                }
-                // Size the PTY to the pane.
-                if let (Some(at), Some(area)) = (resize_at, ui.pane_area())
-                    && tokio::time::Instant::now() >= at
-                {
-                    resize_at = None;
-                    let want = GridSize { rows: area.height, cols: area.width }.clamped();
-                    if want != pty.grid() && sub.is_some() {
-                        if let Err(e) = pty.resize(want) {
-                            ui.notice(format!("resize failed: {e}"));
-                        } else {
-                            let _ = loop_tx.send(LoopIn::Input(RoomInput::GridChanged(want)));
-                        }
-                    }
-                }
-            }
-        }
+/// Print a frame meant for the host.
+fn show(m: HostMsg) {
+    match m {
+        HostMsg::Chat(e) => lineio::print_entry(&e),
+        HostMsg::ChatHistory(h) => h.iter().for_each(lineio::print_entry),
+        HostMsg::Notice(text) => lineio::print_notice(&text),
+        HostMsg::JoinRequests(list) if !list.is_empty() => lineio::print_notice(&join_requests_text(&list)),
+        // System lines already say who came and went, and what changed.
+        _ => {}
     }
-    drop(guard);
-    Ok(ended)
 }
 
-/// Shared by host and guest UIs: apply a room frame to the chat UI. Screen
-/// frames are handled by the caller.
-pub fn apply_host_msg(ui: &mut ChatUi, m: HostMsg) {
-    match m {
-        HostMsg::Presence(members) => ui.set_presence(members),
-        HostMsg::Notice(text) => ui.notice(text),
-        HostMsg::RoomState { summon, locked } => ui.set_room_state(summon, locked),
-        HostMsg::Typing { from, name, typing } => ui.set_typing(from, name, typing),
-        HostMsg::JoinRequests(list) => ui.set_requests(list),
-        HostMsg::AgentExited { code } => ui.notice(format!(
-            "agent exited ({})",
-            code.map_or("?".into(), |c| c.to_string())
-        )),
-        // The room's chat shows in the agent's transcript (the coroh mod).
-        HostMsg::ChatHistory(_) | HostMsg::Chat(_) | HostMsg::Delivery { .. } => {}
-        HostMsg::Welcome { .. }
-        | HostMsg::Denied { .. }
-        | HostMsg::Kicked { .. }
-        | HostMsg::Snapshot { .. }
-        | HostMsg::Output(_)
-        | HostMsg::Resize(_)
-        | HostMsg::Pending { .. }
-        | HostMsg::NeedCode => {}
+/// `asking to join: alice ✓ (1a2b3c4d), bob (5e6f7a8b) · /admit the code their screen shows`
+fn join_requests_text(list: &[JoinRequest]) -> String {
+    let who: Vec<String> = list
+        .iter()
+        .map(|r| {
+            let known = if r.known { " ✓" } else { "" };
+            let bot = if r.kind == coroh_proto::Kind::Bot { " (bot)" } else { "" };
+            format!("{}{known}{bot} ({})", lineio::clean(&r.name), r.identity.short())
+        })
+        .collect();
+    format!("asking to join: {} · /admit the code their screen shows", who.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coroh_proto::{IdentityId, Kind};
+
+    #[test]
+    fn join_requests_name_who_and_how_to_admit() {
+        let r = |name: &str, known, kind| JoinRequest {
+            peer: EndpointId([9; 32]),
+            identity: IdentityId([0x1a; 32]),
+            kind,
+            name: name.into(),
+            known,
+        };
+        let text = join_requests_text(&[r("alice", true, Kind::Person), r("ci", false, Kind::Bot)]);
+        assert_eq!(
+            text,
+            "asking to join: alice ✓ (1a1a1a1a), ci (bot) (1a1a1a1a) · /admit the code their screen shows"
+        );
     }
 }

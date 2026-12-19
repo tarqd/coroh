@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChatEntry, ChatKind, EndpointId, IdentityId, Kind, Recipient};
+use crate::{ChatEntry, ChatKind, EndpointId, IdentityId, Kind};
 
 /// An ed25519 signature.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,13 +57,12 @@ pub struct Signed {
     pub endpoint: EndpointId,
     /// The sender's own counter on that connection.
     pub seq: u64,
-    pub to: Recipient,
     pub sig: MsgSig,
 }
 
 const JOIN: &[u8] = b"coroh-join-v1";
 const HOST: &[u8] = b"coroh-host-v1";
-const CHAT: &[u8] = b"coroh-msg-v1";
+const CHAT: &[u8] = b"coroh-msg-v2";
 
 fn kind_byte(k: Kind) -> u8 {
     match k {
@@ -95,16 +94,12 @@ pub fn host_message(room: &EndpointId, guest: &EndpointId, kind: Kind) -> Vec<u8
 }
 
 /// What a sender signs for one chat line.
-pub fn chat_message(room: &EndpointId, sender: &EndpointId, seq: u64, to: Recipient, text: &str) -> Vec<u8> {
-    let mut m = Vec::with_capacity(CHAT.len() + 77 + text.len());
+pub fn chat_message(room: &EndpointId, sender: &EndpointId, seq: u64, text: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(CHAT.len() + 76 + text.len());
     m.extend_from_slice(CHAT);
     m.extend_from_slice(&room.0);
     m.extend_from_slice(&sender.0);
     m.extend_from_slice(&seq.to_le_bytes());
-    m.push(match to {
-        Recipient::Room => 0,
-        Recipient::Agent => 1,
-    });
     m.extend_from_slice(&(text.len() as u32).to_le_bytes());
     m.extend_from_slice(text.as_bytes());
     m
@@ -168,21 +163,13 @@ impl HostProof {
 }
 
 impl MsgSig {
-    pub fn sign(key: &SigningKey, room: &EndpointId, sender: &EndpointId, seq: u64, to: Recipient, text: &str) -> Self {
-        MsgSig::Direct(key.sign(&chat_message(room, sender, seq, to, text)))
+    pub fn sign(key: &SigningKey, room: &EndpointId, sender: &EndpointId, seq: u64, text: &str) -> Self {
+        MsgSig::Direct(key.sign(&chat_message(room, sender, seq, text)))
     }
 
-    pub fn verify(
-        &self,
-        identity: &IdentityId,
-        room: &EndpointId,
-        sender: &EndpointId,
-        seq: u64,
-        to: Recipient,
-        text: &str,
-    ) -> bool {
+    pub fn verify(&self, identity: &IdentityId, room: &EndpointId, sender: &EndpointId, seq: u64, text: &str) -> bool {
         match self {
-            MsgSig::Direct(sig) => verify(identity, &chat_message(room, sender, seq, to, text), sig),
+            MsgSig::Direct(sig) => verify(identity, &chat_message(room, sender, seq, text), sig),
         }
     }
 }
@@ -199,20 +186,18 @@ pub enum Verified {
     Bad,
 }
 
-/// Check a chat entry from `room`. Doesn't check `seq` order: a client that
-/// cares keeps the last seq per endpoint and refuses one that doesn't go up.
+/// Check a chat entry from `room`. A signed entry is `By` only if it is a
+/// `Human` line from the signing endpoint and the signature holds; an
+/// unsigned one is `System` only if it is a `System` line. Doesn't check
+/// `seq` order: a client that cares keeps the last seq per endpoint and
+/// refuses one that doesn't go up.
 pub fn verify_entry(entry: &ChatEntry, room: &EndpointId) -> Verified {
     let Some(s) = &entry.signed else {
         return if entry.kind == ChatKind::System { Verified::System } else { Verified::Bad };
     };
-    let to_matches = match entry.kind {
-        ChatKind::Human => s.to == Recipient::Room,
-        ChatKind::ToAgent { .. } => s.to == Recipient::Agent,
-        ChatKind::System => false,
-    };
-    if to_matches
+    if entry.kind == ChatKind::Human
         && entry.from == Some(s.endpoint)
-        && s.sig.verify(&s.identity, room, &s.endpoint, s.seq, s.to, &entry.text)
+        && s.sig.verify(&s.identity, room, &s.endpoint, s.seq, &entry.text)
     {
         Verified::By(s.identity)
     } else {
@@ -223,7 +208,6 @@ pub fn verify_entry(entry: &ChatEntry, room: &EndpointId) -> Verified {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DeliveryStatus;
 
     fn key(b: u8) -> SigningKey {
         SigningKey::from_bytes(&[b; 32])
@@ -259,7 +243,7 @@ mod tests {
     fn chat_entries_verify_only_as_signed() {
         let k = key(5);
         let text = "hello\nworld";
-        let sig = MsgSig::sign(&k, &ROOM, &GUEST, 3, Recipient::Room, text);
+        let sig = MsgSig::sign(&k, &ROOM, &GUEST, 3, text);
         let mut e = ChatEntry {
             seq: 10,
             ts_ms: 0,
@@ -267,19 +251,20 @@ mod tests {
             from_name: "alice".into(),
             kind: ChatKind::Human,
             text: text.into(),
-            signed: Some(Signed { identity: k.identity(), endpoint: GUEST, seq: 3, to: Recipient::Room, sig }),
+            signed: Some(Signed { identity: k.identity(), endpoint: GUEST, seq: 3, sig }),
         };
         assert_eq!(verify_entry(&e, &ROOM), Verified::By(k.identity()));
         assert_eq!(verify_entry(&e, &EndpointId([8; 32])), Verified::Bad);
-        // The host edits the text, re-labels the sender or the recipient: bad.
+        // The host edits the text, re-labels the sender or the kind: bad.
         let mut edited = e.clone();
         edited.text.push('!');
         assert_eq!(verify_entry(&edited, &ROOM), Verified::Bad);
         let mut moved = e.clone();
         moved.from = Some(EndpointId([6; 32]));
         assert_eq!(verify_entry(&moved, &ROOM), Verified::Bad);
-        e.kind = ChatKind::ToAgent { id: 1, status: DeliveryStatus::Sent };
-        assert_eq!(verify_entry(&e, &ROOM), Verified::Bad);
+        let mut relabelled = e.clone();
+        relabelled.kind = ChatKind::System;
+        assert_eq!(verify_entry(&relabelled, &ROOM), Verified::Bad);
         // Unsigned: fine for a system line, bad for anything else.
         e.signed = None;
         assert_eq!(verify_entry(&e, &ROOM), Verified::Bad);

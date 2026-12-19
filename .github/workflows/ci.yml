@@ -51,25 +51,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 
-  sidecar:
-    name: sidecar (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: node --test plugin/coroh/relay/inject.spec.mts
-
-  # `claude plugin test` and the end-to-end suite (coroh + real Claude Code
-  # in PTYs). Pinned: the mod's test API, the seeded onboarding config the
-  # e2e tests write and the screens they read all track the Claude Code
-  # version; claude-latest.yml runs the same jobs weekly against `latest`.
+  # The tests that run the real Claude Code (against a mock Messages API).
+  # Pinned: the seeded onboarding config they write and the inbox socket
+  # they use track the Claude Code version; claude-latest.yml runs the same
+  # jobs weekly against `latest`.
   claude:
     uses: ./.github/workflows/claude-code.yml
     with:
-      claude-code-version: 2.1.352
+      claude-code-version: 2.1.353

@@ -4,8 +4,6 @@
 //! sender applies [`clean_chat`] before signing; the room checks the text is
 //! already clean and refuses it otherwise.
 
-use crate::Recipient;
-
 /// Invisible format characters that can reorder or hide text (bidi
 /// overrides/isolates/marks, zero-width chars, BOM) plus the Unicode line and
 /// paragraph separators. Removed from all chat text and names.
@@ -64,15 +62,15 @@ pub fn clean_multiline(raw: &str) -> String {
     out.join("\n")
 }
 
-/// Whether a line for `to` is a command: a room line starting with `/`.
-pub fn is_command(to: Recipient, raw: &str) -> bool {
-    to == Recipient::Room && clean_line(raw).starts_with('/')
+/// Whether a line is a command: it starts with `/`.
+pub fn is_command(raw: &str) -> bool {
+    clean_line(raw).starts_with('/')
 }
 
 /// A chat line as the room relays it: commands are one line, anything else
 /// may span lines. Senders sign this.
-pub fn clean_chat(to: Recipient, raw: &str) -> String {
-    if is_command(to, raw) { clean_line(raw) } else { clean_multiline(raw) }
+pub fn clean_chat(raw: &str) -> String {
+    if is_command(raw) { clean_line(raw) } else { clean_multiline(raw) }
 }
 
 #[cfg(test)]
@@ -82,12 +80,10 @@ mod tests {
     #[test]
     fn clean_chat_is_idempotent() {
         for raw in ["  hi \u{202E}there\r\n\r\n\n x\t y  \n\n", "/kick  bob\nnow", "\u{1b}[31mred"] {
-            for to in [Recipient::Room, Recipient::Agent] {
-                let once = clean_chat(to, raw);
-                assert_eq!(clean_chat(to, &once), once, "{raw:?}");
-            }
+            let once = clean_chat(raw);
+            assert_eq!(clean_chat(&once), once, "{raw:?}");
         }
-        assert_eq!(clean_chat(Recipient::Room, "/kick  bob\nnow"), "/kick bob now");
-        assert_eq!(clean_chat(Recipient::Agent, "/kick  bob\nnow"), "/kick bob\nnow");
+        assert_eq!(clean_chat("/kick  bob\nnow"), "/kick bob now");
+        assert_eq!(clean_chat("hi  bob\nnow"), "hi bob\nnow");
     }
 }

@@ -1,0 +1,34 @@
+//! coroh-testkit: test kit for running the real Claude Code (dev-only,
+//! unpublished).
+//!
+//! - [`mock::MockApi`]: a scripted stand-in for the Anthropic Messages API,
+//!   so `claude` runs with a dummy key (`ANTHROPIC_BASE_URL` points here).
+//!   Nothing bills.
+//! - [`claude::ClaudeHome`]: a throwaway home and config for that `claude`,
+//!   with the first-run dialogs answered. [`ClaudeHome::command`] builds a
+//!   `std::process::Command` for headless runs; [`ClaudeHome::apply`] does
+//!   the same for a PTY run.
+//! - [`pty::Term`] with [`emu::Vt100`]: run a program in a PTY and read its
+//!   screen; wait for text, type, resize. On failure it panics with the
+//!   screen drawn out and saves the raw output (`$COROH_E2E_ARTIFACTS`, else
+//!   the temp dir), with addresses and tickets blanked ([`norm`]).
+//! - [`vt`]: checks on raw output (frames drawn outside synchronized output).
+//! - Children get a clean environment: what the test sets, plus
+//!   [`pty::PASS_ENV`].
+//!
+//! Env knobs: `COROH_E2E_REQUIRE_CLAUDE=1` turns "no `claude` found" from a
+//! skip into a failure (CI sets it); `COROH_E2E_CLAUDE=<path>` picks the
+//! claude binary.
+//!
+//! [`ClaudeHome::command`]: claude::ClaudeHome::command
+//! [`ClaudeHome::apply`]: claude::ClaudeHome::apply
+
+pub mod claude;
+pub mod emu;
+pub mod mock;
+pub mod norm;
+pub mod pty;
+pub mod vt;
+
+pub use emu::{Emulator, Modes, Screen};
+pub use pty::Term;

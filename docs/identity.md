@@ -1,6 +1,6 @@
 # Identities, peers and rooms
 
-Status: **implemented** (proto v6), 2026-12-18, except where marked
+Status: **implemented** (proto v6, carried into v7), 2026-12-18, except where marked
 *later* and the gaps under "Not yet". It replaced an unreleased first pass
 in which an identity *was* an iroh endpoint key.
 
@@ -52,7 +52,7 @@ All under the config dir (`~/.config/coroh`, `$COROH_CONFIG_DIR`):
   others exist: pick another default first.
 - `rooms/<name>.key`: saved room keys, so a room keeps its ticket across
   sessions. `rooms.toml` holds settings per room, empty at first; later
-  `--allow` lists, summon mode, join-code mode, a display name.
+  `--allow` lists, join-code mode, a display name.
 - `peers.toml`: a table per label, `id` = the peer's **identity** id, and
   optionally `kind`, which overrides what the peer says about itself (see
   "Person or bot"). Unknown fields survive rewrites, so groups and scopes
@@ -110,9 +110,8 @@ without another protocol change.
   session.
 - **`/kick <name>`** bans the identity, so every instance goes. Kicking one
   instance goes by endpoint id.
-- **Rate limits and the per-sender @claude budget** count per identity, so
-  ten instances don't get ten times the allowance. The room-wide limits stay
-  as today.
+- **Rate limits** count per identity, so ten instances don't get ten times
+  the allowance. The room-wide limits stay as today.
 - **The host** is a member like anyone else, keyed by its identity, with
   host rights. Nothing stops you hosting as your default identity: that's
   the normal case. You host as yourself, in a room.
@@ -178,13 +177,12 @@ between can strip or flip it. It's still only what the identity says about
 itself: an honest bot saying "bot" helps, and a bot claiming to be a person
 can't be caught. So the host's own `kind` in `peers.toml` wins when set.
 
-The room marks bots `(bot)`. For Claude, `<coroh-message>` gains
-`kind="bot"` for bot messages, and the plugin's context sentence ("people,
-not Claude sessions") covers both: messages come from people or from bots
-in the room, never from other Claude sessions.
+The room marks bots `(bot)`. The parked inbox-socket adapter
+(`coroh-room/src/delivery.rs`) puts `kind="bot"` in the frame it writes for
+a bot's message.
 
-Later, kind can feed rules (bots skip the typing indicator; a group like
-"bots can only @claude"). That belongs with groups and scopes.
+Later, kind can feed rules (bots skip the typing indicator, say). That
+belongs with groups and scopes.
 
 ## Signed messages
 
@@ -193,10 +191,10 @@ check who wrote it without trusting the host. A bot can then act on who
 said something ("only respond to alice", whoever hosts).
 
 - **The sender signs**
-  `"coroh-msg-v1" ‖ room endpoint id ‖ sender endpoint id ‖ seq ‖ recipient ‖ text`
+  `"coroh-msg-v2" ‖ room endpoint id ‖ sender endpoint id ‖ seq ‖ text`
   with its identity key. `seq` is the sender's own counter for this
-  connection (today's `client_ref`), and `recipient` is room or agent.
-  Guests and the host both sign their lines.
+  connection (today's `client_ref`). Guests and the host both sign their
+  lines.
 - **Replay:** the room endpoint stops reuse in another room; the sender's
   endpoint is fresh each session, which stops reuse across sessions; `seq`
   must go up for each sender endpoint, which stops reuse within one.
@@ -210,8 +208,8 @@ said something ("only respond to alice", whoever hosts).
 - **Checking:** clients verify every entry. A line that fails shows marked
   as unverified, since it means the host changed or invented it. Bots
   should ignore such lines.
-- **Unsigned on purpose:** system lines (joins, kicks, mode changes),
-  delivery status and typing indicators. The host writes these, and they
+- **Unsigned on purpose:** system lines (joins, kicks, mode changes) and
+  typing indicators. The host writes these, and they
   are as trustworthy as the host, which the host proof already pins down.
 - **Later, with delegated passes:** an instance signs with its endpoint key
   and the entry carries its pass. The signature field is an enum
@@ -234,6 +232,9 @@ These go into v6, which hasn't been released:
   for chat lines (system lines carry none).
 - `PeerId` on the wire becomes `EndpointId`; same bytes, new name.
 
+v7 drops the recipient from chat lines and signatures and adds the room
+kind to `Welcome`.
+
 ## Migration
 
 - The old `~/.config/coroh/key` becomes an **identity** named after
@@ -247,12 +248,11 @@ These go into v6, which hasn't been released:
 
 ## Not yet
 
-- A known host shows "tarq ✓ is hosting" on the guest's bar; presence
+- A known host shows "tarq ✓ is hosting" when the guest joins; presence
   doesn't mark known peers with ✓ yet (`Member` has no `known` flag).
-- The transcript rows the plugin draws don't show `(bot)` (the bridge's
-  entries carry no kind); the bar and join requests do.
-- A guest flags an unverified entry with a notice; it can't mark the row
-  itself, since the host's Claude draws the transcript.
+- The bridge's entries carry no kind, so a client drawing from the bridge
+  can't show `(bot)`; join requests do.
+- A guest flags an unverified entry with a notice line printed before it.
 - `rooms.toml` isn't written yet: a room has no settings so far.
 - `/kick` takes a name or an id prefix (endpoint or identity) and always
   bans the identity; kicking a single instance isn't offered.
