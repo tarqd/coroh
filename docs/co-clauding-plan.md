@@ -1,0 +1,183 @@
+# Plan: co-clauding
+
+Status: proposed, 2026-12-18. Nothing here is built or prototyped. Claims
+about the Claude Code mod API come from reading the generated types for
+2.1.353; each one that the design depends on is listed under
+[Phase 0](#phase-0-probes) to be checked before code is written.
+
+This replaces the terminal-sharing design in `DESIGN.md` and `HANDOFF.md`.
+Those files stay until Phase 1 rewrites them.
+
+## What it is
+
+Two people, each in their own Claude Code session (terminal or desktop app),
+connected over iroh.
+
+- The **host** shares their session: the conversation, a chat, their commits,
+  and optionally local ports.
+- A **guest** joins from their own Claude Code. They watch and chat in a pane,
+  and their own Claude works beside the session in a worktree of the same
+  repo, with tools to follow what the host is doing.
+
+coroh becomes a Claude Code mod plus a small Rust daemon. The mod is the
+entry point on both sides; the daemon owns iroh, the room and git transfer.
+
+## Decisions
+
+| Topic | Decision |
+| --- | --- |
+| Entry point | The mod (`/coroh share`, `/coroh join <ticket>`). The binary no longer launches Claude. |
+| Networking | iroh, in a daemon the mod starts. A mod has no sockets, so iroh cannot run inside it. |
+| Harness-agnostic | Dropped. Claude Code only. |
+| Terminal sharing | Dropped: PTY mirror, TUI, prompt-box scraping, typed-in prompts. |
+| Guest view | A pane the mod draws from transcript rows. No replayed turns in the guest's session, and the guest's model is never called on the host's behalf. |
+| Rows on the wire | Prompts, replies and a one-line summary per tool call. Tool results are off unless the host turns them on. Text passes `$.session.redact` first. |
+| Guests reaching the host's Claude | Removed from co-clauding. People chat; the host forwards a message to Claude by filling their own prompt box and pressing Enter. |
+| Trust | Being admitted to a room means being trusted to read. Admission (pairing code, signed identities, kick, lock) is the boundary. |
+| Code sync | Real commits only, on demand, into a private ref on the guest. Nothing is merged or checked out automatically. |
+| Guest workspace | A coroh-made git worktree the guest's session moves into. Writable; it is the guest's own. |
+| Where a guest may join from | A session inside the same repo, or one inside no repo. A session in a different repo is refused. |
+| Git implementation | `gix` in the daemon, with our own small "have / want" exchange. No dependency on a git binary. |
+| Port forwarding | Explicit per port, raw TCP over iroh, shown to the guest as `<port>.<room>.coroh.localhost`. |
+| Socket writer | The `ClaudeSocket` delivery adapter is kept, unwired, for a later separate feature (a remote thing writing to a Claude session's socket over iroh). |
+
+## What stays, changes and goes
+
+| Code | Fate |
+| --- | --- |
+| `coroh-net`, identities, keyfiles | Stay. `coroh-net` grows from one stream per connection to several (control, git transfer, forwarded ports). |
+| `coroh-room`: admission, chat, presence, kick, lock | Stay. |
+| `coroh-room/src/delivery.rs` (`ClaudeSocket`) | Stays, unwired. |
+| `coroh-room`: summon modes, approve/deny queue, `PtyStdin` | Go. |
+| `coroh-proto` | New version. Snapshot, output, resize and agent-exit messages go; transcript rows, room kind, sync and forwarding messages are added. |
+| `coroh-cli/src/bridge.rs` | Stays and grows: it is the mod's link to the daemon. |
+| `coroh-cli`: `host.rs`, `guest.rs`, `term.rs` | Replaced by the daemon. |
+| `coroh-mirror`, `coroh-tui` | Go. |
+| `coroh-termtest` | Mostly goes. Keep the mock Messages API: it is how CI runs a real Claude Code without a key. |
+| `plugin/coroh` | Rewritten. |
+
+## Phase 0: probes
+
+A throwaway mod, run in a terminal session and in the desktop app. Each
+answer decides something below.
+
+| # | Question | If the answer is no |
+| --- | --- | --- |
+| 1 | Does a pane with an `Input` work well enough on desktop to be the chat box? | Chat input moves to a slash command or the prompt box on desktop. |
+| 2 | Can the mod hold a long-lived stream from the daemon without later prompts being held? | Keep the spawned `coroh bridge watch` child, as today. |
+| 3 | Does a mod's own call to EnterWorktree go through, including in auto mode, when it answers the guest's `/coroh join`? | Add the worktree as an extra directory instead of moving the session. |
+| 4 | Does the desktop app follow a session that moved into a worktree, and does resume find it again? | Same fallback as 3. |
+| 5 | Can a marketplace install deliver or fetch the daemon binary, and can the desktop app run it without the shell's PATH? | The mod downloads a release pinned by hash into its data folder on first use. |
+| 6 | Does `gix` cover what we need: pack creation with deltas on a large repo, ingesting a pack, adding and checking out a worktree, status that matches git's ignore rules? | Shell out to git for the missing piece and require git for that feature. |
+
+## Phase 1: clear the ground
+
+1. Rewrite `DESIGN.md` around this plan and retire `HANDOFF.md`.
+2. Delete terminal sharing: `coroh-mirror`, `coroh-tui`, the PTY parts of
+   `coroh-cli`, the summon logic, and the tests that only cover them.
+3. Bump the protocol version and add a room kind to the welcome message, so
+   a client knows what it joined.
+4. Trim CI to what remains.
+
+Done when the workspace builds and tests pass with only the shared core,
+identities, the bridge and the parked socket adapter.
+
+## Phase 2: host shares, people chat
+
+1. **Daemon.** `coroh daemon` runs detached, so a mod reload doesn't end the
+   room. It listens on a Unix socket in a private directory; the mod
+   re-attaches after a reload.
+2. **Binary delivery**, per probe 5.
+3. **Host mod.**
+   - `/coroh share` starts the daemon and opens the room pane.
+   - Invite and admission live in the pane and the row above the prompt.
+     The ticket and pairing codes never enter the transcript.
+   - A `session.append` hook turns transcript rows into wire rows.
+   - Each chat message has a "send to Claude" action that fills the prompt
+     box.
+   - The mod does nothing in sessions that are not sharing.
+4. **Guest mod.** `/coroh join <ticket>` runs the admission flow and opens
+   the pane: transcript rows, chat, who is here.
+5. **Guest tools.** Search over the rows the guest already holds, and a
+   summary run on the guest's own model.
+
+Done when a host and a guest, in any mix of terminal and desktop, can share,
+admit, watch and chat, and the host can forward a message.
+
+## Phase 3: code sync
+
+1. **Same-repo check** by shared history (the host's root commit or current
+   commit exists in the guest's clone), never by remote URL.
+2. **Guest workspace.** The daemon makes the worktree (same repo) or a fresh
+   clone under coroh's data directory (no repo). The mod supplies it through
+   the `vcs.isolate` hook and moves the session in, per probes 3 and 4. It
+   never writes into a folder coroh did not create.
+3. **Fetch tool.** The guest names what it has; the host packs the missing
+   objects for its current commit; the guest stores them under a private ref
+   such as `refs/coroh/host`. The result says what changed.
+4. **Peek tools.** List the host's uncommitted files; diff one file. Tracked
+   files are served as is. Untracked files follow the ignore rules and a
+   size cap. Paths are resolved first, and anything that leads outside the
+   project is refused.
+5. **Staleness.** The row above the prompt says when the host has commits
+   the guest has not fetched.
+6. **History.** A guest with no clone gets the current commit without
+   history by default; full history needs the host's approval.
+
+Not handled at first, and said so in the UI: submodules, LFS, line-ending
+filters.
+
+Done when a guest's Claude can fetch the host's commits, see what is
+uncommitted, and work in its own worktree, tested against a hostile client
+that asks for objects and paths it should not get.
+
+## Phase 4: port forwarding
+
+1. `/coroh forward <port>` on the host; listed in the pane with a stop
+   control. Never automatic.
+2. One QUIC stream per TCP connection. The host's daemon checks the port
+   against its shared list on every stream; a guest can name a shared port
+   and nothing else.
+3. The guest's daemon listens on loopback only, on the same port number
+   when it is free.
+4. The link shown is `http://<port>.<room>.coroh.localhost:<port>`, so each
+   forwarded app has its own cookies and storage. Plain `localhost:<port>`
+   is the fallback.
+5. Everything closes on stop, leave or kick.
+6. The share prompt says plainly that the guest becomes "localhost" to that
+   server.
+
+## Later
+
+- The socket writer: connecting a Claude session to a remote sender over
+  iroh, using the parked `ClaudeSocket` adapter. Needs session discovery
+  for a Claude that coroh did not launch.
+- Sending work back: a guest's branch offered to the host as a ref, fetched
+  with approval.
+- "Ask the session": a question answered by a fork on the host's model. It
+  sees the host's whole context and costs the host, so it needs its own
+  gate.
+- `*.localhost` where the browser leaves it to the system resolver
+  (Safari on macOS): a resolver entry the user adds with one command, or an
+  extension.
+- A coroh-owned guest client for people without Claude Code.
+
+## Testing
+
+- **Mod:** `claude plugin test`, each UI test run on both `terminal` and
+  `desktop`.
+- **Room and protocol:** the existing sans-IO unit tests, extended.
+- **Real engine:** the mock Messages API, on the pinned and the latest
+  Claude Code, as the weekly workflow already does.
+- **Hostile peers:** for admission (already covered), fetch, peek and
+  forwarding.
+
+## Open questions
+
+- What the guest's Claude is told about the session it is beside, and how
+  (a prompt section must be the same for a whole conversation, so anything
+  that changes goes in as an appended row).
+- Whether bots keep a role in a co-claude room now that nobody but the host
+  can reach the agent.
+- Minimum Claude Code version to support, given the desktop app bundles
+  its own.
