@@ -69,6 +69,15 @@ impl Screen {
     pub fn text(&self) -> String {
         self.rows.join("\n")
     }
+    /// Where `needle` first starts: (row, column), zero-based, the column
+    /// counted in characters (one cell each, which holds for ASCII and
+    /// box-drawing text; a wide character before it shifts it left).
+    pub fn locate(&self, needle: &str) -> Option<(u16, u16)> {
+        self.rows.iter().enumerate().find_map(|(r, row)| {
+            let at = row.find(needle)?;
+            Some((r as u16, row[..at].chars().count() as u16))
+        })
+    }
 }
 
 impl fmt::Display for Screen {
@@ -203,6 +212,14 @@ mod tests {
         let mut e = Vt100::new(20, 5);
         e.feed(b"\x1b[?u");
         assert!(e.take_replies().is_empty());
+    }
+
+    #[test]
+    fn locate_counts_characters() {
+        let s = Screen { backend: "t", rows: vec!["abc".into(), "│ ─ label".into()], cursor: (0, 0), modes: Modes::default() };
+        assert_eq!(s.locate("label"), Some((1, 4)));
+        assert_eq!(s.locate("bc"), Some((0, 1)));
+        assert_eq!(s.locate("nope"), None);
     }
 
     #[test]

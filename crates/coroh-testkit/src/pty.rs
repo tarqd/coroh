@@ -234,6 +234,17 @@ impl Term {
         }
     }
 
+    /// A left click at (row, col), zero-based, as an SGR mouse report (press
+    /// then release). A program that turned mouse tracking on reads it as a
+    /// click there; Claude Code gives a pane `Input` the keys this way.
+    pub fn click(&mut self, (row, col): (u16, u16)) {
+        let (r, c) = (row + 1, col + 1);
+        self.send(format!("\x1b[<0;{c};{r}M"));
+        self.pump(Duration::from_millis(30));
+        self.send(format!("\x1b[<0;{c};{r}m"));
+        self.pump(Duration::from_millis(200));
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.emu.resize(cols, rows);
         self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).expect("resize pty");

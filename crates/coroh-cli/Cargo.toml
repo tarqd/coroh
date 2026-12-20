@@ -23,7 +23,14 @@ hex.workspace = true
 iroh.workspace = true
 serde_json.workspace = true
 toml_edit = "0.25.22"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+sha2.workspace = true
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dev-dependencies]
+coroh-testkit.workspace = true
+portable-pty.workspace = true
 serde_json.workspace = true
 tempfile = "3.27.0"

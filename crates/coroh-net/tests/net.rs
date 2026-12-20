@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use coroh_net::{CorohTicket, HostEndpoint, NetOptions, dial, peer_id};
+use coroh_net::{CorohTicket, GuestConn, HostConn, HostEndpoint, MAX_BIDI_STREAMS, NetOptions, STREAM_REFUSED, dial, peer_id};
 use coroh_proto::{GuestMsg, HostMsg};
+use iroh::endpoint::{ReadError, RecvStream, SendStream, VarInt};
 
 const T: Duration = Duration::from_secs(20);
 
@@ -271,5 +272,143 @@ async fn id_only_ticket_dials_over_n0() {
     let guest = timed(dial(&s.parse().unwrap(), hello("alice"), online())).await.unwrap();
     let hc = timed(host.accept()).await.unwrap();
     assert_eq!(hc.peer, guest.me);
+    host.close().await;
+}
+
+// ---------------------------------------------------------------- hostile peers: extra streams
+
+/// A dialed guest and the host's side of it, Hello already read.
+async fn connected(host: &HostEndpoint, name: &str) -> (GuestConn, HostConn) {
+    let ticket = host.ticket().await.unwrap();
+    let guest = timed(dial(&ticket, hello(name), local())).await.unwrap();
+    let mut hc = timed(host.accept()).await.unwrap();
+    assert_eq!(timed(hc.rx.recv()).await.unwrap().unwrap(), hello(name));
+    (guest, hc)
+}
+
+/// The control stream still carries frames both ways.
+async fn control_flows(guest: &mut GuestConn, hc: &mut HostConn, n: u64) {
+    let chat = GuestMsg::Chat { client_ref: n, text: format!("line {n}"), sig: coroh_proto::MsgSig::Direct(coroh_proto::Sig([0; 64])) };
+    guest.tx.send(&chat).await.unwrap();
+    assert_eq!(timed(hc.rx.recv()).await.unwrap().unwrap(), chat);
+    let notice = HostMsg::Notice(format!("notice {n}"));
+    hc.tx.send(&notice).await.unwrap();
+    assert_eq!(timed(guest.rx.recv()).await.unwrap().unwrap(), notice);
+}
+
+/// The host refused this stream: it stopped our sending half and reset our
+/// receiving half, both with `STREAM_REFUSED`.
+async fn assert_refused(send: &mut SendStream, recv: &mut RecvStream) {
+    let refused = VarInt::from_u32(STREAM_REFUSED);
+    assert_eq!(timed(send.stopped()).await.unwrap(), Some(refused));
+    let mut buf = [0u8; 16];
+    match timed(recv.read(&mut buf)).await {
+        Err(ReadError::Reset(code)) => assert_eq!(code, refused),
+        other => panic!("expected a reset with STREAM_REFUSED, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn extra_bidi_stream_is_refused() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
+    send.write_all(&[7, 1, 2, 3, 4, 5]).await.unwrap();
+    assert_refused(&mut send, &mut recv).await;
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn many_extra_streams_are_refused_while_control_flows() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    for i in 0..20u8 {
+        // Far more than MAX_BIDI_STREAMS in total: each refusal gives the
+        // stream credit back.
+        let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
+        send.write_all(&[i, 0xde, 0xad]).await.unwrap();
+        assert_refused(&mut send, &mut recv).await;
+        control_flows(&mut guest, &mut hc, i as u64).await;
+    }
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn silent_stream_is_refused_after_the_timeout_without_holding_up_others() {
+    let wait = Duration::from_secs(2);
+    let host = HostEndpoint::bind_with_stream_kind_timeout(local(), wait).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    let start = tokio::time::Instant::now();
+    // QUIC announces a stream only once data arrives on it or a later one:
+    // `silent` never sends a byte, `loud` makes the host see both.
+    let (mut silent_tx, mut silent_rx) = timed(guest.conn.open_bi()).await.unwrap();
+    let (mut loud_tx, mut loud_rx) = timed(guest.conn.open_bi()).await.unwrap();
+    loud_tx.write_all(&[1]).await.unwrap();
+    assert_refused(&mut loud_tx, &mut loud_rx).await;
+
+    // While the silent stream waits out its timeout: this guest's control
+    // stream works, and a second guest connects and talks.
+    control_flows(&mut guest, &mut hc, 1).await;
+    let (mut other, mut other_hc) = connected(&host, "alice").await;
+    control_flows(&mut other, &mut other_hc, 2).await;
+    assert!(start.elapsed() < wait, "the checks above should not wait for the silent stream");
+
+    assert_refused(&mut silent_tx, &mut silent_rx).await;
+    assert!(start.elapsed() >= wait - Duration::from_millis(200), "refused after {:?}", start.elapsed());
+    control_flows(&mut other, &mut other_hc, 3).await;
+
+    other.endpoint.close().await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn uni_streams_are_never_accepted() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), guest.conn.open_uni()).await.is_err(),
+        "the host must give no uni stream credit"
+    );
+    // Nor does a guest take streams from the host.
+    assert!(tokio::time::timeout(Duration::from_secs(1), hc.conn.open_bi()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(1), hc.conn.open_uni()).await.is_err());
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn host_holds_at_most_max_bidi_streams() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    // The control stream plus MAX_BIDI_STREAMS - 1 extras use up the credit.
+    let mut extras = Vec::new();
+    for _ in 1..MAX_BIDI_STREAMS {
+        extras.push(timed(guest.conn.open_bi()).await.unwrap());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), guest.conn.open_bi()).await.is_err(),
+        "a stream past MAX_BIDI_STREAMS must not open"
+    );
+    // Refused, but this guest ignores the refusal and keeps its sending half
+    // open: the stream still counts, so the credit stays used up.
+    let (send, recv) = &mut extras[0];
+    send.write_all(&[9]).await.unwrap();
+    assert_refused(send, recv).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), guest.conn.open_bi()).await.is_err(),
+        "a refused stream the guest hasn't closed still counts"
+    );
+    // Once the guest closes its side, the credit comes back.
+    drop(extras.remove(0));
+    let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
+    send.write_all(&[9]).await.unwrap();
+    assert_refused(&mut send, &mut recv).await;
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
     host.close().await;
 }

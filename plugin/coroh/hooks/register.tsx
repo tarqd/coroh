@@ -1,0 +1,439 @@
+import type { Register } from 'claude-code'
+
+import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, setCaptureOptions, startCapture, stopCapture } from './capture'
+import { call, daemonStart, daemonStop, ensureDaemon, errorCode, readState, resolveBin, trust } from './daemon'
+import type { Bin } from './daemon'
+import { roomFromState, startFeed } from './feed'
+import type { Transport } from './feed'
+import { guestJoined, runTool } from './guest'
+import { clearLink, kickByName, stop } from './host'
+import { install } from './install'
+import { PANE, S, getLink, getRoom, isLive, setChat, setLink, setRoom, setRows } from './shared'
+import type { $T, Conn } from './shared'
+import { drawPane } from './view'
+
+// coroh: share a Claude Code session over iroh (docs/co-clauding-plan.md,
+// Phase 2). The mod is a client of the local `coroh daemon` (HTTP over its
+// Unix socket); the daemon holds the room.
+//
+//   /coroh share            open a room for this session (prints the ticket)
+//   /coroh join <ticket>    ask to join someone's room (the pane shows the code)
+//   /coroh lock | unlock    host: refuse or allow new requests
+//   /coroh kick <name>      host: remove the one guest of that name
+//   /coroh stop             end this session's room, or leave one
+//   /coroh trust            trust the binary override the last share or join answer named
+//   /coroh install          download the pinned coroh binary (asks twice)
+//   /coroh say <text>       refused: chat goes through the pane
+//
+// Nothing happens while this session neither shares nor is a guest: every
+// hook first runs `init` (which reads only `link` from $.state), then passes
+// straight through. Every command answer is for the person alone
+// (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
+// never peer text and never the typed arguments: whatever is typed after
+// `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
+// install and unlock run only from the person's own Enter or Remote Control
+// (`e.origin`), never from a channel, a peer, a schedule or a plugin.
+//
+// Capture (capture.ts) hears doors `prompt` and `response` only, after the
+// rest of the hook chain has stored the row; the door `tool-result` is never
+// hooked. The pane (view.tsx, actions in host.ts) is the only route for
+// chat, pairing codes, the invite, moderation and the tool results switch.
+//
+// A guest's own Claude reads the shared session through three read-only
+// tools over the guest daemon's row store (guest.ts), registered only while
+// joined and taken off on every end path; it is told of the join and of the
+// end by one fixed appended row each, never by a prompt section.
+
+/**
+ * Whether text typed as `/coroh say <text>` stays out of every model request,
+ * per lane: `idle` typed with no turn running, `busy` typed while a turn runs
+ * (queued, or run at once with `immediate`).
+ *
+ * Observed by crates/coroh-cli/tests/chat_leak.rs on Claude Code 2.1.353,
+ * 2026-12-19 (DESIGN.md §12): on every lane the next model request carries
+ * the typed line (`<command-args>say …</command-args>`), so both are false
+ * and the pane's chat box is the only chat route. Revisit both values
+ * whenever that test fails.
+ *
+ * The mod cannot cheaply tell which lane a command arrived on, so if either
+ * lane is false, `say` refuses on both.
+ */
+const TYPED_SAY_OK = { idle: false, busy: false } as const
+
+const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
+
+// The engine draws an answer under the plugin's name ("coroh: …"), so the
+// texts carry no prefix of their own. NOT_SHARING's token lets the probe
+// find that answer in a request, should one ever carry it.
+export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
+export const USE_PANE = 'use the chat box in the coroh pane'
+export const USAGE = 'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | stop | trust | install'
+
+/**
+ * Where a run may come from to trust a binary, approve a download, open or
+ * join a room, or unlock one: the person's own Enter (`composer`) or their
+ * Remote Control client (`bridge`). A channel message, a peer session, a
+ * schedule, another plugin's `$.command.run`, the SDK or an unstamped line
+ * gets FROM_PERSON_ONLY and changes nothing.
+ */
+const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
+/** The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a room. */
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock']
+export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
+
+const DESCRIPTION = 'Share this session with people over iroh'
+const HINT = 'share | join <ticket> | stop'
+
+/** `session.end` reasons that end the room (sharing is consent for one conversation). */
+const STOP_REASONS = ['clear', 'resume', 'logout', 'prompt_input_exit']
+
+type Answer = { text: string; isTextDisplayOnly: true }
+const answer = (text: string): Answer => ({ text, isTextDisplayOnly: true as const })
+
+let initOnce: Promise<void> | undefined
+
+/** The ticket of a /v1/state answer, into module memory for the pane (never $.state). */
+function keepTicket(st: any): void {
+  if (typeof st?.room?.ticket === 'string') S.ticket = st.room.ticket
+}
+
+/**
+ * Decide the mode from $.state alone: no `link` is `off`. A `link` (a reload
+ * while sharing) restores the role at once and re-attaches in the
+ * background (`reattach`).
+ */
+function init($: $T): Promise<void> {
+  initOnce ??= (async () => {
+    let held
+    try {
+      held = await getLink($)
+    } catch {
+      held = null
+    }
+    if (!held) {
+      S.mode = 'off'
+      return
+    }
+    const view = await getRoom($).catch(() => null)
+    S.mode = view?.role === 'guest' ? 'guest' : 'host'
+    reattach($, held.cursor, held.transport, held.session).catch(() => undefined)
+  })()
+  return initOnce
+}
+
+/**
+ * After a reload: `daemon start` again (idempotent; it hands back the
+ * token), read the state, and resume the view and the feed from the cursor
+ * `link` kept; an `idle` or `ended` daemon means the room is gone. Every
+ * way out that drops the room is `clearLink` with `reload`: a guest's tools,
+ * which this load never held, are registered again and disposed at once.
+ */
+async function reattach($: $T, cursor: number, transport: Transport, session: string): Promise<void> {
+  const drop = () => clearLink($, { reload: true })
+  try {
+    // An untrusted override is dropped here, unnamed: nothing arms `/coroh trust`.
+    const resolved = await resolveBin($)
+    if ('answer' in resolved || (await $.session.id()) !== session) {
+      await drop()
+      await setRoom($, v => (v ? { ...v, state: 'ended', notice: 'the room could not be found again after a reload' } : v))
+      return
+    }
+    const bin = resolved.bin
+    const started = await daemonStart($, bin)
+    if ('answer' in started) {
+      await drop()
+      return
+    }
+    const st = await readState($, started.conn)
+    const live = st && (st.state === 'hosting' || ['connecting', 'pending', 'need_code', 'joined'].includes(st.state))
+    if (!live) {
+      await daemonStop($, bin)
+      await drop()
+      await setRoom($, v => (v ? { ...v, state: 'ended', requests: [], exposure: [], notice: 'the room ended while the mod reloaded' } : v))
+      return
+    }
+    S.conn = started.conn
+    S.bin = bin.path
+    S.mode = st.role === 'guest' ? 'guest' : 'host'
+    keepTicket(st)
+    // What the daemon does not hold (a host's capture health, a guest's
+    // `told`) is carried over from the kept view.
+    const kept = await getRoom($).catch(() => null)
+    const view = roomFromState(st, bin.path, undefined, kept)
+    await setRoom($, () => view)
+    await startFeed($, cursor, transport)
+    if (S.mode === 'host') await resumeCapture($, st)
+    else await guestJoined($)
+  } catch {
+    await drop().catch(() => undefined)
+  }
+}
+
+/** A fresh room: the conn, the mode, the view, `link`, the pane, the feed from after=0. */
+async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: any): Promise<void> {
+  S.conn = conn
+  S.bin = bin.path
+  S.mode = role
+  S.pendingToolResults = false
+  keepTicket(st)
+  const view = roomFromState(st, bin.path)
+  await setRoom($, () => view)
+  await setChat($, () => [])
+  await setRows($, () => [])
+  const sid = await $.session.id()
+  await setLink($, () => ({ socket: conn.socket, session: sid, cursor: 0, transport: 'stream' as const }))
+  try {
+    await $.ui.open({ id: PANE, title: 'coroh' })
+  } catch {
+    // Another surface or plugin holds it; /coroh share can be typed again.
+  }
+  await startFeed($, 0)
+  if (role === 'guest') await guestJoined($).catch(() => undefined)
+}
+
+/** Reattach to this session's live room after `ensureDaemon` found it. */
+async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: any): Promise<void> {
+  S.conn = conn
+  S.bin = bin.path
+  S.mode = role
+  S.pendingToolResults = false
+  keepTicket(st)
+  const kept = await getRoom($).catch(() => null)
+  // A guest's `told` is carried over only from a view of this live room.
+  const same = kept?.role === role && (role === 'host' || kept.state !== 'ended')
+  const view = roomFromState(st, bin.path, undefined, same ? kept : undefined)
+  await setRoom($, () => view)
+  const sid = await $.session.id()
+  const held = await getLink($)
+  const cursor = held?.cursor ?? 0
+  await setLink($, () => ({ socket: conn.socket, session: sid, cursor, transport: held?.transport ?? ('stream' as const) }))
+  try {
+    await $.ui.open({ id: PANE, title: 'coroh' })
+  } catch {
+    // As above.
+  }
+  await startFeed($, cursor, held?.transport ?? 'stream')
+  if (role === 'guest') await guestJoined($).catch(() => undefined)
+}
+
+function ticketAnswer(st: any): string {
+  const ticket = typeof st?.room?.ticket === 'string' ? st.room.ticket : ''
+  return (
+    `this session is shared (an approval room). Ticket: ${ticket}\n` +
+    'Whoever asks to join with it waits until you type the code they read to you into the coroh pane; ' +
+    'anyone you let in can read this conversation since you started sharing. ' +
+    'If Claude is in the middle of a turn, the rest of that turn is shared too.'
+  )
+}
+
+/**
+ * A resolveBin answer as a command answer to the person: an untrusted
+ * override it names is what a following `/coroh trust` trusts. Only the
+ * person's own `/coroh share` and `/coroh join` call this; a re-attach after
+ * a reload shows no answer, so it arms nothing.
+ */
+function named(r: { answer: string; untrusted?: string }): string {
+  if (r.untrusted) S.pendingTrust = r.untrusted
+  return r.answer
+}
+
+async function share($: $T): Promise<string> {
+  const resolved = await resolveBin($)
+  if ('answer' in resolved) return named(resolved)
+  const bin = resolved.bin
+  const got = await ensureDaemon($, bin, 'share')
+  if ('answer' in got) return got.answer
+  if ('attach' in got) {
+    await attach($, 'host', got.conn, bin, got.state)
+    await resumeCapture($, got.state).catch(() => undefined)
+    return ticketAnswer(got.state)
+  }
+  const conn = got.ready
+  // The share point: the newest transcript row now. Nothing before it is
+  // ever read for sending.
+  let anchor: string | undefined
+  try {
+    const last = await $.session.messages({ last: 1 })
+    const id = Array.isArray(last) ? last.at(-1)?.uuid : undefined
+    if (typeof id === 'string' && /^[\x21-\x7e]{1,128}$/.test(id)) anchor = id
+  } catch {
+    anchor = undefined
+  }
+  // Capture is armed from here on (capture.ts): every row after the anchor
+  // is queued, none before it is ever read for sending.
+  armCapture()
+  let r
+  try {
+    r = await call($, conn, 'POST', '/v1/share', anchor === undefined ? {} : { anchor }, 30_000)
+  } catch {
+    stopCapture()
+    return 'the coroh daemon did not answer the share'
+  }
+  if (!r.ok) {
+    stopCapture()
+    const msg = typeof r.json?.error?.message === 'string' ? `: ${r.json.error.message.slice(0, 300)}` : ''
+    return `the share failed (${errorCode(r)})${msg}`
+  }
+  const read = await readState($, conn)
+  const st = read ?? { role: 'host', state: 'hosting', room: { ticket: r.json?.ticket } }
+  if (typeof st?.room?.ticket !== 'string' && typeof r.json?.ticket === 'string') st.room = { ...st.room, ticket: r.json.ticket }
+  try {
+    await begin($, 'host', conn, bin, st)
+  } catch (err) {
+    stopCapture()
+    throw err
+  }
+  await startCapture($, st).catch(() => undefined)
+  return ticketAnswer({ room: { ticket: r.json?.ticket } })
+}
+
+async function join($: $T, ticket: string): Promise<string> {
+  if (!ticket) return 'usage: /coroh join <ticket>'
+  const resolved = await resolveBin($)
+  if ('answer' in resolved) return named(resolved)
+  const bin = resolved.bin
+  const got = await ensureDaemon($, bin, 'join')
+  if ('answer' in got) return got.answer
+  if ('attach' in got) {
+    await attach($, 'guest', got.conn, bin, got.state)
+    return 'this session is already a guest in a room: the coroh pane shows it'
+  }
+  const conn = got.ready
+  let r
+  try {
+    r = await call($, conn, 'POST', '/v1/join', { ticket })
+  } catch {
+    return 'the coroh daemon did not answer the join'
+  }
+  if (!r.ok) {
+    return errorCode(r) === 'bad_ticket' ? 'that is not a coroh ticket' : `the join failed (${errorCode(r)})`
+  }
+  const st = (await readState($, conn)) ?? { role: 'guest', state: 'connecting' }
+  await begin($, 'guest', conn, bin, st)
+  return 'asking to join: the coroh pane shows a pairing code to read to the host'
+}
+
+async function lock($: $T, locked: boolean): Promise<string> {
+  if (S.mode !== 'host' || !S.conn) return 'not sharing'
+  try {
+    const r = await call($, S.conn, 'POST', '/v1/lock', { locked })
+    if (!r.ok) return `the room did not change (${errorCode(r)})`
+  } catch {
+    return 'the coroh daemon did not answer'
+  }
+  return locked ? 'the room is locked: no one new can ask to join' : 'the room is unlocked: anyone with the ticket can ask to join again'
+}
+
+async function run($: $T, args: string, origin: string): Promise<string> {
+  const [verb = '', ...rest] = args.trim().split(/\s+/).filter(Boolean)
+  // `kick` takes the rest of the line as the name (a name may hold spaces).
+  const tail = args.trim().slice(verb.length).trim()
+  if (PERSON_VERBS.includes(verb) && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
+  switch (verb) {
+    case 'say':
+      return SAY_OK ? NOT_SHARING : USE_PANE
+    case 'share':
+      return share($)
+    case 'join':
+      return join($, rest[0] ?? '')
+    case 'lock':
+      return lock($, true)
+    case 'unlock':
+      return lock($, false)
+    case 'kick':
+      return kickByName($, tail)
+    case 'stop':
+      return stop($)
+    case 'trust':
+      return trust($)
+    case 'install':
+      return install($)
+    default:
+      return USAGE
+  }
+}
+
+export const register: Register = (on, options) => {
+  S.options = {
+    bin_path: typeof options.bin_path === 'string' ? options.bin_path : '',
+  }
+  // The default of a fresh share only (capture.ts); a room's own flag is
+  // switched in the pane.
+  setCaptureOptions({ toolResults: options.tool_results === true })
+
+  on('session.start', async ($, e, next) => {
+    // Always queued, never `immediate`, and no switch for it: the chat-leak
+    // probe shows an immediate run's answer goes into the next model request
+    // despite isTextDisplayOnly, while a queued or idle run's does not. The
+    // probe's immediate case loads a test-only fixture plugin instead
+    // (crates/coroh-cli/tests/fixtures/coroh-immediate).
+    await $.command.register({ name: 'coroh', description: DESCRIPTION, argumentHint: HINT })
+    if (S.mode === undefined) await init($)
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    if (!isLive()) return next(e)
+    // `unload` and `other` (a self-restart) leave the room to the lease.
+    if (STOP_REASONS.includes(e.reason) && S.conn) {
+      const conn = S.conn
+      try {
+        await call($, conn, 'POST', '/v1/stop', { reason: e.reason }, 800)
+      } catch {
+        // Best effort: the lease closes it.
+      }
+      await clearLink($).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  // Capture (capture.ts) of the row as stored: `next(e)` first, so a mod
+  // further down that masks a row masks it for guests too, and a row that
+  // was refused (`{ deny }`) or failed (a throw, passed on as it is) is
+  // never captured. The hook hands back exactly what `next` resolved to;
+  // nothing is kept unless this session shares. It is matched to the doors
+  // capture uses, so no other door's row reaches this module. The door
+  // `tool-result` is never hooked: a hook that may run there marks every
+  // tool result of every session `screened_by_plugin` (reference.md,
+  // 2.1.353), and hooks cannot be added or removed after `session.start`;
+  // tool results are read from the transcript instead, per room. The
+  // `.catch` relays the row untouched (replaying `next`'s outcome), so a
+  // fault in capture can neither block nor alter an append.
+  on('session.append', { door: ['prompt', 'response'] }, async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    return appendStored(
+      e,
+      () => next(e),
+      entry => captureAppend($, entry),
+    )
+  }).catch(($, e, next) => next(e))
+  on('session.state', async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    captureStatus($, e.status)
+    return next(e)
+  })
+
+  // Answers its own command: never calls `next`, never sets `context`, and
+  // every answer is for the person alone.
+  on('command.run', { command: 'coroh' }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return answer(await run($, e.args, typeof e.origin?.kind === 'string' ? e.origin.kind : ''))
+  })
+
+  // The guest's three tools (guest.ts). They are registered only while this
+  // session is a joined guest; this hook is the second guard: in any other
+  // mode or state a call answers the fixed `ENDED` and reads nothing. It
+  // never calls `next` (the tool is this mod's own), and a fault answers a
+  // fixed error too.
+  on('tool.run', { tool: ['mcp__coroh__session_search', 'mcp__coroh__session_recent', 'mcp__coroh__session_summary'] }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return runTool($, e as { tool: string } & Record<string, unknown>)
+  }).catch(() => ({ deny: 'the shared session could not be read just now; try again' }))
+
+  // Only this mod's own pane; it reads $.state and nothing else.
+  on('ui.render', { component: 'Pane', requestId: 'coroh' }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return drawPane($, e)
+  })
+}

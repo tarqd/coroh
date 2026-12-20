@@ -1,0 +1,12 @@
+{
+  "name": "coroh",
+  "owner": { "name": "coroh" },
+  "description": "The coroh mod: share a Claude Code session over iroh",
+  "plugins": [
+    {
+      "name": "coroh",
+      "source": "./plugin/coroh",
+      "description": "Share a Claude Code session with people over iroh: they watch and chat; only the host's own input reaches Claude"
+    }
+  ]
+}

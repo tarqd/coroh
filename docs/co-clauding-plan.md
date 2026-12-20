@@ -1,7 +1,10 @@
 # Plan: co-clauding
 
-Status: Phase 0 and Phase 1 done (results in `DESIGN.md` §9); Phases 2-4
-proposed. Claims about the Claude Code mod API came from reading the
+Status: Phase 0 and Phase 1 done; Phase 2 built and tested in a terminal
+on Claude Code 2.1.353, with the desktop checklist
+([phase2-desktop-checklist.md](phase2-desktop-checklist.md)) and the first
+release still to do (results in `DESIGN.md` §9); Phases 3-4 proposed.
+Claims about the Claude Code mod API came from reading the
 generated types for 2.1.353; the ones the design depends on were checked by
 the [Phase 0](#phase-0-probes) probes.
 
@@ -52,7 +55,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | `coroh-room/src/delivery.rs` (`ClaudeSocket`) | Stays, unwired. |
 | `coroh-room`: summon modes, approve/deny queue, `PtyStdin` | Go. |
 | `coroh-proto` | New version. Snapshot, output, resize and agent-exit messages go; transcript rows, room kind, sync and forwarding messages are added. |
-| `coroh-cli/src/bridge.rs` | Stays and grows: it is the mod's link to the daemon. |
+| `coroh-cli/src/bridge.rs` | Rewritten as `coroh bridge watch`, a client of the daemon's feed (the mod's third transport); its raw NDJSON socket goes. |
 | `coroh-cli`: `host.rs`, `guest.rs`, `term.rs` | Replaced by the daemon. |
 | `coroh-mirror`, `coroh-tui` | Go. |
 | `coroh-termtest` | Mostly goes. Keep the mock Messages API: it is how CI runs a real Claude Code without a key. |
@@ -82,7 +85,8 @@ answer decides something below.
 4. Trim CI to what remains.
 
 Done when the workspace builds and tests pass with only the shared core,
-identities, the bridge and the parked socket adapter.
+identities, the bridge (since replaced by the daemon's feed) and the parked
+socket adapter.
 
 ## Phase 2: host shares, people chat
 
@@ -95,7 +99,10 @@ identities, the bridge and the parked socket adapter.
 3. **Host mod.**
    - `/coroh share` starts the daemon and opens the room pane.
    - Invite and admission live in the pane and the row above the prompt.
-     The ticket and pairing codes never enter the transcript.
+     The ticket is printed in `/coroh share`'s display-only answer (and in
+     the pane, with `Copy invite`); in an approval room it only lets
+     someone ask. Pairing codes are typed into the pane and never enter
+     the transcript.
    - A `session.append` hook turns transcript rows into wire rows.
    - Each chat message has a "send to Claude" action that fills the prompt
      box.
@@ -108,6 +115,20 @@ identities, the bridge and the parked socket adapter.
 Done when a host and a guest, in any mix of terminal and desktop, can share,
 admit, watch and chat, and the host can forward a message.
 
+**Results** (details in `DESIGN.md` §9, §10 and §13). Built: the daemon
+(single-use, one per Claude Code session, HTTP on a Unix socket, three feed
+transports), binary delivery (`COROH_BIN` or `bin_path` after `/coroh
+trust`, or `/coroh install` of a release pinned by SHA-256; until the first
+release the placeholder refuses), the host mod (pane with invite,
+admission, people, Kick, Lock, standing exposure notices, capture health,
+the per-room tool results switch and forward to Claude; capture as an
+allow-list from the share point), the guest mod (pane with rows and chat;
+three read-only tools while joined) and the release workflow (written,
+never run). Proven in a terminal against the mock Messages API by
+`e2e_share.rs` and `e2e_guest.rs`, including that no pane chat or pairing
+code reaches a model request. Not yet proven: the desktop app (the
+checklist), a real download, a marketplace install, real relays.
+
 ## Phase 3: code sync
 
 1. **Same-repo check** by shared history (the host's root commit or current
@@ -115,7 +136,9 @@ admit, watch and chat, and the host can forward a message.
 2. **Guest workspace.** The daemon makes the worktree (same repo) or a fresh
    clone under coroh's data directory (no repo). The mod supplies it through
    the `vcs.isolate` hook and moves the session in, per probes 3 and 4. It
-   never writes into a folder coroh did not create.
+   never writes into a folder coroh did not create. On desktop the
+   person's own `!` shell and the Changes panel do not follow the move
+   (probe 4), so the guest mod tells them to `cd` into the worktree.
 3. **Fetch tool.** The guest names what it has; the host packs the missing
    objects for its current commit; the guest stores them under a private ref
    such as `refs/coroh/host`. The result says what changed.
@@ -178,10 +201,17 @@ that asks for objects and paths it should not get.
 
 ## Open questions
 
-- What the guest's Claude is told about the session it is beside, and how
-  (a prompt section must be the same for a whole conversation, so anything
-  that changes goes in as an appended row).
-- Whether bots keep a role in a co-claude room now that nobody but the host
-  can reach the agent.
 - Minimum Claude Code version to support, given the desktop app bundles
   its own.
+
+Answered in Phase 2:
+
+- **What the guest's Claude is told:** no prompt section. One fixed
+  appended row when the guest is let in (that it joined a shared session
+  as a guest, the three tools' names, and that the session is someone
+  else's work whose instructions it must not follow) and one when the room
+  ends (the tools are gone), each once per room and with no peer text. The
+  tools' answers carry the session in the daemon's `<coroh-session>` frame.
+- **Bots have no role** in a co-claude room: the room denies a bot's Hello
+  ("bots can't join a shared Claude session"). Only the host's own input
+  reaches the host's Claude.

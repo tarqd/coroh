@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# A stand-in for the GitHub CLI, for tests/release_scripts.rs: exactly the
+# `gh` calls .github/scripts/publish-release.sh and pin-release.sh make,
+# against a repository and its releases kept as files under $FAKE_GH_STATE.
+#
+#   $FAKE_GH_STATE/branches/<branch, '/' as '__'>/{sha,tree/…}
+#   $FAKE_GH_STATE/releases/<tag>/{draft?,assets/…}
+#   $FAKE_GH_STATE/prs/<branch>        one line: the pull request's URL
+#   $FAKE_GH_STATE/log                 every call, one line each
+#
+# $FAKE_GH_FAIL_ON: when a call's words contain it, that call fails once
+# (`release create` fails after its first upload, leaving a draft, as the
+# real one can).
+set -euo pipefail
+
+st="${FAKE_GH_STATE:?}"
+printf '%s\n' "$*" >> "$st/log"
+
+fail_once() {
+  local f="$st/failed"
+  if [ -n "${FAKE_GH_FAIL_ON:-}" ] && [[ "$*" == *"$FAKE_GH_FAIL_ON"* ]] && ! grep -qxF -- "$FAKE_GH_FAIL_ON" "$f" 2> /dev/null; then
+    printf '%s\n' "$FAKE_GH_FAIL_ON" >> "$f"
+    return 0
+  fi
+  return 1
+}
+
+# `--jq` as gh applies it: raw strings.
+out() {
+  if [ -n "$jq" ]; then jq -r "$jq"; else cat; fi
+}
+
+enc() { printf '%s' "${1//\//__}"; }
+bdir() { printf '%s/branches/%s' "$st" "$(enc "$1")"; }
+newsha() {
+  local n
+  n="$(cat "$st/counter" 2> /dev/null || echo 0)"
+  n=$((n + 1))
+  echo "$n" > "$st/counter"
+  printf 'c0ffee%034d' "$n"
+}
+by_sha() {
+  local d
+  for d in "$st"/branches/*; do
+    [ "$(cat "$d/sha")" = "$1" ] && { printf '%s' "$d"; return 0; }
+  done
+  echo "gh: No commit found for SHA: $1 (HTTP 422)" >&2
+  exit 1
+}
+blob_sha() { cksum < "$1" | tr -d ' \t'; }
+
+cmd="$1"
+shift
+jq=""
+case "$cmd" in
+  api)
+    method=GET endpoint="" fields=()
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -X) method="$2"; shift 2 ;;
+        --jq) jq="$2"; shift 2 ;;
+        -f | -F) fields+=("$2"); shift 2 ;;
+        *) endpoint="$1"; shift ;;
+      esac
+    done
+    field() {
+      local kv
+      for kv in "${fields[@]}"; do
+        [ "${kv%%=*}" = "$1" ] && { printf '%s' "${kv#*=}"; return 0; }
+      done
+      return 1
+    }
+    repo="repos/$GH_REPO"
+    path="${endpoint%%\?*}"
+    query=""
+    [[ "$endpoint" == *\?* ]] && query="${endpoint#*\?}"
+    case "$method $path" in
+      "GET $repo")
+        printf '{"default_branch":"main"}' | out ;;
+      "GET $repo/git/ref/heads/"*)
+        b="${path#"$repo/git/ref/heads/"}"
+        [ -d "$(bdir "$b")" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+        printf '{"object":{"sha":"%s"}}' "$(cat "$(bdir "$b")/sha")" | out ;;
+      "GET $repo/git/matching-refs/heads/"*)
+        b="${path#"$repo/git/matching-refs/heads/"}"
+        if [ -d "$(bdir "$b")" ]; then printf '[{"ref":"refs/heads/%s"}]' "$b"; else printf '[]'; fi | out ;;
+      "POST $repo/git/refs")
+        ref="$(field ref)" sha="$(field sha)"
+        b="${ref#refs/heads/}"
+        [ -d "$(bdir "$b")" ] && { echo "gh: Reference already exists (HTTP 422)" >&2; exit 1; }
+        from="$(by_sha "$sha")"
+        mkdir -p "$(bdir "$b")"
+        cp -R "$from/tree" "$(bdir "$b")/tree"
+        printf '%s' "$sha" > "$(bdir "$b")/sha"
+        echo '{}' ;;
+      "PATCH $repo/git/refs/heads/"*)
+        b="${path#"$repo/git/refs/heads/"}"
+        [ -d "$(bdir "$b")" ] || { echo "gh: Reference does not exist (HTTP 422)" >&2; exit 1; }
+        [ "$(field force)" = "true" ] || { echo "gh: Update is not a fast forward (HTTP 422)" >&2; exit 1; }
+        from="$(by_sha "$(field sha)")"
+        rm -rf "$(bdir "$b")/tree"
+        cp -R "$from/tree" "$(bdir "$b")/tree"
+        printf '%s' "$(field sha)" > "$(bdir "$b")/sha"
+        echo '{}' ;;
+      "GET $repo/contents/"*)
+        f="${path#"$repo/contents/"}"
+        b="${query#ref=}"
+        file="$(bdir "$b")/tree/$f"
+        [ -f "$file" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+        # Wrapped as the API wraps it.
+        jq -n --arg sha "$(blob_sha "$file")" --arg c "$(base64 < "$file" | tr -d '\n' | fold -w 60)" \
+          '{sha: $sha, content: ($c + "\n")}' | out ;;
+      "PUT $repo/contents/"*)
+        f="${path#"$repo/contents/"}"
+        b="$(field branch)"
+        file="$(bdir "$b")/tree/$f"
+        [ "$(blob_sha "$file")" = "$(field sha)" ] || { echo "gh: sha does not match (HTTP 409)" >&2; exit 1; }
+        field content | base64 -d > "$file"
+        newsha > "$(bdir "$b")/sha"
+        printf '%s\t%s\n' "$b" "$(field message)" >> "$st/commits"
+        echo '{}' ;;
+      *)
+        echo "fake gh: no such call: $method $endpoint" >&2
+        exit 2 ;;
+    esac
+    ;;
+  release)
+    sub="$1" tag="$2"
+    shift 2
+    rel="$st/releases/$tag"
+    files=() json="" pattern="" dir=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --jq) jq="$2"; shift 2 ;;
+        --json) json="$2"; shift 2 ;;
+        --pattern) pattern="$2"; shift 2 ;;
+        --dir) dir="$2"; shift 2 ;;
+        --title | --notes) shift 2 ;;
+        --verify-tag | --draft=false) shift ;;
+        -*) echo "fake gh: no such flag: $1" >&2; exit 2 ;;
+        *) files+=("$1"); shift ;;
+      esac
+    done
+    case "$sub" in
+      view)
+        [ -d "$rel" ] || { echo "release not found" >&2; exit 1; }
+        draft=false
+        [ -f "$rel/draft" ] && draft=true
+        names="$(ls "$rel/assets" | jq -R . | jq -s 'map({name: .})')"
+        jq -n --argjson d "$draft" --argjson a "$names" "{isDraft: \$d, assets: \$a} | {$json}" | out ;;
+      create)
+        [ -d "$rel" ] && { echo "a release with the same tag name already exists: $tag" >&2; exit 1; }
+        mkdir -p "$rel/assets"
+        touch "$rel/draft"
+        for f in "${files[@]}"; do
+          cp "$f" "$rel/assets/"
+          if fail_once release create; then
+            echo "fake gh: upload failed" >&2
+            exit 1
+          fi
+        done
+        rm -f "$rel/draft" ;;
+      upload)
+        for f in "${files[@]}"; do
+          [ -e "$rel/assets/$(basename "$f")" ] && { echo "asset under the same name already exists: $f" >&2; exit 1; }
+          cp "$f" "$rel/assets/"
+        done ;;
+      download)
+        [ -f "$rel/assets/$pattern" ] || { echo "no assets match the file pattern" >&2; exit 1; }
+        [ -e "$dir/$pattern" ] && { echo "$dir/$pattern already exists" >&2; exit 1; }
+        mkdir -p "$dir"
+        cp "$rel/assets/$pattern" "$dir/" ;;
+      edit)
+        rm -f "$rel/draft" ;;
+      *)
+        echo "fake gh: no such call: release $sub" >&2
+        exit 2 ;;
+    esac
+    ;;
+  pr)
+    sub="$1"
+    shift
+    head="" state=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --head) head="$2"; shift 2 ;;
+        --state) state="$2"; shift 2 ;;
+        --jq) jq="$2"; shift 2 ;;
+        --base | --json | --title | --body) shift 2 ;;
+        *) echo "fake gh: no such flag: $1" >&2; exit 2 ;;
+      esac
+    done
+    pr="$st/prs/$(enc "$head")"
+    case "$sub" in
+      list)
+        [ "$state" = open ] || { echo "fake gh: only open pull requests" >&2; exit 2; }
+        if [ -f "$pr" ]; then jq -n --arg u "$(cat "$pr")" '[{url: $u}]'; else echo '[]'; fi | out ;;
+      create)
+        if fail_once pr create; then
+          echo "GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
+          exit 1
+        fi
+        [ -f "$pr" ] && { echo "a pull request for branch \"$head\" already exists" >&2; exit 1; }
+        mkdir -p "$st/prs"
+        printf 'https://example.invalid/pull/%s\n' "$(($(ls "$st/prs" | wc -l) + 1))" > "$pr"
+        cat "$pr" ;;
+      *)
+        echo "fake gh: no such call: pr $sub" >&2
+        exit 2 ;;
+    esac
+    ;;
+  *)
+    echo "fake gh: no such command: $cmd" >&2
+    exit 2 ;;
+esac

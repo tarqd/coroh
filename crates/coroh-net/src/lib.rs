@@ -1,16 +1,29 @@
 //! coroh-net: iroh transport.
 //!
 //! Host binds an endpoint and accepts guests; guests dial a [`CorohTicket`].
-//! One connection = one bidirectional QUIC stream carrying length-prefixed
-//! postcard frames ([`coroh_proto::codec`]): guest writes [`GuestMsg`], host
-//! writes [`HostMsg`]. ALPN [`ALPN`].
+//! Each connection's first bidirectional QUIC stream is its **control
+//! stream**, carrying length-prefixed postcard frames
+//! ([`coroh_proto::codec`]): guest writes [`GuestMsg`], host writes
+//! [`HostMsg`]. ALPN [`ALPN`].
 //!
 //! ## Contract
 //! - **Identity**: [`HostConn::peer`] is the remote iroh public key as a
 //!   [`EndpointId`] — authenticated by QUIC/TLS, never taken from a frame.
-//! - **Stream opening**: the guest opens the bi stream and immediately writes
-//!   its `Hello` (QUIC streams are only announced to the acceptor once data is
-//!   sent). The host accepts the first bi stream.
+//! - **Control stream first**: the guest opens a bi stream and immediately
+//!   writes its `Hello` (QUIC streams are only announced to the acceptor
+//!   once data is sent). The host takes the first bi stream as the control
+//!   stream. It has no kind byte: `Hello`'s frame is its first bytes, so any
+//!   version can still read a refusal (coroh-proto's pinned frames).
+//! - **Later bidi streams** start with one **stream-kind byte**, for later
+//!   phases (code sync, port forwarding). Protocol v8 defines no kinds: the
+//!   host reads the byte (at most [`STREAM_KIND_TIMEOUT`]), then resets the
+//!   send half and stops the receive half with [`STREAM_REFUSED`], whatever
+//!   the byte was. A per-connection task does this, so a hostile stream never
+//!   holds up the control stream or other guests.
+//! - **Explicit limits**: the host's endpoint lets a guest hold at most
+//!   [`MAX_BIDI_STREAMS`] bidi streams open at once (control included) and
+//!   no uni streams: **uni streams are never accepted**. A guest's endpoint
+//!   accepts no streams of either kind (the host never opens one).
 //! - **Halves are independent**: `FrameSender`/`FrameReceiver` can be moved to
 //!   separate tasks.
 //! - **Close**: [`FrameSender::finish`] flushes and finishes the send stream;
@@ -41,6 +54,12 @@
 //!   lost, so call [`FrameSender::finish`] first (it waits, bounded, for the
 //!   peer to acknowledge everything written).
 //! - [`GuestConn::endpoint`] must outlive the guest's connection.
+//! - The task refusing a guest's later streams holds a connection handle; it
+//!   is tied to [`HostConn::rx`] (the control stream's receiving half) and
+//!   aborted when that is dropped, so it never keeps a connection alive on
+//!   its own. A refused stream frees its slot once the guest closes its
+//!   side; a guest that never does only uses up its own
+//!   [`MAX_BIDI_STREAMS`].
 
 use std::{
     marker::PhantomData,
@@ -54,17 +73,29 @@ use coroh_proto::{
 };
 use iroh::{
     Endpoint,
-    endpoint::{ConnectionError, PortmapperConfig, ReadError, RecvStream, SendStream, presets},
+    endpoint::{
+        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt,
+        presets,
+    },
 };
 use iroh_tickets::{ParseError, Ticket};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, mpsc},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tracing::{debug, warn};
 
 pub const ALPN: &[u8] = b"coroh/0";
+
+/// Most bidi streams a guest may hold open on the host at once, the control
+/// stream included (QUIC transport limit).
+pub const MAX_BIDI_STREAMS: u32 = 4;
+/// Application error code the host resets and stops a refused stream with.
+pub const STREAM_REFUSED: u32 = 2;
+/// How long the host waits for a later stream's kind byte before refusing
+/// it anyway.
+pub const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a new guest gets to complete the QUIC handshake and open its
 /// stream (i.e. send `Hello`) before the host gives up on it.
@@ -152,7 +183,22 @@ pub struct NetOptions {
     pub no_relay: bool,
 }
 
-async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>) -> Result<Endpoint, NetError> {
+/// How many streams the remote side may open on an endpoint.
+struct StreamLimits {
+    bidi: u32,
+    uni: u32,
+}
+
+/// The host's endpoint: a control stream plus a few refused extras; no uni.
+const HOST_STREAMS: StreamLimits = StreamLimits { bidi: MAX_BIDI_STREAMS, uni: 0 };
+/// A guest's endpoint: the host never opens streams.
+const GUEST_STREAMS: StreamLimits = StreamLimits { bidi: 0, uni: 0 };
+
+async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>, limits: StreamLimits) -> Result<Endpoint, NetError> {
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(limits.bidi))
+        .max_concurrent_uni_streams(VarInt::from_u32(limits.uni))
+        .build();
     let mut builder = if opts.no_relay {
         // Minimal = crypto provider only: no relays, no address lookup.
         Endpoint::builder(presets::Minimal).portmapper_config(PortmapperConfig::Disabled)
@@ -164,6 +210,7 @@ async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>) -> Result<Endpoin
     }
     builder
         .alpns(alpns)
+        .transport_config(transport)
         .bind()
         .await
         .map_err(|e| NetError::Bind(e.to_string()))
@@ -219,6 +266,9 @@ impl<T: serde::Serialize> FrameSender<T> {
 /// Receiving half: reads `T` frames.
 pub struct FrameReceiver<T> {
     stream: RecvStream,
+    /// Host side: the task refusing the connection's later streams. It
+    /// holds a connection handle, so it lives only as long as this half.
+    _streams: Option<AbortOnDrop>,
     _t: PhantomData<fn() -> T>,
 }
 
@@ -226,8 +276,18 @@ impl<T> FrameReceiver<T> {
     fn new(stream: RecvStream) -> Self {
         Self {
             stream,
+            _streams: None,
             _t: PhantomData,
         }
+    }
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -278,9 +338,16 @@ impl Drop for HostEndpoint {
 
 impl HostEndpoint {
     pub async fn bind(opts: NetOptions) -> Result<Self, NetError> {
-        let endpoint = bind_endpoint(&opts, vec![ALPN.to_vec()]).await?;
+        Self::bind_with_stream_kind_timeout(opts, STREAM_KIND_TIMEOUT).await
+    }
+
+    /// [`bind`](Self::bind) with another wait for a later stream's kind
+    /// byte. For tests; everything else uses [`STREAM_KIND_TIMEOUT`].
+    #[doc(hidden)]
+    pub async fn bind_with_stream_kind_timeout(opts: NetOptions, kind_timeout: Duration) -> Result<Self, NetError> {
+        let endpoint = bind_endpoint(&opts, vec![ALPN.to_vec()], HOST_STREAMS).await?;
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
-        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx));
+        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx, kind_timeout));
         Ok(Self {
             endpoint,
             no_relay: opts.no_relay,
@@ -357,12 +424,12 @@ fn loopback_for(sock: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, sock.port())
 }
 
-async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>) {
+async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, kind_timeout: Duration) {
     while let Some(incoming) = endpoint.accept().await {
         let tx = tx.clone();
         tokio::spawn(async move {
             let remote = incoming.remote_addr();
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await {
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming, kind_timeout)).await {
                 Ok(Ok(conn)) => {
                     debug!(peer = %conn.peer, "guest connected");
                     // Receiver gone = host shutting down; dropping closes it.
@@ -376,7 +443,7 @@ async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>) {
     debug!("accept loop ended (endpoint closed)");
 }
 
-async fn handshake(incoming: iroh::endpoint::Incoming) -> Result<HostConn, NetError> {
+async fn handshake(incoming: iroh::endpoint::Incoming, kind_timeout: Duration) -> Result<HostConn, NetError> {
     let conn = incoming
         .await
         .map_err(|e| NetError::Connect(e.to_string()))?;
@@ -392,12 +459,49 @@ async fn handshake(incoming: iroh::endpoint::Incoming) -> Result<HostConn, NetEr
         .accept_bi()
         .await
         .map_err(|e| NetError::Connect(format!("accept_bi from {peer}: {e}")))?;
+    let mut rx = FrameReceiver::new(recv);
+    rx._streams = Some(AbortOnDrop(tokio::spawn(refuse_streams(conn.clone(), peer, kind_timeout))));
     Ok(HostConn {
         peer,
         tx: FrameSender::new(send),
-        rx: FrameReceiver::new(recv),
+        rx,
         conn,
     })
+}
+
+/// Every bidi stream after the control stream: read its kind byte (or give
+/// up after `kind_timeout`), then refuse it (see the contract). Each stream
+/// is handled on its own, so a silent one doesn't delay the next. Ends when
+/// the connection closes.
+async fn refuse_streams(conn: Connection, peer: EndpointId, kind_timeout: Duration) {
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = conn.accept_bi() => match accepted {
+                Ok((send, recv)) => {
+                    streams.spawn(refuse_stream(send, recv, kind_timeout));
+                }
+                Err(e) => {
+                    debug!(%peer, "no more streams: {e}");
+                    break;
+                }
+            },
+            // Reap finished refusals so the set stays small.
+            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+        }
+    }
+}
+
+async fn refuse_stream(mut send: SendStream, mut recv: RecvStream, kind_timeout: Duration) {
+    let mut kind = [0u8; 1];
+    let kind = match tokio::time::timeout(kind_timeout, recv.read(&mut kind)).await {
+        Ok(Ok(Some(1))) => Some(kind[0]),
+        _ => None,
+    };
+    debug!(?kind, "refusing stream (v8 defines no stream kinds)");
+    let code = VarInt::from_u32(STREAM_REFUSED);
+    let _ = send.reset(code);
+    let _ = recv.stop(code);
 }
 
 /// One accepted guest connection, host's view.
@@ -428,8 +532,9 @@ pub async fn dial(
     hello: GuestMsg,
     opts: NetOptions,
 ) -> Result<GuestConn, NetError> {
-    // Guests accept nothing; no ALPNs needed on their endpoint.
-    let endpoint = bind_endpoint(&opts, vec![]).await?;
+    // Guests accept nothing; no ALPNs needed on their endpoint, and the
+    // host may open no streams.
+    let endpoint = bind_endpoint(&opts, vec![], GUEST_STREAMS).await?;
     match dial_on(&endpoint, ticket, &hello).await {
         Ok((conn, tx, rx)) => Ok(GuestConn {
             me: peer_id(&endpoint.id()),

@@ -1,0 +1,840 @@
+//! `coroh daemon`: one detached process per Claude Code session, owning that
+//! session's room, reached by the mod over HTTP/1.1 on a Unix socket.
+//!
+//! - `coroh daemon start --session <id> [--claude-pid <pid>]`: if a daemon
+//!   for the session is live (its lock is held and `/v1/hello` answers with
+//!   the token and the pid from its info file), print its info; else start
+//!   one (`coroh daemon run`, in a new session with `setsid`, stdin and
+//!   stdout null, stderr appended to `<sid>.log`), wait up to 5 s for its
+//!   hello and print it. Either way: exactly one JSON line
+//!   `{"socket","token","pid","version","api","proto"}` and exit 0, where
+//!   `version`, `api` and `proto` are what that daemon's own `/v1/hello`
+//!   answered (an older daemon still running says so). On failure, the
+//!   log's tail on stderr and a non-zero exit.
+//! - `coroh daemon run …` (hidden): the server.
+//! - `coroh daemon stop --session <id>`: `POST /v1/stop` and wait for the
+//!   daemon to exit. No daemon is not an error.
+//!
+//! Files: [`paths`]. Access: the 0700 directory, the 0600 socket, a peer
+//! uid check on accept, and the token: 32 random bytes as hex, made by
+//! `daemon run`, kept in the 0600 info file, required on **every** request
+//! as `x-coroh-token` (missing or wrong: 401 `bad_token`, compared in
+//! constant time). It stops a blind request from another local client; a
+//! process running as the same user can read the info file.
+//!
+//! ## HTTP API (`api` 1)
+//!
+//! JSON bodies (at most 256 KiB, except `POST /v1/rows` at 1 MiB; empty
+//! means `{}`). Errors are `{"error":{"code","message"}}` with 400, 401
+//! `bad_token`, 403 (`host_only`: a host route on a guest daemon;
+//! `guest_only`: a guest route on a host daemon), 404, 409 `wrong_state` (a
+//! route of either role before the daemon has one, while a share is
+//! starting, or after the room ended) or 413 `too_large`. Error messages
+//! are fixed strings or the daemon's own values, never peer text. Peers are
+//! 64-hex endpoint ids. One role per daemon, for its life: `host` (from
+//! `share`) or `guest` (from `join`). Query values are percent-decoded.
+//!
+//! | Route | Request | Answer |
+//! | --- | --- | --- |
+//! | `GET /v1/hello` | | `{version, api, proto, pid, session, role}`; `role` is `none`, `starting` (a share is opening the room), `host` or `guest` |
+//! | `GET /v1/state` | | see "State" |
+//! | `POST /v1/share` | `{name?, no_relay?, anchor?}` | `{ticket, host: {id, identity, name}}`: an approval room of kind `co_claude` with the default identity; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor` (no role taken) |
+//! | `POST /v1/join` | `{ticket, name?, no_relay?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 409 if a role is set or a share is starting |
+//! | `POST /v1/code` | `{code}` | `{ok}`: the join code a `need_code` room asked for; 409 unless the state is `need_code`; 400 `bad_code` |
+//! | `POST /v1/say` | `{text}` | `{ok}`; host or guest; cleaned like any chat line; 400 `command_not_allowed` for a line starting with `/`, `too_long`, `empty`; a guest's 409 unless `joined` |
+//! | `POST /v1/admit` | `{code}` | `{ok}`, or 404 `no_such_request` |
+//! | `POST /v1/reject` | `{peer}` | `{ok}`, or 404 `no_such_request` |
+//! | `POST /v1/kick` | `{peer}` | `{ok}`, or 404 `no_such_peer` |
+//! | `POST /v1/lock` | `{locked}` | `{ok}` |
+//! | `POST /v1/rows` | `{rows: [{id, idx, kind, name?, is_error?, text, truncated?, ts_ms?}]}`, 1 to 64 rows | `{accepted, duplicates, refused: [{i, code}], seq, last_row}` |
+//! | `POST /v1/session` | `{status?, tool_results?}` | `{ok, session: {status, tool_results}}` |
+//! | `GET /v1/chat` | `?after=<seq>&limit=<n>` | `{entries: [{seq, ts, who, from, kind, text, verified}], first, last}`; host or guest |
+//! | `GET /v1/chat/framed` | `?seq=<chat seq>` | `{framed, cut}`; host; 404 `no_such_entry`, 400 `not_forwardable`, 400 `bad_query` |
+//! | `GET /v1/rows` | `?after=<seq>&limit=<n>`, or `?tail=<n>`; `&framed=1` with either | `{rows: [row], first, last}`, plus `framed` when asked; guest |
+//! | `GET /v1/rows/search` | `?q=<text>&limit=<n>` | `{rows: [row + excerpt], total, framed}`; guest |
+//! | `POST /v1/frame` | `{text}` | `{framed}`; guest; 409 until let in |
+//! | `GET /v1/feed` | `?after=<n>`, or `?after=<n>&wait=<s>` | a stream, or one long-poll answer |
+//! | `POST /v1/stop` | `{reason?}` | `{ok}`; then the room ends (`ended` event; a guest leaves politely first, also while pending) and the daemon exits |
+//!
+//! Member: `{peer, identity, kind, name, role}`. Request:
+//! `{peer, identity, kind, name, known}`. Row: `{seq, ts, id, idx, kind,
+//! name?, is_error?, text, truncated}` (`id` lowercase hyphenated; `name`
+//! for `tool` and `tool_result`, `is_error` for `tool_result`).
+//!
+//! **`POST /v1/rows`** (host): `id` is the transcript entry's uuid (32 hex
+//! digits, bare or hyphenated; answered lowercase hyphenated), `idx` the
+//! content block (0 to 65535), `kind` one of `prompt`, `reply`, `tool`,
+//! `tool_result`, `name` required for the two tool kinds, `is_error` for
+//! `tool_result` (default false), `ts_ms` defaulting to the daemon's clock.
+//! A malformed request (not 1 to 64 rows, a row that is not an object, a
+//! missing or mistyped field, `id` missing or not a string, an unknown kind)
+//! is 400 `bad_request` and applies nothing. A row whose `id` is a string
+//! but not a uuid is refused alone (`{i, code: "bad_id"}`) and never reaches
+//! the room; the other rows apply. When no row is left, the room is not
+//! asked and the answer is `accepted: 0`, `duplicates: 0` with the room's
+//! current `seq` and `last_row`. The
+//! daemon cleans first (`clean_block` for prompt, reply and tool result
+//! text; `clean_line` for a tool summary and names), cuts text to its bound
+//! on a character boundary and sets `truncated`, cuts a name past
+//! `TOOL_NAME_MAX` (128) characters to fit with a trailing `…` (an empty
+//! name is still refused, `bad_name`), then hands the room one
+//! batch, which reaches guests as one `Rows` frame. `refused` lists request
+//! indexes (the room's batch indexes mapped back), ascending, with `code`
+//! one of `bad_id`, `tool_results_off`, `bad_name`, `too_long`,
+//! `not_clean`; `seq` is the room's row seq after the batch; `last_row` is
+//! `{id, idx}` or `null`. This answer is the acknowledgement: the host feed
+//! carries no row events.
+//!
+//! **`POST /v1/session`** (host): `status` is `idle`, `busy` or `waiting`;
+//! the given fields are merged into the room's session state, which guests
+//! receive. Tool results going on puts up the `tool_results` exposure
+//! notice; going off takes it down.
+//!
+//! **`GET /v1/chat`**: the daemon's chat store (the newest 1000 entries):
+//! entries with `seq > after` (default 0), oldest first, at most `limit`
+//! (default and cap 200). `first`/`last` are the oldest and newest seq held
+//! (0 when empty): `after + 1 < first` is a gap, and `last` equal to the
+//! last entry received means caught up. Entry fields are the chat event's
+//! without `n` and `t`. It answers after the room ended too; 409 with no
+//! room. A guest's store is filled from the host's chat history and live
+//! chat, each entry with the `verified` its signature check gave.
+//!
+//! **`GET /v1/chat/framed?seq=<n>`** (host): the only way a chat line
+//! becomes text for the host's Claude. `seq` missing or not a whole number
+//! is 400 `bad_query`; a seq the chat store doesn't hold is 404
+//! `no_such_entry`; a system line, a line with no sender, or the host's own
+//! line is 400 `not_forwardable`. `framed` is
+//! `coroh_room::delivery::SocketMessage::framed` of the line
+//! (`<coroh-message from="NAME" peer="PEERHEX8">`, the text, `</coroh-message>`;
+//! the name cleaned, every coroh tag look-alike in the text escaped), after
+//! the cut: at most `FORWARD_MAX_CHARS` (2000) characters of the text, and
+//! when it was longer a last line `[cut]` and `cut: true`. It answers after
+//! the room ended too; 409 with no role or while starting; 403 `host_only`
+//! on a guest.
+//!
+//! **`POST /v1/join`** answers at once and dials in the role's own task; a
+//! dial failure ends the role (`ended`, reason `failed`). The state then
+//! follows the connection: `connecting`, `pending` (an approval room: tell
+//! the host the code in `join`), `need_code` (a join-code room: `POST
+//! /v1/code`, then `connecting` again), `joined` (a `chat` room, made by
+//! `coroh host`, is joined too and simply has no rows), `ended`.
+//!
+//! **`GET /v1/rows`** (guest): rows with `seq > after` (default 0), oldest
+//! first, at most `limit` (default 200, cap 500) and 1 MiB of text (always
+//! at least one). `first`/`last` are the oldest and newest seq held (0 when
+//! empty). The store holds the newest 2000 rows and 8 MiB of text, in
+//! memory only; a row whose seq is not above the newest held is ignored.
+//! `?tail=<n>` instead: the newest `n` rows (clamped to 1 to 500), oldest
+//! first, at most 1 MiB of text counted from the newest backwards (always
+//! at least one); `limit` is ignored, and `tail` with `after` is 400
+//! `bad_query`. With `framed=1` (`framed=0` or no `framed`: none; any
+//! other value is 400 `bad_query`) the answer also carries `framed`: the
+//! `<coroh-session host="NAME">` block a search answer has (the same entry
+//! format and escaping, one builder), one entry per row returned, each
+//! row's text cut to 2000 characters (`…` where cut), the whole block at
+//! most 60,000 characters (`store::FRAMED_ROWS_MAX_CHARS`) with the oldest
+//! rows left out first; the newest row returned is always in it. It is what
+//! the guest's recent-rows tool returns and what its summary reads.
+//!
+//! **`GET /v1/rows/search`** (guest): `q` is 1 to 200 characters (else 400
+//! `bad_query`), matched case-insensitively against row text and tool
+//! names; newest first, at most `limit` (default 20, cap 50); `total`
+//! counts every match. A row's `text` is at most 2000 characters around
+//! its first match (the text's start when only the name matched), with
+//! `excerpt: true` when cut. `framed` is the model-facing block:
+//! `<coroh-session host="NAME">`, one entry per row (`[seq] kind name:
+//! text`, later lines of the text indented two spaces, `…` where cut),
+//! `</coroh-session>`; the host name attribute-escaped (`&`, `"`, `<`, `>`)
+//! and every `<coroh…`/`</coroh…` look-alike between the tags escaped, so
+//! row text can't close the block or open a look-alike. An empty result is
+//! still a block.
+//!
+//! **`POST /v1/frame`** (guest): `{text}` → `{framed}`, the same
+//! `<coroh-session host="NAME">` block (one builder, `store::session_block`)
+//! around the text cleaned with `clean_block`, for the guest's session
+//! summary. 400 `bad_request` if `text` is missing or not a string; 409
+//! `wrong_state` until the host has been proven (let in once); it answers
+//! after the role ended too; 403 `guest_only` on a host.
+//!
+//! ### State
+//!
+//! `GET /v1/state` answers at once.
+//! - No role, or a share starting: `{role: "none"|"starting", state:
+//!   "idle"|"starting", room: null, me: null, host: null, members: [],
+//!   requests: [], cursor, chat_seq: 0, exposure: []}`.
+//! - Host: `{role: "host", state: "hosting"|"ended", room: {kind:
+//!   "co_claude", locked, ticket}, me, host: {id, identity, name},
+//!   members[], requests[], cursor, chat_seq, exposure[], session: {status,
+//!   tool_results}, row_seq, last_row, anchor}`. `session`, `row_seq` and
+//!   `last_row` are read from the room loop (the last values read, once the
+//!   room has ended). `anchor` is the string `share` was given (1 to 128
+//!   printable ASCII characters, no space; opaque to the daemon: the newest
+//!   transcript id at share time), or `null`; fixed for the room's life,
+//!   never sent to guests, and absent from a guest's state.
+//! - Guest: `{role: "guest", state: "connecting"|"pending"|"need_code"|
+//!   "joined"|"ended", room: {kind: "co_claude"|"chat", locked} | null, me,
+//!   host: {id, identity, name} | null, join: {code, host_name} | null,
+//!   members[], requests: [], cursor, chat_seq, exposure: [], session,
+//!   row_first, row_seq, last_row: null, ended: {reason, detail?} | null}`.
+//!   `room`, `me` and `host` are set once let in (`host.identity` is the
+//!   one the host proved for this connection); `join` while `pending`;
+//!   `row_first`/`row_seq` are the oldest and newest row seq in the guest's
+//!   store; `members` is emptied when it ends. `ended.detail` is a fixed
+//!   sentence for `failed`, or the host's (cleaned, capped) deny or kick
+//!   reason.
+//! - `exposure` is the standing list of exposure notices, `[{code, text,
+//!   ts}]`, one entry per code with the newest `ts`: `shared` (until the room
+//!   ends), `admitted` (each admit renews it; until the room ends),
+//!   `unlocked` (until the room is locked again), `tool_results` (until they
+//!   are turned off). `[]` with no role, once the room has ended, and always
+//!   on a guest.
+//! - `cursor` is the feed's newest `n`.
+//!
+//! ## Feed
+//!
+//! Events, each with a daemon-wide `n` ([`feed`] has the ring rules):
+//! - `{"n","t":"chat","seq","ts","who","from","kind","text","verified"}`
+//!   (`kind` `human` or `system`; `verified`: a signature that checks out),
+//! - `{"n","t":"presence","members":[…]}`,
+//! - `{"n","t":"requests","requests":[…]}`,
+//! - `{"n","t":"room","locked"}`,
+//! - `{"n","t":"notice","text","exposure"?,"code"?}`: `exposure: true` and a
+//!   `code` (`shared`, `admitted`, `unlocked`, `tool_results`, as in State)
+//!   when guests can now read more; always announced,
+//! - `{"n","t":"ended","reason"}`: a host's reason is the `/v1/stop`
+//!   reason, `room_closed`, `lease`, `no_role`, `claude_exited` or
+//!   `signal`; a guest's is `denied`, `kicked`, `host_closed`, `left` (its
+//!   own `/v1/stop`), `failed` (a dial or connection failure, or a host that
+//!   broke the protocol's bounds), or the daemon's own `lease`,
+//!   `claude_exited`, `signal`;
+//! - guest daemons only: `{"n","t":"row","row":{…}}` (one per row, backlog
+//!   and live alike), `{"n","t":"session","status","tool_results"}`,
+//!   `{"n","t":"join","state","code"?,"host_name"?}` (`state` `pending`
+//!   with the code and the host's name, `need_code`, or `joined`), and
+//!   `{"n","t":"kicked","reason"}` (before its `ended`).
+//!
+//! The host feed carries no `row` and no `session` events: the host's
+//! client is their source, `/v1/rows` and `/v1/session` answer them, and
+//! `/v1/state` serves `session`, `row_seq` and `last_row`.
+//!
+//! **What a guest daemon does with what the host sends** (all of it is
+//! untrusted on this machine): the connection checks every row frame
+//! (`check_rows` on a live batch, `Row::check` on backlog rows, seqs above
+//! every seq seen, at most 500 backlog rows and 2 MiB plus one 256 KiB
+//! chunk of backlog text, no backlog after its `done` chunk, no rows in a
+//! `chat` room) and a violation ends the role with `failed`; names are
+//! cleaned to one line and cut to 32 characters, the pairing code to 16,
+//! notices and kick or deny reasons to 200, before they reach state or the
+//! feed; chat text is cleaned like any chat line; no error message from a
+//! guest daemon repeats host text; rows never touch disk, and nothing in
+//! them is run or followed. The only routes that reach the host are `say`,
+//! `code` and leaving.
+//!
+//! **Stream** (`?after=<n>`, chunked NDJSON): first, at once,
+//! `{"t":"open","cursor":<newest n>}`; then `{"t":"reset"}` if `after` is
+//! absent or not answerable from the ring, else every event after it; then
+//! live events, with `{"t":"hb"}` every 15 s; `{"t":"reopen"}` ends it after
+//! 3 MiB or 8 minutes. A subscriber that falls 1024 lines behind is dropped.
+//!
+//! **Long-poll** (`?after=<n>&wait=<s>`, `s` capped at 25): one JSON body,
+//! `{"events":[…],"cursor":<n>,"reset":false}` as soon as there is an event
+//! after `after` (at most 256 events or 1 MiB; `cursor` is the last `n`
+//! returned), else after `wait` seconds with no events (`cursor` = `after`).
+//! `after` absent or not answerable: `{"events":[],"cursor":<newest>,"reset":true}`
+//! at once.
+//!
+//! **Attaching.** A client's first attach after `daemon start` uses
+//! `after=0`, not an absent `after`: an absent `after` is answered with a
+//! reset, which would skip the `shared` notice; `after=0` replays everything
+//! while the ring still holds event 1. On a reset: read `/v1/state`, then
+//! `/v1/chat?after=<the last chat seq it has>` until `last` is reached, then
+//! (guest) `/v1/rows?after=<the last row seq it has>` the same way, then
+//! re-attach from the state's `cursor`, dropping any chat entry or row
+//! whose seq it already has.
+//!
+//! **`coroh bridge watch`** (`bridge.rs`) is a stream client of this feed
+//! for readers that can only spawn a process (the mod's third transport,
+//! after the stream and long-poll): `--socket`, the token from the info
+//! file (`--token-file`), `--after` (default 0). It prints each event line
+//! as written, never `open`, `hb` or `reopen`, prints a reset as
+//! `{"t":"reset","cursor":<the open line's cursor>}`, re-opens from the
+//! last `n` printed, and exits 0 after `ended`.
+//!
+//! ## Lifetime
+//!
+//! The daemon exits on `POST /v1/stop`; when the room ends by itself, after
+//! a 30 s linger; when no role is taken within 60 s of start; on the
+//! **lease**: a role is set and for 2 minutes there was no open feed
+//! response (stream, or a pending long-poll) and no authenticated request,
+//! which ends the room (guests get a clean close) and exits at once; and,
+//! with `--claude-pid`, when that process has been gone 60 s (checked every
+//! 5 s). SIGTERM and SIGINT end it too. Every exit pushes the `ended`
+//! event first (with no role too, unless the role had already ended),
+//! closes the room (endpoint close, 3 s at most; a guest says `Bye`
+//! first), gives feed readers up to 2 s to take the event (serving while a
+//! feed response is open, or one ended without the event under 1 s ago,
+//! so a reader re-opening after `reopen` or in its first backoff still
+//! gets it), removes the socket and the info file, and releases the lock. All of this applies to
+//! a guest daemon as to a host: a guest's role ending by itself (refused,
+//! kicked, the host closing, a failure) lingers 30 s like a room that
+//! closed.
+//!
+//! No request waits on a room being opened: `share` marks the role
+//! `starting` under a short lock and opens the room (binding the endpoint,
+//! and up to 5 s waiting for a home relay) without it, so `hello` and
+//! `state` answer at once meanwhile. The start runs in its own task, so a
+//! client hanging up mid-share still leaves a room (read `/v1/state`).
+//!
+//! Test-only environment overrides, read once at start: `COROH_LEASE_MS`,
+//! `COROH_START_WINDOW_MS`, `COROH_LINGER_MS`, `COROH_CLAUDE_GONE_MS`,
+//! `COROH_SHARE_DELAY_MS` (a pause before a share opens its room),
+//! `COROH_GUEST_QUEUE_BYTES` (each guest's outbound byte budget, default
+//! `host::GUEST_QUEUE_BYTES`), `COROH_NO_RELAY=1` (every `share` and `join`
+//! as if it asked `no_relay: true`: direct and loopback addresses only, so
+//! a test can run the mod, which never asks for it, on loopback; it can
+//! only make a room harder to reach), and the feed's (see [`feed`]).
+
+mod feed;
+mod guest_role;
+mod host_role;
+pub(crate) mod http;
+mod paths;
+mod store;
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use hyper::{Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+
+use crate::keyfile;
+use paths::Paths;
+
+#[derive(clap::Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub cmd: DaemonCmd,
+}
+
+#[derive(Subcommand)]
+pub enum DaemonCmd {
+    /// Start this session's daemon (or find the running one) and print how
+    /// to reach it as one JSON line.
+    Start {
+        /// The Claude Code session id.
+        #[arg(long)]
+        session: String,
+        /// End when this process has been gone a minute.
+        #[arg(long)]
+        claude_pid: Option<i32>,
+    },
+    /// The daemon itself (`start` runs it).
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        claude_pid: Option<i32>,
+    },
+    /// Stop this session's daemon (ending its room).
+    Stop {
+        #[arg(long)]
+        session: String,
+    },
+}
+
+pub async fn run(a: DaemonArgs) -> Result<()> {
+    match a.cmd {
+        DaemonCmd::Start {
+            session,
+            claude_pid,
+        } => start(&session, claude_pid).await,
+        DaemonCmd::Run {
+            session,
+            claude_pid,
+        } => serve(session, claude_pid).await,
+        DaemonCmd::Stop { session } => stop(&session).await,
+    }
+}
+
+// ---------------------------------------------------------------- client side
+
+/// How to reach a daemon (its info file, plus what `start` prints).
+#[derive(Debug)]
+struct Info {
+    socket: String,
+    token: String,
+    pid: u64,
+}
+
+fn read_info(paths: &Paths) -> Option<Info> {
+    let text = std::fs::read_to_string(&paths.json).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(Info {
+        socket: v["socket"].as_str()?.to_string(),
+        token: v["token"].as_str()?.to_string(),
+        pid: v["pid"].as_u64()?,
+    })
+}
+
+/// The session's daemon, if it holds the lock and answers hello with the
+/// token from its info file and the pid in it: its info and its hello body.
+async fn live(paths: &Paths) -> Option<(Info, Value)> {
+    if !paths::lock_held(paths).ok()? {
+        return None;
+    }
+    let info = read_info(paths)?;
+    let (status, v) = http::request(
+        std::path::Path::new(&info.socket),
+        Method::GET,
+        "/v1/hello",
+        &info.token,
+        None,
+    )
+    .await
+    .ok()?;
+    (status == StatusCode::OK && v["pid"].as_u64() == Some(info.pid)).then_some((info, v))
+}
+
+/// The line `start` prints: how to reach the daemon, and the version, api
+/// and proto it reported itself (not this binary's: they differ after an
+/// update while an older daemon still runs).
+fn print_info((info, hello): &(Info, Value)) {
+    println!(
+        "{}",
+        json!({
+            "socket": info.socket,
+            "token": info.token,
+            "pid": info.pid,
+            "version": hello["version"],
+            "api": hello["api"],
+            "proto": hello["proto"],
+        })
+    );
+}
+
+async fn start(session: &str, claude_pid: Option<i32>) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    let paths = Paths::for_session(session)?;
+    if let Some(found) = live(&paths).await {
+        print_info(&found);
+        return Ok(());
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&paths.log)
+        .with_context(|| format!("opening {}", paths.log.display()))?;
+    let exe = std::env::current_exe().context("finding the coroh binary")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "run", "--session", session]);
+    if let Some(pid) = claude_pid {
+        cmd.args(["--claude-pid", &pid.to_string()]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe and touches no memory of ours.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()
+                .map(drop)
+                .map_err(std::io::Error::from)
+        });
+    }
+    let mut child = cmd.spawn().context("starting the daemon")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(found) = live(&paths).await {
+            print_info(&found);
+            return Ok(());
+        }
+        // It ended: maybe another start won the race; else it failed.
+        let gone = child.try_wait()?.is_some();
+        if gone || Instant::now() >= deadline {
+            if gone && let Some(found) = live(&paths).await {
+                print_info(&found);
+                return Ok(());
+            }
+            let tail = log_tail(&paths, 20);
+            eprintln!("{tail}");
+            bail!("the daemon didn't start (log: {})", paths.log.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn log_tail(paths: &Paths, n: usize) -> String {
+    let text = std::fs::read_to_string(&paths.log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+async fn stop(session: &str) -> Result<()> {
+    let paths = Paths::for_session(session)?;
+    let Some(info) = read_info(&paths).filter(|_| paths::lock_held(&paths).unwrap_or(false)) else {
+        eprintln!("coroh: no daemon is running for this session");
+        return Ok(());
+    };
+    match http::request(
+        std::path::Path::new(&info.socket),
+        Method::POST,
+        "/v1/stop",
+        &info.token,
+        Some(&json!({ "reason": "stop" })),
+    )
+    .await
+    {
+        Ok((StatusCode::OK, _)) => {}
+        Ok((status, v)) => bail!("the daemon refused to stop ({status}): {v}"),
+        Err(e) => {
+            eprintln!("coroh: no daemon is answering for this session ({e:#})");
+            return Ok(());
+        }
+    }
+    // Wait for it to finish cleaning up.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while paths::lock_held(&paths)? {
+        if Instant::now() >= deadline {
+            bail!(
+                "the daemon (pid {}) is still running 10 s after stop",
+                info.pid
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("coroh: daemon stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- server side
+
+/// Timings, with the test overrides applied.
+struct Config {
+    lease: Duration,
+    start_window: Duration,
+    linger: Duration,
+    claude_gone: Duration,
+    claude_poll: Duration,
+    share_delay: Duration,
+    guest_queue_bytes: usize,
+    no_relay: bool,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        let ms = |k: &str, default: u64| {
+            Duration::from_millis(
+                std::env::var(k)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(default),
+            )
+        };
+        let claude_gone = ms("COROH_CLAUDE_GONE_MS", 60_000);
+        Config {
+            lease: ms("COROH_LEASE_MS", 120_000),
+            start_window: ms("COROH_START_WINDOW_MS", 60_000),
+            linger: ms("COROH_LINGER_MS", 30_000),
+            claude_gone,
+            claude_poll: Duration::from_secs(5).min(claude_gone / 4),
+            share_delay: std::env::var("COROH_SHARE_DELAY_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_millis),
+            guest_queue_bytes: std::env::var("COROH_GUEST_QUEUE_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(crate::host::GUEST_QUEUE_BYTES),
+            no_relay: std::env::var("COROH_NO_RELAY").is_ok_and(|v| v == "1"),
+        }
+    }
+}
+
+/// Why the daemon ends.
+#[derive(Debug)]
+pub(crate) enum Exit {
+    Stop(String),
+    /// The room loop ended by itself (linger first).
+    RoomEnded,
+    Linger,
+}
+
+/// The daemon's role. One room per daemon.
+pub(crate) enum RoleState {
+    None,
+    /// A share is opening the room (without holding the role lock).
+    Starting,
+    Host(Box<host_role::HostRole>),
+    /// A guest of someone else's room (`POST /v1/join`).
+    Guest(Box<guest_role::GuestRole>),
+}
+
+impl RoleState {
+    fn name(&self) -> &'static str {
+        match self {
+            RoleState::None => "none",
+            RoleState::Starting => "starting",
+            RoleState::Host(_) => "host",
+            RoleState::Guest(_) => "guest",
+        }
+    }
+}
+
+/// How long a reader whose feed response ended without `ended` has to
+/// come back for it once the daemon is ending: `bridge watch` re-opens at
+/// once after `reopen` and 0.5 s after a broken response, and a long-poll
+/// client polls again at once.
+const READER_GAP: Duration = Duration::from_secs(1);
+/// The longest an ending daemon waits for its readers to take `ended`.
+const DRAIN_MAX: Duration = Duration::from_secs(2);
+
+/// When the mod was last attached (the lease).
+pub(crate) struct Activity {
+    last: Mutex<Instant>,
+    open: AtomicUsize,
+    /// When a feed response last ended without handing over an `ended`
+    /// event (a stream's `reopen`, a subscriber dropped for lag, a client
+    /// hanging up, every other long-poll answer): its reader may be
+    /// coming back.
+    left_early: Mutex<Option<Instant>>,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Activity {
+            last: Mutex::new(Instant::now()),
+            open: AtomicUsize::new(0),
+            left_early: Mutex::new(None),
+        })
+    }
+
+    pub fn touch(&self) {
+        *self.last.lock().unwrap() = Instant::now();
+    }
+
+    /// Held for as long as a feed response is open.
+    pub fn open(self: &Arc<Self>) -> OpenGuard {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        OpenGuard {
+            activity: self.clone(),
+            took_ended: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether an ending daemon should keep serving for its readers: a feed
+    /// response is open, or one ended without `ended` under `gap` ago.
+    fn readers_due(&self, gap: Duration) -> bool {
+        self.open.load(Ordering::SeqCst) > 0
+            || self.left_early.lock().unwrap().is_some_and(|t| t.elapsed() < gap)
+    }
+
+    /// How long nobody has been attached; `None` while a feed is open.
+    fn detached_for(&self) -> Option<Duration> {
+        if self.open.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        Some(self.last.lock().unwrap().elapsed())
+    }
+}
+
+pub(crate) struct OpenGuard {
+    activity: Arc<Activity>,
+    took_ended: Arc<AtomicBool>,
+}
+
+impl OpenGuard {
+    /// Set once the response has handed its reader an `ended` event.
+    pub fn took_ended(&self) -> Arc<AtomicBool> {
+        self.took_ended.clone()
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let a = &self.activity;
+        a.touch();
+        // Before `open` falls: a drain always sees one or the other.
+        if !self.took_ended.load(Ordering::SeqCst) {
+            *a.left_early.lock().unwrap() = Some(Instant::now());
+        }
+        a.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Shared by every request.
+pub(crate) struct Daemon {
+    pub session: String,
+    pub token: String,
+    pub pid: u32,
+    pub feed: Arc<feed::Feed>,
+    pub role: tokio::sync::Mutex<RoleState>,
+    pub has_role: AtomicBool,
+    /// The daemon is ending: a share that finishes now hands its room to
+    /// the shutdown rather than serving it.
+    pub closing: AtomicBool,
+    pub activity: Arc<Activity>,
+    pub exit: mpsc::UnboundedSender<Exit>,
+    /// Test only: a pause before a share opens its room.
+    pub share_delay: Duration,
+    /// Each guest's outbound byte budget (`COROH_GUEST_QUEUE_BYTES` in tests).
+    pub guest_queue_bytes: usize,
+    /// Test only (`COROH_NO_RELAY=1`): every share and join without relays.
+    pub no_relay: bool,
+}
+
+async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
+    let cfg = Config::from_env();
+    let paths = Paths::for_session(&session)?;
+    let lock = paths::lock(&paths)?;
+    // We hold the lock, so a socket file here is a dead daemon's.
+    let _ = std::fs::remove_file(&paths.sock);
+    let listener = tokio::net::UnixListener::bind(&paths.sock)
+        .with_context(|| format!("binding {}", paths.sock.display()))?;
+    std::fs::set_permissions(&paths.sock, std::fs::Permissions::from_mode(0o600))?;
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    let d = Arc::new(Daemon {
+        session: session.clone(),
+        token: token.clone(),
+        pid: std::process::id(),
+        feed: Arc::new(feed::Feed::new(feed::Limits::from_env())),
+        role: tokio::sync::Mutex::new(RoleState::None),
+        has_role: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
+        activity: Activity::new(),
+        exit: exit_tx.clone(),
+        share_delay: cfg.share_delay,
+        guest_queue_bytes: cfg.guest_queue_bytes,
+        no_relay: cfg.no_relay,
+    });
+    let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+    let started = Instant::now();
+    keyfile::write_private(
+        &paths.json,
+        &json!({
+            "pid": d.pid,
+            "version": env!("CARGO_PKG_VERSION"),
+            "socket": paths.sock,
+            "token": token,
+            "started": crate::lineio::now_ms(),
+        })
+        .to_string(),
+    )?;
+    let server = tokio::spawn(http::serve(listener, d.clone()));
+    tracing::info!(pid = d.pid, "daemon up");
+
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut claude_checked = Instant::now();
+    let mut claude_gone_since: Option<Instant> = None;
+    // `POST /v1/stop` (a guest's `ended` says `left` then).
+    let mut stopped = false;
+    let reason: String = loop {
+        tokio::select! {
+            e = exit_rx.recv() => match e {
+                Some(Exit::Stop(r)) => {
+                    stopped = true;
+                    break r;
+                }
+                Some(Exit::RoomEnded) => {
+                    let tx = exit_tx.clone();
+                    let linger = cfg.linger;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(linger).await;
+                        let _ = tx.send(Exit::Linger);
+                    });
+                }
+                Some(Exit::Linger) => break "room_closed".into(),
+                None => break "stop".into(),
+            },
+            _ = sigint.recv() => break "signal".into(),
+            _ = sigterm.recv() => break "signal".into(),
+            _ = tick.tick() => {
+                let has_role = d.has_role.load(Ordering::SeqCst);
+                if !has_role && started.elapsed() >= cfg.start_window {
+                    break "no_role".into();
+                }
+                if has_role && d.activity.detached_for().is_some_and(|t| t >= cfg.lease) {
+                    break "lease".into();
+                }
+                if let Some(pid) = claude_pid
+                    && claude_checked.elapsed() >= cfg.claude_poll
+                {
+                    claude_checked = Instant::now();
+                    if process_alive(pid) {
+                        claude_gone_since = None;
+                    } else if claude_gone_since.get_or_insert_with(Instant::now).elapsed() >= cfg.claude_gone {
+                        break "claude_exited".into();
+                    }
+                }
+            }
+        }
+    };
+    tracing::info!(%reason, "daemon ending");
+
+    // End the room: the ended event first, so a reader sees why. A share
+    // still opening its room finishes first (it gives up within ~5 s).
+    d.closing.store(true, Ordering::SeqCst);
+    let wait_until = Instant::now() + Duration::from_secs(8);
+    let mut role = loop {
+        let role = d.role.lock().await;
+        if !matches!(*role, RoleState::Starting) || Instant::now() >= wait_until {
+            break role;
+        }
+        drop(role);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    match &mut *role {
+        RoleState::Host(h) => {
+            if !h.ctl.mirror.lock().unwrap().ended {
+                d.feed.push(http::ended_event(&reason));
+            }
+            h.end().await;
+        }
+        // Leaves politely (also while pending); `ended` first unless the
+        // role had already ended by itself.
+        RoleState::Guest(g) => g.end(if stopped { "left" } else { &reason }).await,
+        // No room, but a reader (`coroh bridge watch`, the mod) still
+        // learns that the daemon is going and why (`no_role` among others).
+        RoleState::None | RoleState::Starting => {
+            d.feed.push(http::ended_event(&reason));
+        }
+    }
+    drop(role);
+    // Give readers a moment to take the `ended` event: a long-poll answers
+    // with it, and a stream reader that has it hangs up. One whose last
+    // response ended without it (a `reopen`, a drop for lag, a long-poll
+    // answer) is re-opening or in its first backoff, so serve on until it
+    // has been gone `READER_GAP`.
+    let drain_until = Instant::now() + DRAIN_MAX;
+    while d.activity.readers_due(READER_GAP) && Instant::now() < drain_until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.abort();
+    let _ = std::fs::remove_file(&paths.sock);
+    let _ = std::fs::remove_file(&paths.json);
+    drop(lock);
+    Ok(())
+}
+
+/// Whether `pid` exists (it may belong to another user).
+fn process_alive(pid: i32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(e) => e != rustix::io::Errno::SRCH,
+    }
+}

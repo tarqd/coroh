@@ -9,9 +9,13 @@ Claude Code session, connected over iroh. The plan, its decisions and its
 phases are in [docs/co-clauding-plan.md](docs/co-clauding-plan.md). This file
 says what is decided and what is built; it does not repeat the plan.
 
-Phase 0 (probes) and Phase 1 (clear the ground) are done. What is built today
-is the shared core: identities, admission, chat, the bridge, and a line-mode
-CLI standing in for the mod and daemon that Phase 2 adds.
+Phase 0 (probes) and Phase 1 (clear the ground) are done. Phase 2 (host
+shares, people chat) is built and tested on Claude Code 2.1.353 in a
+terminal, against a mock Messages API: the mod (`plugin/coroh`), the
+per-session daemon, binary delivery and the release workflow (written,
+never run). What only a person at the desktop app can check is listed in
+[docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md). macOS
+and Linux only.
 
 The old design (a read-only terminal mirror of the host's agent plus a group
 chat, with `@claude` summoning) and its mod, TUI, PTY mirror and end-to-end
@@ -51,24 +55,31 @@ Decisions that came later:
   browser defers to the system, and a coroh-owned guest client for people
   without Claude Code. See [Later](docs/co-clauding-plan.md#later).
 
-## 4. Architecture (planned)
+## 4. Architecture (built for Phase 2)
 
 ```
 host's Claude Code                         guest's Claude Code
-  coroh mod  ── bridge socket ──┐       ┌── bridge socket ──  coroh mod
+  coroh mod  ── daemon socket ──┐       ┌── daemon socket ──  coroh mod
                                 │       │
                          coroh daemon ─ iroh ─ coroh daemon
-                         (room, gix)           (worktree, gix)
+                         (room)                (row store)
 ```
 
-- The **mod** draws the room pane and the row above the prompt, turns
-  transcript rows into wire rows (host), and offers the guest's tools.
+- The **mod** ([plugin/coroh](plugin/coroh)) is the entry point on both
+  sides: the `/coroh` command, the room pane and a status line, capture of
+  transcript rows into wire rows (host), and the guest's tools (guest). It
+  is only an HTTP client of its own local daemon; nothing it does is on the
+  wire.
 - The **daemon** runs detached (a mod reload doesn't end the room), owns the
-  iroh endpoint, the [`Room`](crates/coroh-room/src/lib.rs) state machine and
-  git transfer (`gix`), and listens on a Unix socket in a private directory.
-- The **bridge** is the mod's link to the daemon (§8).
-
-None of this is built yet; Phase 2 adds the daemon and the mod.
+  iroh endpoint and the [`Room`](crates/coroh-room/src/lib.rs) state
+  machine (host) or the guest's connection and row store (guest), and
+  listens on a Unix socket in a private directory
+  ([daemon/mod.rs](crates/coroh-cli/src/daemon/mod.rs)).
+- The mod's feed of room events arrives by an HTTP stream, long-poll on the
+  same route, or the spawned `coroh bridge watch`, in that order of
+  preference (§8).
+- Still planned: git transfer with `gix` in the daemon (Phase 3) and port
+  forwarding (Phase 4).
 
 ## 5. What is built today
 
@@ -77,18 +88,31 @@ None of this is built yet; Phase 2 adds the daemon and the mod.
 | [coroh-proto](crates/coroh-proto/src/lib.rs) | Wire types, codec, signatures, text cleaning. |
 | [coroh-net](crates/coroh-net/src/lib.rs) | iroh transport: tickets, the host endpoint, dialing, framed streams. |
 | [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
-| [coroh-cli](crates/coroh-cli/src/main.rs) | The `coroh` binary: identities, saved rooms, known peers, `host`, `join`, the bridge. |
-| [coroh-testkit](crates/coroh-testkit/src/lib.rs) | Dev-only: a mock Messages API, a throwaway Claude Code home, a PTY driver. |
+| [coroh-cli](crates/coroh-cli/src/main.rs) | The `coroh` binary: identities, saved rooms, known peers, `host`, `join`, the daemon and its feed client (`coroh bridge watch`). |
+| [coroh-testkit](crates/coroh-testkit/src/lib.rs) | Dev-only: a mock Messages API, a throwaway Claude Code home, a PTY driver, an HTTP client over a Unix socket. |
+| [plugin/coroh](plugin/coroh) | The Claude Code mod: hooks module `hooks/register.tsx` and its siblings (daemon client, feed, capture, pane, host actions, guest tools, install), its own tests, and a [README](plugin/coroh/README.md). |
 
-Each crate's `lib.rs` (or `main.rs`) module doc is its contract.
+Each crate's `lib.rs` (or `main.rs`) module doc is its contract; the mod's
+is the head comment of each file in `plugin/coroh/hooks`.
 
 **Commands** (`coroh --help` is authoritative): `coroh id` (identities),
 `coroh room` (saved rooms, which keep their ticket), `coroh peer` (labels
 for other people's identities), `coroh host`, `coroh join <ticket> [code]`,
-and the hidden `coroh bridge watch`.
+`coroh daemon start|stop` (the per-session daemon, §8), and the hidden
+`coroh bridge watch`.
 
-**Line mode (interim).** Until the mod exists, `coroh host` and `coroh join`
-are a plain line interface, so the room can be used and tested end to end:
+**The mod's command** (`/coroh`, never registered `immediate`; every
+answer display-only, a fixed sentence plus host-owned values): `share`,
+`join <ticket>`, `lock`, `unlock`, `kick <name>`, `stop`, `trust`,
+`install`; `say` refuses and points at the pane. Chat, pairing codes, the
+invite, moderation (Reject, Kick, Lock) and the tool results switch live
+in the pane. The [README](plugin/coroh/README.md) is the person-facing
+summary.
+
+**Line mode (kept as a test and fallback interface).** `coroh host` and
+`coroh join` stay a plain line interface over the same room code, so the
+room can be used and tested end to end without Claude Code (`coroh join`
+refuses a room the daemon hosts for a Claude session):
 
 - stdin: each line is a chat line or a `/command` (the host's `/help` lists
   them).
@@ -97,10 +121,10 @@ are a plain line interface, so the room can be used and tested end to end:
   (continuation lines indented), `* text` for system lines (joins, leaves,
   kicks, lock), `- text` for notices meant only for you (command replies,
   join requests, the new join code).
-- stderr: status, prefixed `coroh:` (the ticket, the bridge socket path,
-  "joined as …", "session ended.").
+- stderr: status, prefixed `coroh:` (the ticket, and with `--join-code`
+  the code, "hosting as …", "joined as …", "session ended.").
 - Stdin EOF stops input but keeps the session. Ctrl-C or SIGTERM ends it:
-  the host closes the room and removes the bridge directory; a guest says
+  the host closes the room; a guest says
   goodbye. A kicked or refused guest exits 1, and so does one whose host
   ended the session before letting it in; a joined guest whose host ended
   the session exits 0. Ctrl-C while waiting to be let in withdraws and
@@ -146,11 +170,11 @@ The full rules are the module doc of
   and lines per message are capped, chat is rate-limited per identity, and
   the log keeps `LOG_CAP` entries (constants in coroh-room).
 
-## 7. Wire protocol v7 (built)
+## 7. Wire protocol v8 (built)
 
 [coroh-proto](crates/coroh-proto/src/lib.rs): postcard frames, length
-prefixed, on one bidirectional QUIC stream per guest (ALPN in
-[coroh-net](crates/coroh-net/src/lib.rs)). Versions must match exactly
+prefixed, on each guest's **control stream**: the first bidirectional QUIC
+stream it opens (ALPN in [coroh-net](crates/coroh-net/src/lib.rs)). Versions must match exactly
 (`PROTO_VERSION`). `GuestMsg::Hello` (variant 0, `proto` its first field)
 and `HostMsg::Denied` (variant 1) never move or change shape, so any version
 can say why it refuses another; every other variant may be renumbered on a
@@ -163,9 +187,40 @@ bump. A proto unit test pins both.
   `RoomState`; after that `Chat`, `Presence`, `RoomState`, `Typing`,
   `Notice`. Admission frames: `Pending` (pairing code), `NeedCode`,
   `Denied`, `Kicked`, and `JoinRequests` (host's own client only).
-- **Room kind** (`RoomKind`): `Chat` today; `CoClaude` is reserved for
-  Phase 2's shared sessions. A client that can't handle the kind it joined
-  leaves; this build's `coroh join` refuses anything but `Chat`.
+- **Room kind** (`RoomKind`): `Chat` (what `coroh host` makes) or
+  `CoClaude` (a shared Claude Code session, Phase 2). A client that can't
+  handle the kind it joined leaves; `coroh join` refuses anything but
+  `Chat`. Bots can't join a `CoClaude` room.
+- **Transcript rows** (`CoClaude` only). A `Row` is one content block of
+  one transcript entry: prompt, reply, tool call summary, or tool result.
+  Live rows travel as `Rows`, one frame per batch the host's client hands
+  the room (one `POST /v1/rows`): at most `ROW_BATCH_MAX` (64) rows and
+  `ROW_BATCH_BYTES` (2 MiB) of text, seqs ascending, never empty
+  (`coroh_proto::check_rows`). A joiner gets `Session`, then its backlog as
+  `RowHistory` (byte-bounded chunks, the last marked `done`). `Session` is
+  idle, busy or waiting, and whether tool results are shared; turning that
+  on never sends earlier ones. Rows are host-sequenced in their own space
+  and unsigned, as trustworthy as the host; their size and cleanliness
+  bounds are `coroh_proto::Row::check` (layout-keeping `text::clean_block`),
+  and a guest hangs up on a frame that fails them. The room keeps a bounded
+  row log, dedupes on the entry id and block index, and reports per batch
+  what it accepted, counted as a duplicate or refused (coroh-room
+  `Room::host_rows`).
+- **Guest queues:** each guest's outbound queue on the host is bounded by
+  frames (`GUEST_QUEUE`, 256) and by bytes of frame cost
+  (`GUEST_QUEUE_BYTES`, 8 MiB: row text plus a per-row overhead). A guest
+  whose next frame would pass either bound is evicted as too slow; a frame
+  into an empty queue is always taken. Broadcast frames are shared between
+  guests, not copied.
+- **Streams:** any bidi stream after the control stream starts with one
+  stream-kind byte. v8 defines no kinds, so the host refuses every such
+  stream (reset and stop with `STREAM_REFUSED`). The host's endpoint allows
+  `MAX_BIDI_STREAMS` bidi streams per guest and no uni streams; a guest's
+  endpoint accepts none. Later phases keep the control-stream framing and
+  the kind-byte rule, but new stream kinds (Phase 3 sync, Phase 4
+  forwarding) come with a `PROTO_VERSION` bump, because versions must match
+  exactly. `MAX_BIDI_STREAMS = 4` and the guest endpoint's zero stream
+  limits will need raising for port forwarding.
 - **Signed chat:** each line is signed by its sender over
   `"coroh-msg-v2" ‖ room ‖ sender endpoint ‖ seq ‖ text`, with `seq` going up
   per endpoint. The room relays signatures untouched and refuses text the
@@ -174,23 +229,60 @@ bump. A proto unit test pins both.
 - v7 dropped the recipient from chat lines and signatures, and everything
   that served the terminal mirror and `@claude` delivery (snapshots, output,
   resize, agent exit, delivery status, summon), and added the room kind to
-  `Welcome`. Phase 2 adds transcript rows; Phase 3 sync messages; Phase 4
-  forwarding.
+  `Welcome`. v8 added transcript rows, session state and the stream
+  contract; Phase 3 adds sync, Phase 4 forwarding.
+- Nothing on the wire changed after v8 in Phase 2: the mod, the guest tools
+  and `framed` on `GET /v1/rows` are HTTP between a mod and its own daemon.
 
-## 8. Bridge (built; grows in Phase 2)
+## 8. The daemon and its feed client (built)
 
-[bridge.rs](crates/coroh-cli/src/bridge.rs): `coroh host` listens on a Unix
-socket in a fresh 0700 directory (removed when the session ends) and prints
-its path on stderr. Newline-delimited JSON; the client's first line is its
-request, dispatched on `t`. Today there is one request, `watch` (every kept
-chat entry after `after`, then live ones); anything else is closed without a
-reply. Only what every guest sees crosses the bridge, never host-only
-notices. `coroh bridge watch` is the client (`--socket`, default
-`$COROH_BRIDGE`), kept as the fallback for probe 2.
+**The daemon**: `coroh daemon start --session <id>` starts one detached
+daemon per Claude Code session (or finds the live one) and prints one JSON
+line with its socket, token, pid and versions. The mod talks to it over
+HTTP/1.1 on that Unix socket. What it serves, in short (the routes, state
+and event shapes, feed and attach rules and lifetime are the module doc of
+[daemon/mod.rs](crates/coroh-cli/src/daemon/mod.rs); this file doesn't
+copy them):
 
-Phase 2 makes it the mod's link to the daemon: write requests (send a line,
-admit, kick, …) and maybe HTTP framing, since a mod can reach a Unix socket
-over HTTP (§12).
+- **Host:** share (with an opaque `anchor`, the id of the newest transcript
+  row at share time, kept for the room's life and served by `/v1/state`, so
+  a reloaded mod knows the share point), say, admit, reject, kick, lock,
+  stop, state, transcript rows (`POST /v1/rows`, whose answer is the
+  acknowledgement: the host feed carries no row or session events), session
+  state (`POST /v1/session`), chat recovery after a feed reset
+  (`GET /v1/chat`), and `GET /v1/chat/framed`, the text a guest's line
+  becomes for the host's Claude.
+- **Guest** of someone else's room (`POST /v1/join` with the ticket,
+  `POST /v1/code` for a join-code room, say, stop): it keeps the host's rows
+  in memory (capped like the room's own log) and serves them:
+  `GET /v1/rows` (after a seq, or the newest `tail`, with an optional
+  `framed` block), `GET /v1/rows/search` (with `framed`), and
+  `POST /v1/frame`, which wraps given text (the guest's summary) in the
+  same block.
+- **Every frame a model sees is built by the daemon**, once per kind: the
+  `<coroh-message …>` a forwarded chat line becomes, and the
+  `<coroh-session host="…">` block of every guest tool's answer. The mod
+  passes them on untouched and has no escaping code of its own.
+- **Single-use.** One role and one room per daemon, never reused: after the
+  room ends the daemon lingers 30 s (its `/v1/hello` still names the old
+  role) and exits. The mod decides on `/v1/state`'s `state`, never the
+  hello's role, and before a new share or join it runs `daemon stop` and
+  then `daemon start` whenever that state is `ended`.
+- A room no mod is attached to ends after 2 minutes (the lease), for a
+  guest as for a host. A route of the other role answers 403 `host_only` or
+  `guest_only`. Every request carries the token.
+
+**`coroh bridge watch`** ([bridge.rs](crates/coroh-cli/src/bridge.rs),
+hidden) is a client of that feed and the mod's third transport, after the
+HTTP stream and long-poll: the mod spawns it and reads its stdout.
+`--socket` is the daemon socket, `--token-file` the daemon's info file
+(the token never goes on the command line), `--after` the resume point
+(default 0). It prints every feed event as the daemon wrote it, one line
+each, never `open`, `hb` or `reopen`; a reset is printed as
+`{"t":"reset","cursor":<n>}`. It re-opens after each response from the
+last event printed, exits 0 after `ended` or when its reader hangs up, and
+exits 1 on a refused token or a daemon gone for 10 s. `coroh host` no
+longer serves the raw NDJSON chat socket it had before.
 
 ## 9. Phases
 
@@ -200,8 +292,8 @@ The phases, their steps and their "done when" are in
 - **Phase 0, probes:** done; results below.
 - **Phase 1, clear the ground:** done. Terminal sharing, summon and delivery
   are gone; proto v7 carries the room kind; CI runs what remains.
-- **Phase 2, host shares, people chat:** the daemon, binary delivery, the
-  host and guest mods, guest tools.
+- **Phase 2, host shares, people chat:** built; results below. The
+  desktop checklist and the first release are left.
 - **Phase 3, code sync:** same-repo check, the guest's worktree, fetch and
   peek tools, staleness, history.
 - **Phase 4, port forwarding:** explicit per port, raw TCP over iroh, shown
@@ -219,10 +311,10 @@ the mock Messages API.
 | 4 | Following a session into a worktree; resume | `claude --worktree NAME --resume ID` reopened in the copy (`vcs.isolate` asked again, copy reused); `claude --continue` reopened in the original folder. A dirty copy asks keep/remove on exit; a clean one is released. | PTY runs. | Resume on desktop. |
 | 5 | Delivering and running the daemon binary | A plugin's `bin/` is on the Bash tool's PATH but not on `$.process.run`'s; a copy into the plugin data folder ran after restoring its exec bit (`$.fs.copy` drops it); a detached child outlived Claude Code. | Probe mod `env` and `bin-bash` scenarios, PTY runs. | Marketplace install. |
 | 6 | Does `gix` cover pack, ingest, worktree, status | Status matched `git status` (modified, deleted, added, untracked) on a clone of a mid-sized repo, in about 60 ms; the spike wrote packs for 20, 200 and 2000 commits next to git's. | gix-spike, `cmp.sh` (the saved outputs are identical). | Ingest and worktree checkout results were not kept; delta quality against git's packs; very large repos. |
-**On the desktop app.** The probe mod was installed at user scope and typed
-by hand into a Code session of the desktop app (same day, same version, real
-model, one Mac). Slash commands had to be typed there: a `/probe` line sent
-from another session arrived as ordinary text.
+**On the desktop app (Phase 0).** The probe mod was installed at user
+scope and typed by hand into a Code session of the desktop app (same day,
+same version, real model, one Mac). Slash commands had to be typed there:
+a `/probe` line sent from another session arrived as ordinary text.
 
 - **Probe 1:** the pane is placed as a docked tab and its chat field takes
   typed text.
@@ -241,22 +333,191 @@ from another session arrived as ordinary text.
   login shell's full PATH. A plugin's `bin/` is still not on it, and
   `$.fs.copy` still drops the exec bit.
 
+**Phase 2 results** (Claude Code 2.1.353, terminal, mock Messages API; §13
+lists the tests): a host shares by `/coroh share`, lets a guest in by the
+pairing code typed into the pane, chats both ways, forwards a guest's line
+into their own prompt box and sends it with Enter, kicks, unlocks and
+stops; `/clear` ends the room; a mod hot reload keeps the room and resumes
+capture with nothing sent twice; a prompt entered while a turn runs is
+captured once; tool results reach guests only after the host's two presses,
+and only for later calls; a guest's own Claude reads the session only
+through the three tools, which exist only while it is in the room. No chat
+line or pairing code reached any model request except the one line the
+host forwarded. Not verified: anything on the desktop app
+([docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md)), a
+real download (no release has been made: the release workflow has never
+run), a marketplace install, and real relays (every test runs on loopback
+without one).
+
 ## 10. Security
 
 - **Admission is the boundary.** Being admitted means being trusted to read
   (plan decision "Trust"). Approval, signed identities, kick and lock are
-  the controls (§6).
-- The ticket is not a secret in approval rooms; in join-code rooms the code
-  is, and it rotates on every kick.
+  the controls (§6). Rooms the mod opens are approval rooms only.
+- **The ticket is not a secret** in an approval room: holding it only lets
+  you ask. `/coroh share` prints it in its display-only answer, so it is in
+  the host's transcript as a command answer (which the model does not
+  read), and the pane prints it with a `Copy invite` button. A guest's typed
+  `/coroh join <ticket>` does reach the guest's own model (§12). In a
+  join-code room (`coroh host --join-code`) the code is the secret, and it
+  rotates on every kick.
+- **Pairing codes and chat never enter a transcript.** Whatever is typed
+  after `/coroh` reaches the model (§12), so codes and chat are typed only
+  into the pane's inputs; `/coroh say` refuses. Command answers are fixed
+  sentences plus host-owned values (the ticket, counts, the local daemon's
+  own error text, the binary's path), never peer text.
+- **Person-only verbs.** `share`, `join`, `trust`, `install` and `unlock`
+  run only from the person's own Enter or their Remote Control (origin
+  `composer` or `bridge`); from a channel, a peer session, a schedule, the
+  SDK or another plugin they answer a fixed refusal and change nothing.
+  `lock`, `stop` and `kick` only narrow or end a room and run from any
+  origin.
 - Peer text is untrusted everywhere it is shown: the room sanitizes names
-  and lines, the CLI strips control characters before printing, and guests
-  verify every signed line.
-- The bridge socket's directory mode (0700) is its only access control.
-- Planned: rows pass `$.session.redact` before leaving the host; tool
-  results are off unless the host turns them on; peek tools refuse paths
-  that lead outside the project; forwarded ports are explicit and checked on
-  every stream; the share prompt says plainly that a guest becomes
-  "localhost" to a forwarded server.
+  and lines, the CLI strips control characters before printing, guests
+  verify every signed line, and the pane is never sent to a model.
+- **The daemon socket: same-uid socket trust plus the token.** Its
+  directory is 0700 (checked with `lstat`: a real directory, ours, mode
+  exactly 0700), the socket and info file are 0600, and the daemon drops
+  connections from other uids. The token (32 random bytes, required on
+  every request, compared in constant time) stops a blind request, such as
+  a `curl --unix-socket` the host's own Claude might run; it does not stop
+  a same-uid process that first reads the info file, where the token is
+  kept so `daemon start` can hand it to a reloaded mod. The token and the
+  ticket are never kept in the mod's `$.state`.
+- **Other mods are in the same trust domain.** An installed mod that hooks
+  `http.fetch` can read and rewrite the coroh mod's daemon traffic (token
+  included), as it can any mod's; coroh does not try to defend against
+  another mod the person installed.
+- **Exposure changes are always announced, and stay in view.** Every
+  change that lets guests read more puts a feed notice marked
+  `exposure: true` with a `code`, and stands in `GET /v1/state`'s
+  `exposure` list (one entry per code), so a feed reset or a mod reload
+  can't lose it; the pane draws them above everything else and they never
+  scroll away: `shared` ("sharing this session: anyone you admit can read
+  this conversation from this point on, including the rest of a turn that
+  is running now", until the room ends), `admitted` ("a guest was let in:
+  they can read this conversation since you started sharing", until the
+  room ends), `unlocked` (until the room is locked again) and
+  `tool_results` ("tool results are now shared with guests", until they
+  are turned off). A guest admitted later reads the backlog since the share
+  point, so no consent text says "from now on".
+- **Sharing during a running turn is allowed, and shares the rest of that
+  turn**: its later replies and tool summaries are captured, because
+  sharing is "from the share point on". The share answer and the `shared`
+  notice say so.
+- **What leaves the host is an allow-list, and it fails closed**
+  ([plugin/coroh/hooks/capture.ts](plugin/coroh/hooks/capture.ts), one
+  file, reviewed alone). Capture takes the row **as stored, after the rest
+  of the hook chain** (`next(e)` first), so a mod further down that masks a
+  row masks it for guests too, and a row refused or failed is never sent.
+  Only the person's own prompt (door `prompt`, origin `composer` or
+  `bridge`, not `isMeta`) and the main loop's response (door `response`,
+  origin `model`: its text, and one-line summaries of its tool calls, with
+  paths shown relative to the project root or as a basename outside it)
+  make wire rows. Every other door (`command`, so a typed `/coroh …` line
+  and its answer, `queue`, `delivery`, `attachment`, `hook-context`,
+  `compaction`, `note`, `notice`, `tool-message`), every other origin,
+  every `isMeta` row and every subagent row make none; thinking and media
+  blocks are dropped. Capture starts at the share point: armed after the
+  newest row's id is read as the anchor and before the share is opened, it
+  never reads existing rows for sending (the `/coroh share` command row
+  itself lands after that point, so only the door keeps it out). After a
+  reload it backfills from the daemon's `last_row`, else the anchor,
+  through `$.session.messages({ after })`; those rows carry no door or
+  origin, so only assistant rows are backfilled. With neither, or when the
+  read is denied, it restarts at the newest row and backfills nothing: rows
+  may be lost, none from before the share can leak. The mod does nothing
+  while not sharing.
+- **Capture health is shown.** Rows that do not reach guests (an id that
+  is not a uuid, a row the daemon refused, a batch dropped on a 4xx, rows
+  held when a 401 stopped capture, rows over the queue's cap) are counted
+  in the pane, and while capture has stopped in an open room a standing
+  line and the status row say guests no longer receive the conversation.
+- **Tool results are per room, by the host's own press,** read from the
+  transcript. Off by default; the pane's switch takes two presses to turn
+  on (the first says what it exposes), and the `tool_results` option is
+  only the default of a new room. The door `tool-result` is **never
+  hooked**: a hook that may run there marks every tool result of every
+  session `screened_by_plugin`, and hooks can't be added or removed after
+  `session.start`. Instead, while the room's switch is on, capture reads
+  the results of the tool calls it has already sent from the transcript
+  (user-role messages only, matched by `tool_use_id`), so no row is ever
+  marked `screened_by_plugin` and nothing from before the switch is sent.
+  The daemon's room refuses tool result rows while its own flag is off.
+- **Redaction has limits.** Every text passes `$.session.redact` in pieces
+  of at most 100,000 characters before it is posted; a piece that rejects
+  withholds the whole row ("[withheld: could not be checked for secrets]").
+  It is lexical and best effort, masks credentials only, and works piece
+  by piece (a secret with no whitespace across a piece boundary could be
+  split). Tool names are cleaned and cut, not redacted.
+- **Forward to Claude passes the daemon's frame untouched and never
+  submits.** The only path from a guest's words to the host's Claude is the
+  host pressing `to Claude` beside a line: the mod fetches
+  `GET /v1/chat/framed` and puts that text in the host's own prompt box
+  with `$.prompt.fill`, byte for byte, and calls nothing that submits; the
+  host reads it and presses Enter. A guest can never reach the host's
+  Claude, files or shell.
+- **A guest daemon treats everything the host sends as untrusted.** The
+  connection checks every row frame against the protocol's bounds (per-row
+  checks, seqs that only go up, a backlog of at most 500 rows and 2 MiB plus
+  one chunk, nothing after its last chunk, no rows in a chat room) and hangs
+  up on a violation. Host-chosen short strings (names, the pairing code,
+  notices, kick and deny reasons) are cleaned to one line and capped before
+  they reach state or the feed; chat keeps its signature check and an
+  unverified line is shown flagged; no error message from the guest daemon
+  repeats host text (a failure is a fixed sentence). The `framed` block
+  escapes the host name as an attribute and every `<coroh…`/`</coroh…`
+  look-alike in row text and tool names, so row text can't close the block
+  or open another. Rows stay in memory and nothing in them is run or
+  followed.
+- **The guest's Claude reads the session only through three tools**
+  (search, recent rows, a summary on the guest's own model), read-only, over
+  the guest daemon's row store, registered only while the guest is joined
+  and taken off on every end path. Each returns the daemon's frame
+  unchanged; a failed read or a failed `/v1/frame` returns a fixed error,
+  never raw text or the model's own output. It is told of the join and the
+  end by one fixed appended row each, with no peer text. "The room's chat
+  is not available to you" in the tool descriptions is a convention, not a
+  boundary: the guest's own Claude, being the same uid, can reach the guest
+  daemon's socket (the token file is readable to it).
+- **The mod runs only a binary the person chose.** It resolves the coroh
+  binary as `COROH_BIN`, then the `bin_path` option, then the file
+  `/coroh install` put in the plugin's data folder. An override must be an
+  absolute path and runs only after `/coroh trust` (no argument: it trusts
+  the path the last `/coroh share` or `/coroh join` answer named to the
+  person; kept in `$.store` `trusted_bins`); until then the answer names the
+  path and nothing runs. Only such an answer arms `trust`: the re-attach
+  after a reload, which shows no answer, drops the room on an untrusted
+  path and arms nothing. The reason:
+  observed on Claude Code 2.1.353 (`claude -p --plugin-dir`, a fresh
+  config folder), a project's `.claude/settings.json` `env` block does set
+  `COROH_BIN` for the mod (`$.env.get` read the project's value), so a cloned
+  repository could point the mod at its own program. `pluginConfigs` in the
+  project's `.claude/settings.json` or `.claude/settings.local.json` did not
+  reach `register`'s options, while the same entry in user settings did, so
+  `bin_path` is user-set today; it is still gated in case that changes. (A
+  `-p` run skips the folder-trust prompt; interactively the project's `env`
+  applies once the folder is trusted.)
+- **Release binaries are pinned by SHA-256 from the same workflow run.**
+  [release.yml](.github/workflows/release.yml) builds the four binaries,
+  publishes them, and writes the mod's `release.ts` from the digests of
+  those same artifacts (nothing is downloaded back to be hashed); every
+  action it uses is pinned to a commit SHA, and only its last two jobs
+  (publish, pin) can write. A re-run never replaces a published binary:
+  an asset the release already has must be byte for byte the run's file. `/coroh install` downloads only over https (`curl --proto =https
+  --proto-redir =https --tlsv1.2`), after a consent line and a second
+  `/coroh install`, checks the pinned SHA-256 before the file is made
+  executable and renamed into place (a mismatch is deleted), and the
+  installed file is hashed again before each daemon start. **The
+  placeholder release refuses to install:** until the first release the
+  committed `release.ts` names version `0.0.0-dev` on the reserved host
+  `coroh.invalid`, and while it does `/coroh install` answers a fixed
+  sentence, keeps no consent and runs no process, and only `COROH_BIN` can
+  name a binary.
+- Planned: peek tools refuse paths that lead outside the project;
+  forwarded ports are explicit and checked on every stream; the share
+  prompt says plainly that a guest becomes "localhost" to a forwarded
+  server.
 
 ## 11. Parked: the Claude inbox-socket adapter
 
@@ -313,6 +574,124 @@ examples of host and guest mods):
 - Mod UI (panes, the row above the prompt) is drawn from plugin state and is
   never sent to the model.
 - Mods load with `--plugin-dir` (and from a marketplace install).
+- Text typed as a mod command's arguments reaches the model on every lane
+  (Claude Code 2.1.353, checked by
+  [chat_leak.rs](crates/coroh-cli/tests/chat_leak.rs)): typed idle or
+  queued mid-turn, the next request carries the line as
+  `<command-args>…</command-args>`; the display-only answer stays out on
+  those lanes, but an `immediate` command's answer goes in too. So
+  `/coroh say` refuses, chat goes through the pane, `/coroh` is never
+  registered `immediate` (the probe's immediate case loads a test-only
+  fixture plugin, `crates/coroh-cli/tests/fixtures/coroh-immediate`), and
+  `/coroh join <ticket>` puts the ticket in the guest's next request.
+- A hooks module may import sibling files statically (`./daemon`);
+  `claude plugin validate` follows the imports and lists the `$` calls each
+  sibling makes. It reads a `$.state` reference only in the file that makes
+  the atom, and follows `$` past an import only into a function
+  declaration, so plugin/coroh keeps every state read and write in
+  `hooks/shared.ts` as `function` helpers.
+- `$.process.run`'s `env` is set over Claude Code's own environment (the
+  types), so `COROH_RUNTIME_DIR`, `COROH_CONFIG_DIR` and `COROH_LOG` reach
+  `coroh daemon start` with nothing passed.
+- `on` works only in `register` or while one of the plugin's own
+  `session.start` hooks runs; a later call throws, and a registration has
+  only `.catch`, so a hook can never be removed (the types; no test here
+  checks it). A hook that must not run all the time (the door
+  `tool-result`, below) therefore cannot be hooked "while needed" either.
+- `$.ui.copy({ text, surface })` answers `{ isCopied }` and, in a
+  terminal, writes as `/copy` does (the types). **Unverified in the real
+  engine:** the mod's tests answer `ui.copy` with a stand-in hook
+  (plugin/coroh/tests/host.test.tsx), no e2e test presses `Copy invite`,
+  and whether it reaches the clipboard on desktop is item 12 of the
+  [desktop checklist](docs/phase2-desktop-checklist.md).
+- Under `claude plugin test`, a `$.http.stream` whose `http.fetch` a test
+  hook answers arrives as one piece, and a rejection nothing handled fails
+  the file ("the file ran to its end"), so every background loop in the mod
+  ends in a `.catch`. A test file imports its own instance of each hooks
+  module (state set by a test call is not what the loaded mod sees), and
+  the `$` a test gets has no `env`, `process`, `fs`, `store` or `http`: the
+  mod's tests answer those through the hooks they register.
+
+Found in Phase 0 (§9 has the table, the probes and the desktop notes): a
+plugin's `bin/` is not on `$.process.run`'s PATH and `$.fs.copy` drops the
+exec bit; a detached child outlives Claude Code; a mod's EnterWorktree call
+goes through with no dialog, and the engine repeats the `branch` the mod's
+`vcs.isolate` answer gives without checking it; on desktop the person's own
+`!` shell does not follow the move, and a slash command line sent from
+another session arrives as ordinary text.
+
+Found in Phase 2 (Claude Code 2.1.353, terminal; each one is checked by
+the test named):
+
+- **Beneath a mod, a `session.append` hook that throws or answers
+  `{ deny }` at the doors `prompt` and `response` is skipped**: the row is
+  stored as it came (only a plugin's own append, door `note`, may be
+  refused). So capture's refusal path (`next` failing) is reachable only
+  in unit tests; `a later mod that throws` and `a later mod that denies`
+  in plugin/coroh/tests/capture.test.tsx pin the engine's behaviour under
+  `claude plugin test`.
+- **A tool a mod registers as `name` is offered to the model as
+  `mcp__<plugin>__<name>`**, and a row the mod appends with
+  `$.session.append` is in the model's next request (e2e_guest.rs: the
+  guest's request lists `mcp__coroh__session_search` and its siblings and
+  carries the join row; the leave row arrives with the next prompt).
+- **The engine draws a command's answer under the plugin's name**
+  (`coroh: not sharing`), so the mod's answers carry no prefix of their
+  own (chat_leak.rs, `ANSWER_OK`).
+
+- **Hooking the door `tool-result` marks every tool result of every
+  session `screened_by_plugin`**, and (above) a hook cannot be added or
+  removed later; capture never hooks it and reads results from the
+  transcript instead (§10; `tool_results_switch_in_the_pane` in
+  e2e_share.rs asserts no transcript row is marked `screened_by_plugin`).
+- **`next(e)` of a `session.append` hook resolves to the row as stored,
+  `{ message, uuid }`**, and that `uuid` is the transcript row's: capture
+  takes its rows only from that answer, and `host_shares_and_people_chat`
+  asserts every row the guest holds has a uuid id that is a transcript
+  row's `uuid`.
+- **`$.session.messages` reads carry `uuid`**: `{ last: 1 }` gives the
+  share point's anchor, the newest conversation row's uuid
+  (`host_shares_and_people_chat` compares it with the transcript file);
+  and **a ranged read `{ after }` gives user messages their `toolResults`**
+  (`tool_use_id`, `text`), which is how capture finds a result:
+  `tool_results_switch_in_the_pane` gets the second Read's result to the
+  guest only through that read. Reads `{ as: "api" }` and `{ agentId }`
+  are not used and unchecked.
+- **A save in a `--plugin-dir` folder hot-reloads the mod in a running
+  session**, and the daemon outlives it (the reloaded mod re-attaches):
+  `reload_while_sharing_resumes_capture` loads a temp copy, rewrites a
+  fixed string in `hooks/register.tsx`, sees `/coroh` answer the new one,
+  and finds the same room, daemon and guest, with capture resumed and
+  nothing sent twice. Desktop's own reload is item 7 of the desktop
+  checklist.
+- **Transcript row ids are uuids** (every `uuid` in the transcript file
+  parsed as one, in every run of e2e_share.rs); both guards stay.
+- **A pane `Input` or `Button` gets the keys only after a mouse click**;
+  Escape gives them back to the composer, and a second Escape on an empty
+  composer opens Rewind over the pane (e2e_share.rs drives the pane with
+  SGR mouse clicks and presses Escape once).
+- **`$.prompt.fill` only fills the composer**: no messages request is made
+  until the person presses Enter, and the request then holds the filled
+  text byte for byte (`host_shares_and_people_chat`).
+- **A registered tool and the thread's tool list:** the engine keeps the
+  tool list a thread has already sent, so after a tool is disposed the
+  thread still lists it (with a note that it is no longer available) and
+  the engine itself refuses a call ("No such tool available"); after
+  `/clear` the list no longer has it. In auto mode the engine's own check
+  of a tool call cannot reach the mock, so e2e_guest.rs runs the guest with
+  `--allowedTools` naming the three tools; whether a real guest is asked
+  for permission on first use is step 14 of the desktop checklist.
+- **A project's settings reach the mod's environment but not its
+  options:** a project's `.claude/settings.json` `env` sets `COROH_BIN`
+  for the mod; `pluginConfigs` in project settings does not reach
+  `register`'s options (user settings do). Hence the override trust rule
+  (§10).
+- **`network.hosts` in plugin.json is the author's own word**: the
+  validator accepts `[]` and any list and checks nothing against them, and
+  without it only prints "Hosts not declared". The coroh mod declares
+  none: its daemon reaches iroh relays and arbitrary peer addresses, and
+  `/coroh install` reaches the release host, so neither `[]` nor a fixed
+  list would be true.
 
 ## 13. Testing and CI
 
@@ -321,21 +700,90 @@ The plan's testing approach is under
 
 - `cargo test --workspace`: sans-IO room tests, proto and net tests, CLI unit
   tests, and [tests/room.rs](crates/coroh-cli/tests/room.rs): real `coroh
-  host`/`coroh join` processes over loopback (approval, chat, the bridge,
-  lock, kick, join codes and rotation, and hostile frames from a raw dialer).
+  host`/`coroh join` processes over loopback (approval, chat, lock, kick,
+  join codes and rotation, hostile frames from a raw dialer, and `coroh
+  join` refusing a daemon-hosted room), and
+  [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs): real daemons (host
+  and guest), their HTTP API, feed and lifetime, and `coroh bridge watch`
+  as a child process.
+- The mod's own tests (`claude plugin test plugin/coroh`, in
+  [plugin/coroh/tests](plugin/coroh/tests)): commands and origins, binary
+  resolution and trust, install against stand-ins (and the placeholder
+  release refusing), the daemon client, the feed and its three transports,
+  capture's allow-list and limits, the pane, forward to Claude, and the
+  guest tools. `claude plugin validate` checks the mod (also with
+  `--profile directory`), the repository's marketplace file and the
+  test-only immediate fixture.
 - With a `claude` on PATH (required in CI with `COROH_E2E_REQUIRE_CLAUDE=1`,
-  skipped otherwise): [mock_claude.rs](crates/coroh-testkit/tests/mock_claude.rs)
-  (the kit itself) and
-  [claude_socket.rs](crates/coroh-room/tests/claude_socket.rs) (§11). Both
-  use the mock Messages API: no key, nothing billed.
+  skipped otherwise), each against the mock Messages API (no key, nothing
+  billed):
+  - [mock_claude.rs](crates/coroh-testkit/tests/mock_claude.rs) (the kit
+    itself) and [claude_socket.rs](crates/coroh-room/tests/claude_socket.rs)
+    (§11).
+  - [chat_leak.rs](crates/coroh-cli/tests/chat_leak.rs): typed `/coroh`
+    text on every lane (§12).
+  - [e2e_share.rs](crates/coroh-cli/tests/e2e_share.rs): the host mod in
+    the real Claude Code with a real guest daemon. Share through the
+    trusted `COROH_BIN` override; admission by the code typed into the
+    pane; chat both ways; capture from the share point (prompt and reply
+    rows, the anchor); forward to Claude (filled, not sent until Enter);
+    Kick, Unlock, a second guest, `/coroh stop`; a prompt entered while a
+    turn runs; a hot reload while sharing; the tool results switch;
+    `/clear` ending the room. Every recorded request is scanned: the pane
+    chat and the pairing code reach none, and the guest's line only the one
+    request the host sent with it.
+  - [e2e_guest.rs](crates/coroh-cli/tests/e2e_guest.rs): two Claude Codes,
+    host and guest, each on its own mock: join, rows in the guest's pane,
+    chat, the guest's Claude reading the session through a coroh tool, the
+    leave row and the tools gone after the room ends.
 - CI ([.github/workflows](.github/workflows)): fmt (advisory), clippy and
-  tests on Linux and macOS, an MSRV check, and the Claude-dependent tests on
-  the pinned Claude Code; the same tests run weekly against the latest
+  tests on Linux and macOS, an MSRV check, and the Claude-dependent tests
+  and plugin checks ([claude-code.yml](.github/workflows/claude-code.yml))
+  on the pinned Claude Code; the same run weekly against the latest
   release and open an issue on failure.
+- Release ([release.yml](.github/workflows/release.yml), on a `v*` tag;
+  never run so far): checks that the tag matches the crate version, builds
+  the four binaries (macOS arm64 and x86_64, Linux musl x86_64 and arm64),
+  publishes them with `SHA256SUMS`, and opens a pull request that writes
+  `plugin/coroh/hooks/release.ts` (by
+  [write-release.sh](.github/scripts/write-release.sh)) and the plugin's
+  version. Publishing and the pull request are two jobs and two scripts
+  ([publish-release.sh](.github/scripts/publish-release.sh),
+  [pin-release.sh](.github/scripts/pin-release.sh)), each safe to re-run
+  after a partial failure;
+  [tests/release_scripts.rs](crates/coroh-cli/tests/release_scripts.rs)
+  runs them twice against a stand-in `gh` (the real API is unchecked until
+  the first tag). **A person's step before the first release:** the
+  workflow does not check that the tagged commit is on the default branch,
+  so whoever can push a `v*` tag can release any commit, a branch's
+  included. Add a tag ruleset in the repository's settings that lets only
+  the people who release create, move or delete `v*` tags (a ruleset
+  cannot test the branch itself, so they tag only default-branch commits),
+  alongside the "Allow GitHub Actions to create and approve pull requests"
+  setting the `pin` job needs.
+- What only a person at the desktop app can check:
+  [docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md).
 
 ## 14. Open questions
 
-In [the plan](docs/co-clauding-plan.md#open-questions).
+The product questions are in [the plan](docs/co-clauding-plan.md#open-questions)
+(what the guest's Claude is told, and the bots' role, are answered there).
+Engine questions Phase 2 left open, none of which the design depends on
+being answered one way:
+
+- Whether the engine raises `session.append` again for old rows on a
+  `$.session.load` or a rewind. If it did while sharing, those rows would
+  be captured as new (the room's `(id, idx)` dedupe covers only rows it
+  still holds).
+- Whether `$.session.messages({ after })` accepts the anchor or `last_row`
+  after a compaction; a denied read fails closed (capture restarts at the
+  newest row).
+- What the engine does with a registered tool when its mod reloads; the
+  register-then-dispose step and the `tool.run` guard cover both answers.
+- Everything only the desktop app can show:
+  [docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md).
+- Before the first release, a person adds the `v*` tag ruleset (§13,
+  Release): nothing in the repository can do it.
 
 ## 15. References
 

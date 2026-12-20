@@ -1,0 +1,445 @@
+//! The guest role: one connection to someone else's room through
+//! [`crate::guest::connect`], and a pump that turns its [`GuestEvent`]s into
+//! the mirror `/v1/state` serves, the chat and row stores, and feed events.
+//!
+//! Everything the host sends is untrusted input on this machine (the
+//! guest-side hardening; [`crate::guest`] checks the frames themselves):
+//! - host-chosen short strings are [`clean_line`]d and capped before they
+//!   enter state or the feed: names at [`MAX_NAME_CHARS`], the pairing code
+//!   at [`CODE_MAX_CHARS`], notices and kick or deny reasons at
+//!   [`SHORT_MAX_CHARS`]; chat text is cleaned like any chat line;
+//! - chat entries keep the `verified` flag [`crate::guest`]'s checker gave
+//!   them; an unverified line is delivered, flagged;
+//! - a failure is reported with a fixed sentence
+//!   ([`crate::guest::FailKind::detail`]),
+//!   never the error text (which can carry what the host wrote);
+//! - rows are kept in memory only and nothing in them is run or followed.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use coroh_net::CorohTicket;
+use coroh_proto::text::{clean_chat, clean_line};
+use coroh_proto::{ChatEntry, ChatKind, EndpointId, IdentityId, Member, Role, RoomKind, SessionInfo};
+use coroh_room::{MAX_LINE_CHARS, MAX_NAME_CHARS};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::feed::{Feed, event};
+use super::host_role::member_json;
+use super::http::session_json;
+use super::store::{ChatStore, RowStore, row_json};
+use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
+use crate::identity;
+
+/// Longest pairing code kept, in characters.
+pub(crate) const CODE_MAX_CHARS: usize = 16;
+/// Longest notice, kick or deny reason kept, in characters.
+pub(crate) const SHORT_MAX_CHARS: usize = 200;
+
+/// Where the guest is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GuestState {
+    #[default]
+    Connecting,
+    Pending,
+    NeedCode,
+    Joined,
+    Ended,
+}
+
+impl GuestState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuestState::Connecting => "connecting",
+            GuestState::Pending => "pending",
+            GuestState::NeedCode => "need_code",
+            GuestState::Joined => "joined",
+            GuestState::Ended => "ended",
+        }
+    }
+}
+
+/// What `/v1/state` serves for a guest.
+#[derive(Debug, Default)]
+pub(crate) struct GuestMirror {
+    pub state: GuestState,
+    pub kind: Option<RoomKind>,
+    pub locked: bool,
+    /// This connection's endpoint, once let in.
+    pub me: Option<EndpointId>,
+    /// The hosting identity, proven at `Welcome`.
+    pub host_identity: Option<IdentityId>,
+    /// The host's name (from `Pending`, then the host's presence entry).
+    pub host_name: Option<String>,
+    /// While pending: the pairing code and the host's name.
+    pub join: Option<(String, String)>,
+    pub members: Vec<Member>,
+    pub chat_seq: u64,
+    pub session: SessionInfo,
+    /// Why it ended, and a detail (a fixed sentence, or a cleaned and capped
+    /// deny or kick reason).
+    pub ended: Option<(String, Option<String>)>,
+    /// The daemon is ending: a connection made now leaves at once.
+    pub leaving: bool,
+}
+
+/// What a request handler needs to act on the connection (cheap to clone).
+#[derive(Clone)]
+pub(crate) struct GuestCtl {
+    /// The room's endpoint (from the ticket).
+    pub room: EndpointId,
+    pub mirror: Arc<Mutex<GuestMirror>>,
+    pub chat: Arc<Mutex<ChatStore>>,
+    pub rows: Arc<Mutex<RowStore>>,
+    cmd: Arc<Mutex<Option<mpsc::Sender<GuestCmd>>>>,
+}
+
+impl GuestCtl {
+    pub fn state(&self) -> GuestState {
+        self.mirror.lock().unwrap().state
+    }
+
+    /// Hand the connection a command; `false` if it is gone.
+    pub async fn send(&self, c: GuestCmd) -> bool {
+        let tx = self.cmd.lock().unwrap().clone();
+        match tx {
+            Some(tx) => tx.send(c).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// `GET /v1/state` for a guest.
+    pub fn state_json(&self, cursor: u64) -> Value {
+        let (row_first, row_seq) = self.rows.lock().unwrap().bounds();
+        let m = self.mirror.lock().unwrap();
+        let joined = m.host_identity.is_some();
+        json!({
+            "role": "guest",
+            "state": m.state.as_str(),
+            "room": m.kind.map(|k| json!({ "kind": kind_str(k), "locked": m.locked })),
+            "me": m.me.map(|p| hex::encode(p.0)),
+            "host": joined.then(|| json!({
+                "id": hex::encode(self.room.0),
+                "identity": m.host_identity.map(|i| hex::encode(i.0)),
+                "name": m.host_name,
+            })),
+            "join": m.join.as_ref().map(|(code, host_name)| json!({ "code": code, "host_name": host_name })),
+            "members": m.members.iter().map(member_json).collect::<Vec<_>>(),
+            "requests": [],
+            "cursor": cursor,
+            "chat_seq": m.chat_seq,
+            "exposure": [],
+            "session": session_json(m.session),
+            "row_first": row_first,
+            "row_seq": row_seq,
+            "last_row": null,
+            "ended": m.ended.as_ref().map(|(reason, detail)| {
+                let mut v = json!({ "reason": reason });
+                if let Some(d) = detail {
+                    v["detail"] = json!(d);
+                }
+                v
+            }),
+        })
+    }
+}
+
+/// The running guest role.
+pub(crate) struct GuestRole {
+    pub ctl: GuestCtl,
+    feed: Arc<Feed>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Become a guest of the room `ticket` names: state `connecting` now, the
+/// dial and everything after in a task of its own. `on_end` is called if
+/// the role ends by itself (refused, kicked, the host closing, a failure).
+pub(crate) fn start(
+    feed: Arc<Feed>,
+    ticket: CorohTicket,
+    name: Option<String>,
+    no_relay: bool,
+    on_end: impl FnOnce() + Send + 'static,
+) -> GuestRole {
+    let ctl = GuestCtl {
+        room: EndpointId(*ticket.addr.id.as_bytes()),
+        mirror: Default::default(),
+        chat: Default::default(),
+        rows: Default::default(),
+        cmd: Default::default(),
+    };
+    let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, name, no_relay, on_end));
+    GuestRole { ctl, feed, task }
+}
+
+impl GuestRole {
+    /// Leave (a polite `Bye`, also while pending) and stop the pump. The
+    /// `ended` event, with `reason`, goes on the feed first unless the role
+    /// had already ended.
+    pub async fn end(&mut self, reason: &str) {
+        self.ctl.mirror.lock().unwrap().leaving = true;
+        let cmd = self.ctl.cmd.lock().unwrap().take();
+        finish(&self.ctl, &self.feed, reason, None);
+        let wait = match cmd {
+            Some(tx) => {
+                let _ = tx.send(GuestCmd::Leave).await;
+                Duration::from_secs(3)
+            }
+            // Still dialing (or already over): a dial that lands now leaves
+            // by itself (`leaving`).
+            None => Duration::from_secs(1),
+        };
+        let _ = tokio::time::timeout(wait, &mut self.task).await;
+        self.task.abort();
+    }
+}
+
+/// End the role once: state `ended`, the reason kept, the `ended` event on
+/// the feed, the connection's command sender dropped. `false` if it had
+/// already ended.
+fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<String>) -> bool {
+    {
+        let mut m = ctl.mirror.lock().unwrap();
+        if m.ended.is_some() {
+            return false;
+        }
+        m.state = GuestState::Ended;
+        m.ended = Some((reason.to_string(), detail));
+        m.join = None;
+        m.members.clear();
+    }
+    ctl.cmd.lock().unwrap().take();
+    feed.push(event("ended", json!({ "reason": reason })));
+    true
+}
+
+async fn run(
+    ctl: GuestCtl,
+    feed: Arc<Feed>,
+    ticket: CorohTicket,
+    name: Option<String>,
+    no_relay: bool,
+    on_end: impl FnOnce() + Send + 'static,
+) {
+    let mut on_end = Some(on_end);
+    let mut end = |reason: &str, detail: Option<&str>| {
+        if finish(&ctl, &feed, reason, detail.map(str::to_string))
+            && let Some(f) = on_end.take()
+        {
+            f();
+        }
+    };
+    let me_id = match identity::resolve(None, None) {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("guest: no identity: {e:#}");
+            end("failed", Some("couldn't load this person's coroh identity"));
+            return;
+        }
+    };
+    let name = name.unwrap_or_else(|| me_id.display.clone());
+    let GuestHandle { cmd_tx, mut events } =
+        match guest::connect(GuestSetup { ticket, me_id, name, code: None, no_relay }).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("guest: dial failed: {e:#}");
+                end("failed", Some("couldn't reach the host"));
+                return;
+            }
+        };
+    {
+        let mut cmd = ctl.cmd.lock().unwrap();
+        if ctl.mirror.lock().unwrap().leaving {
+            let _ = cmd_tx.try_send(GuestCmd::Leave);
+        } else {
+            *cmd = Some(cmd_tx);
+        }
+    }
+    let pump = Pump { ctl: &ctl, feed: &feed };
+    loop {
+        let ev = events.recv().await;
+        let over = matches!(ev, None | Some(GuestEvent::Closed(_)));
+        if let Some((reason, detail)) = pump.on(ev) {
+            end(reason, detail.as_deref());
+        }
+        if over {
+            break;
+        }
+    }
+}
+
+struct Pump<'a> {
+    ctl: &'a GuestCtl,
+    feed: &'a Feed,
+}
+
+impl Pump<'_> {
+    /// Apply one event; `Some` when it ends the role (with the reason and
+    /// a detail).
+    fn on(&self, ev: Option<GuestEvent>) -> Option<(&'static str, Option<String>)> {
+        let ev = match ev {
+            // The connection task is gone without a word: a clean end.
+            None => GuestEvent::Closed(None),
+            Some(ev) => ev,
+        };
+        if self.ctl.mirror.lock().unwrap().ended.is_some() {
+            return None;
+        }
+        match ev {
+            GuestEvent::Pending { code, host_name } => {
+                let code = short(&code, CODE_MAX_CHARS);
+                let host_name = short(&host_name, MAX_NAME_CHARS);
+                {
+                    let mut m = self.ctl.mirror.lock().unwrap();
+                    m.state = GuestState::Pending;
+                    m.join = Some((code.clone(), host_name.clone()));
+                    m.host_name = Some(host_name.clone());
+                }
+                self.feed.push(event(
+                    "join",
+                    json!({ "state": "pending", "code": code, "host_name": host_name }),
+                ));
+            }
+            GuestEvent::NeedCode => {
+                {
+                    let mut m = self.ctl.mirror.lock().unwrap();
+                    m.state = GuestState::NeedCode;
+                    m.join = None;
+                }
+                self.feed.push(event("join", json!({ "state": "need_code" })));
+            }
+            GuestEvent::Welcome { kind, you, host } => {
+                {
+                    let mut m = self.ctl.mirror.lock().unwrap();
+                    m.state = GuestState::Joined;
+                    m.join = None;
+                    m.kind = Some(kind);
+                    m.me = Some(you);
+                    m.host_identity = Some(host);
+                }
+                self.feed.push(event("join", json!({ "state": "joined" })));
+            }
+            GuestEvent::History(h) => h.iter().for_each(|(e, ok)| self.chat(e, *ok)),
+            GuestEvent::Chat(e, ok) => self.chat(&e, ok),
+            GuestEvent::Presence(mut members) => {
+                for m in &mut members {
+                    m.name = short(&m.name, MAX_NAME_CHARS);
+                }
+                let v = members.iter().map(member_json).collect::<Vec<_>>();
+                {
+                    let mut m = self.ctl.mirror.lock().unwrap();
+                    if let Some(h) = members.iter().find(|x| x.role == Role::Host) {
+                        m.host_name = Some(h.name.clone());
+                    }
+                    m.members = members;
+                }
+                self.feed.push(event("presence", json!({ "members": v })));
+            }
+            GuestEvent::RoomState { locked } => {
+                self.ctl.mirror.lock().unwrap().locked = locked;
+                self.feed.push(event("room", json!({ "locked": locked })));
+            }
+            GuestEvent::Notice(text) => {
+                let text = short(&text, SHORT_MAX_CHARS);
+                self.feed.push(event("notice", json!({ "text": text })));
+            }
+            GuestEvent::Session(s) => {
+                self.ctl.mirror.lock().unwrap().session = s;
+                let mut v = session_json(s);
+                v["t"] = json!("session");
+                let Value::Object(ev) = v else { unreachable!() };
+                self.feed.push(ev);
+            }
+            GuestEvent::Rows(rows) | GuestEvent::RowHistory { rows, .. } => {
+                let kept: Vec<Value> = {
+                    let mut store = self.ctl.rows.lock().unwrap();
+                    rows.into_iter()
+                        .filter_map(|r| {
+                            let v = row_json(&r);
+                            store.push(r).then_some(v)
+                        })
+                        .collect()
+                };
+                for v in kept {
+                    self.feed.push(event("row", json!({ "row": v })));
+                }
+            }
+            GuestEvent::Kicked(reason) => {
+                let reason = short(&reason, SHORT_MAX_CHARS);
+                self.feed.push(event("kicked", json!({ "reason": reason })));
+                return Some(("kicked", Some(reason).filter(|r| !r.is_empty())));
+            }
+            GuestEvent::Denied(reason) => {
+                let reason = short(&reason, SHORT_MAX_CHARS);
+                return Some(("denied", Some(reason).filter(|r| !r.is_empty())));
+            }
+            GuestEvent::Closed(None) => {
+                let left = self.ctl.mirror.lock().unwrap().leaving;
+                return Some((if left { "left" } else { "host_closed" }, None));
+            }
+            GuestEvent::Closed(Some(f)) => {
+                tracing::warn!("guest: connection failed: {}", f.msg);
+                return Some(("failed", Some(f.kind.detail().into())));
+            }
+        }
+        None
+    }
+
+    /// One chat entry into the store and onto the feed (an entry the store
+    /// already has is dropped).
+    fn chat(&self, e: &ChatEntry, verified: bool) {
+        let ev = event(
+            "chat",
+            json!({
+                "seq": e.seq,
+                "ts": e.ts_ms,
+                "who": short(&e.from_name, MAX_NAME_CHARS),
+                "from": e.from.map(|p| hex::encode(p.0)),
+                "kind": match e.kind { ChatKind::Human => "human", ChatKind::System => "system" },
+                "text": clean_chat(&e.text).chars().take(MAX_LINE_CHARS).collect::<String>(),
+                "verified": verified,
+            }),
+        );
+        if self.ctl.chat.lock().unwrap().push(e.seq, &ev) {
+            {
+                let mut m = self.ctl.mirror.lock().unwrap();
+                m.chat_seq = m.chat_seq.max(e.seq);
+            }
+            self.feed.push(ev);
+        }
+    }
+}
+
+/// A host-chosen short string, made one clean line of at most `max`
+/// characters.
+pub(crate) fn short(raw: &str, max: usize) -> String {
+    let line = clean_line(raw);
+    match line.char_indices().nth(max) {
+        // Clean again: a cut can leave a trailing space.
+        Some((at, _)) => clean_line(&line[..at]),
+        None => line,
+    }
+}
+
+pub(crate) fn kind_str(k: RoomKind) -> &'static str {
+    match k {
+        RoomKind::Chat => "chat",
+        RoomKind::CoClaude => "co_claude",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_strings_are_cleaned_and_capped() {
+        assert_eq!(short("  ha\u{1b}[31mna\u{202e} \n x ", 32), "ha [31mna x");
+        let long = format!("{} {}", "a".repeat(9), "b".repeat(300));
+        assert_eq!(short(&long, 10), "a".repeat(9), "cut, and the trailing space gone");
+        assert_eq!(short(&"é".repeat(300), 200).chars().count(), 200);
+        assert_eq!(short("1234-5678-9abc-def0-zzzz", CODE_MAX_CHARS), "1234-5678-9abc-d");
+    }
+}

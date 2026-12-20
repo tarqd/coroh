@@ -13,8 +13,12 @@
 //! One shared thing travels on the wire: the **chat log** (append-only,
 //! host-sequenced, each line signed by its sender), plus presence and
 //! admission. Each room says what it shares ([`RoomKind`] in `Welcome`).
-//! Later phases add frames (transcript rows, code sync, port forwarding);
-//! none exist yet.
+//! A [`RoomKind::CoClaude`] room also carries the host's **transcript rows**
+//! ([`Row`], [`HostMsg::Rows`], [`HostMsg::RowHistory`]) and the host
+//! session's state ([`SessionInfo`]); rows are host-sequenced in their own
+//! space, apart from chat. Later phases add code sync and port forwarding
+//! on further QUIC streams (coroh-net's stream contract); no frames for
+//! them exist yet.
 //!
 //! Compatibility: bump [`PROTO_VERSION`] on any breaking change to these enums
 //! (postcard is not self-describing; variant order matters). Both sides
@@ -33,12 +37,36 @@ pub mod text;
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 7;
+pub const PROTO_VERSION: u16 = 8;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
-/// `ChatHistory` is the largest frame; see coroh-room's
+/// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
 /// `worst_case_history_frame` test.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+/// Most bytes of `Prompt` and `Reply` row text. The host cuts longer text
+/// and sets [`Row::truncated`].
+pub const ROW_TEXT_MAX: usize = 128 * 1024;
+/// Most characters of a `Tool` row's one-line summary.
+pub const TOOL_SUMMARY_MAX: usize = 200;
+/// Most bytes of a `ToolResult` row's text.
+pub const TOOL_RESULT_MAX: usize = 8 * 1024;
+/// Most characters of a tool name. Wide enough for Claude Code's MCP names
+/// (`mcp__<server>__<tool>`, where the server id alone can be a 36-char
+/// uuid); the host cuts a longer name and ends it with `…`, so a row is
+/// never lost to its tool's name.
+pub const TOOL_NAME_MAX: usize = 128;
+/// A `RowHistory` frame closes before the next row would take its rows'
+/// text past this many bytes (one row near [`ROW_TEXT_MAX`] always fits).
+pub const ROW_HISTORY_CHUNK_BYTES: usize = 256 * 1024;
+/// Most rows in one [`HostMsg::Rows`] frame (and in one batch the host's
+/// client hands the room).
+pub const ROW_BATCH_MAX: usize = 64;
+/// Most bytes of summed row text in one [`HostMsg::Rows`] frame. Twice the
+/// daemon's 1 MiB `/v1/rows` body cap (cleaning a tab, two bytes as JSON
+/// `\t`, into four spaces is the only growth), so a full batch always fits
+/// [`MAX_FRAME`]; coroh-room's `worst_case_rows_frame` test pins it.
+pub const ROW_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 /// A connection's transport key: the 32-byte iroh public key (ed25519) that
 /// QUIC/TLS authenticates. Fresh per session (a saved room keeps its own).
@@ -130,11 +158,11 @@ pub struct Member {
 /// it joined and can refuse a kind it can't show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoomKind {
-    /// Admission, chat and presence only. This is what this version hosts.
+    /// Admission, chat and presence only. This is what `coroh host` hosts.
     Chat,
-    /// A host sharing a Claude Code session. Nothing hosts it yet; it is
-    /// defined so a chat-only client can refuse such a room with a clear
-    /// message (docs/co-clauding-plan.md, Phase 2).
+    /// A host sharing a Claude Code session: chat plus transcript rows and
+    /// session state (docs/co-clauding-plan.md, Phase 2). A chat-only
+    /// client refuses such a room with a clear message.
     CoClaude,
 }
 
@@ -204,7 +232,8 @@ pub enum GuestMsg {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
     /// Reply to a valid Hello. Always followed by `ChatHistory`, `Presence`
-    /// and `RoomState`.
+    /// and `RoomState` (and in a `CoClaude` room `Session` and
+    /// `RowHistory`).
     Welcome {
         proto: u16,
         you: EndpointId,
@@ -246,6 +275,151 @@ pub enum HostMsg {
     /// Host only (never sent to guests): who is waiting to be let in. Never
     /// carries their codes; the host has to hear those from the guest.
     JoinRequests(Vec<JoinRequest>),
+    /// `CoClaude` rooms: the new transcript rows one batch from the host's
+    /// client added, ascending by seq, never empty ([`check_rows`]).
+    Rows(Vec<Row>),
+    /// `CoClaude` rooms: the recent rows, sent to a joiner after `Session`,
+    /// ascending by seq, in chunks; the last chunk has `done: true` (an
+    /// empty log is one empty chunk with `done: true`).
+    RowHistory { rows: Vec<Row>, done: bool },
+    /// `CoClaude` rooms: the host session's state. Sent to a joiner after
+    /// `RoomState` and broadcast whenever it changes.
+    Session(SessionInfo),
+}
+
+/// One row of the host's Claude Code transcript, as a `CoClaude` room
+/// shares it: one content block of one transcript entry.
+///
+/// Rows are **not signed** one by one. They are as trustworthy as the host,
+/// like system chat lines: the connection is to the host's endpoint, and
+/// [`HostMsg::Welcome`]'s `host_proof` binds that endpoint to the host's
+/// identity. A receiver checks every row with [`Row::check`] and hangs up
+/// on one that fails.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    /// Host-assigned, strictly increasing, starting at 1; its own space,
+    /// apart from chat [`Seq`]s.
+    pub seq: Seq,
+    pub ts_ms: TimestampMs,
+    /// The transcript entry's uuid.
+    pub id: [u8; 16],
+    /// The content block's index within that entry.
+    pub idx: u16,
+    pub kind: RowKind,
+    /// [`text::clean_block`]ed for `Prompt`, `Reply` and `ToolResult`; one
+    /// [`text::clean_line`] summary for `Tool`. Bounds: [`ROW_TEXT_MAX`],
+    /// [`TOOL_SUMMARY_MAX`], [`TOOL_RESULT_MAX`].
+    pub text: String,
+    /// The host cut `text` to fit its bound.
+    pub truncated: bool,
+}
+
+/// What a [`Row`] holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowKind {
+    /// What the host typed to Claude.
+    Prompt,
+    /// Claude's text.
+    Reply,
+    /// A tool call; the row's text is a one-line summary.
+    Tool { name: String },
+    /// A tool's output. Only sent while [`SessionInfo::tool_results`] is on.
+    ToolResult { name: String, is_error: bool },
+}
+
+/// Why a [`Row`] fails [`Row::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RowError {
+    #[error("row text is too long")]
+    TooLong,
+    #[error("row text isn't clean")]
+    NotClean,
+    #[error("tool name is empty, too long or not clean")]
+    BadName,
+    /// A batch is empty, holds too many rows or too much text, or its seqs
+    /// don't strictly ascend ([`check_rows`]).
+    #[error("row batch is empty, too big or out of order")]
+    BadBatch,
+}
+
+/// Checks a [`HostMsg::Rows`] batch: not empty, at most [`ROW_BATCH_MAX`]
+/// rows and [`ROW_BATCH_BYTES`] of summed text, seqs strictly ascending, and
+/// every row passing [`Row::check`].
+pub fn check_rows(rows: &[Row]) -> Result<(), RowError> {
+    if rows.is_empty() || rows.len() > ROW_BATCH_MAX {
+        return Err(RowError::BadBatch);
+    }
+    if rows.iter().map(|r| r.text.len()).sum::<usize>() > ROW_BATCH_BYTES {
+        return Err(RowError::BadBatch);
+    }
+    if rows.windows(2).any(|w| w[1].seq <= w[0].seq) {
+        return Err(RowError::BadBatch);
+    }
+    rows.iter().try_for_each(Row::check)
+}
+
+impl Row {
+    /// Size and cleanliness: `Prompt`/`Reply` text within [`ROW_TEXT_MAX`]
+    /// bytes and [`text::is_clean_block`]; `ToolResult` within
+    /// [`TOOL_RESULT_MAX`] bytes and clean; `Tool` text within
+    /// [`TOOL_SUMMARY_MAX`] chars and equal to its [`text::clean_line`];
+    /// tool names non-empty, within [`TOOL_NAME_MAX`] chars and equal to
+    /// their `clean_line`.
+    pub fn check(&self) -> Result<(), RowError> {
+        let block = |max: usize| {
+            if self.text.len() > max {
+                Err(RowError::TooLong)
+            } else if !text::is_clean_block(&self.text) {
+                Err(RowError::NotClean)
+            } else {
+                Ok(())
+            }
+        };
+        let name_ok = |name: &str| {
+            if !name.is_empty() && name.chars().count() <= TOOL_NAME_MAX && text::clean_line(name) == name {
+                Ok(())
+            } else {
+                Err(RowError::BadName)
+            }
+        };
+        match &self.kind {
+            RowKind::Prompt | RowKind::Reply => block(ROW_TEXT_MAX),
+            RowKind::ToolResult { name, .. } => {
+                name_ok(name)?;
+                block(TOOL_RESULT_MAX)
+            }
+            RowKind::Tool { name } => {
+                name_ok(name)?;
+                if self.text.chars().count() > TOOL_SUMMARY_MAX {
+                    Err(RowError::TooLong)
+                } else if text::clean_line(&self.text) != self.text {
+                    Err(RowError::NotClean)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// The host's Claude Code session, as guests see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub status: SessionStatus,
+    /// Tool results are shared from now on ([`RowKind::ToolResult`]).
+    /// Turning this on never sends earlier results.
+    pub tool_results: bool,
+}
+
+/// What the host's Claude is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionStatus {
+    #[default]
+    Idle,
+    /// A turn is running.
+    Busy,
+    /// Claude is waiting on the host (a permission prompt, a question).
+    Waiting,
 }
 
 /// A guest waiting for the host's approval.
@@ -318,6 +492,101 @@ mod tests {
 
         let b = codec::encode(&HostMsg::Denied { reason: "no".into() }).unwrap();
         assert_eq!(&b[4..], &[0x01, 2, b'n', b'o'], "Denied must be variant 1 with only a reason");
+    }
+
+    fn row(kind: RowKind, text: &str) -> Row {
+        Row { seq: 1, ts_ms: 2, id: [9; 16], idx: 3, kind, text: text.into(), truncated: false }
+    }
+
+    #[test]
+    fn roundtrip_v8_frames() {
+        let rows = vec![
+            row(RowKind::Prompt, "fix the cache\n\n    please"),
+            row(RowKind::Reply, "| a | b |\n|---|---|"),
+            row(RowKind::Tool { name: "Bash".into() }, "cargo test"),
+            row(RowKind::ToolResult { name: "Bash".into(), is_error: true }, "boom"),
+        ];
+        let mut msgs: Vec<HostMsg> = vec![HostMsg::Rows(rows.clone()), HostMsg::Rows(vec![rows[0].clone()])];
+        msgs.push(HostMsg::RowHistory { rows: rows.clone(), done: true });
+        msgs.push(HostMsg::RowHistory { rows: vec![], done: false });
+        for status in [SessionStatus::Idle, SessionStatus::Busy, SessionStatus::Waiting] {
+            msgs.push(HostMsg::Session(SessionInfo { status, tool_results: true }));
+        }
+        for m in msgs {
+            let b = codec::encode(&m).unwrap();
+            let (back, used): (HostMsg, usize) = codec::decode(&b).unwrap().unwrap();
+            assert_eq!(used, b.len());
+            assert_eq!(back, m);
+        }
+        // Appended after JoinRequests (11): 12, 13, 14.
+        let b = codec::encode(&HostMsg::Rows(rows.clone())).unwrap();
+        assert_eq!(b[4], 12);
+        assert_eq!(codec::encode(&HostMsg::RowHistory { rows: vec![], done: true }).unwrap()[4], 13);
+        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+    }
+
+    #[test]
+    fn row_check_bounds() {
+        use RowError::*;
+        let tool = || RowKind::Tool { name: "Bash".into() };
+        let result = || RowKind::ToolResult { name: "Read".into(), is_error: false };
+        for kind in [RowKind::Prompt, RowKind::Reply] {
+            assert_eq!(row(kind.clone(), &"x".repeat(ROW_TEXT_MAX)).check(), Ok(()));
+            assert_eq!(row(kind.clone(), &"x".repeat(ROW_TEXT_MAX + 1)).check(), Err(TooLong));
+            // Bytes, not chars.
+            assert_eq!(row(kind.clone(), &"é".repeat(ROW_TEXT_MAX / 2 + 1)).check(), Err(TooLong));
+            assert_eq!(row(kind.clone(), "  indented\n\n").check(), Ok(()));
+            assert_eq!(row(kind.clone(), "a\tb").check(), Err(NotClean));
+            assert_eq!(row(kind, "\u{1b}[2J").check(), Err(NotClean));
+        }
+        assert_eq!(row(result(), &"x".repeat(TOOL_RESULT_MAX)).check(), Ok(()));
+        assert_eq!(row(result(), &"x".repeat(TOOL_RESULT_MAX + 1)).check(), Err(TooLong));
+        assert_eq!(row(result(), "a\u{202E}b").check(), Err(NotClean));
+        // Hidden-text carriers: a Tag-block character, a soft hyphen, a
+        // supplementary variation selector.
+        // Line breaks other than `\n` (line and paragraph separators, NEL):
+        // a guest's `framed` indents only after `\n`, so it relies on these.
+        for hidden in ["a\u{E0041}b", "a\u{00AD}b", "a\u{E0100}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b", "a\u{0B}b", "a\u{0C}b"] {
+            assert_eq!(row(result(), hidden).check(), Err(NotClean), "{hidden:?}");
+            assert_eq!(row(RowKind::Reply, hidden).check(), Err(NotClean), "{hidden:?}");
+            assert_eq!(row(tool(), hidden).check(), Err(NotClean), "{hidden:?}");
+        }
+        assert_eq!(row(tool(), &"é".repeat(TOOL_SUMMARY_MAX)).check(), Ok(()));
+        assert_eq!(row(tool(), &"x".repeat(TOOL_SUMMARY_MAX + 1)).check(), Err(TooLong));
+        assert_eq!(row(tool(), "two\nlines").check(), Err(NotClean));
+        assert_eq!(row(tool(), " padded").check(), Err(NotClean));
+        for name in ["", " Bash", "Ba\u{1b}sh", "a\nb"] {
+            assert_eq!(row(RowKind::Tool { name: name.into() }, "x").check(), Err(BadName), "{name:?}");
+            let kind = RowKind::ToolResult { name: name.into(), is_error: false };
+            assert_eq!(row(kind, "x").check(), Err(BadName), "{name:?}");
+        }
+        let long = "n".repeat(TOOL_NAME_MAX);
+        assert_eq!(row(RowKind::Tool { name: long.clone() }, "x").check(), Ok(()));
+        assert_eq!(row(RowKind::Tool { name: long + "n" }, "x").check(), Err(BadName));
+    }
+
+    #[test]
+    fn check_rows_cases() {
+        let at = |seq: Seq, text: &str| Row { seq, ..row(RowKind::Reply, text) };
+        let ok: Vec<Row> = (1..=3).map(|s| at(s, "x")).collect();
+        assert_eq!(check_rows(&ok), Ok(()));
+        assert_eq!(check_rows(&[]), Err(RowError::BadBatch), "empty");
+        let max: Vec<Row> = (1..=ROW_BATCH_MAX as Seq).map(|s| at(s, "x")).collect();
+        assert_eq!(check_rows(&max), Ok(()));
+        let over: Vec<Row> = (1..=ROW_BATCH_MAX as Seq + 1).map(|s| at(s, "x")).collect();
+        assert_eq!(check_rows(&over), Err(RowError::BadBatch), "65 rows");
+        // 16 full rows are exactly ROW_BATCH_BYTES; one more byte is over.
+        let full: Vec<Row> = (1..=16).map(|s| at(s, &"x".repeat(ROW_TEXT_MAX))).collect();
+        assert_eq!(full.iter().map(|r| r.text.len()).sum::<usize>(), ROW_BATCH_BYTES);
+        assert_eq!(check_rows(&full), Ok(()));
+        let mut big = full.clone();
+        big.push(at(17, "x"));
+        assert_eq!(check_rows(&big), Err(RowError::BadBatch), "over ROW_BATCH_BYTES");
+        assert_eq!(check_rows(&[at(1, "a"), at(1, "b")]), Err(RowError::BadBatch), "equal seqs");
+        assert_eq!(check_rows(&[at(2, "a"), at(1, "b")]), Err(RowError::BadBatch), "descending seqs");
+        assert_eq!(check_rows(&[at(1, "a"), at(2, "a\tb"), at(3, "c")]), Err(RowError::NotClean), "one bad row");
+        let long = Row { seq: 2, ..row(RowKind::Tool { name: "Bash".into() }, &"x".repeat(TOOL_SUMMARY_MAX + 1)) };
+        assert_eq!(check_rows(&[at(1, "a"), long]), Err(RowError::TooLong));
     }
 
     #[test]

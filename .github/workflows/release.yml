@@ -1,0 +1,215 @@
+# A coroh release: run only by a pushed tag `v<version>` (never by hand,
+# never by a branch). It builds the `coroh` binary for the four targets the
+# mod installs (plugin/coroh/hooks/release.ts), publishes them with a
+# SHA256SUMS file as a GitHub release (job `release`), and opens a pull
+# request that pins them in the mod (job `pin`): release.ts, written by
+# .github/scripts/write-release.sh from the artifacts this run built
+# (nothing is downloaded back from the release to be hashed), and the
+# plugin's version.
+#
+# After a partial failure, re-run the failed jobs of the same run (not all
+# jobs: a rebuild makes different binaries, which publish-release.sh then
+# refuses to put beside the published ones). Both scripts are safe to run
+# again, and tests/release_scripts.rs in coroh-cli checks that against a
+# stand-in `gh`.
+#
+# Trust: every action is pinned to a full commit SHA (the release in the
+# trailing comment; checked with `git ls-remote --tags`). Only checkout, the
+# Rust toolchain and the artifact upload and download actions run; the
+# release and the pull request are made with the runner's own `gh`. Every
+# job reads; only `release` and `pin` write. No build cache: a tag run can only
+# restore what the default branch saved, and the release builds share no
+# cache key with CI's.
+#
+# Untested until the first tag (DESIGN.md §9): the musl builds, the arm64
+# runner, and both scripts against the real GitHub API (their re-run logic
+# is tested only against the stand-in). The pull-request step needs "Allow
+# GitHub Actions to create and approve pull requests" in the repository's
+# settings; a pull request opened with the workflow token starts no
+# workflow, so CI runs on it only when someone pushes to it or re-runs it.
+# Nothing here checks that the tagged commit is on the default branch: a
+# tag ruleset in the repository's settings limiting who may push `v*` tags
+# is a person's step before the first release (DESIGN.md §13).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The tag without its `v` must be the workspace version: the mod compares
+  # a downloaded daemon's `version` with RELEASE.version, so they are one
+  # number.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - id: version
+        name: Tag and workspace version agree
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r '[.packages[] | select(.name == "coroh-cli") | .version] | first // empty')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::no usable coroh-cli version in cargo metadata: '$version'"
+            exit 1
+          fi
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG is not v$version, the workspace version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    name: build (${{ matrix.target }})
+    strategy:
+      # Not fail-fast: a failed target then cancels no other, so "re-run
+      # failed jobs" rebuilds that target alone and the others keep the
+      # artifacts they uploaded (no cancelled job left half-uploaded).
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Add the target
+        run: rustup target add "$TARGET"
+      - name: musl C toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        run: |
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            # C dependencies (the `cc` crate) build with musl's gcc wrapper.
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
+          cargo build --release --locked -p coroh-cli --target "$TARGET"
+          mkdir -p dist
+          cp "target/$TARGET/release/coroh" "dist/coroh-$TARGET"
+          file "dist/coroh-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coroh-${{ matrix.target }}
+          path: dist/coroh-${{ matrix.target }}
+          if-no-files-found: error
+          # Long enough to re-run `release` or `pin` alone after a failure.
+          retention-days: 30
+
+  # Publishes the release. Safe to re-run (publish-release.sh): an existing
+  # release, or the draft a failed create left, is completed with this run's
+  # files, and an asset that differs from this run's is refused.
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+      # No owner name is written in the repository: the URL is this run's.
+      BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coroh-*
+          merge-multiple: true
+          path: dist
+      - name: The four binaries of this run, and SHA256SUMS
+        run: |
+          cd dist
+          files=()
+          for t in $TARGETS; do
+            test -s "coroh-$t" || { echo "::error::coroh-$t is missing"; exit 1; }
+            files+=("coroh-$t")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+      - name: release.ts can be written from the same files
+        run: |
+          # Before anything is published: write-release.sh refuses a
+          # placeholder version or host.
+          .github/scripts/write-release.sh "$VERSION" "$BASE_URL" dist "$RUNNER_TEMP/release.ts"
+      - name: Create (or complete) the GitHub release
+        run: .github/scripts/publish-release.sh "$TAG" "$VERSION" dist
+
+  # The pull request that pins the release in the mod, a job of its own so
+  # that it alone can be re-run (pin-release.sh resets its branch and keeps
+  # an open pull request). It writes release.ts from the same artifacts the
+  # `release` job published, which publish-release.sh has checked are the
+  # release's assets byte for byte.
+  pin:
+    needs: [check, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+      BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coroh-*
+          merge-multiple: true
+          path: dist
+      - name: Write release.ts from this run's files
+        run: |
+          .github/scripts/write-release.sh "$VERSION" "$BASE_URL" dist "$RUNNER_TEMP/release.ts"
+          # Belt and braces: every digest in release.ts is the file's.
+          for f in dist/coroh-*; do
+            hex="$(sha256sum "$f" | cut -d' ' -f1)"
+            name="$(basename "$f")"
+            grep -q "'${name#coroh-}': '$hex'" "$RUNNER_TEMP/release.ts" \
+              || { echo "::error::release.ts does not pin $name at $hex"; exit 1; }
+          done
+      - name: Open the pull request that pins this release in the mod
+        run: .github/scripts/pin-release.sh "$VERSION" "$TAG" "$RUNNER_TEMP/release.ts"

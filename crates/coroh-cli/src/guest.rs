@@ -1,6 +1,18 @@
 //! `coroh join`: dial the host, wait to be let in, then chat in line mode
 //! (stdin lines in, chat lines out on stdout; formats in `lineio`).
 //!
+//! The connection itself is [`connect`]: a task that dials, checks the
+//! host's proof and that its Welcome names this guest's own endpoint as
+//! `you` (else [`FailKind::UnexpectedFrame`]), every chat entry's
+//! signature and counter, and every row frame against the protocol's
+//! bounds ([`RowGate`]: per-row checks, seqs that only go up, a bounded
+//! backlog, nothing after its last chunk, no rows in a chat room; a bad
+//! frame ends the connection with [`FailKind::BadRows`]), and talks to its
+//! client through [`GuestCmd`]s in and [`GuestEvent`]s out. A failure
+//! carries a fixed [`FailKind`] next to its message, so a client can say
+//! why without repeating host text.
+//! `run` is that plus the line client, which refuses `CoClaude` rooms.
+//!
 //! Stdin EOF stops input but keeps the session; Ctrl-C or SIGTERM leaves
 //! (a polite `Bye`), exit 0, including while waiting to be let in. Being
 //! kicked or refused ends with an error (exit 1), as does the host ending
@@ -8,17 +20,519 @@
 //! exit 0.
 
 use anyhow::{Context, Result, bail};
-use coroh_net::{CorohTicket, NetOptions, dial};
+use coroh_net::{CorohTicket, GuestConn, NetOptions, dial};
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
 use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::text::clean_chat;
-use coroh_proto::{ChatEntry, EndpointId, GuestMsg, HostMsg, IdentityProof, MsgSig, PROTO_VERSION, RoomKind};
+use coroh_proto::{
+    ChatEntry, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, PROTO_VERSION, RoomKind, Row,
+    SessionInfo,
+};
 use tokio::sync::mpsc;
 
 use crate::lineio::{self, clean};
 use crate::{JoinArgs, identity};
+
+/// Everything [`connect`] needs, already resolved.
+pub(crate) struct GuestSetup {
+    pub ticket: CorohTicket,
+    pub me_id: identity::Identity,
+    pub name: String,
+    /// A join code, for a host that uses one.
+    pub code: Option<String>,
+    pub no_relay: bool,
+}
+
+/// What the guest's own client asks of the connection.
+#[derive(Debug)]
+pub(crate) enum GuestCmd {
+    /// Clean, sign and send a chat line.
+    Say(String),
+    /// The join code asked for by [`GuestEvent::NeedCode`]: connect again
+    /// with it.
+    Code(String),
+    /// Leave politely (`Bye`), also while waiting to be let in. Dropping the
+    /// sender instead hangs up without a `Bye`.
+    Leave,
+}
+
+/// What happened on the connection, for the guest's own client. The last
+/// event is always [`GuestEvent::Closed`], sent once everything is closed.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "a short queue of events")]
+pub(crate) enum GuestEvent {
+    /// Waiting to be let in: tell the host `code`.
+    Pending { code: String, host_name: String },
+    /// The host wants a join code: answer with [`GuestCmd::Code`].
+    NeedCode,
+    /// Refused before being let in.
+    Denied(String),
+    /// Let in. `host` is the hosting identity, proven for this connection;
+    /// `you` is this guest's own endpoint (a Welcome naming anyone else is
+    /// refused).
+    Welcome { kind: RoomKind, you: EndpointId, host: IdentityId },
+    /// Chat so far, each entry with whether it checks out.
+    History(Vec<(ChatEntry, bool)>),
+    /// One chat entry and whether its signature and counter check out.
+    Chat(ChatEntry, bool),
+    Presence(Vec<Member>),
+    RoomState { locked: bool },
+    Notice(String),
+    /// Live transcript rows, one host batch (already checked with
+    /// [`coroh_proto::check_rows`]).
+    Rows(Vec<Row>),
+    /// Backlog rows, one chunk (the connection already checked the chunks
+    /// as a whole: [`RowGate`]).
+    RowHistory {
+        rows: Vec<Row>,
+        #[allow(dead_code, reason = "the connection enforces it; clients only keep the rows")]
+        done: bool,
+    },
+    Session(SessionInfo),
+    /// Removed (kicked, or refused after being let in).
+    Kicked(String),
+    /// The connection is closed: `None` when it ended cleanly (either side),
+    /// else why it failed.
+    Closed(Option<Failure>),
+}
+
+/// A connection to a room, driven by its own task.
+pub(crate) struct GuestHandle {
+    pub cmd_tx: mpsc::Sender<GuestCmd>,
+    pub events: mpsc::Receiver<GuestEvent>,
+}
+
+/// Dial the room and hand the connection to a task. A failure to dial at
+/// all is the error; everything after that arrives as events.
+pub(crate) async fn connect(setup: GuestSetup) -> Result<GuestHandle> {
+    // A fresh endpoint every session: who you are is the identity, proven
+    // for this connection to this room only.
+    let secret_key = iroh::SecretKey::generate();
+    let me = EndpointId(*secret_key.public().as_bytes());
+    let room = EndpointId(*setup.ticket.addr.id.as_bytes());
+    let conn = dial_once(&setup, &secret_key, &me, &room, setup.code.clone()).await.context("connecting to host")?;
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let (ev_tx, events) = mpsc::channel(1024);
+    tokio::spawn(async move {
+        let mut s = Session { setup, secret_key, me, room, cmd_rx, ev_tx };
+        let end = s.drive(conn).await;
+        let _ = s.ev_tx.send(GuestEvent::Closed(end)).await;
+    });
+    Ok(GuestHandle { cmd_tx, events })
+}
+
+async fn dial_once(
+    setup: &GuestSetup,
+    secret_key: &iroh::SecretKey,
+    me: &EndpointId,
+    room: &EndpointId,
+    code: Option<String>,
+) -> Result<GuestConn> {
+    let identity = IdentityProof::sign(&setup.me_id.key, setup.me_id.kind, me, room);
+    let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: setup.name.clone(), code, identity };
+    Ok(dial(&setup.ticket, hello, NetOptions { secret_key: Some(secret_key.clone()), no_relay: setup.no_relay }).await?)
+}
+
+/// The connection task's state.
+struct Session {
+    setup: GuestSetup,
+    secret_key: iroh::SecretKey,
+    me: EndpointId,
+    room: EndpointId,
+    cmd_rx: mpsc::Receiver<GuestCmd>,
+    ev_tx: mpsc::Sender<GuestEvent>,
+}
+
+/// How waiting for the host ended.
+#[allow(clippy::large_enum_variant, reason = "one value, held briefly on the stack")]
+enum Wait {
+    Frame(Option<HostMsg>),
+    Failed(String),
+    Leave,
+    HangUp,
+}
+
+/// Wait for the host's answer to a pending join, or for the client to leave
+/// (`Leave`) or hang up (its sender dropped). Other commands mean nothing yet
+/// and are dropped. The frame read is not cancel-safe (a length, then a
+/// body), so the one read is kept across those commands, never restarted.
+async fn wait_let_in<R>(rx: &mut R, cmd_rx: &mut mpsc::Receiver<GuestCmd>) -> Wait
+where
+    R: FrameRead,
+{
+    let read = rx.read();
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            r = &mut read => {
+                return match r {
+                    Ok(f) => Wait::Frame(f),
+                    Err(e) => Wait::Failed(e),
+                };
+            }
+            c = cmd_rx.recv() => match c {
+                Some(GuestCmd::Leave) => return Wait::Leave,
+                Some(GuestCmd::Say(_) | GuestCmd::Code(_)) => {}
+                None => return Wait::HangUp,
+            },
+        }
+    }
+}
+
+/// One host frame from a pending connection (a seam for tests).
+trait FrameRead {
+    fn read(&mut self) -> impl std::future::Future<Output = Result<Option<HostMsg>, String>> + Send;
+}
+
+impl FrameRead for coroh_net::FrameReceiver<HostMsg> {
+    async fn read(&mut self) -> Result<Option<HostMsg>, String> {
+        self.recv().await.map_err(|e| e.to_string())
+    }
+}
+
+impl Session {
+    async fn emit(&self, e: GuestEvent) {
+        let _ = self.ev_tx.send(e).await;
+    }
+
+    /// Run the connection to its end; `None` if it ended cleanly.
+    async fn drive(&mut self, first_conn: GuestConn) -> Option<Failure> {
+        let mut code = self.setup.code.clone();
+        let mut next_conn = Some(first_conn);
+        // Most hosts let you in by approval (you read them the code you're
+        // shown); a host using a join code asks for one, and we connect
+        // again with it.
+        let (conn, kind) = loop {
+            let mut conn = match next_conn.take() {
+                Some(c) => c,
+                None => match dial_once(&self.setup, &self.secret_key, &self.me, &self.room, code.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => return Some(Failure::new(FailKind::Connection, format!("connecting to host: {e:#}"))),
+                },
+            };
+            let mut first = match conn.rx.recv().await {
+                Ok(f) => f,
+                Err(e) => return Some(Failure::new(FailKind::Connection, format!("waiting for the host: {e}"))),
+            };
+            if let Some(HostMsg::Pending { code: pair, host_name }) = &first {
+                self.emit(GuestEvent::Pending { code: pair.clone(), host_name: host_name.clone() }).await;
+                // Leaving while waiting withdraws properly, so the host's
+                // list clears now rather than at the connection's idle
+                // timeout. The host hanging up is not ours to withdraw from.
+                let wait = wait_let_in(&mut conn.rx, &mut self.cmd_rx).await;
+                match wait {
+                    Wait::Frame(f) => first = f,
+                    Wait::Failed(e) => {
+                        conn.endpoint.close().await;
+                        return Some(Failure::new(FailKind::Connection, format!("waiting for the host: {e}")));
+                    }
+                    Wait::Leave => {
+                        let _ = conn.tx.send(&GuestMsg::Bye).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), conn.tx.finish()).await;
+                        conn.conn.close(0u32.into(), b"bye");
+                        conn.endpoint.close().await;
+                        return None;
+                    }
+                    Wait::HangUp => {
+                        conn.conn.close(0u32.into(), b"bye");
+                        conn.endpoint.close().await;
+                        return None;
+                    }
+                }
+                if first.is_none() {
+                    conn.endpoint.close().await;
+                    return None;
+                }
+            }
+            match first {
+                Some(HostMsg::Welcome { proto, host_proof, kind, you, .. }) => {
+                    if proto != PROTO_VERSION {
+                        conn.endpoint.close().await;
+                        return Some(Failure::new(FailKind::Protocol, format!("host speaks protocol {proto}, we speak {PROTO_VERSION}")));
+                    }
+                    // Who's hosting, proven to this connection. Without it, hang up.
+                    if !host_proof.verify(&self.room, &self.me) {
+                        conn.conn.close(0u32.into(), b"bad host proof");
+                        conn.endpoint.close().await;
+                        return Some(Failure::new(FailKind::HostProof, "the host's identity proof doesn't check out; disconnected"));
+                    }
+                    // `you` is the host's word for who we are; we know it
+                    // ourselves. A host that names anyone else is broken or
+                    // lying (it would make another member's lines pass for
+                    // ours): hang up.
+                    if you != self.me {
+                        conn.conn.close(0u32.into(), b"wrong you");
+                        conn.endpoint.close().await;
+                        return Some(Failure::new(FailKind::UnexpectedFrame, "the host's Welcome names another member as us; disconnected"));
+                    }
+                    self.emit(GuestEvent::Welcome { kind, you: self.me, host: host_proof.identity }).await;
+                    break (conn, kind);
+                }
+                Some(HostMsg::NeedCode) if code.is_none() => {
+                    conn.endpoint.close().await;
+                    self.emit(GuestEvent::NeedCode).await;
+                    // Only a code (or leaving) answers; a chat line can't
+                    // be sent yet and is dropped.
+                    loop {
+                        match self.cmd_rx.recv().await {
+                            Some(GuestCmd::Code(c)) => {
+                                code = Some(c);
+                                break;
+                            }
+                            Some(GuestCmd::Say(_)) => {}
+                            Some(GuestCmd::Leave) | None => return None,
+                        }
+                    }
+                }
+                Some(HostMsg::Denied { reason }) => {
+                    conn.endpoint.close().await;
+                    self.emit(GuestEvent::Denied(reason)).await;
+                    return None;
+                }
+                Some(other) => {
+                    conn.endpoint.close().await;
+                    // The frame's name only: never its (host-written) contents.
+                    return Some(Failure::new(FailKind::UnexpectedFrame, format!("unexpected frame from host: {}", frame_name(&other))));
+                }
+                None => {
+                    conn.endpoint.close().await;
+                    return Some(Failure::new(FailKind::Connection, "host closed the connection"));
+                }
+            }
+        };
+        self.joined(conn, kind).await
+    }
+
+    /// In the room: relay frames as events and commands as frames.
+    async fn joined(&mut self, conn: GuestConn, kind: RoomKind) -> Option<Failure> {
+        let GuestConn { mut tx, mut rx, conn, endpoint, .. } = conn;
+        let mut checker = EntryChecker { room: self.room, last: HashMap::new() };
+        let mut gate = RowGate::new(kind);
+
+        // FrameReceiver::recv is not cancel-safe; give it its own task.
+        let (net_tx, mut net_rx) = mpsc::channel::<Result<HostMsg, String>>(1024);
+        let reader = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(Some(m)) => {
+                        if net_tx.send(Ok(m)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = net_tx.send(Err(e.to_string())).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut client_ref = 0u64;
+        let mut polite = false;
+        let end: Option<Failure> = loop {
+            tokio::select! {
+                cmd = self.cmd_rx.recv() => match cmd {
+                    Some(GuestCmd::Say(text)) => {
+                        if let Some(msg) = signed_chat(&self.setup.me_id.key, &self.room, &self.me, &mut client_ref, &text)
+                            && let Err(e) = tx.send(&msg).await
+                        {
+                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
+                        }
+                    }
+                    Some(GuestCmd::Code(_)) => {}
+                    Some(GuestCmd::Leave) => {
+                        polite = true;
+                        break None;
+                    }
+                    None => break None,
+                },
+                msg = net_rx.recv() => match msg {
+                    None => break None,
+                    Some(Err(e)) => break Some(Failure::new(FailKind::Connection, e)),
+                    Some(Ok(m)) => match m {
+                        HostMsg::Kicked { reason } | HostMsg::Denied { reason } => {
+                            self.emit(GuestEvent::Kicked(reason)).await;
+                            break None;
+                        }
+                        HostMsg::Chat(e) => {
+                            let ok = checker.check(&e);
+                            self.emit(GuestEvent::Chat(e, ok)).await;
+                        }
+                        HostMsg::ChatHistory(h) => {
+                            let h = h.into_iter().map(|e| { let ok = checker.check(&e); (e, ok) }).collect();
+                            self.emit(GuestEvent::History(h)).await;
+                        }
+                        HostMsg::Notice(text) => self.emit(GuestEvent::Notice(text)).await,
+                        HostMsg::Presence(m) => self.emit(GuestEvent::Presence(m)).await,
+                        HostMsg::RoomState { locked } => self.emit(GuestEvent::RoomState { locked }).await,
+                        HostMsg::Session(s) => self.emit(GuestEvent::Session(s)).await,
+                        // Rows are as trustworthy as the host, but must be in
+                        // bounds: a host sending a bad one is broken.
+                        HostMsg::Rows(rows) => match gate.live(&rows) {
+                            Ok(()) => self.emit(GuestEvent::Rows(rows)).await,
+                            Err(e) => break Some(Failure::new(FailKind::BadRows, format!("the host sent bad rows: {e}"))),
+                        },
+                        HostMsg::RowHistory { rows, done } => match gate.history(&rows, done) {
+                            Ok(()) => self.emit(GuestEvent::RowHistory { rows, done }).await,
+                            Err(e) => break Some(Failure::new(FailKind::BadRows, format!("the host sent bad rows: {e}"))),
+                        },
+                        _ => {}
+                    },
+                },
+            }
+        };
+
+        if polite {
+            let _ = tx.send(&GuestMsg::Bye).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), tx.finish()).await;
+        }
+        reader.abort();
+        conn.close(0u32.into(), b"bye");
+        endpoint.close().await;
+        end
+    }
+}
+
+/// Why a connection failed: a fixed kind, which a caller may show without
+/// repeating anything the host wrote, and the full message (which can carry
+/// network error text, so it is for logs and the terminal client).
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub kind: FailKind,
+    pub msg: String,
+}
+
+impl Failure {
+    fn new(kind: FailKind, msg: impl Into<String>) -> Self {
+        Failure { kind, msg: msg.into() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailKind {
+    /// Dialing, reading or writing failed, or the host hung up early.
+    Connection,
+    /// The host speaks another protocol version.
+    Protocol,
+    /// The host's identity proof didn't check out.
+    HostProof,
+    /// The host sent rows outside the protocol's bounds ([`RowGate`]).
+    BadRows,
+    /// A frame that has no place where it came.
+    UnexpectedFrame,
+}
+
+impl FailKind {
+    /// A fixed sentence for this kind (no host text).
+    pub fn detail(self) -> &'static str {
+        match self {
+            FailKind::Connection => "the connection to the host failed",
+            FailKind::Protocol => "the host speaks another protocol version",
+            FailKind::HostProof => "the host's identity proof didn't check out",
+            FailKind::BadRows => "the host sent rows outside the protocol's bounds",
+            FailKind::UnexpectedFrame => "the host sent an unexpected frame",
+        }
+    }
+}
+
+/// A frame's variant name (never its contents).
+fn frame_name(m: &HostMsg) -> &'static str {
+    match m {
+        HostMsg::Welcome { .. } => "Welcome",
+        HostMsg::Denied { .. } => "Denied",
+        HostMsg::ChatHistory(_) => "ChatHistory",
+        HostMsg::Chat(_) => "Chat",
+        HostMsg::Presence(_) => "Presence",
+        HostMsg::Notice(_) => "Notice",
+        HostMsg::Kicked { .. } => "Kicked",
+        HostMsg::RoomState { .. } => "RoomState",
+        HostMsg::Typing { .. } => "Typing",
+        HostMsg::Pending { .. } => "Pending",
+        HostMsg::NeedCode => "NeedCode",
+        HostMsg::JoinRequests(_) => "JoinRequests",
+        HostMsg::Rows(_) => "Rows",
+        HostMsg::RowHistory { .. } => "RowHistory",
+        HostMsg::Session(_) => "Session",
+    }
+}
+
+/// The row frames of one joined connection, checked against the protocol's
+/// bounds (everything a host sends is untrusted on the guest's machine):
+/// - a `Rows` frame passes [`coroh_proto::check_rows`]; a `RowHistory` chunk
+///   has every row passing [`Row::check`];
+/// - every row's seq is above every seq seen before on this connection
+///   (live and backlog alike), so seqs only go up;
+/// - across the `RowHistory` chunks, at most [`ROW_BACKLOG`] rows and
+///   [`ROW_BACKLOG_BYTES`] plus one chunk ([`ROW_HISTORY_CHUNK_BYTES`]) of
+///   text, and no chunk after the `done` one;
+/// - a `Chat` room sends no rows at all.
+///
+/// [`ROW_BACKLOG`]: coroh_room::ROW_BACKLOG
+/// [`ROW_BACKLOG_BYTES`]: coroh_room::ROW_BACKLOG_BYTES
+/// [`ROW_HISTORY_CHUNK_BYTES`]: coroh_proto::ROW_HISTORY_CHUNK_BYTES
+#[derive(Clone)]
+struct RowGate {
+    kind: RoomKind,
+    max_seq: u64,
+    hist_rows: usize,
+    hist_bytes: usize,
+    hist_done: bool,
+}
+
+impl RowGate {
+    fn new(kind: RoomKind) -> Self {
+        RowGate { kind, max_seq: 0, hist_rows: 0, hist_bytes: 0, hist_done: false }
+    }
+
+    fn rows_allowed(&self) -> Result<(), &'static str> {
+        match self.kind {
+            RoomKind::CoClaude => Ok(()),
+            RoomKind::Chat => Err("transcript rows in a chat room"),
+        }
+    }
+
+    /// Seqs strictly ascending and above everything seen; then remember the
+    /// newest.
+    fn ascend(&mut self, rows: &[Row]) -> Result<(), &'static str> {
+        let mut last = self.max_seq;
+        for r in rows {
+            if r.seq <= last {
+                return Err("a row seq that doesn't go up");
+            }
+            last = r.seq;
+        }
+        self.max_seq = last;
+        Ok(())
+    }
+
+    fn live(&mut self, rows: &[Row]) -> Result<(), &'static str> {
+        self.rows_allowed()?;
+        coroh_proto::check_rows(rows).map_err(|_| "a row batch out of bounds")?;
+        self.ascend(rows)
+    }
+
+    fn history(&mut self, rows: &[Row], done: bool) -> Result<(), &'static str> {
+        self.rows_allowed()?;
+        if self.hist_done {
+            return Err("row history after its last chunk");
+        }
+        rows.iter().try_for_each(Row::check).map_err(|_| "a row out of bounds")?;
+        let rows_n = self.hist_rows + rows.len();
+        let bytes = self.hist_bytes + rows.iter().map(|r| r.text.len()).sum::<usize>();
+        if rows_n > coroh_room::ROW_BACKLOG
+            || bytes > coroh_room::ROW_BACKLOG_BYTES + coroh_proto::ROW_HISTORY_CHUNK_BYTES
+        {
+            return Err("a row history over its bounds");
+        }
+        self.ascend(rows)?;
+        (self.hist_rows, self.hist_bytes, self.hist_done) = (rows_n, bytes, done);
+        Ok(())
+    }
+}
 
 /// Why the session ended.
 enum End {
@@ -32,160 +546,144 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     let ticket: CorohTicket = a.ticket.trim().parse().context("invalid ticket")?;
     let me_id = identity::resolve(a.identity.as_deref(), a.key.as_deref())?;
     let name = a.name.clone().unwrap_or_else(|| me_id.display.clone());
-    // A fresh endpoint every session: who you are is the identity, proven
-    // for this connection to this room only.
-    let secret_key = iroh::SecretKey::generate();
-    let me = EndpointId(*secret_key.public().as_bytes());
-    let room = EndpointId(*ticket.addr.id.as_bytes());
     // Listen before connecting, so Ctrl-C always leaves politely.
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
     let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
 
-    let mut code = a.code.clone();
-    // Most hosts let you in by approval (you read them the code you're
-    // shown); a host using a join code asks for one, and we connect again
-    // with it.
-    let (conn, host_identity) = loop {
-        if let Some(c) = &code
-            && coroh_room::JoinCode::parse(c).is_none()
-        {
-            bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
-        }
-        eprintln!("coroh: connecting…");
-        let identity = IdentityProof::sign(&me_id.key, me_id.kind, &me, &room);
-        let hello = GuestMsg::Hello { proto: PROTO_VERSION, name: name.clone(), code: code.clone(), identity };
-        let mut conn = dial(&ticket, hello, NetOptions { secret_key: Some(secret_key.clone()), no_relay: a.no_relay })
-            .await
-            .context("connecting to host")?;
-        let mut first = conn.rx.recv().await.context("waiting for the host")?;
-        if let Some(HostMsg::Pending { code: pair, host_name }) = &first {
-            eprintln!(
-                "coroh: waiting for {} to let you in. Tell them this code: {}",
-                clean(host_name),
-                clean(pair)
-            );
-            // Ctrl-C while waiting: withdraw properly, so the host's list
-            // clears now rather than at the connection's idle timeout. The
-            // host hanging up is not ours to withdraw from: it falls through
-            // to the `None` arm below.
-            #[allow(clippy::large_enum_variant, reason = "one value, held briefly on the stack")]
-            enum Wait {
-                Frame(Option<HostMsg>),
-                Signal,
-            }
-            let wait = tokio::select! {
-                r = conn.rx.recv() => Wait::Frame(r.context("waiting for the host")?),
-                _ = sigint.recv() => Wait::Signal,
-                _ = sigterm.recv() => Wait::Signal,
-            };
-            match wait {
-                Wait::Frame(f) => first = f,
-                Wait::Signal => {
-                    let _ = conn.tx.send(&GuestMsg::Bye).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.tx.finish()).await;
-                    conn.conn.close(0u32.into(), b"bye");
-                    conn.endpoint.close().await;
-                    eprintln!("coroh: stopped waiting");
-                    return Ok(());
+    if let Some(c) = &a.code {
+        check_code(c)?;
+    }
+    eprintln!("coroh: connecting…");
+    let GuestHandle { cmd_tx, mut events } =
+        connect(GuestSetup { ticket, me_id, name: name.clone(), code: a.code.clone(), no_relay: a.no_relay }).await?;
+    let mut cmd_tx = Some(cmd_tx);
+
+    // Until let in: waiting, asked for a code, refused, or a room this
+    // client can't show.
+    let mut pending = false;
+    let mut quit = false;
+    let mut refused: Option<String> = None;
+    let host_identity = loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Some(GuestEvent::Pending { code: pair, host_name }) => {
+                    pending = true;
+                    eprintln!(
+                        "coroh: waiting for {} to let you in. Tell them this code: {}",
+                        clean(&host_name),
+                        clean(&pair)
+                    );
+                }
+                Some(GuestEvent::NeedCode) => {
+                    eprintln!("coroh: this host lets guests in with a join code.");
+                    let c = prompt_code()?;
+                    check_code(&c)?;
+                    eprintln!("coroh: connecting…");
+                    if let Some(tx) = &cmd_tx {
+                        let _ = tx.send(GuestCmd::Code(c)).await;
+                    }
+                }
+                Some(GuestEvent::Denied(reason)) => refused = Some(reason),
+                Some(GuestEvent::Welcome { kind, host, .. }) => {
+                    if kind != RoomKind::Chat {
+                        if let Some(tx) = cmd_tx.take() {
+                            let _ = tx.send(GuestCmd::Leave).await;
+                        }
+                        wait_closed(&mut events).await;
+                        bail!("this room shares a Claude Code session; this build can only join chat rooms");
+                    }
+                    break host;
+                }
+                ev @ (Some(GuestEvent::Closed(_)) | None) => {
+                    let err = match ev { Some(GuestEvent::Closed(e)) => e.map(|f| f.msg), _ => None };
+                    if let Some(reason) = refused {
+                        bail!("host refused: {}", clean(&reason));
+                    }
+                    if quit {
+                        eprintln!("coroh: stopped waiting");
+                        return Ok(());
+                    }
+                    if let Some(e) = err {
+                        bail!("{e}");
+                    }
+                    if pending {
+                        bail!("the host ended the session before letting you in");
+                    }
+                    bail!("host closed the connection");
+                }
+                Some(_) => {}
+            },
+            _ = sigint.recv(), if !quit => {
+                quit = true;
+                if let Some(tx) = cmd_tx.take() {
+                    let _ = tx.send(GuestCmd::Leave).await;
                 }
             }
-            if first.is_none() {
-                bail!("the host ended the session before letting you in");
-            }
-        }
-        match first {
-            Some(HostMsg::Welcome { proto, host_proof, kind, .. }) => {
-                if proto != PROTO_VERSION {
-                    bail!("host speaks protocol {proto}, we speak {PROTO_VERSION}");
+            _ = sigterm.recv(), if !quit => {
+                quit = true;
+                if let Some(tx) = cmd_tx.take() {
+                    let _ = tx.send(GuestCmd::Leave).await;
                 }
-                // Who's hosting, proven to this connection. Without it, hang up.
-                if !host_proof.verify(&room, &me) {
-                    conn.conn.close(0u32.into(), b"bad host proof");
-                    bail!("the host's identity proof doesn't check out; disconnected");
-                }
-                if kind != RoomKind::Chat {
-                    let _ = conn.tx.send(&GuestMsg::Bye).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.tx.finish()).await;
-                    conn.conn.close(0u32.into(), b"unsupported room kind");
-                    conn.endpoint.close().await;
-                    bail!("this room shares a Claude Code session; this build can only join chat rooms");
-                }
-                break (conn, host_proof.identity);
             }
-            Some(HostMsg::NeedCode) if code.is_none() => {
-                eprintln!("coroh: this host lets guests in with a join code.");
-                code = Some(prompt_code()?);
-            }
-            Some(HostMsg::Denied { reason }) => bail!("host refused: {}", clean(&reason)),
-            Some(other) => bail!("unexpected frame from host: {other:?}"),
-            None => bail!("host closed the connection"),
         }
     };
-    let coroh_net::GuestConn { mut tx, mut rx, conn, endpoint, .. } = conn;
     let known = identity::peers().unwrap_or_default();
     match known.iter().find(|p| p.id == host_identity) {
         Some(p) => eprintln!("coroh: joined as {name} · {} ✓ is hosting", p.label),
         None => eprintln!("coroh: joined as {name}"),
     }
-    let mut checker = EntryChecker { room, last: HashMap::new() };
-
-    // FrameReceiver::recv is not cancel-safe; give it its own task.
-    let (net_tx, mut net_rx) = mpsc::channel::<Result<HostMsg, String>>(1024);
-    let reader = tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(Some(m)) => {
-                    if net_tx.send(Ok(m)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = net_tx.send(Err(e.to_string())).await;
-                    break;
-                }
-            }
-        }
-    });
 
     let mut lines = Some(lineio::stdin_lines());
-    let mut client_ref = 0u64;
-    let end = loop {
+    // Ctrl-C before we were let in: we already said Bye.
+    let mut end: Option<End> = quit.then_some(End::Quit);
+    let closed = loop {
         tokio::select! {
-            line = next_line(&mut lines) => match line {
+            line = next_line(&mut lines), if end.is_none() => match line {
                 Some(text) => {
-                    if let Some(msg) = signed_chat(&me_id.key, &room, &me, &mut client_ref, &text)
-                        && let Err(e) = tx.send(&msg).await
-                    {
-                        break End::Error(format!("send failed: {e}"));
+                    if let Some(tx) = &cmd_tx {
+                        let _ = tx.send(GuestCmd::Say(text)).await;
                     }
                 }
                 None => lines = None,
             },
-            msg = net_rx.recv() => match msg {
-                None => break End::HostClosed,
-                Some(Err(e)) => break End::Error(e),
-                Some(Ok(m)) => match m {
-                    HostMsg::Kicked { reason } | HostMsg::Denied { reason } => break End::Kicked(reason),
-                    HostMsg::Chat(e) => show_entry(&mut checker, &e),
-                    HostMsg::ChatHistory(h) => h.iter().for_each(|e| show_entry(&mut checker, e)),
-                    HostMsg::Notice(text) => lineio::print_notice(&text),
-                    // System lines already say who came and went.
-                    _ => {}
-                },
+            ev = events.recv() => match ev {
+                None => break None,
+                Some(GuestEvent::Closed(err)) => break err.map(|f| f.msg),
+                Some(GuestEvent::Kicked(reason)) => end = Some(End::Kicked(reason)),
+                Some(GuestEvent::Chat(e, ok)) => show_entry(&e, ok),
+                Some(GuestEvent::History(h)) => h.iter().for_each(|(e, ok)| show_entry(e, *ok)),
+                Some(GuestEvent::Notice(text)) => lineio::print_notice(&text),
+                // Transcript frames belong to CoClaude rooms, which this
+                // client refused at Welcome: a host sending them is broken.
+                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Session(_)) => {
+                    if end.is_none() {
+                        end = Some(End::Error("unexpected frame from host (transcript rows in a chat room)".into()));
+                        // Hang up without a Bye.
+                        cmd_tx = None;
+                    }
+                }
+                // System lines already say who came and went.
+                Some(_) => {}
             },
-            _ = sigint.recv() => break End::Quit,
-            _ = sigterm.recv() => break End::Quit,
+            _ = sigint.recv(), if end.is_none() => {
+                end = Some(End::Quit);
+                if let Some(tx) = cmd_tx.take() {
+                    let _ = tx.send(GuestCmd::Leave).await;
+                }
+            }
+            _ = sigterm.recv(), if end.is_none() => {
+                end = Some(End::Quit);
+                if let Some(tx) = cmd_tx.take() {
+                    let _ = tx.send(GuestCmd::Leave).await;
+                }
+            }
         }
     };
-
-    if matches!(end, End::Quit) {
-        let _ = tx.send(&GuestMsg::Bye).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tx.finish()).await;
-    }
-    reader.abort();
-    conn.close(0u32.into(), b"bye");
-    endpoint.close().await;
+    let end = match (end, closed) {
+        (Some(e), _) => e,
+        (None, Some(err)) => End::Error(err),
+        (None, None) => End::HostClosed,
+    };
 
     match end {
         End::Quit => Ok(()),
@@ -198,6 +696,23 @@ pub async fn run(a: JoinArgs) -> Result<()> {
     }
 }
 
+/// A join code as typed must look like one.
+fn check_code(c: &str) -> Result<()> {
+    if coroh_room::JoinCode::parse(c).is_none() {
+        bail!("that doesn't look like a join code (8 letters/digits, e.g. K7QM-3XPD)");
+    }
+    Ok(())
+}
+
+/// Drain events until the connection task says it's closed.
+async fn wait_closed(events: &mut mpsc::Receiver<GuestEvent>) {
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, GuestEvent::Closed(_)) {
+            break;
+        }
+    }
+}
+
 /// The next stdin line; pending forever once stdin is closed.
 async fn next_line(lines: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
     match lines {
@@ -207,8 +722,8 @@ async fn next_line(lines: &mut Option<mpsc::Receiver<String>>) -> Option<String>
 }
 
 /// Print an entry, flagged first if its signature or counter is off.
-fn show_entry(checker: &mut EntryChecker, e: &ChatEntry) {
-    if !checker.check(e) {
+fn show_entry(e: &ChatEntry, verified: bool) {
+    if !verified {
         lineio::print_notice(&format!(
             "unverified message shown as from {}: the host may have changed or made it up",
             clean(&e.from_name)
@@ -278,6 +793,70 @@ mod tests {
     use coroh_proto::crypto::SigningKey;
     use coroh_proto::{ChatKind, Signed};
 
+    fn row(seq: u64, text: &str) -> Row {
+        Row {
+            seq,
+            ts_ms: 0,
+            id: [0; 16],
+            idx: 0,
+            kind: coroh_proto::RowKind::Reply,
+            text: text.into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn history_chunks_must_ascend_and_check() {
+        let r = row;
+        let gate = || RowGate::new(RoomKind::CoClaude);
+        assert_eq!(gate().history(&[], true), Ok(()));
+        assert_eq!(gate().history(&[r(1, "a"), r(3, "b")], false), Ok(()));
+        assert!(gate().history(&[r(2, "a"), r(2, "b")], false).is_err());
+        assert!(gate().history(&[r(3, "a"), r(2, "b")], false).is_err());
+        assert!(gate().history(&[r(1, "a\u{1b}")], false).is_err());
+        // Across chunks too, and nothing after `done`.
+        let mut g = gate();
+        assert_eq!(g.history(&[r(1, "a"), r(2, "b")], false), Ok(()));
+        assert!(g.clone().history(&[r(2, "c")], false).is_err());
+        assert_eq!(g.history(&[r(3, "c")], true), Ok(()));
+        assert!(g.history(&[], true).is_err(), "a chunk after done");
+    }
+
+    #[test]
+    fn row_gate_bounds_the_backlog_and_live_seqs() {
+        let r = row;
+        // Row count: ROW_BACKLOG in all, however it is chunked.
+        let mut g = RowGate::new(RoomKind::CoClaude);
+        let half: Vec<Row> = (1..=coroh_room::ROW_BACKLOG as u64 / 2).map(|s| r(s, "x")).collect();
+        assert_eq!(g.history(&half, false), Ok(()));
+        let rest: Vec<Row> = (half.len() as u64 + 1..=coroh_room::ROW_BACKLOG as u64).map(|s| r(s, "x")).collect();
+        assert_eq!(g.clone().history(&rest, false), Ok(()));
+        let over: Vec<Row> = (half.len() as u64 + 1..=coroh_room::ROW_BACKLOG as u64 + 1).map(|s| r(s, "x")).collect();
+        assert!(g.history(&over, false).is_err());
+        // Bytes: the backlog bound plus one chunk.
+        let mut g = RowGate::new(RoomKind::CoClaude);
+        let big = "b".repeat(coroh_proto::ROW_TEXT_MAX);
+        let fits = (coroh_room::ROW_BACKLOG_BYTES + coroh_proto::ROW_HISTORY_CHUNK_BYTES) / big.len();
+        for s in 1..=fits as u64 {
+            assert_eq!(g.history(&[r(s, &big)], false), Ok(()), "row {s}");
+        }
+        assert!(g.history(&[r(fits as u64 + 1, &big)], false).is_err());
+        // Live rows go above every seq seen, the backlog's included.
+        let mut g = RowGate::new(RoomKind::CoClaude);
+        assert_eq!(g.history(&[r(4, "a"), r(5, "b")], true), Ok(()));
+        assert!(g.clone().live(&[r(5, "c")]).is_err());
+        assert!(g.clone().live(&[r(7, "c"), r(6, "d")]).is_err());
+        assert!(g.clone().live(&[]).is_err(), "an empty batch");
+        assert!(g.clone().live(&[r(6, "bad\u{7}")]).is_err());
+        assert_eq!(g.live(&[r(6, "c")]), Ok(()));
+        assert!(g.live(&[r(6, "c")]).is_err(), "the same seq again");
+        assert_eq!(g.live(&[r(9, "d")]), Ok(()));
+        // A chat room sends no rows.
+        let mut g = RowGate::new(RoomKind::Chat);
+        assert!(g.live(&[r(1, "a")]).is_err());
+        assert!(g.history(&[], true).is_err());
+    }
+
     const ROOM: EndpointId = EndpointId([1; 32]);
     const ME: EndpointId = EndpointId([2; 32]);
 
@@ -293,6 +872,69 @@ mod tests {
             text,
             signed: Some(Signed { identity: key.identity(), endpoint: ME, seq: client_ref, sig }),
         }
+    }
+
+    /// A frame read that, like the real one, must not be restarted: a second
+    /// `read` while the first was in flight is a lost frame.
+    struct OneRead {
+        reads: usize,
+        frame: Option<tokio::sync::oneshot::Receiver<Result<Option<HostMsg>, String>>>,
+    }
+
+    impl FrameRead for OneRead {
+        async fn read(&mut self) -> Result<Option<HostMsg>, String> {
+            self.reads += 1;
+            match self.frame.take() {
+                Some(rx) => rx.await.unwrap_or(Ok(None)),
+                None => Err("read restarted: the frame in flight was lost".into()),
+            }
+        }
+    }
+
+    fn one_read() -> (OneRead, tokio::sync::oneshot::Sender<Result<Option<HostMsg>, String>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (OneRead { reads: 0, frame: Some(rx) }, tx)
+    }
+
+    #[tokio::test]
+    async fn pending_wait_keeps_its_read_across_commands() {
+        let (mut rx, frame) = one_read();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        cmd_tx.send(GuestCmd::Say("early".into())).await.unwrap();
+        cmd_tx.send(GuestCmd::Code("K7QM-3XPD".into())).await.unwrap();
+        cmd_tx.send(GuestCmd::Say("again".into())).await.unwrap();
+        let wait = tokio::spawn(async move {
+            let w = wait_let_in(&mut rx, &mut cmd_rx).await;
+            (w, rx.reads, cmd_rx)
+        });
+        // The commands are drained (and dropped) before the frame arrives.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        frame.send(Ok(Some(HostMsg::NeedCode))).unwrap();
+        let (w, reads, mut cmd_rx) = wait.await.unwrap();
+        assert!(matches!(w, Wait::Frame(Some(HostMsg::NeedCode))), "the frame came through");
+        assert_eq!(reads, 1, "one read, never restarted");
+        assert!(cmd_rx.try_recv().is_err(), "the commands were consumed");
+    }
+
+    #[tokio::test]
+    async fn pending_wait_reports_errors_leave_and_hang_up() {
+        // A read error is a failure, not a clean close.
+        let (mut rx, frame) = one_read();
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        frame.send(Err("stream reset".into())).unwrap();
+        assert!(matches!(wait_let_in(&mut rx, &mut cmd_rx).await, Wait::Failed(e) if e == "stream reset"));
+        // Leave, after something that means nothing yet.
+        let (mut rx, _frame) = one_read();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        cmd_tx.send(GuestCmd::Say("hi".into())).await.unwrap();
+        cmd_tx.send(GuestCmd::Leave).await.unwrap();
+        assert!(matches!(wait_let_in(&mut rx, &mut cmd_rx).await, Wait::Leave));
+        assert!(rx.reads <= 1);
+        // The client's sender dropped: hang up.
+        let (mut rx, _frame) = one_read();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        drop(cmd_tx);
+        assert!(matches!(wait_let_in(&mut rx, &mut cmd_rx).await, Wait::HangUp));
     }
 
     #[test]

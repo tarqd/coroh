@@ -1,5 +1,5 @@
-//! `coroh host`: the room, the iroh accept loop, the bridge, and a
-//! line-mode client for the host.
+//! `coroh host`: the room, the iroh accept loop, and a line-mode client
+//! for the host.
 //!
 //! Task layout:
 //! - **room loop** (one task) owns the [`Room`] state machine and the map of
@@ -10,16 +10,27 @@
 //! - **line loop** (this task) is the host's own client: stdin lines become
 //!   [`RoomInput::HostLine`], frames for the host are printed (`lineio`).
 //!
-//! The room and accept loops do no line IO: the line loop talks to them only
-//! through channels (`LoopIn` in, `HostMsg` out), so Phase 2's daemon can
-//! replace the line loop alone. Stdin EOF stops input but keeps hosting;
-//! Ctrl-C or SIGTERM ends the session.
+//! The room and accept loops do no line IO: a client talks to them only
+//! through channels (`LoopIn` in, `HostMsg` out). [`start`] runs them and
+//! returns a [`HostHandle`]; `coroh host` adds the line loop, and the daemon
+//! (`daemon/host_role.rs`) uses the handle without it,
+//! acting through [`LoopIn::Action`] (typed host actions, never slash
+//! strings), [`LoopIn::Rows`] and [`LoopIn::Session`] (transcript rows and
+//! session state, answered with their outcome), and reading
+//! [`LoopIn::Snapshot`]. The room loop never hands a `Rows` frame to the
+//! host's own client: the host is their source, and the `LoopIn::Rows` reply
+//! is its acknowledgement. Stdin EOF stops input but keeps hosting; Ctrl-C or
+//! SIGTERM ends the session.
 //!
 //! Hostile-guest bounds: Hello must arrive within [`HELLO_TIMEOUT`] and fit in
 //! [`HELLO_MAX`] bytes; later guest frames are capped at [`GUEST_FRAME_MAX`];
 //! at most [`MAX_PENDING`] connections may be pre-Hello at once; every write
-//! to a guest has [`SEND_TIMEOUT`]; a guest whose queue fills is evicted and
-//! its connection closed; a disconnected guest's connection is force-closed
+//! to a guest has [`SEND_TIMEOUT`]; each guest's outbound queue is bounded
+//! by [`GUEST_QUEUE`] frames and a byte budget of frame cost
+//! ([`GUEST_QUEUE_BYTES`] by default, [`frame_cost`]), and a guest whose
+//! next frame would pass either bound is evicted and its connection closed
+//! (a frame into an empty queue is always taken); broadcast frames are
+//! shared between guests, not copied; a disconnected guest's connection is force-closed
 //! after [`CLOSE_GRACE`] even if its writer is stuck.
 //!
 //! Connection generations guard against a peer reconnecting: stale readers'
@@ -33,17 +44,27 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use coroh_net::{FrameSender, HostEndpoint, NetOptions};
-use coroh_proto::{EndpointId, GuestMsg, HostMsg, IdentityId, JoinRequest, RoomKind};
-use coroh_room::{Effect, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, Target};
+use coroh_proto::{
+    EndpointId, GuestMsg, HostMsg, IdentityId, JoinRequest, Member, RoomKind, Seq, SessionInfo, SessionStatus,
+};
+use coroh_room::{
+    Effect, HostAction, HostActionError, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, RowDraft, RowsError,
+    RowsOutcome, Target,
+};
 use iroh::endpoint::Connection;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::{HostArgs, bridge, identity, keyfile, lineio};
+use crate::{HostArgs, identity, keyfile, lineio};
 
 /// Per-guest outbound queue (frames). A guest that falls this far behind on
 /// room frames is evicted.
-const GUEST_QUEUE: usize = 256;
+pub(crate) const GUEST_QUEUE: usize = 256;
+/// Per-guest outbound budget of queued [`frame_cost`] (the default for
+/// [`HostSetup::guest_queue_bytes`]). A guest whose next frame would take it
+/// past this is evicted; 8 MiB is the whole row log, and a guest further
+/// behind than that does better to rejoin and take the backlog.
+pub(crate) const GUEST_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// Max time for one frame write to a guest before we give up on it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// After `Disconnect`, how long the writer gets to flush before we close.
@@ -58,11 +79,11 @@ const GUEST_FRAME_MAX: usize = 64 * 1024;
 const MAX_PENDING: usize = 32;
 
 /// Into the room loop.
-enum LoopIn {
+pub(crate) enum LoopIn {
     Connected {
         peer: EndpointId,
         generation: u64,
-        out: mpsc::Sender<Out>,
+        out: GuestQueue,
         conn: Connection,
     },
     Guest {
@@ -75,21 +96,159 @@ enum LoopIn {
         generation: u64,
     },
     Input(RoomInput),
-    Bridge(bridge::BridgeIn),
+    /// A typed host action (the daemon's HTTP API): the same effects as its
+    /// slash command, and whether it found its target.
+    Action {
+        action: HostAction,
+        reply: oneshot::Sender<Result<(), HostActionError>>,
+    },
+    /// What the room looks like now (what a mirror of `HostMsg`s can't know
+    /// when it starts).
+    Snapshot(oneshot::Sender<RoomSnapshot>),
+    /// A batch of transcript rows ([`Room::host_rows`]): its effects are
+    /// executed and the outcome answered.
+    Rows {
+        rows: Vec<RowDraft>,
+        reply: oneshot::Sender<Result<RowsOutcome, RowsError>>,
+    },
+    /// Merge the given fields into the room's session state, apply it
+    /// ([`RoomInput::HostSession`]) and answer with the result.
+    Session {
+        status: Option<SessionStatus>,
+        tool_results: Option<bool>,
+        reply: oneshot::Sender<SessionInfo>,
+    },
+}
+
+/// The room's state, read inside the room loop.
+#[derive(Clone, Debug)]
+pub(crate) struct RoomSnapshot {
+    pub locked: bool,
+    pub members: Vec<Member>,
+    /// Seq of the newest chat entry (0 before the first).
+    pub chat_seq: Seq,
+    pub row_seq: Seq,
+    pub last_row: Option<([u8; 16], u16)>,
+    pub session: SessionInfo,
 }
 
 /// Into a guest writer task.
-#[allow(clippy::large_enum_variant)] // HostMsg is big; these queues are short
-enum Out {
-    Msg(HostMsg),
+pub(crate) enum Out {
+    /// A frame (shared between guests for a broadcast) and its
+    /// [`frame_cost`], given back to the queue once written.
+    Msg(Arc<HostMsg>, usize),
     /// Finish the stream and close.
     Close,
 }
 
+/// What a frame counts against a guest's byte budget: summed row text plus
+/// 64 a row for `Rows` and `RowHistory`, summed text plus 256 an entry for
+/// `ChatHistory`, 512 for anything else.
+pub(crate) fn frame_cost(m: &HostMsg) -> usize {
+    match m {
+        HostMsg::Rows(rows) | HostMsg::RowHistory { rows, .. } => rows.iter().map(|r| r.text.len() + 64).sum(),
+        HostMsg::ChatHistory(entries) => entries.iter().map(|e| e.text.len() + 256).sum(),
+        _ => 512,
+    }
+}
+
+/// One guest's outbound queue: at most [`GUEST_QUEUE`] frames (the channel)
+/// and `budget` bytes of [`frame_cost`] queued or being written.
+#[derive(Clone)]
+pub(crate) struct GuestQueue {
+    tx: mpsc::Sender<Out>,
+    /// Cost of the frames queued and not yet written; the writer lowers it.
+    held: Arc<AtomicUsize>,
+    budget: usize,
+}
+
+impl GuestQueue {
+    /// A queue and the receiving half its writer reads.
+    pub(crate) fn new(budget: usize) -> (GuestQueue, mpsc::Receiver<Out>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::channel(GUEST_QUEUE);
+        let held = Arc::new(AtomicUsize::new(0));
+        (GuestQueue { tx, held: held.clone(), budget }, rx, held)
+    }
+
+    /// Queue a frame, or `Err` if it would pass either bound (the guest is
+    /// too slow). A frame into an empty queue is always taken.
+    pub(crate) fn push(&self, msg: Arc<HostMsg>) -> Result<(), ()> {
+        let cost = frame_cost(&msg);
+        let held = self.held.load(Ordering::SeqCst);
+        if held > 0 && held + cost > self.budget {
+            return Err(());
+        }
+        self.held.fetch_add(cost, Ordering::SeqCst);
+        if self.tx.try_send(Out::Msg(msg, cost)).is_err() {
+            self.held.fetch_sub(cost, Ordering::SeqCst);
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
 struct GuestSlot {
     generation: u64,
-    out: mpsc::Sender<Out>,
+    out: GuestQueue,
     conn: Connection,
+}
+
+/// Everything a hosted room needs, already resolved (identity, saved room,
+/// allow list, known peers).
+pub(crate) struct HostSetup {
+    pub me_id: identity::Identity,
+    /// A saved room's key (keeps its ticket); `None`: a fresh endpoint.
+    pub room_key: Option<iroh::SecretKey>,
+    /// Held for the session (one host per saved room).
+    pub room_lock: Option<std::fs::File>,
+    pub host_name: String,
+    pub allow: HashSet<IdentityId>,
+    pub known: HashMap<IdentityId, KnownPeer>,
+    /// Admit with a shared join code instead of by approval.
+    pub join_code: bool,
+    pub no_relay: bool,
+    pub ticket_file: Option<PathBuf>,
+    pub kind: RoomKind,
+    /// Each guest's outbound byte budget ([`GUEST_QUEUE_BYTES`] outside
+    /// tests).
+    pub guest_queue_bytes: usize,
+}
+
+/// A running room: its loops and endpoint.
+pub(crate) struct HostHandle {
+    pub loop_tx: mpsc::UnboundedSender<LoopIn>,
+    /// Frames for the host's own client. Take it with [`HostHandle::take_host_rx`]
+    /// to read it elsewhere.
+    pub host_rx: mpsc::UnboundedReceiver<HostMsg>,
+    pub ticket: String,
+    pub me: EndpointId,
+    pub host_name: String,
+    /// The join code, for a room that uses one.
+    pub code: Option<JoinCode>,
+    endpoint: Arc<HostEndpoint>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    _room_lock: Option<std::fs::File>,
+}
+
+impl HostHandle {
+    /// Move the host's frame receiver out (leaves a closed one behind).
+    pub fn take_host_rx(&mut self) -> mpsc::UnboundedReceiver<HostMsg> {
+        std::mem::replace(&mut self.host_rx, mpsc::unbounded_channel().1)
+    }
+
+    /// End the room: stop the loops, close the endpoint (bounded to 3 s).
+    pub async fn shutdown(self) {
+        let HostHandle { endpoint, tasks, .. } = self;
+        for t in &tasks {
+            t.abort();
+        }
+        if tokio::time::timeout(Duration::from_secs(3), endpoint.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("endpoint close timed out");
+        }
+    }
 }
 
 pub async fn run(a: HostArgs) -> Result<()> {
@@ -97,7 +256,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
     // where: a saved room keeps its address (ticket); otherwise a fresh one
     // every session. A saved room is held for the whole session.
     let me_id = identity::resolve(a.identity.as_deref(), a.key.as_deref())?;
-    let (room_key, _lock) = match &a.room {
+    let (room_key, room_lock) = match &a.room {
         Some(name) => {
             let r = identity::room_load(name)?;
             let lock = identity::lock_for_hosting(&r.key_path, &format!("room {name}"))?;
@@ -123,14 +282,61 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
     let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
 
-    // Broadcast chat as JSON lines to local clients (see bridge.rs).
-    let bridge_dir = bridge::BridgeDir::create()?;
-
     eprintln!("coroh: starting iroh endpoint…");
+    let mut handle = start(HostSetup {
+        me_id,
+        room_key,
+        room_lock,
+        host_name,
+        allow,
+        known,
+        join_code: a.join_code,
+        no_relay: a.no_relay,
+        ticket_file: a.ticket_file.clone(),
+        kind: RoomKind::Chat,
+        guest_queue_bytes: GUEST_QUEUE_BYTES,
+    })
+    .await?;
+    let ticket = &handle.ticket;
+    match &handle.code {
+        Some(code) => {
+            eprintln!("coroh: share the ticket and the join code (ideally over different channels):\n");
+            eprintln!("  ticket: {ticket}\n  code:   {code}\n");
+        }
+        None => {
+            eprintln!("coroh: share this; guests show you a code, and you /admit it:\n");
+            eprintln!("  coroh join {ticket}\n");
+        }
+    }
+    eprintln!("coroh: hosting as {}. Type to chat; /help lists commands; Ctrl-C ends the session.", handle.host_name);
+    let host_rx = handle.take_host_rx();
+    line_loop(handle.loop_tx.clone(), host_rx, &mut sigint, &mut sigterm).await;
+
+    handle.shutdown().await;
+    eprintln!("coroh: session ended.");
+    Ok(())
+}
+
+/// Bind the endpoint, make the room and start its loops. Prints nothing.
+pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
+    let HostSetup {
+        me_id,
+        room_key,
+        room_lock,
+        host_name,
+        allow,
+        known,
+        join_code,
+        no_relay,
+        ticket_file,
+        kind,
+        guest_queue_bytes,
+    } = setup;
+
     let endpoint = Arc::new(
         HostEndpoint::bind(NetOptions {
             secret_key: room_key,
-            no_relay: a.no_relay,
+            no_relay,
         })
         .await
         .context("binding iroh endpoint")?,
@@ -141,19 +347,8 @@ pub async fn run(a: HostArgs) -> Result<()> {
         .await
         .context("building ticket")?
         .to_string();
-    let code = a.join_code.then(JoinCode::random);
-    let ticket_file = a.ticket_file.clone();
+    let code = join_code.then(JoinCode::random);
     write_ticket_file(ticket_file.as_deref(), &ticket, code.as_ref())?;
-    match &code {
-        Some(code) => {
-            eprintln!("coroh: share the ticket and the join code (ideally over different channels):\n");
-            eprintln!("  ticket: {ticket}\n  code:   {code}\n");
-        }
-        None => {
-            eprintln!("coroh: share this; guests show you a code, and you /admit it:\n");
-            eprintln!("  coroh join {ticket}\n");
-        }
-    }
 
     let room = Room::new(RoomConfig {
         host: me,
@@ -165,44 +360,28 @@ pub async fn run(a: HostArgs) -> Result<()> {
         ticket: Some(ticket.clone()),
         allow,
         known,
-        kind: RoomKind::Chat,
+        kind,
     });
 
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopIn>();
     let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMsg>();
 
-    let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel();
-    let bridge_task = bridge::serve(&bridge_dir.socket, bridge_tx)?;
-    eprintln!("coroh: bridge socket: {}", bridge_dir.socket.display());
-    let bridge_fwd = {
-        let loop_tx = loop_tx.clone();
-        tokio::spawn(async move {
-            while let Some(b) = bridge_rx.recv().await {
-                if loop_tx.send(LoopIn::Bridge(b)).is_err() {
-                    break;
-                }
-            }
-        })
-    };
-    let room_task = tokio::spawn(room_loop(room, loop_rx, host_tx, ticket.clone(), ticket_file));
-    let accept_task = tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone()));
+    let tasks = vec![
+        tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), guest_queue_bytes)),
+        tokio::spawn(room_loop(room, loop_rx, host_tx, ticket.clone(), ticket_file)),
+    ];
 
-    eprintln!("coroh: hosting as {host_name}. Type to chat; /help lists commands; Ctrl-C ends the session.");
-    line_loop(loop_tx, host_rx, &mut sigint, &mut sigterm).await;
-
-    bridge_task.abort();
-    bridge_fwd.abort();
-    drop(bridge_dir);
-    accept_task.abort();
-    room_task.abort();
-    if tokio::time::timeout(Duration::from_secs(3), endpoint.close())
-        .await
-        .is_err()
-    {
-        tracing::warn!("endpoint close timed out");
-    }
-    eprintln!("coroh: session ended.");
-    Ok(())
+    Ok(HostHandle {
+        loop_tx,
+        host_rx,
+        ticket,
+        me,
+        host_name,
+        code,
+        endpoint,
+        tasks,
+        _room_lock: room_lock,
+    })
 }
 
 /// `--ticket-file`: ticket on line 1, current join code on line 2.
@@ -222,8 +401,6 @@ struct Ctx {
     host_tx: mpsc::UnboundedSender<HostMsg>,
     ticket: String,
     ticket_file: Option<PathBuf>,
-    /// Bridge watchers (`coroh bridge watch`): broadcast chat lines.
-    watchers: Vec<mpsc::Sender<String>>,
 }
 
 async fn room_loop(
@@ -238,7 +415,6 @@ async fn room_loop(
         host_tx,
         ticket,
         ticket_file,
-        watchers: Vec::new(),
     };
 
     while let Some(inp) = rx.recv().await {
@@ -282,17 +458,39 @@ async fn room_loop(
                 RoomInput::Disconnected { peer }
             }
             LoopIn::Input(i) => i,
-            LoopIn::Bridge(bridge::BridgeIn::Watch { after, tx }) => {
-                let backlog = room
-                    .chat_log()
-                    .iter()
-                    .filter(|e| after.is_none_or(|a| e.seq > a));
-                if backlog
-                    .map(bridge::entry_line)
-                    .all(|l| tx.try_send(l).is_ok())
-                {
-                    ctx.watchers.push(tx);
+            LoopIn::Action { action, reply } => {
+                let (result, effects) = room.host_action(action, lineio::now_ms());
+                execute(&mut room, effects, &mut ctx);
+                let _ = reply.send(result);
+                continue;
+            }
+            LoopIn::Snapshot(reply) => {
+                let _ = reply.send(RoomSnapshot {
+                    locked: room.locked(),
+                    members: room.members(),
+                    chat_seq: room.chat_log().last().map_or(0, |e| e.seq),
+                    row_seq: room.row_seq(),
+                    last_row: room.last_row(),
+                    session: room.session(),
+                });
+                continue;
+            }
+            LoopIn::Rows { rows, reply } => {
+                let (result, effects) = room.host_rows(rows);
+                execute(&mut room, effects, &mut ctx);
+                let _ = reply.send(result);
+                continue;
+            }
+            LoopIn::Session { status, tool_results, reply } => {
+                let mut info = room.session();
+                if let Some(s) = status {
+                    info.status = s;
                 }
+                if let Some(t) = tool_results {
+                    info.tool_results = t;
+                }
+                apply(&mut room, RoomInput::HostSession(info), &mut ctx);
+                let _ = reply.send(room.session());
                 continue;
             }
         };
@@ -305,22 +503,28 @@ async fn room_loop(
 fn close_slot(slot: GuestSlot) {
     let GuestSlot { out, conn, .. } = slot;
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(CLOSE_GRACE, out.send(Out::Close)).await;
+        let _ = tokio::time::timeout(CLOSE_GRACE, out.tx.send(Out::Close)).await;
         tokio::time::sleep(CLOSE_GRACE).await;
         conn.close(0u32.into(), b"bye");
     });
 }
 
+/// Feed one input to the room and execute its effects.
 fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
     let effects = room.handle(input, lineio::now_ms());
+    execute(room, effects, ctx);
+}
+
+/// Execute the room's effects, in order.
+fn execute(room: &mut Room, effects: Vec<Effect>, ctx: &mut Ctx) {
     // Broadcasts go to *joined* guests only; pending (pre-Hello) connections
     // are in `guests` too but must not see room traffic.
     let joined: HashSet<EndpointId> = room.members().into_iter().map(|m| m.peer).collect();
     let mut overflowed = Vec::new();
 
-    let mut send = |peer: EndpointId, out: Out, guests: &HashMap<EndpointId, GuestSlot>| {
+    let mut send = |peer: EndpointId, msg: &Arc<HostMsg>, guests: &HashMap<EndpointId, GuestSlot>| {
         if let Some(slot) = guests.get(&peer)
-            && slot.out.try_send(out).is_err()
+            && slot.out.push(msg.clone()).is_err()
         {
             overflowed.push(peer);
         }
@@ -329,20 +533,21 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
     for eff in effects {
         match eff {
             Effect::Broadcast(msg) => {
+                // Rows come from the host's own client, which hears the
+                // outcome from `LoopIn::Rows`; they are never echoed to it.
+                let for_host = (!matches!(msg, HostMsg::Rows(_))).then(|| msg.clone());
+                let msg = Arc::new(msg);
                 for p in ctx.guests.keys().filter(|p| joined.contains(p)) {
-                    send(*p, Out::Msg(msg.clone()), &ctx.guests);
+                    send(*p, &msg, &ctx.guests);
                 }
-                if let Some(line) = bridge::broadcast_line(&msg) {
-                    // A full or gone watcher is dropped; it can watch again
-                    // from its last seq.
-                    ctx.watchers.retain(|w| w.try_send(line.clone()).is_ok());
+                if let Some(m) = for_host {
+                    let _ = ctx.host_tx.send(m);
                 }
-                let _ = ctx.host_tx.send(msg);
             }
             Effect::SendTo(Target::Host, msg) => {
                 let _ = ctx.host_tx.send(msg);
             }
-            Effect::SendTo(Target::Peer(p), msg) => send(p, Out::Msg(msg), &ctx.guests),
+            Effect::SendTo(Target::Peer(p), msg) => send(p, &Arc::new(msg), &ctx.guests),
             Effect::Disconnect(p) => {
                 if let Some(slot) = ctx.guests.remove(&p) {
                     close_slot(slot);
@@ -383,7 +588,7 @@ fn apply(room: &mut Room, input: RoomInput, ctx: &mut Ctx) {
 
 // ---------------------------------------------------------------- network
 
-async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender<LoopIn>) {
+async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender<LoopIn>, queue_bytes: usize) {
     let pending = Arc::new(AtomicUsize::new(0));
     let mut generation = 0u64;
     while let Some(conn) = endpoint.accept().await {
@@ -396,7 +601,7 @@ async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender
         pending.fetch_add(1, Ordering::SeqCst);
         generation += 1;
         tracing::info!(%peer, generation, "guest connected");
-        let (out_tx, out_rx) = mpsc::channel(GUEST_QUEUE);
+        let (out_tx, out_rx, held) = GuestQueue::new(queue_bytes);
         let coroh_net::HostConn {
             tx, mut rx, conn, ..
         } = conn;
@@ -412,7 +617,7 @@ async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender
         {
             break;
         }
-        tokio::spawn(guest_writer(peer, tx, out_rx, conn.clone()));
+        tokio::spawn(guest_writer(peer, tx, out_rx, held, conn.clone()));
         let loop_tx = loop_tx.clone();
         let pending = pending.clone();
         tokio::spawn(async move {
@@ -453,32 +658,55 @@ async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::UnboundedSender
     }
 }
 
-/// Writes room frames to one guest.
-async fn guest_writer(peer: EndpointId, mut tx: FrameSender<HostMsg>, mut rx: mpsc::Receiver<Out>, conn: Connection) {
-    let res: Result<(), String> = async {
-        loop {
-            match rx.recv().await {
-                None | Some(Out::Close) => {
-                    let _ = tokio::time::timeout(SEND_TIMEOUT, tx.finish()).await;
-                    return Ok(());
-                }
-                Some(Out::Msg(m)) => send(&mut tx, &m).await?,
-            }
+/// Where a guest writer puts frames (the guest's stream; a stub in tests).
+trait FrameSink {
+    /// One frame, with a deadline.
+    async fn send(&mut self, m: &HostMsg) -> Result<(), String>;
+    async fn finish(&mut self);
+}
+
+impl FrameSink for FrameSender<HostMsg> {
+    /// A deadline, so a non-reading peer can't pin the writer.
+    async fn send(&mut self, m: &HostMsg) -> Result<(), String> {
+        match tokio::time::timeout(SEND_TIMEOUT, FrameSender::send(self, m)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("send timed out".into()),
         }
     }
-    .await;
-    if let Err(e) = res {
+
+    async fn finish(&mut self) {
+        let _ = tokio::time::timeout(SEND_TIMEOUT, FrameSender::finish(self)).await;
+    }
+}
+
+/// Writes room frames to one guest.
+async fn guest_writer(
+    peer: EndpointId,
+    tx: FrameSender<HostMsg>,
+    rx: mpsc::Receiver<Out>,
+    held: Arc<AtomicUsize>,
+    conn: Connection,
+) {
+    if let Err(e) = write_frames(tx, rx, &held).await {
         tracing::debug!(%peer, "write ended: {e}");
     }
     conn.close(0u32.into(), b"bye");
 }
 
-/// One frame with a deadline, so a non-reading peer can't pin this task.
-async fn send(tx: &mut FrameSender<HostMsg>, m: &HostMsg) -> Result<(), String> {
-    match tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("send timed out".into()),
+/// The writer's loop: each frame's cost leaves `held` once it is written.
+async fn write_frames(mut tx: impl FrameSink, mut rx: mpsc::Receiver<Out>, held: &AtomicUsize) -> Result<(), String> {
+    loop {
+        match rx.recv().await {
+            None | Some(Out::Close) => {
+                tx.finish().await;
+                return Ok(());
+            }
+            Some(Out::Msg(m, cost)) => {
+                tx.send(&m).await?;
+                held.fetch_sub(cost, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -549,7 +777,111 @@ fn join_requests_text(list: &[JoinRequest]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coroh_proto::{IdentityId, Kind};
+    use coroh_proto::{ChatEntry, ChatKind, IdentityId, Kind, Row, RowKind};
+
+    fn row(seq: u64, text: &str) -> Row {
+        Row { seq, ts_ms: 0, id: [0; 16], idx: 0, kind: RowKind::Reply, text: text.into(), truncated: false }
+    }
+
+    fn entry(text: &str) -> ChatEntry {
+        ChatEntry {
+            seq: 1,
+            ts_ms: 0,
+            from: None,
+            from_name: "coroh".into(),
+            kind: ChatKind::System,
+            text: text.into(),
+            signed: None,
+        }
+    }
+
+    /// A frame of exactly `bytes` cost (one row).
+    fn rows_of_cost(bytes: usize) -> Arc<HostMsg> {
+        Arc::new(HostMsg::Rows(vec![row(1, &"x".repeat(bytes - 64))]))
+    }
+
+    #[test]
+    fn frame_cost_counts_text_and_a_per_item_overhead() {
+        assert_eq!(frame_cost(&HostMsg::Rows(vec![row(1, "abc"), row(2, "")])), 3 + 64 + 64);
+        let hist = HostMsg::RowHistory { rows: vec![row(1, &"y".repeat(1000))], done: true };
+        assert_eq!(frame_cost(&hist), 1064);
+        assert_eq!(frame_cost(&HostMsg::RowHistory { rows: vec![], done: true }), 0);
+        assert_eq!(frame_cost(&HostMsg::ChatHistory(vec![entry("hello"), entry("")])), 5 + 256 + 256);
+        assert_eq!(frame_cost(&HostMsg::Chat(entry(&"z".repeat(5000)))), 512);
+        assert_eq!(frame_cost(&HostMsg::Notice("n".into())), 512);
+        assert_eq!(frame_cost(&HostMsg::RoomState { locked: true }), 512);
+    }
+
+    #[test]
+    fn guest_queue_budget_evicts_over_budget_frames() {
+        let (q, mut rx, held) = GuestQueue::new(10_000);
+        // Into an empty queue: always taken, even past the budget.
+        assert!(q.push(rows_of_cost(50_000)).is_ok());
+        assert_eq!(held.load(Ordering::SeqCst), 50_000);
+        // Anything more is over the budget.
+        assert!(q.push(Arc::new(HostMsg::Notice("n".into()))).is_err());
+        assert_eq!(held.load(Ordering::SeqCst), 50_000, "a refused frame isn't counted");
+        assert!(matches!(rx.try_recv(), Ok(Out::Msg(_, 50_000))));
+        assert!(rx.try_recv().is_err(), "the refused frame wasn't queued");
+
+        // Fill up to the budget exactly, then one byte more fails.
+        let (q, _rx, held) = GuestQueue::new(10_000);
+        for _ in 0..4 {
+            assert!(q.push(rows_of_cost(2_500)).is_ok());
+        }
+        assert_eq!(held.load(Ordering::SeqCst), 10_000);
+        assert!(q.push(rows_of_cost(64)).is_err());
+    }
+
+    #[test]
+    fn guest_queue_bounds_frames_too() {
+        let (q, _rx, _held) = GuestQueue::new(usize::MAX / 2);
+        let small = Arc::new(HostMsg::Notice("n".into()));
+        for _ in 0..GUEST_QUEUE {
+            assert!(q.push(small.clone()).is_ok());
+        }
+        assert!(q.push(small).is_err(), "frame {} passes GUEST_QUEUE", GUEST_QUEUE + 1);
+    }
+
+    /// Records what the writer wrote.
+    struct Sink(mpsc::UnboundedSender<usize>);
+
+    impl FrameSink for Sink {
+        async fn send(&mut self, m: &HostMsg) -> Result<(), String> {
+            self.0.send(frame_cost(m)).map_err(|_| "gone".to_string())
+        }
+        async fn finish(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn the_count_comes_down_as_the_writer_writes() {
+        let (q, rx, held) = GuestQueue::new(10_000);
+        for _ in 0..3 {
+            q.push(rows_of_cost(3_000)).unwrap();
+        }
+        assert!(q.push(rows_of_cost(3_000)).is_err(), "12000 is over the budget");
+        assert_eq!(held.load(Ordering::SeqCst), 9_000);
+        let (wrote_tx, mut wrote) = mpsc::unbounded_channel();
+        let writer = tokio::spawn({
+            let held = held.clone();
+            async move { write_frames(Sink(wrote_tx), rx, &held).await }
+        });
+        for _ in 0..3 {
+            assert_eq!(wrote.recv().await, Some(3_000));
+        }
+        // Once written, the budget is free again.
+        for _ in 0..100 {
+            if held.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        assert!(q.push(rows_of_cost(9_000)).is_ok());
+        assert_eq!(wrote.recv().await, Some(9_000));
+        q.tx.send(Out::Close).await.unwrap();
+        assert_eq!(writer.await.unwrap(), Ok(()));
+    }
 
     #[test]
     fn join_requests_name_who_and_how_to_admit() {

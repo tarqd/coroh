@@ -1,0 +1,6 @@
+{
+  "name": "coroh",
+  "version": "0.0.0",
+  "description": "Test fixture for the chat-leak probe: /coroh registered immediate. Never ship this.",
+  "author": { "name": "coroh" }
+}

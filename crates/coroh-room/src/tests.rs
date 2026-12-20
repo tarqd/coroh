@@ -118,7 +118,13 @@ fn join_accept_effects_in_order() {
     let a = pid(1);
     let fx = join(&mut r, a, "  alice  ");
     let members = vec![
-        Member { peer: HOST, identity: cfg().host_key.identity(), kind: Kind::Person, name: "hosty".into(), role: Role::Host },
+        Member {
+            peer: HOST,
+            identity: cfg().host_key.identity(),
+            kind: Kind::Person,
+            name: "hosty".into(),
+            role: Role::Host,
+        },
         Member { peer: a, identity: id(a), kind: Kind::Person, name: "alice".into(), role: Role::Guest },
     ];
     assert_eq!(fx.len(), 5, "{fx:?}");
@@ -169,10 +175,13 @@ fn deny_bad_proto() {
     let p = pid(1);
     r.handle(RoomInput::Connected { peer: p }, 0);
     let fx = r.handle(
-        RoomInput::Guest { peer: p, msg: {
-            let GuestMsg::Hello { name, code, identity, .. } = hello(p, "x") else { unreachable!() };
-            GuestMsg::Hello { proto: PROTO_VERSION + 1, name, code, identity }
-        } },
+        RoomInput::Guest {
+            peer: p,
+            msg: {
+                let GuestMsg::Hello { name, code, identity, .. } = hello(p, "x") else { unreachable!() };
+                GuestMsg::Hello { proto: PROTO_VERSION + 1, name, code, identity }
+            },
+        },
         0,
     );
     assert!(denied(&fx, p).contains("protocol"));
@@ -332,13 +341,19 @@ fn allowed_peers_skip_the_code_and_approval_but_not_kicks_or_locks() {
     // A kick still sticks, and /lock still holds.
     host(&mut r, "/kick bot");
     r.handle(RoomInput::Connected { peer: pid(1) }, 1);
-    assert!(denied(&r.handle(RoomInput::Guest { peer: pid(1), msg: hello_with(pid(1), "bot", None) }, 1), pid(1)).contains("kicked"));
+    assert!(
+        denied(&r.handle(RoomInput::Guest { peer: pid(1), msg: hello_with(pid(1), "bot", None) }, 1), pid(1))
+            .contains("kicked")
+    );
     let mut c = cfg();
     c.allow = [id(pid(3))].into_iter().collect();
     let mut r = Room::new(c);
     host(&mut r, "/lock");
     r.handle(RoomInput::Connected { peer: pid(3) }, 0);
-    assert!(denied(&r.handle(RoomInput::Guest { peer: pid(3), msg: hello_with(pid(3), "bot", None) }, 0), pid(3)).contains("locked"));
+    assert!(
+        denied(&r.handle(RoomInput::Guest { peer: pid(3), msg: hello_with(pid(3), "bot", None) }, 0), pid(3))
+            .contains("locked")
+    );
 }
 
 #[test]
@@ -355,7 +370,10 @@ fn known_peers_show_as_the_hosts_label() {
         Effect::SendTo(Target::Host, HostMsg::JoinRequests(l)) => Some(l[0].clone()),
         _ => None,
     });
-    assert_eq!(req, Some(JoinRequest { peer: pid(1), identity: id(pid(1)), kind: Kind::Person, name: "alice".into(), known: true }));
+    assert_eq!(
+        req,
+        Some(JoinRequest { peer: pid(1), identity: id(pid(1)), kind: Kind::Person, name: "alice".into(), known: true })
+    );
     // Someone else claiming the label is just a stranger with that name.
     r.handle(RoomInput::Connected { peer: pid(2) }, 0);
     let fx = r.handle(RoomInput::Guest { peer: pid(2), msg: hello_with(pid(2), "alice", None) }, 0);
@@ -373,7 +391,9 @@ fn host_saves_a_guest_as_a_known_peer() {
     // The only guest: saved, renamed for everyone, persisted.
     let fx = host(&mut r, "/peer add bob");
     assert!(fx.contains(&Effect::SavePeer { label: "bob".into(), identity: id(pid(1)), replace: false }));
-    assert!(fx.iter().any(|e| matches!(e, Effect::Broadcast(HostMsg::Presence(m)) if m.iter().any(|m| m.name == "bob"))));
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::Broadcast(HostMsg::Presence(m)) if m.iter().any(|m| m.name == "bob")))
+    );
     // Two guests: name who; a label can't be taken twice.
     join(&mut r, pid(2), "carol");
     assert!(notices(&host(&mut r, "/peer add x"), Target::Host)[0].contains("several"));
@@ -865,9 +885,13 @@ fn worst_case_history_frame() {
         assert_eq!(chats(&fx).len(), 1);
     }
     // Every retained entry is maximal (a signed human line, full length).
-    assert!(r.chat_log().iter().rev().take(HISTORY_TAIL).all(|e| {
-        e.text.chars().count() == MAX_LINE_CHARS && e.kind == ChatKind::Human && e.signed.is_some()
-    }));
+    assert!(
+        r.chat_log()
+            .iter()
+            .rev()
+            .take(HISTORY_TAIL)
+            .all(|e| { e.text.chars().count() == MAX_LINE_CHARS && e.kind == ChatKind::Human && e.signed.is_some() })
+    );
     let fx = join(&mut r, pid(1), "a");
     let hist = fx.iter().find(|e| matches!(e, Effect::SendTo(_, HostMsg::ChatHistory(_)))).unwrap();
     let Effect::SendTo(_, msg) = hist else { unreachable!() };
@@ -947,7 +971,8 @@ fn room_state_on_join_and_on_change() {
     let a = pid(1);
     let fx = join(&mut r, a, "alice");
     assert!(fx.contains(&Effect::SendTo(Target::Peer(a), HostMsg::RoomState { locked: false })));
-    let states = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Broadcast(HostMsg::RoomState { .. }))).count();
+    let states =
+        |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Broadcast(HostMsg::RoomState { .. }))).count();
     let fx = host(&mut r, "/lock");
     assert_eq!(states(&fx), 1);
     assert!(fx.contains(&Effect::Broadcast(HostMsg::RoomState { locked: true })));
@@ -996,9 +1021,8 @@ fn typing_is_relayed_to_everyone_else_and_throttled() {
     let (a, b) = (pid(1), pid(2));
     join(&mut r, a, "alice");
     join(&mut r, b, "bob");
-    let typing = |r: &mut Room, t: Typing, now: u64| {
-        r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Typing(t) }, now)
-    };
+    let typing =
+        |r: &mut Room, t: Typing, now: u64| r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Typing(t) }, now);
     let to = |fx: &[Effect]| -> Vec<(Target, Typing)> {
         fx.iter()
             .map(|e| match e {
@@ -1087,7 +1111,10 @@ fn approval_guest_waits_until_the_host_types_its_code() {
     };
     assert_eq!(code.len(), 4);
     assert_eq!(requests(&fx), Some(vec!["alice".to_string()]));
-    assert!(!format!("{:?}", fx.iter().filter(|e| matches!(e, Effect::SendTo(Target::Host, _))).collect::<Vec<_>>()).contains(&code));
+    assert!(
+        !format!("{:?}", fx.iter().filter(|e| matches!(e, Effect::SendTo(Target::Host, _))).collect::<Vec<_>>())
+            .contains(&code)
+    );
     assert_eq!(r.members().len(), 1);
     // Waiting guests can't chat or anything else; their frames just wait.
     assert!(say(&mut r, a, "hi").is_empty());
@@ -1106,7 +1133,9 @@ fn approval_guest_waits_until_the_host_types_its_code() {
     // Kicked: out for good, whatever code they show later.
     host(&mut r, "/kick alice");
     r.handle(RoomInput::Connected { peer: a }, 3);
-    assert!(denied(&r.handle(RoomInput::Guest { peer: a, msg: hello_with(a, "alice", None) }, 3), a).contains("kicked"));
+    assert!(
+        denied(&r.handle(RoomInput::Guest { peer: a, msg: hello_with(a, "alice", None) }, 3), a).contains("kicked")
+    );
 }
 
 #[test]
@@ -1137,7 +1166,9 @@ fn approval_requests_are_bounded_and_expire() {
     }
     let p = pid(200);
     r.handle(RoomInput::Connected { peer: p }, 1000);
-    assert!(denied(&r.handle(RoomInput::Guest { peer: p, msg: hello_with(p, "x", None) }, 1000), p).contains("too many"));
+    assert!(
+        denied(&r.handle(RoomInput::Guest { peer: p, msg: hello_with(p, "x", None) }, 1000), p).contains("too many")
+    );
 }
 
 #[test]
@@ -1151,7 +1182,10 @@ fn approval_lock_turns_waiting_guests_away_and_bye_withdraws() {
     assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(q), HostMsg::Denied { reason }) if *q == pid(1) && reason.contains("locked"))));
     assert_eq!(requests(&fx), Some(vec![]));
     r.handle(RoomInput::Connected { peer: pid(3) }, 0);
-    assert!(denied(&r.handle(RoomInput::Guest { peer: pid(3), msg: hello_with(pid(3), "c", None) }, 0), pid(3)).contains("locked"));
+    assert!(
+        denied(&r.handle(RoomInput::Guest { peer: pid(3), msg: hello_with(pid(3), "c", None) }, 0), pid(3))
+            .contains("locked")
+    );
     // /reject turns one waiting guest away, by name.
     let mut r = approve_room();
     ask(&mut r, pid(4), "dave", 0);
@@ -1288,4 +1322,545 @@ fn admitting_an_identity_admits_its_other_instances() {
     r.handle(RoomInput::Connected { peer: pid(2) }, 0);
     let fx = r.handle(RoomInput::Guest { peer: pid(2), msg: hello_as(&k, Kind::Person, pid(2), "dana", None) }, 1);
     assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+}
+
+// ---- transcript rows (CoClaude) -------------------------------------------
+
+fn coclaude() -> Room {
+    let mut c = cfg();
+    c.kind = RoomKind::CoClaude;
+    Room::new(c)
+}
+
+fn key(n: u32) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+fn draft(n: u32, kind: RowKind, text: &str) -> RowDraft {
+    RowDraft { ts_ms: 5, id: key(n), idx: 0, kind, text: text.into(), truncated: false }
+}
+
+fn reply(n: u32, text: &str) -> RowDraft {
+    draft(n, RowKind::Reply, text)
+}
+
+/// A batch of one, through the `RoomInput` path.
+fn push(r: &mut Room, d: RowDraft) -> Vec<Effect> {
+    r.handle(RoomInput::HostRows(vec![d]), 10)
+}
+
+/// A batch through `host_rows`, which must not refuse it as a whole.
+fn batch(r: &mut Room, ds: Vec<RowDraft>) -> (RowsOutcome, Vec<Effect>) {
+    let (res, fx) = r.host_rows(ds);
+    (res.expect("batch refused"), fx)
+}
+
+/// Rows in every `Broadcast(Rows)`, in order.
+fn rows_of(fx: &[Effect]) -> Vec<Row> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Broadcast(HostMsg::Rows(r)) => Some(r.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// `RowHistory` chunks sent to `p`, in order.
+fn history(fx: &[Effect], p: EndpointId) -> Vec<(Vec<Row>, bool)> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), HostMsg::RowHistory { rows, done }) if *q == p => {
+                Some((rows.clone(), *done))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn session(tool_results: bool) -> SessionInfo {
+    SessionInfo { status: coroh_proto::SessionStatus::Idle, tool_results }
+}
+
+#[test]
+fn row_seq_starts_at_one_and_duplicates_are_dropped() {
+    let mut r = coclaude();
+    assert_eq!((r.row_seq(), r.last_row()), (0, None));
+    for n in 1..=3 {
+        let fx = push(&mut r, reply(n, "hi"));
+        assert_eq!(fx.len(), 1, "{fx:?}");
+        assert_eq!(rows_of(&fx)[0].seq, n as u64);
+    }
+    // Same (id, idx), whatever the text: no effect at all.
+    assert!(push(&mut r, reply(2, "changed")).is_empty());
+    assert_eq!(r.row_seq(), 3);
+    assert_eq!(r.row_log().len(), 3);
+    // Same id, another block: a new row.
+    let mut d = reply(2, "second block");
+    d.idx = 1;
+    assert_eq!(rows_of(&push(&mut r, d))[0].seq, 4);
+    assert_eq!(r.last_row(), Some((key(2), 1)));
+    let seqs: Vec<u64> = r.row_log().iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4]);
+}
+
+#[test]
+fn row_log_is_capped_by_count() {
+    let mut r = coclaude();
+    let n = ROW_LOG_CAP as u32 + 5;
+    for i in 1..=n {
+        push(&mut r, reply(i, "x"));
+    }
+    assert_eq!(r.row_log().len(), ROW_LOG_CAP);
+    assert_eq!(r.row_log().front().unwrap().seq, 6);
+    // Survive eviction.
+    assert_eq!(r.row_seq(), n as u64);
+    assert_eq!(r.last_row(), Some((key(n), 0)));
+    // Dedupe is among held rows only: an evicted key comes back as new.
+    assert!(push(&mut r, reply(n, "x")).is_empty());
+    assert_eq!(rows_of(&push(&mut r, reply(1, "x")))[0].seq, n as u64 + 1);
+}
+
+#[test]
+fn row_log_is_capped_by_bytes() {
+    let mut r = coclaude();
+    let big = "y".repeat(coroh_proto::ROW_TEXT_MAX);
+    let fit = ROW_LOG_BYTES / coroh_proto::ROW_TEXT_MAX;
+    for i in 1..=(fit as u32 + 6) {
+        assert_eq!(rows_of(&push(&mut r, reply(i, &big))).len(), 1);
+    }
+    assert_eq!(r.row_log().len(), fit);
+    assert!(r.row_log().iter().map(|r| r.text.len()).sum::<usize>() <= ROW_LOG_BYTES);
+    assert_eq!(r.row_log().front().unwrap().seq, 7);
+    assert_eq!(r.row_seq(), fit as u64 + 6);
+    assert_eq!(r.last_row(), Some((key(fit as u32 + 6), 0)));
+}
+
+#[test]
+fn coclaude_join_sends_session_then_backlog_in_order() {
+    let mut r = coclaude();
+    for i in 1..=600 {
+        push(&mut r, reply(i, "line"));
+    }
+    r.handle(RoomInput::HostSession(SessionInfo { status: coroh_proto::SessionStatus::Busy, tool_results: false }), 10);
+    let a = pid(1);
+    let fx = join(&mut r, a, "alice");
+    assert_eq!(fx.len(), 7, "{fx:?}");
+    assert!(matches!(&fx[0], Effect::SendTo(Target::Peer(p), HostMsg::Welcome { .. }) if *p == a));
+    assert!(matches!(&fx[1], Effect::SendTo(Target::Peer(p), HostMsg::ChatHistory(_)) if *p == a));
+    assert!(matches!(&fx[2], Effect::Broadcast(HostMsg::Presence(_))));
+    assert!(matches!(&fx[3], Effect::SendTo(Target::Peer(p), HostMsg::RoomState { .. }) if *p == a));
+    assert_eq!(
+        fx[4],
+        Effect::SendTo(
+            Target::Peer(a),
+            HostMsg::Session(SessionInfo { status: coroh_proto::SessionStatus::Busy, tool_results: false })
+        )
+    );
+    let h = history(&fx, a);
+    assert!(matches!(&fx[5], Effect::SendTo(_, HostMsg::RowHistory { .. })));
+    assert_eq!(h.len(), 1);
+    assert!(h[0].1, "last chunk is done");
+    let seqs: Vec<u64> = h[0].0.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, (101..=600).collect::<Vec<u64>>(), "the last ROW_BACKLOG rows, ascending");
+    assert!(matches!(&fx[6], Effect::Broadcast(HostMsg::Chat(_))));
+}
+
+#[test]
+fn backlog_chunks_are_byte_bounded() {
+    let mut r = coclaude();
+    let big = "z".repeat(coroh_proto::ROW_TEXT_MAX);
+    for i in 1..=20 {
+        push(&mut r, reply(i, &big));
+    }
+    // A small row last, so the newest chunk is uneven.
+    push(&mut r, reply(21, "tail"));
+    let a = pid(1);
+    let h = history(&join(&mut r, a, "alice"), a);
+    let all: Vec<&Row> = h.iter().flat_map(|(rows, _)| rows).collect();
+    let bytes: usize = all.iter().map(|r| r.text.len()).sum();
+    assert!(bytes <= ROW_BACKLOG_BYTES, "{bytes}");
+    // The newest rows win: 21 and the 15 big ones before it.
+    let seqs: Vec<u64> = all.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, (6..=21).collect::<Vec<u64>>());
+    for (i, (rows, done)) in h.iter().enumerate() {
+        let b: usize = rows.iter().map(|r| r.text.len()).sum();
+        assert!(b <= coroh_proto::ROW_HISTORY_CHUNK_BYTES, "chunk {i}: {b}");
+        assert!(!rows.is_empty());
+        assert_eq!(*done, i == h.len() - 1);
+    }
+    assert!(h.len() > 1);
+    // A chunk closes only when the next row would not fit.
+    for w in h.windows(2) {
+        let b: usize = w[0].0.iter().map(|r| r.text.len()).sum();
+        assert!(b + w[1].0[0].text.len() > coroh_proto::ROW_HISTORY_CHUNK_BYTES);
+    }
+}
+
+#[test]
+fn empty_row_log_sends_one_empty_done_chunk() {
+    let mut r = coclaude();
+    let a = pid(1);
+    let fx = join(&mut r, a, "alice");
+    assert_eq!(fx[4], Effect::SendTo(Target::Peer(a), HostMsg::Session(SessionInfo::default())));
+    assert_eq!(history(&fx, a), vec![(vec![], true)]);
+}
+
+#[test]
+fn chat_rooms_refuse_rows_and_session() {
+    let mut r = room();
+    join(&mut r, pid(1), "alice");
+    // Rows: the whole batch is refused, with no effect at all.
+    assert_eq!(r.host_rows(vec![reply(1, "x")]), (Err(RowsError::NotCoClaude), vec![]));
+    assert!(r.handle(RoomInput::HostRows(vec![reply(1, "x")]), 10).is_empty());
+    // Session: a host Notice.
+    let fx = r.handle(RoomInput::HostSession(session(true)), 10);
+    assert_eq!(fx.len(), 1, "{fx:?}");
+    assert!(notices(&fx, Target::Host)[0].contains("doesn't share a Claude session"));
+    assert_eq!(r.row_seq(), 0);
+    assert_eq!(r.session(), SessionInfo::default());
+    // And a Chat room's joiner gets no Session or RowHistory.
+    let fx = join(&mut r, pid(2), "bob");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Session(_) | HostMsg::RowHistory { .. }))));
+}
+
+#[test]
+fn oversize_and_unclean_rows_are_refused() {
+    let mut r = coclaude();
+    let bad = [
+        reply(1, &"x".repeat(coroh_proto::ROW_TEXT_MAX + 1)),
+        reply(2, "\u{1b}[2Jgone"),
+        reply(3, "tab\there"),
+        draft(4, RowKind::Tool { name: "Bash".into() }, "two\nlines"),
+        draft(5, RowKind::Tool { name: "".into() }, "x"),
+        draft(6, RowKind::Prompt, "\u{202E}reversed"),
+    ];
+    use coroh_proto::RowError::*;
+    let want = [TooLong, NotClean, NotClean, NotClean, BadName, NotClean];
+    for (d, want) in bad.into_iter().zip(want) {
+        let (out, fx) = batch(&mut r, vec![d.clone()]);
+        assert!(fx.is_empty(), "{d:?}: no effect, no Notice: {fx:?}");
+        assert_eq!(out.refused, vec![(0, RowRefusal::Check(want))], "{d:?}");
+        assert_eq!((out.accepted, out.duplicates), (0, 0));
+        // Through RoomInput too: nothing at all.
+        assert!(push(&mut r, d).is_empty());
+    }
+    assert_eq!((r.row_seq(), r.last_row(), r.row_log().len()), (0, None, 0));
+    // A refused row doesn't hold its key.
+    assert_eq!(rows_of(&push(&mut r, reply(2, "clean now"))).len(), 1);
+}
+
+#[test]
+fn tool_results_only_while_shared_and_never_backfilled() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let result = |n| draft(n, RowKind::ToolResult { name: "Bash".into(), is_error: false }, "ok\n");
+    let (out, fx) = batch(&mut r, vec![result(1)]);
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(out.refused, vec![(0, RowRefusal::ToolResultsOff)]);
+    assert_eq!(r.row_seq(), 0);
+    // Tool calls themselves are fine while results are off.
+    assert_eq!(rows_of(&push(&mut r, draft(2, RowKind::Tool { name: "Bash".into() }, "ls"))).len(), 1);
+
+    let fx = r.handle(RoomInput::HostSession(session(true)), 20);
+    assert_eq!(fx[0], Effect::Broadcast(HostMsg::Session(session(true))));
+    assert_eq!(chats(&fx).iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["tool results are now shared"]);
+    assert!(rows_of(&fx).is_empty(), "no backfill: {fx:?}");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Rows(_) | HostMsg::RowHistory { .. }))));
+    // Unchanged session: nothing.
+    assert!(r.handle(RoomInput::HostSession(session(true)), 21).is_empty());
+    // Now the refused result goes through, as a new row.
+    assert_eq!(rows_of(&push(&mut r, result(1)))[0].seq, 2);
+    // Off again: no System line, results refused again.
+    let fx = r.handle(RoomInput::HostSession(session(false)), 22);
+    assert_eq!(fx, vec![Effect::Broadcast(HostMsg::Session(session(false)))]);
+    assert!(rows_of(&push(&mut r, result(3))).is_empty());
+}
+
+#[test]
+fn bots_cannot_join_a_shared_claude_session() {
+    let bot = SigningKey::from_bytes(&[0x42; 32]);
+    let mut r = coclaude();
+    r.handle(RoomInput::Connected { peer: pid(1) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(1), msg: hello_as(&bot, Kind::Bot, pid(1), "ci", Some(CODE)) }, 0);
+    assert_eq!(denied(&fx, pid(1)), "bots can't join a shared Claude session");
+    // The host's own say wins: a "person" the host marked as a bot is a bot,
+    // and a "bot" the host marked as a person is let in.
+    let person = SigningKey::from_bytes(&[0x43; 32]);
+    let mut c = cfg();
+    c.kind = RoomKind::CoClaude;
+    c.known = [
+        (person.identity(), KnownPeer { label: "p".into(), kind: Some(Kind::Bot) }),
+        (bot.identity(), KnownPeer { label: "b".into(), kind: Some(Kind::Person) }),
+    ]
+    .into_iter()
+    .collect();
+    let mut r = Room::new(c);
+    r.handle(RoomInput::Connected { peer: pid(2) }, 0);
+    let fx =
+        r.handle(RoomInput::Guest { peer: pid(2), msg: hello_as(&person, Kind::Person, pid(2), "p", Some(CODE)) }, 0);
+    assert!(denied(&fx, pid(2)).contains("bots"));
+    r.handle(RoomInput::Connected { peer: pid(3) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(3), msg: hello_as(&bot, Kind::Bot, pid(3), "b", Some(CODE)) }, 0);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+    // Chat rooms still take bots.
+    let mut r = room();
+    r.handle(RoomInput::Connected { peer: pid(4) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(4), msg: hello_as(&bot, Kind::Bot, pid(4), "ci", Some(CODE)) }, 0);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+}
+
+#[test]
+fn host_actions_match_their_slash_commands() {
+    // Lock / unlock, including the "already" notices.
+    let (mut a, mut b) = (room(), room());
+    for r in [&mut a, &mut b] {
+        join(r, pid(1), "alice");
+    }
+    for (cmd, want) in [("/lock", true), ("/lock", true), ("/unlock", false), ("/unlock", false)] {
+        let (res, fx) = b.host_action(HostAction::Lock(want), 10);
+        assert_eq!(res, Ok(()));
+        assert_eq!(fx, host(&mut a, cmd), "{cmd}");
+    }
+    // Kick.
+    let (res, fx) = b.host_action(HostAction::Kick(pid(1)), 10);
+    assert_eq!(res, Ok(()));
+    assert_eq!(fx, host(&mut a, "/kick alice"));
+    assert!(fx.contains(&Effect::RotateCode));
+    assert_eq!(a.members(), b.members());
+
+    // Admit and reject, in approval rooms.
+    let (mut a, mut b) = (approve_room(), approve_room());
+    let (ca, cb) = (ask(&mut a, pid(1), "alice", 0), ask(&mut b, pid(1), "alice", 0));
+    let (res, fx) = b.host_action(HostAction::Admit { code: cb.to_lowercase() }, 10);
+    assert_eq!(res, Ok(()));
+    assert_eq!(fx, host(&mut a, &format!("/admit {ca}")));
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Welcome { .. }) if *p == pid(1))));
+    ask(&mut a, pid(2), "bob", 1);
+    ask(&mut b, pid(2), "bob", 1);
+    let (res, fx) = b.host_action(HostAction::Reject(pid(2)), 10);
+    assert_eq!(res, Ok(()));
+    assert_eq!(fx, host(&mut a, "/reject bob"));
+    assert!(fx.contains(&Effect::Disconnect(pid(2))));
+}
+
+#[test]
+fn host_actions_say_when_there_is_no_target() {
+    let mut r = approve_room();
+    let mut s = approve_room();
+    let (res, fx) = r.host_action(HostAction::Admit { code: "UUUU".into() }, 10);
+    assert_eq!(res, Err(HostActionError::NoSuchRequest));
+    assert_eq!(fx, host(&mut s, "/admit UUUU"));
+    let (res, fx) = r.host_action(HostAction::Reject(pid(9)), 10);
+    assert_eq!(res, Err(HostActionError::NoSuchRequest));
+    assert!(notices(&fx, Target::Host)[0].contains("no one waiting"));
+    let (res, fx) = r.host_action(HostAction::Kick(pid(9)), 10);
+    assert_eq!(res, Err(HostActionError::NoSuchPeer));
+    assert_eq!(fx.len(), 1);
+    let (res, fx) = r.host_action(HostAction::Kick(HOST), 10);
+    assert_eq!(res, Err(HostActionError::NoSuchPeer));
+    assert!(notices(&fx, Target::Host)[0].contains("cannot kick the host"));
+    // A guest still waiting is a request, not a peer: Kick misses it.
+    ask(&mut r, pid(3), "carol", 11);
+    assert_eq!(r.host_action(HostAction::Kick(pid(3)), 12).0, Err(HostActionError::NoSuchPeer));
+    // Admit in a join-code room: no one can be waiting.
+    let mut r = room();
+    let (res, fx) = r.host_action(HostAction::Admit { code: "ABCD".into() }, 10);
+    assert_eq!(res, Err(HostActionError::NoSuchRequest));
+    assert!(notices(&fx, Target::Host)[0].contains("join code"));
+}
+
+#[test]
+fn guests_not_yet_in_get_no_rows() {
+    let mut c = cfg();
+    c.kind = RoomKind::CoClaude;
+    c.code = None;
+    c.approve = true;
+    let mut r = Room::new(c);
+    let waiting = pid(1);
+    let code = ask(&mut r, waiting, "alice", 0);
+    // Connected, no Hello yet.
+    r.handle(RoomInput::Connected { peer: pid(2) }, 0);
+    let fx = push(&mut r, reply(1, "secret plan"));
+    assert_eq!(fx.len(), 1);
+    assert!(matches!(fx[0], Effect::Broadcast(HostMsg::Rows(_))));
+    // Broadcast reaches joined members only, and neither is one.
+    assert!(r.members().iter().all(|m| m.peer != waiting && m.peer != pid(2)));
+    let fx = r.handle(RoomInput::HostSession(session(true)), 10);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(_), _))), "{fx:?}");
+    // Once admitted, the backlog arrives.
+    let fx = host(&mut r, &format!("/admit {code}"));
+    let h = history(&fx, waiting);
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].0[0].text, "secret plan");
+}
+
+/// The largest `RowHistory` frame stays well under `MAX_FRAME`: rows near
+/// every bound, with the widest characters.
+#[test]
+fn worst_case_row_history_frame() {
+    use coroh_proto::{MAX_FRAME, ROW_TEXT_MAX, TOOL_NAME_MAX, TOOL_RESULT_MAX, TOOL_SUMMARY_MAX, codec};
+    let wide = '\u{10FFFF}';
+    let w = |n: usize| wide.to_string().repeat(n);
+    let mut biggest = 0;
+    let scenarios: [&dyn Fn(u32) -> RowDraft; 3] = [
+        &|i| reply(i, &w(ROW_TEXT_MAX / 4)),
+        &|i| draft(i, RowKind::Tool { name: w(TOOL_NAME_MAX) }, &w(TOOL_SUMMARY_MAX)),
+        &|i| draft(i, RowKind::ToolResult { name: w(TOOL_NAME_MAX), is_error: true }, &w(TOOL_RESULT_MAX / 4)),
+    ];
+    for make in scenarios {
+        let mut r = coclaude();
+        r.handle(RoomInput::HostSession(session(true)), 1);
+        for i in 0..ROW_BACKLOG as u32 {
+            let mut d = make(i);
+            d.ts_ms = u64::MAX;
+            d.idx = u16::MAX;
+            d.truncated = true;
+            assert_eq!(rows_of(&push(&mut r, d)).len(), 1);
+        }
+        let fx = join(&mut r, pid(1), "a");
+        for e in &fx {
+            if let Effect::SendTo(_, m @ HostMsg::RowHistory { .. }) = e {
+                biggest = biggest.max(codec::encode(m).unwrap().len());
+            }
+        }
+    }
+    assert!(biggest < MAX_FRAME / 2, "worst-case RowHistory is {biggest} bytes (MAX_FRAME {MAX_FRAME})");
+}
+
+// ---- row batches (`host_rows`) --------------------------------------------
+
+#[test]
+fn host_rows_broadcasts_one_frame_of_the_accepted_rows() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let (out, fx) = batch(&mut r, (1..=3).map(|n| reply(n, &format!("r{n}"))).collect());
+    assert_eq!(fx.len(), 1, "exactly one effect: {fx:?}");
+    let Effect::Broadcast(HostMsg::Rows(rows)) = &fx[0] else { panic!("{fx:?}") };
+    assert_eq!(rows.iter().map(|r| (r.seq, r.text.as_str())).collect::<Vec<_>>(), [(1, "r1"), (2, "r2"), (3, "r3")]);
+    assert_eq!(coroh_proto::check_rows(rows), Ok(()));
+    assert_eq!(
+        out,
+        RowsOutcome { accepted: 3, duplicates: 0, refused: vec![], row_seq: 3, last_row: Some((key(3), 0)) }
+    );
+
+    // Duplicates (held, and repeated within the batch) are counted and
+    // never re-broadcast; the new row in between is.
+    let (out, fx) = batch(&mut r, vec![reply(2, "again"), reply(4, "new"), reply(4, "twice"), reply(1, "x")]);
+    assert_eq!((out.accepted, out.duplicates, out.row_seq), (1, 3, 4));
+    assert_eq!(rows_of(&fx).iter().map(|r| (r.seq, r.text.as_str())).collect::<Vec<_>>(), [(4, "new")]);
+    assert_eq!(fx.len(), 1);
+}
+
+#[test]
+fn a_refused_row_is_skipped_and_its_neighbours_accepted() {
+    let mut r = coclaude();
+    let drafts = vec![
+        reply(1, "one"),
+        reply(2, "tab\there"),
+        draft(3, RowKind::ToolResult { name: "Bash".into(), is_error: false }, "out"),
+        reply(4, "four"),
+        draft(5, RowKind::Tool { name: "".into() }, "x"),
+    ];
+    let (out, fx) = batch(&mut r, drafts);
+    assert_eq!(
+        out.refused,
+        vec![
+            (1, RowRefusal::Check(coroh_proto::RowError::NotClean)),
+            (2, RowRefusal::ToolResultsOff),
+            (4, RowRefusal::Check(coroh_proto::RowError::BadName)),
+        ]
+    );
+    assert_eq!((out.accepted, out.duplicates, out.row_seq, out.last_row), (2, 0, 2, Some((key(4), 0))));
+    // Seqs stay contiguous across the gaps; no Notice for the refusals.
+    assert_eq!(fx.len(), 1, "{fx:?}");
+    assert_eq!(rows_of(&fx).iter().map(|r| (r.seq, r.id)).collect::<Vec<_>>(), [(1, key(1)), (2, key(4))]);
+    assert!(notices(&fx, Target::Host).is_empty());
+}
+
+#[test]
+fn whole_batch_errors_change_nothing() {
+    use coroh_proto::{ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_TEXT_MAX};
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    batch(&mut r, vec![reply(1, "kept")]);
+    let before = (r.row_seq(), r.last_row(), r.row_log().clone());
+
+    let many: Vec<RowDraft> = (10..10 + ROW_BATCH_MAX as u32 + 1).map(|n| reply(n, "x")).collect();
+    assert_eq!(r.host_rows(many), (Err(RowsError::TooMany), vec![]));
+    // 17 full rows: one more than ROW_BATCH_BYTES allows.
+    let big: Vec<RowDraft> = (100..117).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
+    assert!(big.iter().map(|d| d.text.len()).sum::<usize>() > ROW_BATCH_BYTES);
+    assert_eq!(r.host_rows(big), (Err(RowsError::TooBig), vec![]));
+    assert_eq!((r.row_seq(), r.last_row(), r.row_log().clone()), before);
+
+    // The limits themselves are fine.
+    let max: Vec<RowDraft> = (200..200 + ROW_BATCH_MAX as u32).map(|n| reply(n, "x")).collect();
+    assert_eq!(batch(&mut r, max).0.accepted, ROW_BATCH_MAX);
+    let full: Vec<RowDraft> = (300..316).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
+    assert_eq!(batch(&mut r, full).0.accepted, 16);
+}
+
+#[test]
+fn nothing_accepted_means_no_effect() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let (out, fx) = batch(&mut r, vec![]);
+    assert!(fx.is_empty());
+    assert_eq!(out, RowsOutcome { accepted: 0, duplicates: 0, refused: vec![], row_seq: 0, last_row: None });
+    batch(&mut r, vec![reply(1, "a")]);
+    let (out, fx) = batch(&mut r, vec![reply(1, "dup"), reply(2, "\u{1b}bad")]);
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!((out.accepted, out.duplicates, out.refused.len(), out.row_seq), (0, 1, 1, 1));
+    assert_eq!(out.last_row, Some((key(1), 0)));
+}
+
+#[test]
+fn outcome_row_seq_and_last_row_survive_eviction() {
+    let mut r = coclaude();
+    let mut n = 0u32;
+    while (n as usize) < ROW_LOG_CAP + 10 {
+        let ds: Vec<RowDraft> = (n + 1..=n + 64).map(|i| reply(i, "x")).collect();
+        n += 64;
+        batch(&mut r, ds);
+    }
+    assert_eq!(r.row_log().len(), ROW_LOG_CAP);
+    let (out, _) = batch(&mut r, vec![reply(n + 1, "last"), reply(1, "evicted key comes back")]);
+    assert_eq!(out.accepted, 2);
+    assert_eq!(out.row_seq, n as u64 + 2);
+    assert_eq!(out.last_row, Some((key(1), 0)));
+    assert_eq!((r.row_seq(), r.last_row()), (out.row_seq, out.last_row));
+    // An empty batch reports the same position.
+    let (out2, _) = batch(&mut r, vec![]);
+    assert_eq!((out2.row_seq, out2.last_row), (out.row_seq, out.last_row));
+}
+
+/// The largest `Rows` frame (a full batch at `ROW_BATCH_BYTES` of the widest
+/// characters, every other field at its widest) encodes under `MAX_FRAME`.
+/// Text dominates: a tool row's name adds at most 256 bytes but can't carry
+/// the text a `Reply` can.
+#[test]
+fn worst_case_rows_frame() {
+    use coroh_proto::{MAX_FRAME, ROW_BATCH_BYTES, ROW_BATCH_MAX, codec};
+    let wide = '\u{10FFFF}'.to_string();
+    let mut r = coclaude();
+    let per = ROW_BATCH_BYTES / ROW_BATCH_MAX / 4;
+    let drafts: Vec<RowDraft> = (0..ROW_BATCH_MAX as u32)
+        .map(|i| {
+            let mut d = reply(i, &wide.repeat(per));
+            d.ts_ms = u64::MAX;
+            d.idx = u16::MAX;
+            d.truncated = true;
+            d
+        })
+        .collect();
+    assert_eq!(drafts.iter().map(|d| d.text.len()).sum::<usize>(), ROW_BATCH_BYTES);
+    let (out, fx) = batch(&mut r, drafts);
+    assert_eq!(out.accepted, ROW_BATCH_MAX, "{:?}", out.refused);
+    let Effect::Broadcast(m @ HostMsg::Rows(_)) = &fx[0] else { panic!() };
+    let len = codec::encode(m).unwrap().len();
+    assert!(len < MAX_FRAME, "worst-case Rows is {len} bytes (MAX_FRAME {MAX_FRAME})");
+    assert!(len > ROW_BATCH_BYTES, "{len}");
 }

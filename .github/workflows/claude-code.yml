@@ -1,7 +1,11 @@
 # The Claude-dependent tests: the real Claude Code, headless, in a throwaway
 # home against a mock Messages API (no API key, nothing billed). The test
-# kit's own check (`claude -p` answered by the mock) and the parked
-# inbox-socket adapter delivering to a live headless session. Called by
+# kit's own check (`claude -p` answered by the mock), the parked
+# inbox-socket adapter delivering to a live headless session, the chat-leak
+# probe (typed /coroh text and the model, in a PTY), the coroh mod end to end
+# (e2e_share: host; e2e_guest: host and guest), and the mod's own validate
+# (also under the plugin directory's profile, and the marketplace file) and
+# tests. Called by
 # ci.yml with the pinned Claude Code and by claude-latest.yml with the latest
 # release; one definition for both.
 name: Claude Code tests
@@ -49,3 +53,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p coroh-testkit --test mock_claude
       - run: cargo test --locked -p coroh-room --test claude_socket
+      - run: cargo test --locked -p coroh-cli --test chat_leak
+      - run: cargo test --locked -p coroh-cli --test e2e_share
+      - run: cargo test --locked -p coroh-cli --test e2e_guest
+      - run: claude plugin validate plugin/coroh
+      # The plugin directory's own checks (README, license); the icon warning stays.
+      - run: claude plugin validate plugin/coroh --profile directory
+      # The repository's marketplace file (.claude-plugin/marketplace.json).
+      - run: claude plugin validate .
+      - run: claude plugin validate crates/coroh-cli/tests/fixtures/coroh-immediate
+      - run: claude plugin test plugin/coroh

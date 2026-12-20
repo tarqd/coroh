@@ -32,7 +32,9 @@
 //!   2. `SendTo(joiner, ChatHistory)`: the last [`HISTORY_TAIL`] entries
 //!   3. `Broadcast(Presence)`: the joiner's (only) copy of Presence
 //!   4. `SendTo(joiner, RoomState { locked })`
-//!   5. `Broadcast(Chat)`: the System "x joined" line
+//!   5. `CoClaude` rooms only: `SendTo(joiner, Session)`, then
+//!      `SendTo(joiner, RowHistory)` chunks (see "Transcript rows")
+//!   6. `Broadcast(Chat)`: the System "x joined" line
 //! - `/lock`, `/unlock` changing the value → System line +
 //!   `Broadcast(RoomState)`.
 //! - `/lock`: guests already in stay; every new Hello is denied ("the room is
@@ -42,6 +44,42 @@
 //! - Leave / Bye → remove, broadcast Presence + System line.
 //! - Kick → `SendTo` Kicked + `Disconnect`, remember the identity in the
 //!   kicked set, and **rotate the join code** (below).
+//!
+//! - Typed host actions ([`Room::host_action`], [`HostAction`]) run the same
+//!   code as `/admit`, `/reject`, `/kick` and `/lock`/`/unlock`, with the
+//!   same effects, and also say whether they found their target.
+//!
+//! ## Transcript rows (`RoomKind::CoClaude`)
+//! The host's integration feeds rows in batches through [`Room::host_rows`]
+//! (or [`RoomInput::HostRows`], which drops the outcome), and the session's
+//! state as [`RoomInput::HostSession`].
+//! - A whole batch is refused, with no effect and nothing changed, in a
+//!   `Chat` room ([`RowsError::NotCoClaude`]), with more than
+//!   [`coroh_proto::ROW_BATCH_MAX`] drafts ([`RowsError::TooMany`]) or more
+//!   than [`coroh_proto::ROW_BATCH_BYTES`] of summed text
+//!   ([`RowsError::TooBig`]).
+//! - Otherwise each draft in order: one whose `(id, idx)` is already held
+//!   (including earlier in the same batch) is counted as a duplicate; one
+//!   that fails [`coroh_proto::Row::check`], or is a `ToolResult` while the
+//!   session's `tool_results` is off, is skipped and reported by its index
+//!   ([`RowRefusal`]); the rest get the next row seqs (from 1, apart from
+//!   chat seqs). No host Notice either way: the [`RowsOutcome`] is the
+//!   report.
+//! - Exactly one `Broadcast(HostMsg::Rows)` holding the accepted rows in
+//!   order when at least one was accepted, nothing otherwise.
+//! - The row log keeps at most [`ROW_LOG_CAP`] rows and [`ROW_LOG_BYTES`] of
+//!   text, oldest dropped. [`Room::last_row`] and [`Room::row_seq`] survive
+//!   eviction, so the integration can say where capture stopped.
+//! - `HostSession` is stored and broadcast as `HostMsg::Session` when it
+//!   changes; in a `Chat` room it is refused with a host Notice. Turning `tool_results` on adds a System line; earlier results
+//!   are never sent because of it.
+//! - A joiner gets `Session`, then the last [`ROW_BACKLOG`] rows cut to
+//!   [`ROW_BACKLOG_BYTES`] of text, ascending, in `RowHistory` chunks: a
+//!   chunk closes when the next row would take its text past
+//!   [`coroh_proto::ROW_HISTORY_CHUNK_BYTES`]; the last has `done: true`; an
+//!   empty log sends one empty chunk with `done: true`.
+//! - Bots can't join a `CoClaude` room: a Hello whose kind (after a known
+//!   peer's override) is `Kind::Bot` is denied.
 //!
 //! ## Approval (`RoomConfig::approve`)
 //! The ticket is only the room's address, and it's fine to share openly:
@@ -81,8 +119,9 @@
 //! ## Sanitizing (terminal safety)
 //! - Chat text (guest and host) may span lines: line breaks (`\r\n`, `\r`,
 //!   `\n`) become `\n`; within each line every other C0/C1 control (incl.
-//!   `\t`, ESC, NEL) becomes a space; bidi/zero-width format characters
-//!   (U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF) and U+2028/2029
+//!   `\t`, ESC, NEL) becomes a space; invisible characters (every format
+//!   character, Cf: bidi, zero-width, BOM, soft hyphen, the Tag block, …;
+//!   Hangul fillers; supplementary variation selectors) and U+2028/2029
 //!   are removed; runs of whitespace collapse to one ASCII space and each
 //!   line is trimmed. Blank lines at the ends are dropped and inner runs of
 //!   them become one. At most [`MAX_LINES`] lines. Room commands (`/…`) and
@@ -139,9 +178,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     ChatEntry, ChatKind, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest, Kind,
-    Member, MsgSig, PROTO_VERSION, Role, RoomKind, Seq, Signed, TimestampMs, Typing,
-    crypto::SigningKey,
-    text::clean_chat,
+    Member, MsgSig, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind, Row,
+    RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, text::clean_chat,
 };
 
 pub(crate) use coroh_proto::text::{clean_line as sanitize_text, clean_multiline as sanitize_multiline};
@@ -168,6 +206,17 @@ pub const RESERVED_NAME_SUFFIX: &str = "-guest";
 pub const LOG_CAP: usize = 1000;
 /// Entries sent to a joiner in `ChatHistory`.
 pub const HISTORY_TAIL: usize = 200;
+/// Transcript rows kept in memory; the oldest are evicted beyond this.
+pub const ROW_LOG_CAP: usize = 2000;
+/// Summed row text bytes kept in memory; the oldest rows are evicted beyond
+/// this.
+pub const ROW_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// Most rows sent to a joiner.
+pub const ROW_BACKLOG: usize = 500;
+/// Most summed row text bytes sent to a joiner (the newest rows win).
+pub const ROW_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
+/// Said to a bot asking to join a `CoClaude` room.
+const NO_BOTS: &str = "bots can't join a shared Claude session";
 
 /// `/help` for guests (one notice per line).
 const GUEST_HELP: &str = "\
@@ -263,6 +312,89 @@ pub enum RoomInput {
     /// A fresh join code, in answer to [`Effect::RotateCode`] (or to replace
     /// the code at any time).
     SetJoinCode(JoinCode),
+    /// `CoClaude` rooms: a batch of transcript rows from the host's session
+    /// ([`Room::host_rows`]; the outcome is dropped).
+    HostRows(Vec<RowDraft>),
+    /// `CoClaude` rooms: the host session's state.
+    HostSession(SessionInfo),
+}
+
+/// A transcript row before the room gives it its seq: a
+/// [`coroh_proto::Row`] without `seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowDraft {
+    pub ts_ms: TimestampMs,
+    pub id: [u8; 16],
+    pub idx: u16,
+    pub kind: RowKind,
+    pub text: String,
+    pub truncated: bool,
+}
+
+impl RowDraft {
+    fn into_row(self, seq: Seq) -> Row {
+        let RowDraft { ts_ms, id, idx, kind, text, truncated } = self;
+        Row { seq, ts_ms, id, idx, kind, text, truncated }
+    }
+}
+
+/// What [`Room::host_rows`] did with a batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowsOutcome {
+    /// Rows that got a seq and were broadcast.
+    pub accepted: usize,
+    /// Drafts whose `(id, idx)` was already held.
+    pub duplicates: usize,
+    /// Drafts skipped, by their index in the batch.
+    pub refused: Vec<(usize, RowRefusal)>,
+    /// [`Room::row_seq`] after the batch.
+    pub row_seq: Seq,
+    /// [`Room::last_row`] after the batch.
+    pub last_row: Option<([u8; 16], u16)>,
+}
+
+/// Why one draft of a batch was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRefusal {
+    /// It fails [`coroh_proto::Row::check`].
+    Check(RowError),
+    /// A `ToolResult` while the session's `tool_results` is off.
+    ToolResultsOff,
+}
+
+/// Why [`Room::host_rows`] refused a whole batch (nothing changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RowsError {
+    #[error("this room doesn't share a Claude session")]
+    NotCoClaude,
+    #[error("too many rows in one batch")]
+    TooMany,
+    #[error("too much row text in one batch")]
+    TooBig,
+}
+
+/// What the host can do to the room without typing a command. Each runs
+/// the same code as its slash command and has the same effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    /// `/admit CODE`: let in the waiting guest whose screen shows `code`.
+    Admit { code: String },
+    /// `/reject`: turn this waiting guest away.
+    Reject(EndpointId),
+    /// `/kick`: remove this guest (every instance of its identity).
+    Kick(EndpointId),
+    /// `/lock` (`true`) or `/unlock` (`false`).
+    Lock(bool),
+}
+
+/// Why a [`HostAction`] found nothing to act on. The effects still carry
+/// the Notice its slash command would give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HostActionError {
+    #[error("no one waiting matches")]
+    NoSuchRequest,
+    #[error("no guest matches")]
+    NoSuchPeer,
 }
 
 /// Who a frame goes to. The host's own client is a recipient too, so the
@@ -407,6 +539,17 @@ pub struct Room {
     host_seq: u64,
     /// Approval rooms: times of recent join requests (room-wide).
     request_times: VecDeque<TimestampMs>,
+    /// `CoClaude` rooms: the retained transcript rows, ascending by seq.
+    row_log: VecDeque<Row>,
+    /// Summed text bytes of `row_log`.
+    row_log_bytes: usize,
+    /// `(id, idx)` of every row in `row_log`.
+    row_keys: HashSet<([u8; 16], u16)>,
+    /// The last assigned row seq (0 = none yet). Never reset.
+    row_seq: Seq,
+    /// `(id, idx)` of the last accepted row. Never reset.
+    last_row: Option<([u8; 16], u16)>,
+    session: SessionInfo,
 }
 
 impl Room {
@@ -433,6 +576,12 @@ impl Room {
             admitted: HashSet::new(),
             request_times: VecDeque::new(),
             host_seq: 0,
+            row_log: VecDeque::new(),
+            row_log_bytes: 0,
+            row_keys: HashSet::new(),
+            row_seq: 0,
+            last_row: None,
+            session: SessionInfo::default(),
         }
     }
 
@@ -457,8 +606,62 @@ impl Room {
             RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, None, now_ms, &mut fx),
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
+            RoomInput::HostRows(drafts) => fx = self.host_rows(drafts).1,
+            RoomInput::HostSession(info) => self.on_host_session(info, now_ms, &mut fx),
         }
         fx
+    }
+
+    /// Do `action` as the host. Same code, and so the same effects, as its
+    /// slash command; the result says whether it found its target.
+    pub fn host_action(
+        &mut self,
+        action: HostAction,
+        now_ms: TimestampMs,
+    ) -> (Result<(), HostActionError>, Vec<Effect>) {
+        let mut fx = Vec::new();
+        self.expire_requests(now_ms, &mut fx);
+        let result = match action {
+            HostAction::Admit { code } => self.on_admit(&sanitize_text(&code), now_ms, &mut fx),
+            HostAction::Reject(peer) => self.reject_peer(peer, &mut fx),
+            HostAction::Kick(peer) => self.kick_peer(peer, "", now_ms, &mut fx),
+            HostAction::Lock(want) => {
+                self.set_lock(want, now_ms, &mut fx);
+                Ok(())
+            }
+        };
+        (result, fx)
+    }
+
+    /// Add a batch of the host's transcript rows (see "Transcript rows" in
+    /// the crate docs). An `Err` changed nothing and has no effects.
+    pub fn host_rows(&mut self, drafts: Vec<RowDraft>) -> (Result<RowsOutcome, RowsError>, Vec<Effect>) {
+        if self.cfg.kind != RoomKind::CoClaude {
+            return (Err(RowsError::NotCoClaude), Vec::new());
+        }
+        if drafts.len() > ROW_BATCH_MAX {
+            return (Err(RowsError::TooMany), Vec::new());
+        }
+        if drafts.iter().map(|d| d.text.len()).sum::<usize>() > ROW_BATCH_BYTES {
+            return (Err(RowsError::TooBig), Vec::new());
+        }
+        let (mut accepted, mut duplicates, mut refused) = (Vec::new(), 0, Vec::new());
+        for (i, draft) in drafts.into_iter().enumerate() {
+            match self.add_row(draft) {
+                Ok(Some(row)) => accepted.push(row),
+                Ok(None) => duplicates += 1,
+                Err(why) => refused.push((i, why)),
+            }
+        }
+        let outcome = RowsOutcome {
+            accepted: accepted.len(),
+            duplicates,
+            refused,
+            row_seq: self.row_seq,
+            last_row: self.last_row,
+        };
+        let fx = if accepted.is_empty() { Vec::new() } else { vec![Effect::Broadcast(HostMsg::Rows(accepted))] };
+        (Ok(outcome), fx)
     }
 
     pub fn locked(&self) -> bool {
@@ -492,6 +695,27 @@ impl Room {
     /// The retained chat log (last [`LOG_CAP`] entries, ascending by seq).
     pub fn chat_log(&self) -> &[ChatEntry] {
         &self.log
+    }
+
+    /// The retained transcript rows (ascending by seq).
+    pub fn row_log(&self) -> &VecDeque<Row> {
+        &self.row_log
+    }
+
+    /// `(id, idx)` of the last accepted row, for the life of the room
+    /// (eviction doesn't change it).
+    pub fn last_row(&self) -> Option<([u8; 16], u16)> {
+        self.last_row
+    }
+
+    /// The last assigned row seq (0 before the first row).
+    pub fn row_seq(&self) -> Seq {
+        self.row_seq
+    }
+
+    /// The host session's state as guests last heard it.
+    pub fn session(&self) -> SessionInfo {
+        self.session
     }
 
     /// The current join code (`None` if the room has none or it's rotating).
@@ -592,8 +816,7 @@ impl Room {
     fn bucket(&mut self, identity: IdentityId, now_ms: TimestampMs) -> &mut Bucket {
         if !self.buckets.contains_key(&identity) && self.buckets.len() >= BUCKET_PRUNE_AT {
             let guests = &self.guests;
-            self.buckets
-                .retain(|i, b| guests.iter().any(|g| g.identity == *i) || !b.is_full_at(now_ms));
+            self.buckets.retain(|i, b| guests.iter().any(|g| g.identity == *i) || !b.is_full_at(now_ms));
         }
         self.buckets.entry(identity).or_insert_with(|| Bucket::full(now_ms))
     }
@@ -602,7 +825,9 @@ impl Room {
     /// bucket). Over the limit → false, plus a Notice at most once per
     /// [`RATE_NOTICE_INTERVAL_MS`].
     fn allow_line(&mut self, peer: EndpointId, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> bool {
-        let Some(identity) = self.guest(peer).map(|g| g.identity) else { return false };
+        let Some(identity) = self.guest(peer).map(|g| g.identity) else {
+            return false;
+        };
         let b = self.bucket(identity, now_ms);
         if b.take(now_ms) {
             return true;
@@ -629,9 +854,7 @@ impl Room {
         fx: &mut Vec<Effect>,
     ) -> Option<String> {
         if proto != PROTO_VERSION {
-            return Some(format!(
-                "protocol version mismatch (host {PROTO_VERSION}, you {proto})"
-            ));
+            return Some(format!("protocol version mismatch (host {PROTO_VERSION}, you {proto})"));
         }
         let Some(identity) = identity else {
             return Some("your identity proof doesn't check out".into());
@@ -680,6 +903,11 @@ impl Room {
         let (identity, claimed) = proven.expect("deny_reason checked it");
         let known = self.cfg.known.get(&identity);
         let kind = known.and_then(|k| k.kind).unwrap_or(claimed);
+        if self.cfg.kind == RoomKind::CoClaude && kind == Kind::Bot {
+            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: NO_BOTS.into() }));
+            fx.push(Effect::Disconnect(peer));
+            return;
+        }
         let name = match known {
             Some(k) => k.label.clone(),
             None => {
@@ -722,7 +950,84 @@ impl Room {
         // The joiner is a member now, so this Broadcast is its Presence too.
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
         fx.push(Effect::SendTo(to, self.room_state()));
+        if self.cfg.kind == RoomKind::CoClaude {
+            fx.push(Effect::SendTo(to, HostMsg::Session(self.session)));
+            for chunk in self.row_backlog() {
+                fx.push(Effect::SendTo(to, chunk));
+            }
+        }
         self.system(format!("{name} ({}) joined", peer.short()), now_ms, fx);
+    }
+
+    // ---- transcript rows ------------------------------------------------
+
+    /// The joiner's `RowHistory` chunks (see the crate docs).
+    fn row_backlog(&self) -> Vec<HostMsg> {
+        let mut bytes = 0;
+        let start = self
+            .row_log
+            .iter()
+            .rev()
+            .take(ROW_BACKLOG)
+            .take_while(|r| {
+                bytes += r.text.len();
+                bytes <= ROW_BACKLOG_BYTES
+            })
+            .count();
+        let mut out = Vec::new();
+        let (mut rows, mut chunk_bytes) = (Vec::new(), 0);
+        for r in self.row_log.iter().skip(self.row_log.len() - start) {
+            if !rows.is_empty() && chunk_bytes + r.text.len() > ROW_HISTORY_CHUNK_BYTES {
+                out.push(HostMsg::RowHistory { rows: std::mem::take(&mut rows), done: false });
+                chunk_bytes = 0;
+            }
+            chunk_bytes += r.text.len();
+            rows.push(r.clone());
+        }
+        out.push(HostMsg::RowHistory { rows, done: true });
+        out
+    }
+
+    /// One draft of a batch: `Ok(Some(row))` accepted, `Ok(None)` a
+    /// duplicate, `Err` refused.
+    fn add_row(&mut self, draft: RowDraft) -> Result<Option<Row>, RowRefusal> {
+        let key = (draft.id, draft.idx);
+        if self.row_keys.contains(&key) {
+            return Ok(None);
+        }
+        let row = draft.into_row(self.row_seq + 1);
+        row.check().map_err(RowRefusal::Check)?;
+        if matches!(row.kind, RowKind::ToolResult { .. }) && !self.session.tool_results {
+            return Err(RowRefusal::ToolResultsOff);
+        }
+        self.row_seq = row.seq;
+        self.last_row = Some(key);
+        self.row_keys.insert(key);
+        self.row_log_bytes += row.text.len();
+        self.row_log.push_back(row.clone());
+        while self.row_log.len() > ROW_LOG_CAP || self.row_log_bytes > ROW_LOG_BYTES {
+            let Some(old) = self.row_log.pop_front() else {
+                break;
+            };
+            self.row_log_bytes -= old.text.len();
+            self.row_keys.remove(&(old.id, old.idx));
+        }
+        Ok(Some(row))
+    }
+
+    fn on_host_session(&mut self, info: SessionInfo, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        if self.cfg.kind != RoomKind::CoClaude {
+            return Self::notice(fx, Target::Host, "this room doesn't share a Claude session");
+        }
+        if info == self.session {
+            return;
+        }
+        let shared_now = info.tool_results && !self.session.tool_results;
+        self.session = info;
+        fx.push(Effect::Broadcast(HostMsg::Session(info)));
+        if shared_now {
+            self.system("tool results are now shared".into(), now_ms, fx);
+        }
     }
 
     // ---- approval -------------------------------------------------------
@@ -767,7 +1072,9 @@ impl Room {
 
     /// Remove `peer`'s request, if any; with a reason, tell it and hang up.
     fn drop_request(&mut self, peer: EndpointId, reason: Option<&str>, fx: &mut Vec<Effect>) {
-        let Some(pos) = self.requests.iter().position(|r| r.peer == peer) else { return };
+        let Some(pos) = self.requests.iter().position(|r| r.peer == peer) else {
+            return;
+        };
         self.requests.remove(pos);
         if let Some(reason) = reason {
             fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: reason.into() }));
@@ -777,12 +1084,8 @@ impl Room {
     }
 
     fn expire_requests(&mut self, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
-        let old: Vec<EndpointId> = self
-            .requests
-            .iter()
-            .filter(|r| now_ms.saturating_sub(r.at) >= REQUEST_TTL_MS)
-            .map(|r| r.peer)
-            .collect();
+        let old: Vec<EndpointId> =
+            self.requests.iter().filter(|r| now_ms.saturating_sub(r.at) >= REQUEST_TTL_MS).map(|r| r.peer).collect();
         for peer in old {
             self.drop_request(peer, Some("the host didn't let you in in time; ask them and try again"), fx);
         }
@@ -804,27 +1107,33 @@ impl Room {
         fx.push(Effect::SendTo(Target::Host, HostMsg::JoinRequests(list)));
     }
 
-    /// `/admit CODE`.
-    fn on_admit(&mut self, code: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+    /// `/admit CODE` and [`HostAction::Admit`].
+    fn on_admit(&mut self, code: &str, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
         let to = Target::Host;
+        let none = Err(HostActionError::NoSuchRequest);
         if !self.cfg.approve {
-            return Self::notice(fx, to, "this room uses a join code; guests don't need /admit");
+            Self::notice(fx, to, "this room uses a join code; guests don't need /admit");
+            return none;
         }
         if code.is_empty() {
             if self.requests.is_empty() {
-                return Self::notice(fx, to, "no one is waiting to join");
+                Self::notice(fx, to, "no one is waiting to join");
+                return none;
             }
             let names: Vec<String> =
                 self.requests.iter().map(|r| format!("{} ({})", r.name, r.identity.short())).collect();
-            return Self::notice(fx, to, format!("waiting: {}. /admit the code their screen shows", names.join(", ")));
+            Self::notice(fx, to, format!("waiting: {}. /admit the code their screen shows", names.join(", ")));
+            return none;
         }
         let Some(pos) = self.requests.iter().position(|r| r.code.matches(code)) else {
-            return Self::notice(fx, to, format!("no one waiting has code {code}"));
+            Self::notice(fx, to, format!("no one waiting has code {code}"));
+            return none;
         };
         let r = self.requests.remove(pos);
         self.send_requests(fx);
         self.admitted.insert(r.identity);
         self.admit(r.peer, r.identity, r.kind, r.name, now_ms, fx);
+        Ok(())
     }
 
     /// `/reject <name|peer-id-prefix>`: turn a waiting guest away.
@@ -848,12 +1157,21 @@ impl Room {
         match hits.as_slice() {
             [] => Self::notice(fx, to, format!("no one waiting matches {who}")),
             [peer] => {
-                let name = self.requests.iter().find(|r| r.peer == *peer).map(|r| r.name.clone()).unwrap_or_default();
-                self.drop_request(*peer, Some("the host turned down your request"), fx);
-                Self::notice(fx, to, format!("turned {name} away"));
+                let _ = self.reject_peer(*peer, fx);
             }
             _ => Self::notice(fx, to, format!("several people waiting match {who}; use their id")),
         }
+    }
+
+    /// Turn away the waiting guest on `peer` (`/reject`, [`HostAction::Reject`]).
+    fn reject_peer(&mut self, peer: EndpointId, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        let Some(name) = self.requests.iter().find(|r| r.peer == peer).map(|r| r.name.clone()) else {
+            Self::notice(fx, Target::Host, format!("no one waiting matches {}", peer.short()));
+            return Err(HostActionError::NoSuchRequest);
+        };
+        self.drop_request(peer, Some("the host turned down your request"), fx);
+        Self::notice(fx, Target::Host, format!("turned {name} away"));
+        Ok(())
     }
 
     // ---- known peers ----------------------------------------------------
@@ -896,7 +1214,9 @@ impl Room {
                 match (ids.as_slice(), self.guests.first()) {
                     ([_], Some(g)) => g.peer,
                     ([], _) => return Self::notice(fx, to, "no guests here to save"),
-                    _ => return Self::notice(fx, to, "several guests here: /peer add <label> <name>"),
+                    _ => {
+                        return Self::notice(fx, to, "several guests here: /peer add <label> <name>");
+                    }
                 }
             }
         };
@@ -960,7 +1280,9 @@ impl Room {
         if self.code_fails.len() >= CODE_FAIL_MAX {
             return Some("too many wrong join codes recently; try again in a minute".into());
         }
-        let Some(input) = input else { return Some(NEED_CODE.into()) };
+        let Some(input) = input else {
+            return Some(NEED_CODE.into());
+        };
         if code.matches(input) {
             return None;
         }
@@ -1072,7 +1394,14 @@ impl Room {
 
     /// One chat line. A guest's arrives checked and `signed`; the host's
     /// arrives raw, and the room cleans and signs it with the host's key.
-    fn on_line(&mut self, sender: Sender, raw: &str, signed: Option<Signed>, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+    fn on_line(
+        &mut self,
+        sender: Sender,
+        raw: &str,
+        signed: Option<Signed>,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) {
         // Commands (lines starting `/`) are one line; the rest may span lines.
         let command = coroh_proto::text::is_command(raw);
         let text = clean_chat(raw);
@@ -1144,25 +1473,7 @@ impl Room {
                     .collect();
                 Self::notice(fx, to, format!("{} in room: {}", list.len(), list.join(", ")));
             }
-            "lock" | "unlock" => {
-                let want = name == "lock";
-                if want == self.locked {
-                    return Self::notice(fx, to, format!("the room is already {name}ed"));
-                }
-                self.locked = want;
-                if want {
-                    for peer in self.requests.iter().map(|r| r.peer).collect::<Vec<_>>() {
-                        self.drop_request(peer, Some("the room is locked; no new guests right now"), fx);
-                    }
-                }
-                let text = match (want, self.cfg.approve) {
-                    (true, _) => "the room is locked: no new guests can join",
-                    (false, true) => "the room is unlocked: guests can ask to join",
-                    (false, false) => "the room is unlocked: guests with the join code can join",
-                };
-                self.system(text.into(), now_ms, fx);
-                fx.push(Effect::Broadcast(self.room_state()));
-            }
+            "lock" | "unlock" => self.set_lock(name == "lock", now_ms, fx),
             "kick" => {
                 let (who, reason) = match rest.split_once(char::is_whitespace) {
                     Some((w, r)) => (w, r.trim()),
@@ -1171,28 +1482,12 @@ impl Room {
                 if who.is_empty() {
                     return Self::notice(fx, to, "usage: /kick <name|peer-id-prefix> [reason]");
                 }
-                let peer = match self.resolve(who) {
-                    Ok(p) => p,
-                    Err(e) => return Self::notice(fx, to, e),
-                };
-                if peer == self.cfg.host {
-                    return Self::notice(fx, to, "cannot kick the host");
+                match self.resolve(who) {
+                    Ok(peer) => {
+                        let _ = self.kick_peer(peer, reason, now_ms, fx);
+                    }
+                    Err(e) => Self::notice(fx, to, e),
                 }
-                let reason = if reason.is_empty() { "kicked by host".to_string() } else { reason.to_string() };
-                // The identity is out for the session: every instance goes.
-                let Some(identity) = self.guest(peer).map(|g| g.identity) else { return };
-                self.kicked.insert(identity);
-                self.admitted.remove(&identity);
-                let instances: Vec<EndpointId> =
-                    self.guests.iter().filter(|g| g.identity == identity).map(|g| g.peer).collect();
-                for p in instances {
-                    fx.push(Effect::SendTo(Target::Peer(p), HostMsg::Kicked { reason: reason.clone() }));
-                    fx.push(Effect::Disconnect(p));
-                    self.leave(p, "was kicked by the host", now_ms, fx);
-                }
-                // They may have shared ticket + code; a fresh identity
-                // must not get back in.
-                self.start_rotation(fx);
             }
             "help" => {
                 let text = if sender == Sender::Host { HOST_HELP } else { GUEST_HELP };
@@ -1213,7 +1508,9 @@ impl Room {
                     CodeState::Active(c) => Self::notice(fx, to, format!("join code: {c}")),
                 }
             }
-            "admit" => self.on_admit(rest, now_ms, fx),
+            "admit" => {
+                let _ = self.on_admit(rest, now_ms, fx);
+            }
             "reject" => self.on_reject(rest, fx),
             "peer" => self.on_peer(rest, fx),
             "rotate" => {
@@ -1228,6 +1525,62 @@ impl Room {
         }
     }
 
+    /// `/lock` (`want`) or `/unlock`, and [`HostAction::Lock`].
+    fn set_lock(&mut self, want: bool, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        if want == self.locked {
+            let name = if want { "lock" } else { "unlock" };
+            return Self::notice(fx, Target::Host, format!("the room is already {name}ed"));
+        }
+        self.locked = want;
+        if want {
+            for peer in self.requests.iter().map(|r| r.peer).collect::<Vec<_>>() {
+                self.drop_request(peer, Some("the room is locked; no new guests right now"), fx);
+            }
+        }
+        let text = match (want, self.cfg.approve) {
+            (true, _) => "the room is locked: no new guests can join",
+            (false, true) => "the room is unlocked: guests can ask to join",
+            (false, false) => "the room is unlocked: guests with the join code can join",
+        };
+        self.system(text.into(), now_ms, fx);
+        fx.push(Effect::Broadcast(self.room_state()));
+    }
+
+    /// Remove `peer` and every other instance of its identity, for the
+    /// session (`/kick`, [`HostAction::Kick`]). An empty `reason` is "kicked
+    /// by host".
+    fn kick_peer(
+        &mut self,
+        peer: EndpointId,
+        reason: &str,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) -> Result<(), HostActionError> {
+        if peer == self.cfg.host {
+            Self::notice(fx, Target::Host, "cannot kick the host");
+            return Err(HostActionError::NoSuchPeer);
+        }
+        let Some(identity) = self.guest(peer).map(|g| g.identity) else {
+            Self::notice(fx, Target::Host, format!("no member matches '{}'", peer.short()));
+            return Err(HostActionError::NoSuchPeer);
+        };
+        let reason = if reason.is_empty() { "kicked by host".to_string() } else { reason.to_string() };
+        // The identity is out for the session: every instance goes.
+        self.kicked.insert(identity);
+        self.admitted.remove(&identity);
+        let instances: Vec<EndpointId> =
+            self.guests.iter().filter(|g| g.identity == identity).map(|g| g.peer).collect();
+        for p in instances {
+            fx.push(Effect::SendTo(Target::Peer(p), HostMsg::Kicked { reason: reason.clone() }));
+            fx.push(Effect::Disconnect(p));
+            self.leave(p, "was kicked by the host", now_ms, fx);
+        }
+        // They may have shared ticket + code; a fresh identity must not get
+        // back in.
+        self.start_rotation(fx);
+        Ok(())
+    }
+
     /// Resolve a `/kick` target among joined members (host included).
     fn resolve(&self, who: &str) -> Result<EndpointId, String> {
         let members = self.members();
@@ -1239,7 +1592,9 @@ impl Room {
             let prefix = who.to_ascii_lowercase();
             members
                 .iter()
-                .filter(|m| hex::encode(m.peer.0).starts_with(&prefix) || hex::encode(m.identity.0).starts_with(&prefix))
+                .filter(|m| {
+                    hex::encode(m.peer.0).starts_with(&prefix) || hex::encode(m.identity.0).starts_with(&prefix)
+                })
                 .collect()
         } else {
             Vec::new()

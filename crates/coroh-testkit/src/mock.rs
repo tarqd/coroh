@@ -4,11 +4,17 @@
 //! Plain HTTP/1.1 on 127.0.0.1, one thread per connection, `Connection:
 //! close` on every reply. `POST /v1/messages` answers from a script (a
 //! closure over the request); streaming requests get SSE, others JSON.
-//! Anything else gets a harmless empty answer. Every request is recorded.
+//! Anything else gets a harmless empty answer. Every request is recorded,
+//! with its body bytes as received ([`Request::raw`]), so a test can scan
+//! every request for a marker ([`MockApi::requests_containing`]).
+//!
+//! The script runs on the connection's own thread, so it may block: a
+//! script that calls [`Gate::wait`] holds that one reply open (Claude shows
+//! a turn in flight) until the test calls [`Gate::open`].
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,9 +29,15 @@ pub enum Reply {
 
 #[derive(Clone, Debug)]
 pub struct Request {
+    /// Position in the log (0 for the first request recorded).
+    pub index: usize,
     pub method: String,
     pub path: String,
+    /// The body parsed as JSON; `Null` when it isn't JSON (see [`raw`](Self::raw)).
     pub body: Value,
+    /// The body bytes as received (lossy UTF-8), kept whether or not they
+    /// parse.
+    pub raw: String,
 }
 
 impl Request {
@@ -80,6 +92,36 @@ fn content_text(c: &Value) -> String {
 
 type Script = dyn Fn(&Request) -> Reply + Send + Sync;
 
+/// A latch a script can block on to hold a reply open while the test acts:
+/// closed when made, open for good after [`open`](Self::open).
+#[derive(Clone, Debug, Default)]
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Let every waiter (and every later [`wait`](Self::wait)) through.
+    pub fn open(&self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    pub fn is_open(&self) -> bool {
+        *self.0.0.lock().unwrap()
+    }
+
+    /// Block until the gate is open or `timeout` passes; whether it opened.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.0;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv.wait_timeout_while(guard, timeout, |open| !*open).unwrap();
+        *guard
+    }
+}
+
 pub struct MockApi {
     url: String,
     log: Arc<Mutex<Vec<Request>>>,
@@ -114,6 +156,27 @@ impl MockApi {
 
     pub fn requests(&self) -> Vec<Request> {
         self.log.lock().unwrap().clone()
+    }
+
+    /// The current log length: pass it to [`requests_since`](Self::requests_since)
+    /// to look only at what came after this moment.
+    pub fn mark(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+
+    /// Requests recorded at or after `mark` (a value from [`mark`](Self::mark)).
+    pub fn requests_since(&self, mark: usize) -> Vec<Request> {
+        self.log.lock().unwrap().iter().skip(mark).cloned().collect()
+    }
+
+    /// Every recorded request, of any path (messages, count_tokens,
+    /// anything), whose raw body contains `needle`.
+    ///
+    /// Use a needle of ASCII letters, digits and dashes only: JSON escaping
+    /// leaves those alone, so an escaped body cannot hide it (a quote,
+    /// backslash, `<` or non-ASCII character could be written as `\uXXXX`).
+    pub fn requests_containing(&self, needle: &str) -> Vec<Request> {
+        self.log.lock().unwrap().iter().filter(|r| r.raw.contains(needle)).cloned().collect()
     }
 
     /// The first recorded messages request matching `pred`, waiting up to
@@ -170,8 +233,18 @@ fn serve(conn: TcpStream, log: &Mutex<Vec<Request>>, script: &Script) -> std::io
         body.resize(len, 0);
         r.read_exact(&mut body)?;
     }
-    let req = Request { method, path, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
-    log.lock().unwrap().push(req.clone());
+    let req = {
+        let mut log = log.lock().unwrap();
+        let req = Request {
+            index: log.len(),
+            method,
+            path,
+            body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+            raw: String::from_utf8_lossy(&body).into_owned(),
+        };
+        log.push(req.clone());
+        req
+    };
 
     let mut w = conn;
     if !req.is_messages() {
@@ -179,11 +252,13 @@ fn serve(conn: TcpStream, log: &Mutex<Vec<Request>>, script: &Script) -> std::io
         return respond_json(&mut w, &b);
     }
     let reply = script(&req);
+    // One id per reply: a conversation with two tool calls needs two ids.
+    let tool_id = format!("toolu_mock_{}", req.index);
     let model = req.body["model"].as_str().unwrap_or("claude-mock").to_owned();
     if !req.wants_stream() {
         let content = match &reply {
             Reply::Text(t) => json!([{"type": "text", "text": t}]),
-            Reply::ToolUse { name, input } => json!([{"type": "tool_use", "id": "toolu_mock", "name": name, "input": input}]),
+            Reply::ToolUse { name, input } => json!([{"type": "tool_use", "id": tool_id, "name": name, "input": input}]),
         };
         let stop = if matches!(reply, Reply::ToolUse { .. }) { "tool_use" } else { "end_turn" };
         return respond_json(
@@ -208,7 +283,7 @@ fn serve(conn: TcpStream, log: &Mutex<Vec<Request>>, script: &Script) -> std::io
         Reply::ToolUse { name, input } => {
             ev(
                 "content_block_start",
-                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_mock", "name": name, "input": {}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}}),
             )?;
             ev(
                 "content_block_delta",
@@ -235,9 +310,12 @@ mod tests {
 
     /// One HTTP/1.1 request to the mock; the whole response as text.
     fn post(url: &str, path: &str, body: &Value) -> String {
+        post_raw(url, path, &body.to_string())
+    }
+
+    fn post_raw(url: &str, path: &str, b: &str) -> String {
         let addr = url.trim_start_matches("http://");
         let mut s = TcpStream::connect(addr).unwrap();
-        let b = body.to_string();
         write!(s, "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{b}", b.len()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
@@ -267,5 +345,67 @@ mod tests {
         assert_eq!(reqs.len(), 3);
         assert_eq!(reqs.iter().filter(|r| r.is_messages()).count(), 2);
         assert!(mock.wait_for(Duration::from_secs(1), |r| r.wants_stream()).is_some());
+    }
+
+    #[test]
+    fn raw_body_is_kept_when_it_is_not_json() {
+        let mock = MockApi::start(|_| Reply::Text("ok".into()));
+        post_raw(mock.url(), "/v1/other", "not json MARKER-RAW-1 {");
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].index, 0);
+        assert_eq!(reqs[0].body, Value::Null);
+        assert_eq!(reqs[0].raw, "not json MARKER-RAW-1 {");
+        assert_eq!(mock.requests_containing("MARKER-RAW-1").len(), 1);
+    }
+
+    #[test]
+    fn requests_containing_finds_system_messages_and_count_tokens() {
+        let mock = MockApi::start(|_| Reply::Text("ok".into()));
+        let first = mock.mark();
+        assert_eq!(first, 0);
+        post(mock.url(), "/v1/messages", &json!({"model": "m", "system": [{"type": "text", "text": "a SYS-MARK-1 b"}], "messages": []}));
+        let after_first = mock.mark();
+        post(
+            mock.url(),
+            "/v1/messages",
+            &json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "x \"MSG-MARK-2\" <y>"}]}]}),
+        );
+        post(mock.url(), "/v1/messages/count_tokens", &json!({"messages": [{"role": "user", "content": "CNT-MARK-3"}]}));
+
+        let hit = |n: &str| mock.requests_containing(n).iter().map(|r| (r.index, r.path.clone())).collect::<Vec<_>>();
+        assert_eq!(hit("SYS-MARK-1"), [(0, "/v1/messages".to_owned())]);
+        assert_eq!(hit("MSG-MARK-2"), [(1, "/v1/messages".to_owned())]);
+        assert_eq!(hit("CNT-MARK-3"), [(2, "/v1/messages/count_tokens".to_owned())]);
+        assert!(hit("ABSENT-MARK").is_empty());
+
+        let since: Vec<usize> = mock.requests_since(after_first).iter().map(|r| r.index).collect();
+        assert_eq!(since, [1, 2]);
+        assert!(mock.requests_since(mock.mark()).is_empty());
+    }
+
+    #[test]
+    fn a_gated_reply_waits_for_open() {
+        let gate = Gate::new();
+        let g = gate.clone();
+        let mock = MockApi::start(move |_| {
+            assert!(g.wait(Duration::from_secs(10)), "gate never opened");
+            Reply::Text("released".into())
+        });
+        let url = mock.url().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = post(&url, "/v1/messages", &json!({"model": "m", "messages": []}));
+            let _ = tx.send(out);
+        });
+        // The request arrives and is recorded, but no answer comes yet.
+        assert!(mock.wait_for(Duration::from_secs(5), |_| true).is_some());
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "answered before the gate opened");
+        assert!(!gate.is_open());
+        gate.open();
+        let out = rx.recv_timeout(Duration::from_secs(5)).expect("answer after open");
+        assert!(out.contains("released"), "{out}");
+        // Open stays open.
+        assert!(gate.wait(Duration::ZERO));
     }
 }

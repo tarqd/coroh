@@ -205,15 +205,12 @@ fn assert_exit(p: &mut Proc, status: ExitStatus, code: i32) {
 }
 
 #[test]
-fn approval_chat_bridge_lock_kick() {
+fn approval_chat_lock_kick() {
     let hana = Person::new("hana");
     let gus = Person::new("gus");
     let gwen = Person::new("gwen");
     let (mut h, ticket, code) = host(&hana, &[]);
     assert_eq!(code, None, "approval rooms have no join code");
-    let bridge = h.wait_err("coroh: bridge socket: ");
-    let socket = PathBuf::from(bridge.split_once("bridge socket: ").unwrap().1);
-    assert!(socket.exists(), "{}", socket.display());
 
     // Gus asks; his screen shows a pairing code; hana admits it.
     let mut g = gus.spawn("gus", &["join", &ticket, "--no-relay"]);
@@ -231,13 +228,6 @@ fn approval_chat_bridge_lock_kick() {
     g.wait_out("[gus] hello");
     h.say("hi gus");
     g.wait_out("[hana] hi gus");
-
-    // The bridge streams the same chat as JSON.
-    let mut w = hana.spawn("watch", &["bridge", "watch", "--socket", socket.to_str().unwrap()]);
-    let entry = w.wait_line("out", "a human entry", |l| l.contains("\"kind\":\"human\""));
-    let v: serde_json::Value = serde_json::from_str(&entry).unwrap();
-    assert_eq!((v["t"].as_str(), v["who"].as_str(), v["text"].as_str()), (Some("entry"), Some("gus"), Some("hello")));
-    drop(w);
 
     // Locked: nobody new, not even to ask.
     h.say("/lock");
@@ -261,11 +251,10 @@ fn approval_chat_bridge_lock_kick() {
     assert_exit(&mut again, s, 1);
     again.wait_err("kicked");
 
-    // Ctrl-C ends the session cleanly and takes the bridge with it.
+    // Ctrl-C ends the session cleanly.
     let s = h.interrupt();
     assert_exit(&mut h, s, 0);
     h.wait_err("coroh: session ended.");
-    assert!(!socket.parent().unwrap().exists(), "bridge directory left behind");
 }
 
 /// Waiting to be let in: Ctrl-C withdraws (exit 0); the host hanging up is
@@ -413,4 +402,48 @@ async fn hostile_frames_are_bounded() {
     let mut h = h;
     let s = h.interrupt();
     assert_exit(&mut h, s, 0);
+}
+
+/// A room hosted by the daemon shares a Claude Code session: `coroh join`
+/// asks, is let in, and then refuses it with a clear message (exit 1).
+#[test]
+fn join_refuses_a_daemon_hosted_room() {
+    use std::os::unix::fs::PermissionsExt;
+    let hana = Person::new("hana");
+    let gus = Person::new("gus");
+    // Short: the daemon's socket path must fit in 96 bytes.
+    let rt = tempfile::Builder::new().prefix("crh").tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(rt.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = hana
+        .cmd(&["daemon", "start", "--session", "room-test"])
+        .env("COROH_RUNTIME_DIR", rt.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "daemon start: {}", String::from_utf8_lossy(&out.stderr));
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let socket = PathBuf::from(info["socket"].as_str().unwrap());
+    let token = info["token"].as_str().unwrap().to_string();
+    let auth = [("x-coroh-token", token.as_str())];
+    let share =
+        coroh_testkit::uds::post_json(&socket, "/v1/share", &auth, &serde_json::json!({ "no_relay": true })).unwrap();
+    assert_eq!(share.status, 200, "{}", share.text());
+    let ticket = share.json()["ticket"].as_str().unwrap().to_string();
+    SECRETS.lock().unwrap().push(ticket.clone());
+
+    let mut g = gus.spawn("gus", &["join", &ticket, "--no-relay"]);
+    let waiting = g.wait_err("Tell them this code: ");
+    let pair = waiting.rsplit_once(": ").unwrap().1.trim().to_string();
+    let admit =
+        coroh_testkit::uds::post_json(&socket, "/v1/admit", &auth, &serde_json::json!({ "code": pair })).unwrap();
+    assert_eq!(admit.status, 200, "{}", admit.text());
+    let s = g.wait_exit();
+    assert_exit(&mut g, s, 1);
+    g.wait_err("this room shares a Claude Code session; this build can only join chat rooms");
+
+    let out = hana
+        .cmd(&["daemon", "stop", "--session", "room-test"])
+        .env("COROH_RUNTIME_DIR", rt.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "daemon stop: {}", String::from_utf8_lossy(&out.stderr));
 }

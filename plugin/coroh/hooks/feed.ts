@@ -1,0 +1,547 @@
+// The feed loop: the daemon's events into $.state, over one of three
+// transports, in this order (plan §2 "Mod's choice of transport"):
+//
+// 1. `stream`: `$.http.stream` on GET /v1/feed?after=<n> (timeoutMs 540000).
+//    No `{"t":"open"}` line within 4 s while /v1/hello answers means another
+//    plugin buffers the stream: switch to long-poll for the session. A stream
+//    that fails fast without `open` counts too: three such responses in a
+//    row, or 4 s of them, while /v1/hello answers, also switch (a hook that
+//    refuses the stream, or hands back the whole body with no `open`).
+// 2. `poll`: GET /v1/feed?after=<n>&wait=25. Three failures in a row while
+//    /v1/hello answers: switch to the child.
+// 3. `child`: a spawned `coroh bridge watch --socket <s> --token-file <info>
+//    --after <n>`, its stdout read as the stream's lines.
+//
+// Failures are retried with backoff 0.5 s doubling to 5 s. The first attach
+// after `daemon start` uses after=0 (an absent `after` is a reset, which
+// would skip the `shared` notice). A reset is recovered in the order the
+// plan gives: /v1/state, then /v1/chat?after until `last`, then (guest)
+// /v1/rows?after, then re-attach from the state's cursor; a chat seq or row
+// seq already held is dropped, and an event `n` already applied is skipped.
+// `ended` shows the reason, stops the loop, clears `link`, and turns the
+// mode off.
+
+
+import { stopCapture } from './capture'
+import { call, helloOk, readState } from './daemon'
+import { guestEnded, guestJoined } from './guest'
+import { KEEP, S, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import type { $T, Conn } from './shared'
+import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
+
+export type Transport = CorohLink['transport']
+
+/** Lines of a byte stream whose pieces may end anywhere, a line included. */
+export class LineSplitter {
+  private buf = ''
+
+  /** The whole lines this piece completes (no `\n`, a trailing `\r` dropped, empty ones skipped). */
+  push(text: string): string[] {
+    this.buf += text
+    const parts = this.buf.split('\n')
+    this.buf = parts.pop() ?? ''
+    return parts.map(l => (l.endsWith('\r') ? l.slice(0, -1) : l)).filter(l => l.length > 0)
+  }
+
+  /** What is held that is not a whole line yet. */
+  pending(): string {
+    return this.buf
+  }
+}
+
+/** How long a stream may go without its `open` line. */
+export const OPEN_WITHIN_MS = 4000
+/** Stream responses in a row that ended without `open` before the switch to long-poll. */
+export const UNOPENED_STREAMS = 3
+/** A stream's timeout: under the daemon's own 8-minute reopen and the engine's 10-minute cap. */
+export const STREAM_TIMEOUT_MS = 540_000
+/** Long-poll wait (the daemon's cap). */
+export const POLL_WAIT_S = 25
+export const BACKOFF_FIRST_MS = 500
+export const BACKOFF_MAX_MS = 5000
+
+/** The loop's memory (this load's). */
+const F: {
+  gen: number
+  transport: Transport
+  /** The newest event `n` applied. */
+  cursor: number
+  chatSeq: number
+  rowSeq: number
+  abort: AbortController | undefined
+  child: ReturnType<$T['process']['spawn']> | undefined
+} = { gen: 0, transport: 'stream', cursor: 0, chatSeq: 0, rowSeq: 0, abort: undefined, child: undefined }
+
+/** For tests and the pane: where the loop stands. */
+export function feedStatus(): { transport: Transport; cursor: number; chatSeq: number; rowSeq: number } {
+  return { transport: F.transport, cursor: F.cursor, chatSeq: F.chatSeq, rowSeq: F.rowSeq }
+}
+
+/** Stop the loop (whatever it is waiting on). */
+export function stopFeed(): void {
+  F.gen++
+  F.abort?.abort()
+  F.abort = undefined
+  const child = F.child
+  F.child = undefined
+  // Leaving its loop kills the child; this ends a wait on its next piece.
+  child?.return(undefined as never).catch(() => undefined)
+}
+
+/**
+ * Start the loop at `after` on `transport`. The chat and row seqs held are
+ * read from $.state, so a reload drops what it already has.
+ */
+export async function startFeed($: $T, after: number, transport: Transport = 'stream'): Promise<void> {
+  stopFeed()
+  const gen = ++F.gen
+  F.cursor = after
+  F.transport = transport
+  F.chatSeq = (await getChat($)).at(-1)?.seq ?? 0
+  F.rowSeq = (await getRows($)).at(-1)?.seq ?? 0
+  // Every step catches its own failures; what is left (an op aborted as the
+  // module unloads) ends the loop quietly.
+  loop($, gen).catch(() => undefined)
+}
+
+type Outcome = 'ok' | 'fail' | 'ended' | 'switch'
+
+async function loop($: $T, gen: number): Promise<void> {
+  let backoff = BACKOFF_FIRST_MS
+  let pollFails = 0
+  // Stream responses in a row with no `open`, and when the first began.
+  let unopened = 0
+  let unopenedSince = 0
+  const alive = () => gen === F.gen && isLive()
+  while (alive()) {
+    const conn = S.conn
+    if (!conn) return
+    let outcome: Outcome
+    const began = await $.clock.now()
+    const stream = { opened: false }
+    try {
+      if (F.transport === 'stream') outcome = await streamOnce($, conn, gen, stream)
+      else if (F.transport === 'poll') outcome = await pollOnce($, conn, gen)
+      else outcome = await childOnce($, conn, gen)
+    } catch {
+      outcome = 'fail'
+    }
+    if (!alive() || outcome === 'ended') return
+    if (stream.opened) unopened = 0
+    if (outcome === 'switch') {
+      unopened = 0
+      backoff = BACKOFF_FIRST_MS
+      await saveLink($)
+      continue
+    }
+    if (outcome === 'ok') {
+      backoff = BACKOFF_FIRST_MS
+      if (F.transport === 'poll') pollFails = 0
+      continue
+    }
+    if (F.transport === 'poll') {
+      pollFails++
+      if (pollFails >= 3 && (await helloOk($, conn))) {
+        pollFails = 0
+        F.transport = 'child'
+        await saveLink($)
+        continue
+      }
+    }
+    if (F.transport === 'stream' && !stream.opened) {
+      if (unopened === 0) unopenedSince = began
+      unopened++
+      const long = (await $.clock.now()) - unopenedSince >= OPEN_WITHIN_MS
+      if ((unopened >= UNOPENED_STREAMS || long) && (await helloOk($, conn))) {
+        if (!alive()) return
+        unopened = 0
+        F.transport = 'poll'
+        backoff = BACKOFF_FIRST_MS
+        await saveLink($)
+        continue
+      }
+    }
+    await $.clock.sleep(backoff)
+    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS)
+  }
+}
+
+/**
+ * One stream response. `ok`: it ended with `reopen` or after a reset
+ * (re-attach now); `switch`: no `open` came in time, go to long-poll.
+ * Each pull races the watchdog, so a pull held where the abort does not
+ * reach (a hook above that buffers the body) cannot hold the loop.
+ */
+async function streamOnce($: $T, conn: Conn, gen: number, seen: { opened: boolean }): Promise<Outcome> {
+  const ac = new AbortController()
+  F.abort = ac
+  let opened = false
+  let finished = false
+  let wake: (v: 'switch') => void = () => undefined
+  const switched = new Promise<'switch'>(resolve => (wake = resolve))
+  void (async () => {
+    await $.clock.sleep(OPEN_WITHIN_MS)
+    if (opened || finished || gen !== F.gen) return
+    if (await helloOk($, conn)) {
+      if (opened || finished || gen !== F.gen) return
+      F.transport = 'poll'
+      wake('switch')
+      ac.abort()
+    }
+  })().catch(() => undefined)
+  const splitter = new LineSplitter()
+  let end: Outcome | undefined
+  const feed = $.http.stream(
+    `http://coroh/v1/feed?after=${F.cursor}`,
+    { headers: { 'x-coroh-token': conn.token }, socketPath: conn.socket, timeoutMs: STREAM_TIMEOUT_MS },
+    { signal: ac.signal },
+  )
+  try {
+    for (;;) {
+      const pull = feed.next()
+      // A pull the watchdog outran rejects later, when the abort lands.
+      pull.catch(() => undefined)
+      const step = await Promise.race([pull, switched])
+      if (step === 'switch') return 'switch'
+      if (step.done) break
+      if (gen !== F.gen) return 'ok'
+      const batch: any[] = []
+      for (const line of splitter.push(step.value.text ?? '')) {
+        const v = parse(line)
+        if (!v) continue
+        if (v.t === 'open') {
+          opened = true
+          seen.opened = true
+        } else if (v.t === 'hb') {
+          // Heartbeat.
+        } else if (v.t === 'reopen') {
+          end = 'ok'
+        } else if (v.t === 'reset') {
+          if ((await applyEvents($, batch, gen)) === 'ended') return 'ended'
+          batch.length = 0
+          return await recover($, conn, gen)
+        } else if (typeof v.n === 'number') {
+          batch.push(v)
+        }
+      }
+      if ((await applyEvents($, batch, gen)) === 'ended') return 'ended'
+      if (end) return end
+    }
+    // Ended with no `reopen` (a dropped subscriber, an error status, a
+    // stand-in that answers at once): re-open after the backoff.
+    return 'fail'
+  } catch {
+    return 'fail'
+  } finally {
+    finished = true
+    if (F.abort === ac) F.abort = undefined
+    ac.abort()
+    feed.return(undefined as never).catch(() => undefined)
+  }
+}
+
+/** One long-poll answer. */
+async function pollOnce($: $T, conn: Conn, gen: number): Promise<Outcome> {
+  const r = await call($, conn, 'GET', `/v1/feed?after=${F.cursor}&wait=${POLL_WAIT_S}`, undefined, (POLL_WAIT_S + 15) * 1000)
+  if (gen !== F.gen) return 'ok'
+  if (!r.ok || !r.json || !Array.isArray(r.json.events)) return 'fail'
+  if (r.json.reset === true) return recover($, conn, gen)
+  if ((await applyEvents($, r.json.events, gen)) === 'ended') return 'ended'
+  return 'ok'
+}
+
+/** The spawned `coroh bridge watch`, for as long as it runs. */
+async function childOnce($: $T, conn: Conn, gen: number): Promise<Outcome> {
+  const bin = S.bin
+  if (!bin) return 'fail'
+  const tokenFile = conn.socket.replace(/\.sock$/, '.json')
+  const child = $.process.spawn({
+    argv: [bin, 'bridge', 'watch', '--socket', conn.socket, '--token-file', tokenFile, '--after', String(F.cursor)],
+  })
+  F.child = child
+  const splitter = new LineSplitter()
+  try {
+    for await (const { stream, text } of child) {
+      if (gen !== F.gen) return 'ok'
+      if (stream !== 'stdout') continue
+      const batch: any[] = []
+      for (const line of splitter.push(text)) {
+        const v = parse(line)
+        if (!v) continue
+        if (v.t === 'reset') {
+          if ((await applyEvents($, batch, gen)) === 'ended') return 'ended'
+          batch.length = 0
+          // The child goes on from its own cursor; events at or below the
+          // state's cursor are skipped as already applied.
+          const r = await recover($, conn, gen)
+          if (r === 'ended') return 'ended'
+        } else if (typeof v.n === 'number') {
+          batch.push(v)
+        }
+      }
+      if ((await applyEvents($, batch, gen)) === 'ended') return 'ended'
+    }
+  } finally {
+    if (F.child === child) F.child = undefined
+  }
+  // It ended without `ended`: start another (after the backoff).
+  return 'fail'
+}
+
+function parse(line: string): any {
+  try {
+    const v = JSON.parse(line)
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const str = (v: unknown, max = 2000): string => (typeof v === 'string' ? v.slice(0, max) : '')
+
+function member(v: any): CorohMember {
+  return {
+    peer: str(v?.peer, 64),
+    identity: str(v?.identity, 64),
+    kind: str(v?.kind, 16),
+    name: str(v?.name, 64),
+    role: v?.role === 'host' ? 'host' : 'guest',
+  }
+}
+
+function request(v: any): CorohRequest {
+  return { peer: str(v?.peer, 64), identity: str(v?.identity, 64), kind: str(v?.kind, 16), name: str(v?.name, 64), known: v?.known === true }
+}
+
+function exposure(v: any): CorohExposure {
+  return { code: str(v?.code, 32), text: str(v?.text, 300), ts: typeof v?.ts === 'number' ? v.ts : 0 }
+}
+
+function chatLine(v: any): CorohChatLine | undefined {
+  if (typeof v?.seq !== 'number') return undefined
+  return {
+    seq: v.seq,
+    ts: typeof v.ts === 'number' ? v.ts : 0,
+    who: str(v.who, 64),
+    from: typeof v.from === 'string' ? v.from.slice(0, 64) : null,
+    kind: v.kind === 'system' ? 'system' : 'human',
+    text: str(v.text, 4000),
+    verified: v.verified === true,
+  }
+}
+
+/** A guest's `ended` from /v1/state: the reason, and the detail when there is one. */
+export function endedOf(v: any): CorohRoomView['ended'] {
+  const reason = str(v?.reason, 32)
+  if (!reason) return undefined
+  const detail = str(v?.detail, 300)
+  return detail ? { reason, detail } : { reason }
+}
+
+/**
+ * The pane's view of a /v1/state answer. What the daemon does not hold is
+ * carried over from `kept`, the view it replaces, when that view is of the
+ * same role: a host's capture health; a guest's `told` and `tools`.
+ */
+export function roomFromState(st: any, bin: string, notice?: string, kept?: CorohRoomView | null): CorohRoomView {
+  const join = st?.join && typeof st.join.code === 'string' ? { code: str(st.join.code, 16), hostName: str(st.join.host_name, 64) } : undefined
+  const hostName = typeof st?.host?.name === 'string' ? st.host.name : join?.hostName
+  const guest = st?.role === 'guest'
+  const capture = !guest && kept?.role === 'host' ? kept.capture : undefined
+  const ended = guest ? endedOf(st?.ended) : undefined
+  return {
+    role: guest ? 'guest' : 'host',
+    state: str(st?.state, 16),
+    ...(typeof st?.me === 'string' ? { me: st.me } : {}),
+    ...(hostName ? { hostName: str(hostName, 64) } : {}),
+    locked: st?.room?.locked === true,
+    members: Array.isArray(st?.members) ? st.members.map(member) : [],
+    requests: Array.isArray(st?.requests) ? st.requests.map(request) : [],
+    session: {
+      status: str(st?.session?.status, 16) || 'idle',
+      tool_results: st?.session?.tool_results === true,
+    },
+    exposure: Array.isArray(st?.exposure) ? st.exposure.map(exposure) : [],
+    bin,
+    ...(join ? { join } : {}),
+    ...(notice ? { notice } : {}),
+    ...(capture ? { capture } : {}),
+    ...(ended ? { ended } : {}),
+    ...(guest && kept?.role === 'guest' && kept.told ? { told: kept.told } : {}),
+    ...(guest && kept?.role === 'guest' && kept.tools !== undefined ? { tools: kept.tools } : {}),
+  }
+}
+
+/** Write the cursor and transport into `link` (what a reload resumes from). */
+async function saveLink($: $T): Promise<void> {
+  if (!isLive()) return
+  await setLink($, l => (l ? { ...l, cursor: F.cursor, transport: F.transport } : l))
+}
+
+/**
+ * Apply feed events (any order of kinds; each `n` once), writing each
+ * $.state value at most once. `ended` finishes the room.
+ */
+export async function applyEvents($: $T, events: readonly any[], gen: number): Promise<'ok' | 'ended'> {
+  const fresh = events.filter(e => typeof e?.n === 'number' && e.n > F.cursor)
+  if (fresh.length === 0 || gen !== F.gen) return 'ok'
+  // The view's changes are kept as edits and applied to the value as it is
+  // when written (setRoom's own read): a pane action or capture's health
+  // written while this batch was read is not lost.
+  const edits: ((v: CorohRoomView) => CorohRoomView)[] = []
+  const lines: CorohChatLine[] = []
+  const got: CorohRowView[] = []
+  let endedWith: string | undefined
+  let joinSeen = false
+  for (const e of fresh) {
+    F.cursor = e.n
+    switch (e.t) {
+      case 'chat': {
+        const line = chatLine(e)
+        if (line && line.seq > F.chatSeq) {
+          lines.push(line)
+          F.chatSeq = line.seq
+        }
+        break
+      }
+      case 'row': {
+        const row = rowView(e.row)
+        if (row && row.seq > F.rowSeq) {
+          got.push(row)
+          F.rowSeq = row.seq
+        }
+        break
+      }
+      case 'presence':
+        if (Array.isArray(e.members)) {
+          const members = e.members.map(member)
+          edits.push(v => ({ ...v, members }))
+        }
+        break
+      case 'requests':
+        if (Array.isArray(e.requests)) {
+          const requests = e.requests.map(request)
+          edits.push(v => ({ ...v, requests }))
+        }
+        break
+      case 'room': {
+        const locked = e.locked === true
+        edits.push(v => ({ ...v, locked, exposure: locked ? v.exposure.filter(x => x.code !== 'unlocked') : v.exposure }))
+        break
+      }
+      case 'notice':
+        if (e.exposure === true && typeof e.code === 'string') {
+          const x = { code: str(e.code, 32), text: str(e.text, 300), ts: Date.now() }
+          edits.push(v => ({ ...v, exposure: [...v.exposure.filter(y => y.code !== x.code), x] }))
+        } else {
+          const notice = str(e.text, 300)
+          edits.push(v => ({ ...v, notice }))
+        }
+        break
+      case 'session': {
+        const session = { status: str(e.status, 16) || 'idle', tool_results: e.tool_results === true }
+        edits.push(v => ({ ...v, session }))
+        break
+      }
+      case 'join': {
+        joinSeen = true
+        const join = typeof e.code === 'string' ? { code: str(e.code, 16), hostName: str(e.host_name, 64) } : undefined
+        const state = str(e.state, 16)
+        edits.push(v => {
+          const { join: _old, ...rest } = v
+          return { ...rest, state, ...(join ? { join } : {}), ...(join?.hostName ? { hostName: join.hostName } : {}) }
+        })
+        break
+      }
+      case 'kicked':
+        edits.push(v => ({ ...v, notice: 'you were removed from the room' }))
+        break
+      case 'ended':
+        endedWith = str(e.reason, 64) || 'ended'
+        break
+    }
+    if (endedWith) break
+  }
+  if (gen !== F.gen) return 'ok'
+  if (edits.length) await setRoom($, v => (v ? edits.reduce((acc, f) => f(acc), v) : v))
+  if (lines.length) await setChat($, list => [...list, ...lines].slice(-KEEP))
+  if (got.length) await setRows($, list => mergeRows(list, got))
+  if (endedWith) {
+    await finishEnded($, endedWith)
+    return 'ended'
+  }
+  if (joinSeen) await guestJoined($).catch(() => undefined)
+  await saveLink($)
+  return 'ok'
+}
+
+/**
+ * The room is over: show why, stop the loop, clear `link`, mode off. A
+ * guest's tools come off and its Claude is told (guest.ts); its view gets
+ * `ended` from the daemon's /v1/state (it lingers, still answering), else
+ * the event's reason.
+ */
+export async function finishEnded($: $T, reason: string): Promise<void> {
+  const wasGuest = S.mode === 'guest'
+  const conn = S.conn
+  stopFeed()
+  stopCapture()
+  S.mode = 'off'
+  S.conn = undefined
+  S.ticket = undefined
+  S.pendingToolResults = false
+  await setLink($, () => null)
+  const clean = reason.replace(/[^a-z0-9_ -]/gi, '')
+  let ended: CorohRoomView['ended']
+  if (wasGuest) {
+    await guestEnded($).catch(() => undefined)
+    const st = conn ? await readState($, conn) : undefined
+    ended = (st?.role === 'guest' ? endedOf(st.ended) : undefined) ?? endedOf({ reason: clean })
+  }
+  await setRoom($, v =>
+    v ? { ...v, state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
+  )
+}
+
+/**
+ * Recover after a reset: /v1/state, then chat after the last seq held until
+ * `last`, then (guest) rows the same way; re-attach from the state's cursor.
+ */
+export async function recover($: $T, conn: Conn, gen: number): Promise<Outcome> {
+  const st = await readState($, conn)
+  if (!st || gen !== F.gen) return 'fail'
+  const before = await getRoom($)
+  const view = roomFromState(st, S.bin ?? before?.bin ?? '', before?.notice, before)
+  await setRoom($, () => view)
+  if (st.state === 'ended') {
+    await finishEnded($, typeof st.ended?.reason === 'string' ? st.ended.reason : 'ended')
+    return 'ended'
+  }
+  for (let page = 0; page < 100; page++) {
+    const r = await call($, conn, 'GET', `/v1/chat?after=${F.chatSeq}`)
+    if (!r.ok || !Array.isArray(r.json?.entries)) return 'fail'
+    const lines = (r.json.entries as unknown[]).map(chatLine).filter((l): l is CorohChatLine => !!l && l.seq > F.chatSeq)
+    if (lines.length) {
+      F.chatSeq = lines.at(-1)!.seq
+      await setChat($, list => [...list, ...lines].slice(-KEEP))
+    }
+    if (lines.length === 0 || F.chatSeq >= (r.json.last ?? 0)) break
+  }
+  if (st.role === 'guest') {
+    for (let page = 0; page < 100; page++) {
+      const r = await call($, conn, 'GET', `/v1/rows?after=${F.rowSeq}`)
+      if (!r.ok || !Array.isArray(r.json?.rows)) return 'fail'
+      const got = (r.json.rows as unknown[]).map(rowView).filter((x): x is CorohRowView => !!x && x.seq > F.rowSeq)
+      if (got.length) {
+        F.rowSeq = got.at(-1)!.seq
+        await setRows($, list => mergeRows(list, got))
+      }
+      if (got.length === 0 || F.rowSeq >= (r.json.last ?? 0)) break
+    }
+    await guestJoined($).catch(() => undefined)
+  }
+  if (gen !== F.gen) return 'ok'
+  if (typeof st.cursor === 'number') F.cursor = st.cursor
+  await saveLink($)
+  return 'ok'
+}

@@ -9,8 +9,11 @@
 //! - `coroh join <ticket> [code]`: dial a host, wait to be let in, then
 //!   chat the same way.
 //! - `coroh id|room|peer`: identities, saved rooms, known peers.
-//! - `coroh bridge watch` (hidden): stream a running host's chat as JSON
-//!   lines from its bridge socket.
+//! - `coroh daemon start|stop`: the per-session daemon the Claude Code mod
+//!   talks to over HTTP on a Unix socket (`daemon/mod.rs` is its contract).
+//! - `coroh bridge watch` (hidden): a client of a daemon's feed, printing
+//!   its events as JSON lines on stdout; the mod's third feed transport
+//!   (`bridge.rs`).
 //!
 //! Line mode is the interim interface: the Claude Code mod becomes the
 //! interface in Phase 2 (docs/co-clauding-plan.md). The binary never
@@ -19,6 +22,7 @@
 //! `$COROH_LOG`).
 
 mod bridge;
+mod daemon;
 mod guest;
 mod host;
 mod identity;
@@ -60,27 +64,35 @@ enum Cmd {
     Room(RoomArgs),
     /// Known peers: your labels for other people's and bots' identities.
     Peer(PeerArgs),
-    /// Talk to a running host's bridge socket (printed by `coroh host`).
+    /// Print a daemon's feed events as JSON lines (the mod's fallback feed
+    /// transport).
     #[command(hide = true)]
     Bridge(BridgeArgs),
+    /// The per-session daemon the Claude Code mod talks to: `start`, `stop`.
+    Daemon(daemon::DaemonArgs),
 }
 
 #[derive(clap::Args)]
 pub struct BridgeArgs {
-    /// The host's bridge socket (`coroh host` prints it). Accepted before or
-    /// after the subcommand.
-    #[arg(long, env = "COROH_BRIDGE", global = true)]
-    pub socket: Option<PathBuf>,
     #[command(subcommand)]
     pub cmd: BridgeCmd,
 }
 
 #[derive(Subcommand)]
 pub enum BridgeCmd {
-    /// Stream chat entries (JSON lines) after `--after <seq>`, then live ones.
+    /// Print the daemon's feed events after `--after <n>`, then live ones,
+    /// one JSON line each; exit 0 after the `ended` event.
     Watch {
+        /// The daemon's socket (`socket` in `coroh daemon start`'s line).
         #[arg(long)]
-        after: Option<u64>,
+        socket: PathBuf,
+        /// The daemon's info file (`<sid>.json` beside the socket); its
+        /// `token` field is the token. Never passed on the command line.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Print events with a larger `n` only. 0: everything still held.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
     },
 }
 
@@ -243,6 +255,7 @@ async fn main() -> Result<()> {
         Cmd::Host(a) => host::run(a).await,
         Cmd::Join(a) => guest::run(a).await,
         Cmd::Bridge(a) => bridge::run_client(a).await,
+        Cmd::Daemon(a) => daemon::run(a).await,
         Cmd::Id(a) => run_id(a),
         Cmd::Room(a) => run_room(a),
         Cmd::Peer(a) => run_peer(a),
@@ -330,14 +343,31 @@ mod tests {
 
     #[test]
     fn bridge_argv_parses() {
-        for argv in [
-            &["coroh", "bridge", "watch", "--socket", "/s"][..],
-            &["coroh", "bridge", "watch", "--socket", "/s", "--after", "41"],
-            &["coroh", "bridge", "--socket", "/s", "watch"],
+        for (argv, want_after) in [
+            (&["coroh", "bridge", "watch", "--socket", "/s", "--token-file", "/t.json"][..], 0),
+            (&["coroh", "bridge", "watch", "--token-file", "/t.json", "--after", "41", "--socket", "/s"], 41),
         ] {
             let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
-            let Cmd::Bridge(b) = cli.cmd else { panic!("not bridge") };
-            assert_eq!(b.socket.as_deref(), Some(std::path::Path::new("/s")));
+            let Cmd::Bridge(BridgeArgs { cmd: BridgeCmd::Watch { socket, token_file, after } }) = cli.cmd else {
+                panic!("not bridge watch")
+            };
+            assert_eq!(socket, PathBuf::from("/s"));
+            assert_eq!(token_file, PathBuf::from("/t.json"));
+            assert_eq!(after, want_after);
+        }
+        for argv in [
+            // Both paths are required; the token never comes from argv.
+            &["coroh", "bridge", "watch", "--socket", "/s"][..],
+            &["coroh", "bridge", "watch", "--token-file", "/t.json"],
+            &["coroh", "bridge", "watch", "--socket", "/s", "--token-file", "/t.json", "--token", "x"],
+            &["coroh", "bridge", "watch", "--socket", "/s", "--token-file", "/t.json", "--after", "-1"],
+            // The old global `--socket` before the subcommand, and other
+            // subcommands, are refused.
+            &["coroh", "bridge", "--socket", "/s", "watch", "--token-file", "/t.json"],
+            &["coroh", "bridge", "invite", "--socket", "/s", "--token-file", "/t.json"],
+            &["coroh", "bridge", "tail", "--socket", "/s", "--token-file", "/t.json"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} parsed");
         }
     }
 

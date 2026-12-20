@@ -250,8 +250,8 @@ kind to `Welcome`.
 
 - A known host shows "tarq ✓ is hosting" when the guest joins; presence
   doesn't mark known peers with ✓ yet (`Member` has no `known` flag).
-- The bridge's entries carry no kind, so a client drawing from the bridge
-  can't show `(bot)`; join requests do.
+- The daemon's chat events carry no sender kind, so a client drawing from
+  the feed can't show `(bot)` on a chat line; members and join requests do.
 - A guest flags an unverified entry with a notice line printed before it.
 - `rooms.toml` isn't written yet: a room has no settings so far.
 - `/kick` takes a name or an id prefix (endpoint or identity) and always
