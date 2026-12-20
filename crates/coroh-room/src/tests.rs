@@ -1864,3 +1864,279 @@ fn worst_case_rows_frame() {
     assert!(len < MAX_FRAME, "worst-case Rows is {len} bytes (MAX_FRAME {MAX_FRAME})");
     assert!(len > ROW_BATCH_BYTES, "{len}");
 }
+
+// ---- code sharing (CoClaude, v9) -------------------------------------------
+
+/// The room the daemon opens: `CoClaude`, approval, no join code, no allow
+/// list.
+fn shared_room() -> Room {
+    let mut c = cfg();
+    c.kind = RoomKind::CoClaude;
+    c.code = None;
+    c.approve = true;
+    Room::new(c)
+}
+
+const COMMITS: CodeGrant = CodeGrant { commits: true, uncommitted: false };
+const UNCOMMITTED: CodeGrant = CodeGrant { commits: false, uncommitted: true };
+const HEAD: [u8; 20] = [0xc0; 20];
+
+fn grant(r: &mut Room, g: CodeGrant) -> (Result<(), HostActionError>, Vec<Effect>) {
+    r.host_action(HostAction::CodeGrant(g), 10)
+}
+
+fn code_msg(g: CodeGrant, head: Option<[u8; 20]>, branch: &str) -> HostMsg {
+    HostMsg::Code { grant: g, head, branch: branch.into() }
+}
+
+/// `Code` frames sent to `p` (directly or by broadcast), in order.
+fn codes_to(fx: &[Effect], p: EndpointId) -> Vec<HostMsg> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), m @ HostMsg::Code { .. }) if *q == p => Some(m.clone()),
+            Effect::Broadcast(m @ HostMsg::Code { .. }) => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `ask`, then the host admits the code: the admit's effects.
+fn ask_and_admit(r: &mut Room, p: EndpointId, name: &str, now: TimestampMs) -> Vec<Effect> {
+    let pair = ask(r, p, name, now);
+    let (res, fx) = r.host_action(HostAction::Admit { code: pair }, now);
+    assert_eq!(res, Ok(()));
+    fx
+}
+
+/// A reconnect of an already-joined or admitted peer: drop, connect, Hello.
+fn reconnect(r: &mut Room, p: EndpointId, now: TimestampMs) -> Vec<Effect> {
+    r.handle(RoomInput::Disconnected { peer: p }, now);
+    r.handle(RoomInput::Connected { peer: p }, now);
+    r.handle(RoomInput::Guest { peer: p, msg: hello_with(p, "alice", None) }, now)
+}
+
+#[test]
+fn grant_on_off_and_each_level_alone() {
+    let mut r = shared_room();
+    assert_eq!(r.code_grant(), CodeGrant::NONE);
+    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    for (g, head, branch) in [
+        (COMMITS, Some(HEAD), "main"),
+        (CodeGrant::ALL, Some(HEAD), "main"),
+        // Uncommitted alone: head and branch are blank.
+        (UNCOMMITTED, None, ""),
+        (CodeGrant::NONE, None, ""),
+    ] {
+        let (res, fx) = grant(&mut r, g);
+        assert_eq!(res, Ok(()));
+        assert_eq!(fx, vec![Effect::Broadcast(code_msg(g, head, branch))], "{g:?}");
+        assert_eq!(r.code_grant(), g);
+        // Setting the same grant again changes nothing and says nothing.
+        assert_eq!(grant(&mut r, g), (Ok(()), vec![]));
+    }
+}
+
+#[test]
+fn head_changes_are_broadcast_only_while_commits_are_shared() {
+    let mut r = shared_room();
+    // Nothing shared: stored, not announced.
+    assert!(r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1).is_empty());
+    assert_eq!(grant(&mut r, UNCOMMITTED).0, Ok(()));
+    assert!(r.handle(RoomInput::HostHead { head: Some([1; 20]), branch: "dev".into() }, 2).is_empty());
+    let (_, fx) = grant(&mut r, CodeGrant::ALL);
+    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, Some([1; 20]), "dev"))]);
+    // Commits on: a new HEAD or branch goes out; the same one doesn't.
+    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "dev".into() }, 3);
+    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, Some(HEAD), "dev"))]);
+    assert!(r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "dev".into() }, 4).is_empty());
+    let fx = r.handle(RoomInput::HostHead { head: None, branch: String::new() }, 5);
+    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, None, ""))]);
+}
+
+#[test]
+fn the_branch_is_cleaned_and_cut() {
+    let mut r = shared_room();
+    assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
+    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "  a\u{1b}[2J\u{202E}b\nc ".into() }, 1);
+    let Effect::Broadcast(HostMsg::Code { branch, .. }) = &fx[0] else { panic!("{fx:?}") };
+    assert_eq!(branch, "a [2Jb c");
+    let long = "é".repeat(coroh_proto::sync::BRANCH_MAX);
+    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: long }, 2);
+    let Effect::Broadcast(HostMsg::Code { grant, head, branch }) = &fx[0] else { panic!("{fx:?}") };
+    assert_eq!(branch.len(), coroh_proto::sync::BRANCH_MAX);
+    assert_eq!(coroh_proto::sync::check_code(*grant, head.as_ref(), branch), Ok(()));
+}
+
+#[test]
+fn a_joiner_gets_code_right_after_session_only_while_shared() {
+    let mut r = shared_room();
+    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    let a = pid(1);
+    // Nothing shared: no Code at all.
+    let fx = ask_and_admit(&mut r, a, "alice", 2);
+    assert!(codes_to(&fx, a).is_empty(), "{fx:?}");
+
+    assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
+    let b = pid(2);
+    let fx = ask_and_admit(&mut r, b, "bob", 3);
+    let to_b: Vec<&HostMsg> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(p), m) if *p == b => Some(m),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = to_b
+        .iter()
+        .map(|m| match m {
+            HostMsg::Welcome { .. } => "Welcome",
+            HostMsg::ChatHistory(_) => "ChatHistory",
+            HostMsg::RoomState { .. } => "RoomState",
+            HostMsg::Session(_) => "Session",
+            HostMsg::Code { .. } => "Code",
+            HostMsg::RowHistory { .. } => "RowHistory",
+            m => panic!("{m:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Session", "Code", "RowHistory"]);
+    assert_eq!(*to_b[4], code_msg(COMMITS, Some(HEAD), "main"));
+    // Only bob was sent it; alice already heard the broadcast.
+    assert!(codes_to(&fx, a).is_empty());
+}
+
+#[test]
+fn code_sharing_needs_a_room_where_the_host_admits_everyone() {
+    let mut join_code = cfg();
+    join_code.kind = RoomKind::CoClaude;
+    let mut allow = cfg();
+    allow.kind = RoomKind::CoClaude;
+    allow.code = None;
+    allow.approve = true;
+    allow.allow.insert(id(pid(9)));
+    let mut no_approval = cfg();
+    no_approval.kind = RoomKind::CoClaude;
+    no_approval.code = None;
+    let mut chat = cfg();
+    chat.code = None;
+    chat.approve = true;
+    for (what, c) in [("join code", join_code), ("allow list", allow), ("no approval", no_approval), ("chat", chat)] {
+        let mut r = Room::new(c);
+        for g in [COMMITS, UNCOMMITTED, CodeGrant::ALL] {
+            assert_eq!(grant(&mut r, g), (Err(HostActionError::OpenRoom), vec![]), "{what}");
+        }
+        assert_eq!(r.code_grant(), CodeGrant::NONE, "{what}");
+        // Narrowing (here: to nothing) is always allowed.
+        assert_eq!(grant(&mut r, CodeGrant::NONE), (Ok(()), vec![]), "{what}");
+    }
+}
+
+#[test]
+fn a_join_code_set_later_turns_code_sharing_off() {
+    let mut r = shared_room();
+    assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
+    let fx = r.handle(RoomInput::SetJoinCode(code()), 5);
+    assert!(fx.contains(&Effect::Broadcast(code_msg(CodeGrant::NONE, None, ""))), "{fx:?}");
+    assert_eq!(r.code_grant(), CodeGrant::NONE);
+    assert_eq!(grant(&mut r, COMMITS).0, Err(HostActionError::OpenRoom));
+}
+
+/// Plan 2.4: the grant follows admission, not the lock. Both orders.
+#[test]
+fn unlocking_never_lets_a_new_identity_reach_code() {
+    for grant_first in [true, false] {
+        let mut r = shared_room();
+        host(&mut r, "/lock");
+        if grant_first {
+            assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
+            let fx = host(&mut r, "/unlock");
+            assert!(codes_to(&fx, pid(1)).is_empty(), "unlocking says nothing about code: {fx:?}");
+        } else {
+            host(&mut r, "/unlock");
+            assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
+        }
+        assert_eq!(r.code_grant(), CodeGrant::ALL);
+        let n = pid(1);
+        r.handle(RoomInput::Connected { peer: n }, 10);
+        let fx = r.handle(RoomInput::Guest { peer: n, msg: hello_with(n, "newcomer", None) }, 10);
+        assert!(matches!(&fx[0], Effect::SendTo(Target::Peer(p), HostMsg::Pending { .. }) if *p == n), "{fx:?}");
+        assert!(codes_to(&fx, n).is_empty(), "grant_first={grant_first}: {fx:?}");
+        assert_eq!(r.guest_identity(n), None, "waiting is not joined");
+        // Only the host's admit lets it in, and only then is Code sent.
+        let pair = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendTo(_, HostMsg::Pending { code, .. }) => Some(code.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let (res, fx) = r.host_action(HostAction::Admit { code: pair }, 11);
+        assert_eq!(res, Ok(()));
+        assert_eq!(codes_to(&fx, n), vec![code_msg(CodeGrant::ALL, None, "")]);
+        assert_eq!(r.guest_identity(n), Some(id(n)));
+    }
+}
+
+#[test]
+fn an_admitted_identity_comes_back_to_code_without_the_host_unless_locked() {
+    let mut r = shared_room();
+    assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
+    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 2);
+
+    // Unlocked: back in with Session, then Code, and no host action.
+    let fx = reconnect(&mut r, a, 3);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+    let session = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Session(_)) if *p == a));
+    let code = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Code { .. }) if *p == a));
+    assert_eq!(code, session.map(|s| s + 1), "{fx:?}");
+    assert_eq!(codes_to(&fx, a), vec![code_msg(COMMITS, Some(HEAD), "main")]);
+
+    // Locked: the guest already in stays and keeps the grant, but a
+    // reconnect is refused.
+    let fx = host(&mut r, "/lock");
+    assert!(codes_to(&fx, a).is_empty(), "locking says nothing about code");
+    assert_eq!(r.code_grant(), COMMITS);
+    assert_eq!(r.guest_identity(a), Some(id(a)));
+    let fx = reconnect(&mut r, a, 4);
+    assert!(denied_reason(&fx).is_some_and(|d| d.contains("locked")), "{fx:?}");
+    assert!(codes_to(&fx, a).is_empty());
+    assert_eq!(r.guest_identity(a), None);
+}
+
+#[test]
+fn a_kicked_identity_is_denied_and_a_fresh_one_waits() {
+    let mut r = shared_room();
+    assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 2);
+    let (res, fx) = r.host_action(HostAction::Kick(a), 3);
+    assert_eq!(res, Ok(()));
+    assert!(codes_to(&fx, a).is_empty());
+    assert_eq!(r.code_grant(), CodeGrant::ALL, "kicking leaves the grant as it is");
+    assert_eq!(r.guest_identity(a), None);
+    r.handle(RoomInput::Connected { peer: a }, 4);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_with(a, "alice", None) }, 4);
+    assert!(denied(&fx, a).contains("kicked"));
+    // The same person with a fresh identity (and endpoint) asks again.
+    let fresh = pid(2);
+    r.handle(RoomInput::Connected { peer: fresh }, 5);
+    let fx = r.handle(RoomInput::Guest { peer: fresh, msg: hello_with(fresh, "alice", None) }, 5);
+    assert!(matches!(&fx[0], Effect::SendTo(_, HostMsg::Pending { .. })), "{fx:?}");
+    assert!(codes_to(&fx, fresh).is_empty());
+}
+
+#[test]
+fn guest_identity_is_for_joined_guests_only() {
+    let mut r = shared_room();
+    let a = pid(1);
+    r.handle(RoomInput::Connected { peer: a }, 0);
+    assert_eq!(r.guest_identity(a), None, "pre-Hello");
+    ask(&mut r, pid(2), "w", 0);
+    assert_eq!(r.guest_identity(pid(2)), None, "waiting");
+    assert_eq!(r.guest_identity(HOST), None, "the host");
+    ask_and_admit(&mut r, a, "alice", 1);
+    assert_eq!(r.guest_identity(a), Some(id(a)));
+    r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Bye }, 2);
+    assert_eq!(r.guest_identity(a), None, "left");
+}

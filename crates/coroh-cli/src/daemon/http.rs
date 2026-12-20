@@ -33,8 +33,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use super::feed::{self, POLL_MAX_WAIT_S, event};
+use super::fetch_guest;
 use super::guest_role::{self, GuestCtl, GuestState};
 use super::host_role::{self, Exposure, HostCtl};
+use super::sync_guest;
+use super::sync_host::{self, Code};
 use super::store::{
     CHAT_PAGE_MAX, QUERY_MAX_CHARS, ROW_PAGE_BYTES, ROW_PAGE_DEFAULT, ROW_PAGE_MAX, SEARCH_DEFAULT,
     SEARCH_MAX, frame_text, framed, framed_rows, row_json, uuid_text,
@@ -133,6 +136,10 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/chat/framed") => chat_framed(d, &query).await,
         (Method::GET, "/v1/rows") => get_rows(d, &query).await,
         (Method::GET, "/v1/rows/search") => search(d, &query).await,
+        (Method::GET, "/v1/sync/preview") => sync_preview(d).await,
+        (Method::GET, "/v1/sync/files") => sync_files(d, &query).await,
+        (Method::GET, "/v1/sync/diff") => sync_diff(d, &query).await,
+        (Method::GET, "/v1/sync/job") => sync_job(d, &query).await,
         (Method::POST, p) => {
             let limit = if p == "/v1/rows" { ROWS_MAX_BODY } else { MAX_BODY };
             let body = read_json(req, limit).await?;
@@ -149,6 +156,9 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/kick" => reject_or_kick(d, body, true).await,
                 "/v1/lock" => lock(d, body).await,
                 "/v1/stop" => Ok(stop(d, body)),
+                "/v1/sync/grant" => sync_grant(d, body).await,
+                "/v1/sync/fetch" => sync_fetch(d, body).await,
+                "/v1/sync/cancel" => sync_cancel(d).await,
                 _ => Err(not_found()),
             }
         }
@@ -216,7 +226,258 @@ async fn state(d: &Daemon) -> Resp {
         "row_seq": m.row_seq,
         "last_row": last_row_json(m.last_row),
         "anchor": ctl.anchor,
+        "code": code_json(&ctl.code, &m),
     }))
+}
+
+/// `code` in a host's `/v1/state`: whether code can be shared, the folder,
+/// the grant, why the uncommitted level is refused, HEAD and branch.
+fn code_json(code: &Code, m: &host_role::Mirror) -> Value {
+    let (unavailable, root, uncommitted) = match code {
+        Code::Available(h) => (
+            h.unavailable(),
+            Some(h.root().to_string_lossy().into_owned()),
+            h.uncommitted_reason(),
+        ),
+        Code::Unavailable(u) => (Some(*u), None, None),
+    };
+    json!({
+        "available": unavailable.is_none(),
+        "reason": unavailable.map(|u| u.code()),
+        "root": root,
+        "grant": host_role::grant_json(m.grant),
+        "uncommitted_reason": uncommitted.map(|r| r.code()),
+        "head": m.head.head.map(hex::encode),
+        "branch": m.head.branch,
+    })
+}
+
+/// A fixed sentence for each reason code sharing is refused.
+fn code_reason_text(reason: &str) -> &'static str {
+    match reason {
+        "open_room" => "code sharing needs a room where you admit every guest",
+        "no_repo" => "this session's folder is not the top of a git repository",
+        "bare" => "the repository has no working tree",
+        "sha256" => "the repository uses SHA-256 object ids, which coroh can't share yet",
+        "shallow" => "the repository is a shallow clone, so its history can't be shared",
+        "partial" => "the repository is a partial clone, so its history can't be shared",
+        "filters" => {
+            "uncommitted changes can't be shared here: line-ending or filter settings change file bytes"
+        }
+        "sparse" => "uncommitted changes can't be shared here: the index is sparse",
+        "unmerged" => "uncommitted changes can't be shared now: the index has unmerged files",
+        _ => "code sharing can't be turned on here",
+    }
+}
+
+/// 409 `code_unavailable` with the reason.
+fn code_unavailable(reason: &str) -> Resp {
+    json_resp(
+        StatusCode::CONFLICT,
+        &json!({ "error": {
+            "code": "code_unavailable",
+            "reason": reason,
+            "message": code_reason_text(reason),
+        } }),
+    )
+}
+
+/// `GET /v1/sync/preview` (host): what the first step of `/coroh code`
+/// shows, all host-owned values.
+async fn sync_preview(d: &Daemon) -> Reply {
+    let ctl = host_ctl(d).await?;
+    let h = match &ctl.code {
+        Code::Available(h) => h.clone(),
+        Code::Unavailable(u) => {
+            return Ok(ok_json(json!({
+                "available": false,
+                "reason": u.code(),
+                "root": null,
+                "head": null,
+                "branch": null,
+                "changed": null,
+                "new_files": null,
+                "uncommitted_reason": null,
+            })));
+        }
+    };
+    let root = h.root().to_string_lossy().into_owned();
+    let p = tokio::task::spawn_blocking(move || h.preview())
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "preview_failed", &format!("{e}")))?;
+    if p.unavailable.is_none() {
+        // Through the room too: a later grant only tells the room a HEAD
+        // that differs from the mirror's.
+        host_role::note_head(&ctl, p.head.clone());
+    }
+    Ok(ok_json(json!({
+        "available": p.unavailable.is_none(),
+        "reason": p.unavailable.map(|u| u.code()),
+        "root": root,
+        "head": p.head.head.map(hex::encode),
+        "branch": p.head.branch,
+        "changed": p.counts.map(|c| c.0),
+        "new_files": p.counts.map(|c| c.1),
+        "uncommitted_reason": p.uncommitted_reason.map(|r| r.code()),
+    })))
+}
+
+/// A share's `grant_key`: 32 to 128 of `[A-Za-z0-9_-]`.
+fn grant_key_ok(k: &str) -> bool {
+    (32..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `POST /v1/sync/grant` (host): `{commits?, uncommitted?, grant_key?}`
+/// merged into the room's code grant. Turning a level on (any `true`) needs
+/// the share's `grant_key` (403 `grant_key` otherwise, and always for a
+/// share made without one); turning levels off needs the token only.
+async fn sync_grant(d: &Daemon, body: Value) -> Reply {
+    let ctl = host_ctl(d).await?;
+    let level = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad_request("bad_request", &format!("{k}: true or false"))),
+    };
+    let commits = level("commits")?;
+    let uncommitted = level("uncommitted")?;
+    if commits == Some(true) || uncommitted == Some(true) {
+        let given = body.get("grant_key").and_then(Value::as_str).unwrap_or_default();
+        let held = ctl.grant_key.as_deref().unwrap_or_default();
+        if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "grant_key",
+                "turning code sharing on needs the key the share was made with; only the session that shared holds it",
+            ));
+        }
+    }
+    match host_role::set_grant(&ctl, commits, uncommitted)
+        .await
+        .map_err(|_| wrong_state("the room has ended"))?
+    {
+        Ok(g) => Ok(ok_json(json!({ "ok": true, "grant": host_role::grant_json(g) }))),
+        Err(reason) => Err(code_unavailable(reason)),
+    }
+}
+
+/// `framed=1` or `framed=0` in a query (absent: 0).
+fn framed_flag(v: &str) -> std::result::Result<bool, Resp> {
+    match v {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(bad_request("bad_query", "framed: 1 or 0")),
+    }
+}
+
+/// A guest's SYNC call failed: its fixed code and sentence.
+fn sync_failure(f: sync_guest::Failure) -> Resp {
+    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::BAD_GATEWAY);
+    error(status, f.code(), f.message())
+}
+
+/// The host's name as the guest role keeps it (cleaned and capped).
+fn host_name(ctl: &GuestCtl) -> String {
+    ctl.mirror.lock().unwrap().host_name.clone().unwrap_or_default()
+}
+
+/// `GET /v1/sync/files[?framed=1]` (guest): the host's changed files, asked
+/// on a SYNC stream of the guest's own (see [`sync_guest`]).
+async fn sync_files(d: &Daemon, query: &str) -> Reply {
+    let mut want_framed = false;
+    for (k, v) in query_pairs(query)? {
+        if k == "framed" {
+            want_framed = framed_flag(&v)?;
+        }
+    }
+    let ctl = guest_ctl(d).await?;
+    let resp = sync_guest::ask(&ctl, &coroh_proto::SyncReq::Status, d.sync_timing).await.map_err(sync_failure)?;
+    let code = ctl.mirror.lock().unwrap().code.clone();
+    Ok(ok_json(sync_guest::files_answer(&host_name(&ctl), &code, &resp, want_framed)))
+}
+
+/// `GET /v1/sync/diff[?path=<p>][&framed=1]` (guest): the host's
+/// uncommitted diff, of every changed file or of the one whose path is
+/// exactly `p`.
+async fn sync_diff(d: &Daemon, query: &str) -> Reply {
+    let mut want_framed = false;
+    let mut path = None;
+    for (k, v) in query_pairs(query)? {
+        match k.as_str() {
+            "framed" => want_framed = framed_flag(&v)?,
+            "path" => path = Some(v),
+            _ => {}
+        }
+    }
+    if let Some(p) = &path
+        && coroh_proto::sync::check_path(p.as_bytes()).is_err()
+    {
+        return Err(bad_request(
+            "bad_query",
+            &format!("path: 1 to {} bytes, no NUL", coroh_proto::sync::PATH_MAX),
+        ));
+    }
+    let ctl = guest_ctl(d).await?;
+    let req = coroh_proto::SyncReq::Diff { path: path.as_ref().map(|p| p.as_bytes().to_vec()) };
+    let resp = sync_guest::ask(&ctl, &req, d.sync_timing).await.map_err(sync_failure)?;
+    Ok(ok_json(sync_guest::diff_answer(&host_name(&ctl), path.as_deref(), &resp, want_framed)))
+}
+
+/// A fetch could not start: its fixed code and sentence.
+fn fetch_failure(f: fetch_guest::FetchFailure) -> Resp {
+    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
+    error(status, f.code(), f.message())
+}
+
+/// `POST /v1/sync/fetch {uncommitted?}` (guest): start a fetch job (202),
+/// or answer the one running (202, `running: true` already).
+async fn sync_fetch(d: &Daemon, body: Value) -> Reply {
+    let uncommitted = match body.get("uncommitted") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("bad_request", "uncommitted: true or false")),
+    };
+    let ctl = guest_ctl(d).await?;
+    let (job, new) = fetch_guest::start(&ctl, uncommitted).map_err(fetch_failure)?;
+    Ok(json_resp(StatusCode::ACCEPTED, &json!({ "job": job.json(), "new": new })))
+}
+
+/// `GET /v1/sync/job[?wait=<s>][&framed=1]` (guest): the last fetch job,
+/// after waiting up to `wait` seconds (at most 25) for it to finish. While
+/// it waits the request counts as attached for the lease.
+async fn sync_job(d: &Daemon, query: &str) -> Reply {
+    let mut wait = 0;
+    let mut want_framed = false;
+    for (k, v) in query_pairs(query)? {
+        match k.as_str() {
+            "wait" => {
+                wait = v
+                    .parse::<u64>()
+                    .map_err(|_| bad_request("bad_query", "wait: a whole number is required"))?
+                    .min(fetch_guest::JOB_WAIT_MAX_S)
+            }
+            "framed" => want_framed = framed_flag(&v)?,
+            _ => {}
+        }
+    }
+    let ctl = guest_ctl(d).await?;
+    let Some(job) = ctl.fetch.current() else {
+        return Ok(ok_json(json!({ "job": null })));
+    };
+    if wait > 0 && job.running() {
+        let _attached = d.activity.waiting();
+        job.wait(Duration::from_secs(wait)).await;
+    }
+    let mut v = json!({ "job": job.json() });
+    if want_framed && let Some(f) = job.frame(&host_name(&ctl)) {
+        v["framed"] = json!(f);
+    }
+    Ok(ok_json(v))
+}
+
+/// `POST /v1/sync/cancel` (guest): stop the running fetch job.
+async fn sync_cancel(d: &Daemon) -> Reply {
+    let ctl = guest_ctl(d).await?;
+    Ok(ok_json(json!({ "cancelled": fetch_guest::cancel(&ctl) })))
 }
 
 /// `GET /v1/chat?after=<seq>&limit=<n>`: chat entries after `after`, from
@@ -404,6 +665,23 @@ async fn share(d: &Arc<Daemon>, body: Value) -> Reply {
     } || d.no_relay;
     // Checked before the role is claimed: a bad anchor takes no role.
     let anchor = parse_anchor(body.get("anchor"))?;
+    let folder = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(bad_request("bad_request", &format!("{k}: a string or null"))),
+    };
+    let repo_root = folder("repo_root")?;
+    let work_tree = folder("work_tree")?;
+    let grant_key = match body.get("grant_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) if grant_key_ok(k) => Some(k.clone()),
+        Some(_) => {
+            return Err(bad_request(
+                "bad_request",
+                "grant_key: 32 to 128 letters, digits, - or _",
+            ));
+        }
+    };
     // Claim the role under a short lock; open the room without it, so hello
     // and state never wait on a share (binding, and up to 5 s for a relay).
     {
@@ -425,7 +703,14 @@ async fn share(d: &Arc<Daemon>, body: Value) -> Reply {
     d.has_role.store(true, Ordering::SeqCst);
     // Its own task: the client hanging up must not drop a half-made room or
     // leave the role stuck at Starting.
-    let task = tokio::spawn(open_room(d.clone(), name, anchor, no_relay));
+    let task = tokio::spawn(open_room(
+        d.clone(),
+        name,
+        anchor,
+        no_relay,
+        (repo_root, work_tree),
+        grant_key,
+    ));
     match task.await {
         Ok(r) => r,
         Err(e) => {
@@ -451,17 +736,26 @@ async fn open_room(
     name: Option<String>,
     anchor: Option<String>,
     no_relay: bool,
+    (repo_root, work_tree): (Option<String>, Option<String>),
+    grant_key: Option<String>,
 ) -> Reply {
     if !d.share_delay.is_zero() {
         tokio::time::sleep(d.share_delay).await;
     }
     let exit = d.exit.clone();
+    let (feed, delay, lock) = (d.feed.clone(), d.sync_delay, d.lock_path.clone());
+    let code = tokio::task::spawn_blocking(move || {
+        sync_host::open(repo_root.as_deref(), work_tree.as_deref(), feed, lock, delay)
+    })
+    .await
+    .unwrap_or(Code::Unavailable(coroh_git::Unavailable::NoRepo));
     let started = host_role::start(
         d.feed.clone(),
         name,
         anchor,
         no_relay,
         d.guest_queue_bytes,
+        (code, grant_key),
         move || {
             let _ = exit.send(Exit::RoomEnded);
         },
@@ -487,9 +781,14 @@ async fn open_room(
             .map(|x| x.name.clone())
             .unwrap_or_default()
     };
+    let code = {
+        let m = h.ctl.mirror.lock().unwrap();
+        code_json(&h.ctl.code, &m)
+    };
     let answer = json!({
         "ticket": h.ctl.ticket,
         "host": { "id": hex::encode(h.ctl.me.0), "identity": hex::encode(h.ctl.identity.0), "name": host_name },
+        "code": { "available": code["available"], "reason": code["reason"], "root": code["root"] },
     });
     let ctl = h.ctl.clone();
     // Stored even while the daemon is ending: the shutdown ends it properly.
@@ -519,6 +818,20 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
         .trim()
         .parse()
         .map_err(|_| bad_request("bad_ticket", "ticket: not a coroh ticket"))?;
+    let folder = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(bad_request("bad_request", &format!("{k}: a string or null"))),
+    };
+    let repo_root = folder("repo_root")?;
+    let work_tree = folder("work_tree")?;
+    // Opened before the role is taken (a quick read of the folder; no
+    // walk), so the role starts with it.
+    let repo = tokio::task::spawn_blocking(move || {
+        guest_role::GuestRepo::open(repo_root.as_deref(), work_tree.as_deref())
+    })
+    .await
+    .unwrap_or(guest_role::GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None });
     let mut role = d.role.lock().await;
     match *role {
         RoleState::None => {}
@@ -533,7 +846,8 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
         return Err(wrong_state("the daemon is stopping"));
     }
     let exit = d.exit.clone();
-    let g = guest_role::start(d.feed.clone(), ticket, name, no_relay, move || {
+    let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone());
+    let g = guest_role::start(d.feed.clone(), ticket, name, no_relay, repo, fetch, move || {
         let _ = exit.send(Exit::RoomEnded);
     });
     *role = RoleState::Guest(Box::new(g));
@@ -700,7 +1014,8 @@ async fn admit(d: &Daemon, body: Value) -> Reply {
     let code = str_field(&body, "code")?.to_string();
     match act(&ctl, HostAction::Admit { code }).await? {
         Ok(()) => {
-            ctl.expose(Exposure::Admitted);
+            let code = !ctl.mirror.lock().unwrap().grant.is_empty();
+            ctl.expose(Exposure::Admitted(code));
             Ok(ok_true())
         }
         Err(e) => Err(action_error(e)),
@@ -1111,6 +1426,7 @@ fn action_error(e: HostActionError) -> Resp {
         HostActionError::NoSuchPeer => {
             error(StatusCode::NOT_FOUND, "no_such_peer", "no guest matches")
         }
+        HostActionError::OpenRoom => code_unavailable("open_room"),
     }
 }
 

@@ -1,16 +1,19 @@
 import type { Register } from 'claude-code'
 
 import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, setCaptureOptions, startCapture, stopCapture } from './capture'
-import { call, daemonStart, daemonStop, ensureDaemon, errorCode, readState, resolveBin, trust } from './daemon'
+import { CODE_USAGE, codeGesture, codeOffCommand } from './code'
+import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
 import type { Bin } from './daemon'
 import { roomFromState, startFeed } from './feed'
 import type { Transport } from './feed'
 import { guestJoined, runTool } from './guest'
+import { runCodeTool } from './guestcode'
 import { clearLink, kickByName, stop } from './host'
 import { install } from './install'
-import { PANE, S, getLink, getRoom, isLive, setChat, setLink, setRoom, setRows } from './shared'
+import { PANE, S, dropPending, getLink, getRoom, isLive, newGrantKey, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import { drawPane } from './view'
+import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, tellKept, worktreeCommand } from './workspace'
 
 // coroh: share a Claude Code session over iroh (docs/co-clauding-plan.md,
 // Phase 2). The mod is a client of the local `coroh daemon` (HTTP over its
@@ -20,6 +23,11 @@ import { drawPane } from './view'
 //   /coroh join <ticket>    ask to join someone's room (the pane shows the code)
 //   /coroh lock | unlock    host: refuse or allow new requests
 //   /coroh kick <name>      host: remove the one guest of that name
+//   /coroh code             host: share code with guests (asks first, then a second run turns it on)
+//   /coroh code off         host: stop sharing code
+//   /coroh worktree         guest: move this session into a worktree of its own repository
+//   /coroh worktree leave   go back from coroh's worktree (it stays, with its work)
+//   /coroh worktree discard remove coroh's worktree and its branch (asks first, then a second run removes)
 //   /coroh stop             end this session's room, or leave one
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
@@ -31,8 +39,14 @@ import { drawPane } from './view'
 // (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
-// install and unlock run only from the person's own Enter or Remote Control
-// (`e.origin`), never from a channel, a peer, a schedule or a plugin.
+// install, unlock and code (except `code off`) run only from the person's
+// own Enter or Remote Control (`e.origin`), never from a channel, a peer, a
+// schedule or a plugin.
+//
+// Code sharing (code.ts): `/coroh code` turns it on in two runs, both the
+// person's own, in one room; what is typed after it never turns anything
+// on (the only forms are bare and `off`). `/coroh code off` and the pane's
+// switches going off only narrow.
 //
 // Capture (capture.ts) hears doors `prompt` and `response` only, after the
 // rest of the hook chain has stored the row; the door `tool-result` is never
@@ -42,7 +56,21 @@ import { drawPane } from './view'
 // A guest's own Claude reads the shared session through three read-only
 // tools over the guest daemon's row store (guest.ts), registered only while
 // joined and taken off on every end path; it is told of the join and of the
-// end by one fixed appended row each, never by a prompt section.
+// end by one fixed appended row each, never by a prompt section. While the
+// host shares code, up to three more (guestcode.ts) read the host's
+// uncommitted changes and fetch its commits, by the host's grant, with one
+// fixed row once per room; the join names the session's own repository
+// (`$.session.repo()`) for the fetch.
+//
+// The guest's worktree (workspace.ts): `/coroh worktree`, person-only, moves
+// the session into a worktree of the guest's own repository through
+// EnterWorktree; the `vcs.isolate` hook answers that one armed call, and
+// an ask under a `coroh-<8 hex>` name only with the copy coroh recorded
+// under it; every other ask passes on untouched. `vcs.status` and
+// `vcs.release` hear only coroh's own copies (`vcs: 'coroh'`); work is
+// deleted only by the person's two-step `/coroh worktree discard`. The one
+// thing the mod does in a session that never shares or joins: at its start,
+// a transcript line for each worktree coroh kept (none when it kept none).
 
 /**
  * Whether text typed as `/coroh say <text>` stays out of every model request,
@@ -67,7 +95,7 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 // find that answer in a request, should one ever carry it.
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
-export const USAGE = 'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | stop | trust | install'
+export const USAGE = 'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | worktree [leave | discard] | stop | trust | install'
 
 /**
  * Where a run may come from to trust a binary, approve a download, open or
@@ -77,8 +105,13 @@ export const USAGE = 'usage: /coroh share | join <ticket> | lock | unlock | kick
  * gets FROM_PERSON_ONLY and changes nothing.
  */
 const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
-/** The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a room. */
-const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock']
+/**
+ * The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a
+ * room. `code` is one, save its exact form `code off`, which only narrows;
+ * `worktree` moves the session or discards its worktree, save its exact form
+ * `worktree leave`, which only goes back and keeps everything.
+ */
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'worktree']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 
 const DESCRIPTION = 'Share this session with people over iroh'
@@ -163,7 +196,7 @@ async function reattach($: $T, cursor: number, transport: Transport, session: st
     await setRoom($, () => view)
     await startFeed($, cursor, transport)
     if (S.mode === 'host') await resumeCapture($, st)
-    else await guestJoined($)
+    else await guestJoined($, { reload: true })
   } catch {
     await drop().catch(() => undefined)
   }
@@ -174,7 +207,7 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   S.conn = conn
   S.bin = bin.path
   S.mode = role
-  S.pendingToolResults = false
+  dropPending()
   keepTicket(st)
   const view = roomFromState(st, bin.path)
   await setRoom($, () => view)
@@ -196,7 +229,7 @@ async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: a
   S.conn = conn
   S.bin = bin.path
   S.mode = role
-  S.pendingToolResults = false
+  dropPending()
   keepTicket(st)
   const kept = await getRoom($).catch(() => null)
   // A guest's `told` is carried over only from a view of this live room.
@@ -261,10 +294,14 @@ async function share($: $T): Promise<string> {
   }
   // Capture is armed from here on (capture.ts): every row after the anchor
   // is queued, none before it is ever read for sending.
+  // The repository code sharing would use (read now, never turned on here).
+  const folders = await repoFolders($)
+  // Only this load holds it (S.grantKey): turning code sharing on needs it.
+  const grantKey = newGrantKey()
   armCapture()
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/share', anchor === undefined ? {} : { anchor }, 30_000)
+    r = await call($, conn, 'POST', '/v1/share', { ...(anchor === undefined ? {} : { anchor }), ...folders, grant_key: grantKey }, 30_000)
   } catch {
     stopCapture()
     return 'the coroh daemon did not answer the share'
@@ -277,6 +314,7 @@ async function share($: $T): Promise<string> {
   const read = await readState($, conn)
   const st = read ?? { role: 'host', state: 'hosting', room: { ticket: r.json?.ticket } }
   if (typeof st?.room?.ticket !== 'string' && typeof r.json?.ticket === 'string') st.room = { ...st.room, ticket: r.json.ticket }
+  S.grantKey = grantKey
   try {
     await begin($, 'host', conn, bin, st)
   } catch (err) {
@@ -299,19 +337,27 @@ async function join($: $T, ticket: string): Promise<string> {
     return 'this session is already a guest in a room: the coroh pane shows it'
   }
   const conn = got.ready
+  // The guest's own repository, for code_fetch (read now; the daemon opens it).
+  const repo = await guestRepo($)
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/join', { ticket })
+    r = await call($, conn, 'POST', '/v1/join', { ticket, ...repo })
   } catch {
     return 'the coroh daemon did not answer the join'
   }
   if (!r.ok) {
     return errorCode(r) === 'bad_ticket' ? 'that is not a coroh ticket' : `the join failed (${errorCode(r)})`
   }
+  // The same folder, kept for `/coroh worktree`'s guard (workspace.ts).
+  await recordRepo($, repo.repo_root)
   const st = (await readState($, conn)) ?? { role: 'guest', state: 'connecting' }
   await begin($, 'guest', conn, bin, st)
   return 'asking to join: the coroh pane shows a pairing code to read to the host'
 }
+
+export const LOCKED = 'the room is locked: no one new can ask to join'
+/** Locking stops new joins only (plan §2.4 rule 3). */
+export const LOCKED_CODE = `${LOCKED}. Code sharing goes on for guests already in: /coroh code off stops it.`
 
 async function lock($: $T, locked: boolean): Promise<string> {
   if (S.mode !== 'host' || !S.conn) return 'not sharing'
@@ -321,14 +367,34 @@ async function lock($: $T, locked: boolean): Promise<string> {
   } catch {
     return 'the coroh daemon did not answer'
   }
-  return locked ? 'the room is locked: no one new can ask to join' : 'the room is unlocked: anyone with the ticket can ask to join again'
+  if (!locked) return 'the room is unlocked: anyone with the ticket can ask to join again'
+  const grant = (await getRoom($).catch(() => null))?.code?.grant
+  return grant?.commits || grant?.uncommitted ? LOCKED_CODE : LOCKED
+}
+
+/**
+ * `/coroh code`: bare is the gesture, `off` narrows; any other words are
+ * the usage line and end a pending first step, so nothing typed after it
+ * can stand in for the person's second run.
+ */
+function code($: $T, words: readonly string[]): Promise<string> | string {
+  if (words.length === 0) return codeGesture($)
+  if (words.length === 1 && words[0] === 'off') return codeOffCommand($)
+  S.pendingCode = undefined
+  return CODE_USAGE
 }
 
 async function run($: $T, args: string, origin: string): Promise<string> {
   const [verb = '', ...rest] = args.trim().split(/\s+/).filter(Boolean)
   // `kick` takes the rest of the line as the name (a name may hold spaces).
   const tail = args.trim().slice(verb.length).trim()
-  if (PERSON_VERBS.includes(verb) && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
+  const narrowing =
+    rest.length === 1 && ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave'))
+  if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
+  // The pending first step of `/coroh code` (and of `/coroh worktree
+  // discard`) is for the very next run.
+  if (verb !== 'code') S.pendingCode = undefined
+  if (verb !== 'worktree') S.pendingDiscard = undefined
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -342,6 +408,10 @@ async function run($: $T, args: string, origin: string): Promise<string> {
       return lock($, false)
     case 'kick':
       return kickByName($, tail)
+    case 'code':
+      return code($, rest)
+    case 'worktree':
+      return worktreeCommand($, rest)
     case 'stop':
       return stop($)
     case 'trust':
@@ -369,6 +439,8 @@ export const register: Register = (on, options) => {
     // (crates/coroh-cli/tests/fixtures/coroh-immediate).
     await $.command.register({ name: 'coroh', description: DESCRIPTION, argumentHint: HINT })
     if (S.mode === undefined) await init($)
+    // Not awaited: the session does not wait for the look at the data folder.
+    tellKept($).catch(() => undefined)
     return next(e)
   })
 
@@ -430,6 +502,30 @@ export const register: Register = (on, options) => {
     if (S.mode === undefined) await init($)
     return runTool($, e as { tool: string } & Record<string, unknown>)
   }).catch(() => ({ deny: 'the shared session could not be read just now; try again' }))
+
+  // The guest's three code tools (guestcode.ts), registered by the host's
+  // grant while joined. The second guard: unless this session is a joined
+  // guest whose view grants the tool's level, a call answers a fixed
+  // sentence and reads nothing. A fault answers a fixed error too.
+  on('tool.run', { tool: ['mcp__coroh__code_changes', 'mcp__coroh__code_diff', 'mcp__coroh__code_fetch'] }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return runCodeTool($, e as { tool: string } & Record<string, unknown>)
+  }).catch(() => ({ deny: "the host's code could not be read just now; try again" }))
+
+  // The guest's worktree (workspace.ts). Here, in register(), so that it is
+  // in the chain for every ask (probe 3); it passes each one on with
+  // `next(e)` before reading anything, unless `/coroh worktree`'s own
+  // EnterWorktree call armed it and the ask is the session's under that
+  // name.
+  on('vcs.isolate', async ($, e, next) => isolateHook($, e, next))
+  // Only the copies this mod answered (`vcs: 'coroh'`), through the
+  // one-shots; a fault passes on, and the engine keeps a mod's copy.
+  on('vcs.status', { vcs: 'coroh' }, async ($, e, next) => statusHook($, e, next)).catch(($, e, next) => next(e))
+  on('vcs.release', { vcs: 'coroh' }, async ($, e, next) => releaseHook($, e, next)).catch(($, e, next) => next(e))
+  // After the session leaves a worktree (ExitWorktree, the model's too):
+  // the pane stops saying it works in coroh's. The tool's answer is handed
+  // back exactly as it came.
+  on('tool.run', { tool: 'ExitWorktree' }, async ($, e, next) => afterExitWorktree($, e, next))
 
   // Only this mod's own pane; it reads $.state and nothing else.
   on('ui.render', { component: 'Pane', requestId: 'coroh' }, async ($, e) => {

@@ -23,8 +23,12 @@
 //   the guest is let in and one when the room ends, fixed strings with no
 //   peer text, each once per room (`told` in the room view survives a
 //   reload).
+// - The code tools (`code_changes`, `code_diff`, `code_fetch`) are
+//   guestcode.ts's: registered by the host's grant from `guestJoined` and
+//   the feed's `code` events, and taken off by `guestEnded` too.
 
 import { call, errorCode } from './daemon'
+import { syncCodeTools } from './guestcode'
 import { KEEP, S, getRoom, mergeRows, rowView, setRoom, setRows } from './shared'
 import type { $T } from './shared'
 import type { CorohRoomView } from '../types'
@@ -237,9 +241,11 @@ function tell($: $T, text: string): void {
 /**
  * The room view may have become `joined`: register the tools (once per
  * load), read the newest rows for the pane (once per load), and tell the
- * guest's Claude (once per room).
+ * guest's Claude (once per room). The code tools follow the host's grant
+ * (guestcode.ts); `reload`: a re-attach after a reload, whose earlier load
+ * may have held code tools the grant no longer gives.
  */
-export async function guestJoined($: $T): Promise<void> {
+export async function guestJoined($: $T, opts: { reload?: boolean } = {}): Promise<void> {
   if (S.mode !== 'guest' || !S.conn) return
   const v = await getRoom($)
   if (v?.role !== 'guest' || v.state !== 'joined') return
@@ -259,6 +265,8 @@ export async function guestJoined($: $T): Promise<void> {
     return { ...r, tools: live.size > 0, told: { ...told, join: true } }
   })
   if (flipped) tell($, JOIN_ROW)
+  // After the join row: the code row (once per room) follows it.
+  await syncCodeTools($, { reload: opts.reload === true })
   if (first) await loadTail($)
 }
 
@@ -282,6 +290,7 @@ async function loadTail($: $T): Promise<void> {
  */
 export async function guestEnded($: $T, opts: { reload?: boolean } = {}): Promise<void> {
   await disposeTools($, opts.reload === true)
+  await syncCodeTools($, { end: true, reload: opts.reload === true })
   let flipped = false
   await setRoom($, r => {
     flipped = false

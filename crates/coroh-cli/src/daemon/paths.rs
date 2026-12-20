@@ -124,7 +124,20 @@ fn check_dir(dir: &Path) -> Result<()> {
 pub(crate) fn lock(paths: &Paths) -> Result<File> {
     use std::io::Write;
     let mut f = open_lock(paths)?;
-    if f.try_lock().is_err() {
+    // Others take the lock for an instant to see whether it is held
+    // ([`lock_held`], and coroh-git's stale-ref sweep of another daemon's
+    // ledger entry): try a few times before calling it taken.
+    let mut taken = false;
+    for i in 0..LOCK_TRIES {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if f.try_lock().is_ok() {
+            taken = true;
+            break;
+        }
+    }
+    if !taken {
         let pid = std::fs::read_to_string(&paths.lock).unwrap_or_default();
         let pid = pid.trim();
         let by = if pid.is_empty() {
@@ -138,6 +151,9 @@ pub(crate) fn lock(paths: &Paths) -> Result<File> {
     write!(f, "{}", std::process::id())?;
     Ok(f)
 }
+
+/// How many times [`lock`] tries, 10 ms apart.
+const LOCK_TRIES: u32 = 20;
 
 /// Whether a daemon holds the session's lock now.
 pub(crate) fn lock_held(paths: &Paths) -> Result<bool> {

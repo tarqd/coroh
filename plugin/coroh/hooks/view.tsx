@@ -8,15 +8,24 @@
 // capture has stopped); the invite (the ticket in full and `Copy invite`);
 // waiting requests, each with `Reject`, above the pairing-code Input;
 // people, each guest with `Kick`, and `Lock`/`Unlock`; the tool results
-// switch; the chat lines, each guest's line with `to Claude`; the chat
+// switch; the Code section (`drawCode`: the folder shared, branch and head,
+// a two-press switch per level, a refused level's reason with `Check
+// again`, the lock sentence, the newest activity lines); the chat lines, each guest's line with `to Claude`; the chat
 // Input and `Stop sharing`. Every Button's key carries the id it acts on
 // (`kick:<peer>`, `reject:<peer>`, `fwd:<seq>`), never a name.
 //
 // Guest (`drawGuest`), top to bottom: the state and binary lines; the fixed
 // notice of whose session this is, once the host's name is known; by state:
 // `asking to join`, the pairing code to read to the host, the join-code
-// Input, the host session's status and whether tool results are shared, or
+// Input, the host session's status and whether tool results are shared
+// (then, while the host shares code, the Code section, `drawGuestCode`: the
+// host's checkout, what is shared, the staleness line or how the last fetch
+// stands, and the project-settings warning of the last fetch), or
 // the sentence for why the room ended (the daemon's detail beside it);
+// once `/coroh worktree` moved the session, where it works now (after the
+// room ended too: the session stays there), that the person's own shell and
+// the Changes panel may not have followed, the `cd` command with `Copy cd
+// command`, and how to go back (`/coroh worktree leave`) or remove it;
 // people; the timeline (the daemon's rows and the chat, merged by time, a
 // row's text drawn up to 40 lines or 4000 characters); the chat Input while
 // joined and `Leave`.
@@ -27,11 +36,13 @@
 
 import type { RenderInput } from 'claude-code'
 
+import { LOCK_NOTE, activityText, codePress, codeRecheck, headPhrase, reasonText } from './code'
 import { sendCode } from './guest'
 import { admit, copyInvite, forward, kick, reject, say, setLock, stop, toolResultsPress } from './host'
-import { ROW_DRAW_CHARS, S, getChat, getRoom, getRows } from './shared'
+import { ROW_DRAW_CHARS, S, getChat, getRoom, getRows, getWorkspace, staleText } from './shared'
 import type { $T } from './shared'
-import type { CorohChatLine, CorohRoomView, CorohRowView } from '../types'
+import { cdCommand, copyCd } from './workspace'
+import type { CorohChatLine, CorohCodeView, CorohGuestCodeView, CorohMember, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
 
 export { admit, say }
 
@@ -98,7 +109,7 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
       </Box>
     )
   }
-  if (view.role === 'guest') return drawGuest($, e, view, lines, await getRows($))
+  if (view.role === 'guest') return drawGuest($, e, view, lines, await getRows($), await getWorkspace($).catch(() => null))
   const live = view.state !== 'ended'
   const host = view.role === 'host'
   const hosting = host && view.state === 'hosting'
@@ -169,6 +180,7 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
               onPress={() => toolResultsPress($)}
             />
           </Box>
+          {view.code ? drawCode($, e, view.code, view.members) : null}
         </Box>
       ) : null}
       <Box flexDirection="column" overflowY="scroll">
@@ -198,8 +210,175 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
   )
 }
 
+/** Lines of the Code section, for tests and the pane alike. */
+export const CODE_TITLE = 'Code'
+export const COMMITS_ON = 'Commits: shared'
+export const COMMITS_OFF = 'Commits: not shared'
+export const UNCOMMITTED_ON = 'Uncommitted changes: shared'
+export const UNCOMMITTED_OFF = 'Uncommitted changes: not shared'
+
+/**
+ * The host's Code section. The folder is drawn here only (never in a model
+ * request). A guest's name in an activity line is looked up by identity
+ * among the members now; one no longer in the room is "a guest".
+ */
+function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: readonly CorohMember[]) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  if (!code.available) {
+    return (
+      <Box flexDirection="column">
+        <Text bold>{CODE_TITLE}</Text>
+        <Text dimColor>Code sharing is not available: {reasonText(code.reason)}.</Text>
+      </Box>
+    )
+  }
+  const { commits, uncommitted } = code.grant
+  const refused = !uncommitted && code.uncommittedReason ? code.uncommittedReason : undefined
+  const who = (identity: string) => members.find(m => m.role === 'guest' && identity && m.identity === identity)?.name || 'a guest'
+  return (
+    <Box flexDirection="column">
+      <Text bold>{CODE_TITLE}</Text>
+      <Text>Folder: {code.root ?? ''}</Text>
+      <Text dimColor>Checkout: {headPhrase(code.head, code.branch)}</Text>
+      <Box flexDirection="row">
+        <Text>{commits ? COMMITS_ON : COMMITS_OFF}</Text>
+        <Text> </Text>
+        <Button key="code-commits" label={commits ? 'Stop sharing commits' : 'Share commits'} onPress={() => codePress($, 'commits')} />
+      </Box>
+      {refused ? (
+        <Box flexDirection="row">
+          <Text>
+            {UNCOMMITTED_OFF}: {reasonText(refused)}
+          </Text>
+          <Text> </Text>
+          <Button key="code-recheck" label="Check again" onPress={() => codeRecheck($)} />
+        </Box>
+      ) : (
+        <Box flexDirection="row">
+          <Text>{uncommitted ? UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text>
+          <Text> </Text>
+          <Button
+            key="code-uncommitted"
+            label={uncommitted ? 'Stop sharing uncommitted changes' : 'Share uncommitted changes'}
+            onPress={() => codePress($, 'uncommitted')}
+          />
+        </Box>
+      )}
+      <Text dimColor>{LOCK_NOTE}</Text>
+      {code.activity.map(a => (
+        <Text dimColor>· {activityText(a, who(a.identity))}</Text>
+      ))}
+    </Box>
+  )
+}
+
+/** The guest's Code section lines, for tests and the pane alike. */
+export const GUEST_COMMITS_ON = 'Commits: shared by the host'
+export const GUEST_UNCOMMITTED_ON = 'Uncommitted changes: shared by the host'
+export const NOT_FETCHED = 'Not fetched yet.'
+export const FETCHED_CURRENT = "You fetched the host's current HEAD."
+export const FETCH_RUNNING = 'A fetch from the host is running.'
+export const DIFFERENT_REPO = "This folder is a different repository from the host's, so its commits can't be fetched here."
+/** The fixed project-settings warning (the daemon's frame says the same). */
+export const SETTINGS_WARNING =
+  'These commits change project settings or instructions. They take effect in your session only if you merge or check them out:'
+/** The warning that stays when the last fetch's summary did not check every new commit. */
+export const SETTINGS_UNCHECKED =
+  'Not every new commit was checked for project settings. Look at .claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, .gitmodules, ' +
+  '.gitattributes and .env files with git before you merge or check them out.'
+/** Why this session's repository can't take a fetch, by the daemon's `repo` code. */
+export const REPO_REASONS: Readonly<Record<string, string>> = {
+  none: "this session's folder is not in a git repository",
+  no_repo: "this session's folder is not in a git repository",
+  bare: 'the repository has no working tree',
+  sha256: 'the repository uses SHA-256 object ids',
+  shallow: 'this clone is shallow',
+  partial: 'this clone is a partial clone',
+}
+
+/** "BRANCH at SHORTID" with no "no commits yet" while the HEAD is unknown. */
+function guestHead(gc: CorohGuestCodeView): string {
+  return gc.hostHead ? headPhrase(gc.hostHead, gc.hostBranch) : 'not known yet'
+}
+
+/**
+ * A guest's Code section. The host's branch and the settings paths are host
+ * text the daemon cleaned: drawn here only (a pane is never sent to a model).
+ */
+function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
+  const { Box, Text } = $.ui.resolve(e)
+  const { commits, uncommitted } = gc.grant
+  let fetchLine: string | undefined
+  if (commits) {
+    const stale = staleText(gc)
+    if (gc.repo !== 'ok') fetchLine = `Fetching needs a full git repository here: ${REPO_REASONS[gc.repo] ?? REPO_REASONS.none}.`
+    else if (gc.job === 'running') fetchLine = FETCH_RUNNING
+    else if (gc.sameRepo === false) fetchLine = DIFFERENT_REPO
+    else if (stale) fetchLine = stale
+    else if (gc.fetchedHead) fetchLine = FETCHED_CURRENT
+    else fetchLine = NOT_FETCHED
+  }
+  const more = gc.settings ? gc.settings.total - gc.settings.paths.length : 0
+  return (
+    <Box flexDirection="column">
+      <Text bold>{CODE_TITLE}</Text>
+      {commits ? <Text dimColor>Host's checkout: {guestHead(gc)}</Text> : null}
+      <Text>{commits ? GUEST_COMMITS_ON : COMMITS_OFF}</Text>
+      <Text>{uncommitted ? GUEST_UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text>
+      {fetchLine ? <Text dimColor>{fetchLine}</Text> : null}
+      {gc.settings && gc.settings.total > 0 ? (
+        <Box flexDirection="column">
+          <Text color="warning">{SETTINGS_WARNING}</Text>
+          {gc.settings.paths.map(p => (
+            <Text color="warning">  {p}</Text>
+          ))}
+          {more > 0 ? <Text color="warning">  and {more} more</Text> : null}
+        </Box>
+      ) : null}
+      {gc.settings?.incomplete ? <Text color="warning">{SETTINGS_UNCHECKED}</Text> : null}
+    </Box>
+  )
+}
+
+/** The guest's worktree lines (plan §6.3), for tests and the pane alike. */
+export function worktreeLine(m: NonNullable<CorohWorkspace['moved']>): string {
+  return `This session works in ${m.path} on branch ${m.branch}.`
+}
+export const SHELL_NOTE = 'Your own shell (! commands) and the Changes panel may still be in the old folder:'
+/** After the room ended: the move stands (plan §6.4). */
+export const STAYS_AFTER_END = "The room ended; this session stays in coroh's worktree, which is yours."
+/** How to go back, and how to remove it. */
+export function leaveHint(m: NonNullable<CorohWorkspace['moved']>): string {
+  return `/coroh worktree leave goes back to ${m.from} and keeps the worktree; /coroh worktree discard removes it and its branch.`
+}
+
+/** Where `/coroh worktree` moved the session: the guest's own folder and branch, the `cd` line, and how to go back. */
+function drawWorktree($: $T, e: RenderInput<'Pane'>, moved: NonNullable<CorohWorkspace['moved']>, ended: boolean) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  return (
+    <Box flexDirection="column">
+      {ended ? <Text color="warning">{STAYS_AFTER_END}</Text> : null}
+      <Text>{worktreeLine(moved)}</Text>
+      <Text dimColor>{SHELL_NOTE}</Text>
+      <Box flexDirection="row">
+        <Text>{cdCommand(moved.path)}</Text>
+        <Text> </Text>
+        <Button key="copy-cd" label="Copy cd command" onPress={press => copyCd($, press.surface)} />
+      </Box>
+      <Text dimColor>{leaveHint(moved)}</Text>
+    </Box>
+  )
+}
+
 /** A guest's pane (plan §4 "Guest pane"). */
-function drawGuest($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: readonly CorohChatLine[], rows: readonly CorohRowView[]) {
+function drawGuest(
+  $: $T,
+  e: RenderInput<'Pane'>,
+  view: CorohRoomView,
+  lines: readonly CorohChatLine[],
+  rows: readonly CorohRowView[],
+  ws: CorohWorkspace | null,
+) {
   const { Box, Text, Input, Button } = $.ui.resolve(e)
   const status = ['guest', view.state].join(' · ')
   const host = view.hostName
@@ -271,6 +450,10 @@ function drawGuest($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: re
           {host ?? 'The host'}'s session: {view.session.status} · tool results {view.session.tool_results ? 'shared' : 'not shared'}
         </Text>
       ) : null}
+      {joined && view.guestCode && (view.guestCode.grant.commits || view.guestCode.grant.uncommitted)
+        ? drawGuestCode($, e, view.guestCode)
+        : null}
+      {ws?.moved ? drawWorktree($, e, ws.moved, view.state === 'ended') : null}
       {view.state === 'ended' ? (
         <Box flexDirection="column">
           <Text color="warning">{(ended && ENDED_SENTENCES[ended.reason]) || ENDED_OTHER}</Text>

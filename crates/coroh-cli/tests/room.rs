@@ -381,6 +381,19 @@ async fn hostile_frames_are_bounded() {
         Some(HostMsg::Welcome { kind, .. }) => assert_eq!(kind, RoomKind::Chat),
         other => h.fail(&format!("want Welcome, got {other:?}")),
     }
+    // A chat room shares no code: a SYNC stream is refused unread, and
+    // the connection carries on.
+    for kind in [coroh_net::STREAM_SYNC, 2] {
+        let (mut send, mut recv) = c.conn.open_bi().await.unwrap();
+        send.write_all(&[kind]).await.unwrap();
+        send.write_all(&coroh_proto::codec::encode(&coroh_proto::SyncReq::Status).unwrap()).await.unwrap();
+        let refused = iroh::endpoint::VarInt::from_u32(coroh_net::STREAM_REFUSED);
+        let mut buf = [0u8; 8];
+        match tokio::time::timeout(T, recv.read(&mut buf)).await.unwrap() {
+            Err(iroh::endpoint::ReadError::Reset(code)) => assert_eq!(code, refused, "kind {kind}"),
+            other => h.fail(&format!("kind {kind}: want a reset, got {other:?}")),
+        }
+    }
     let huge = GuestMsg::Chat { client_ref: 1, text: "x".repeat(100_000), sig: MsgSig::Direct(Sig([0; 64])) };
     c.tx.send(&huge).await.unwrap();
     let h = tokio::task::spawn_blocking(move || {

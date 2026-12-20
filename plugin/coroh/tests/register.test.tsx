@@ -37,7 +37,7 @@ function engine(on: On, env: Record<string, string> = {}) {
 const ANSWERS = [
   'not sharing (COROH-ANSWER-7Q)',
   'use the chat box in the coroh pane',
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | stop | trust | install',
+  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | worktree [leave | discard] | stop | trust | install',
   'coroh is not installed: set COROH_BIN to a coroh binary',
   'coroh could not find its data folder; nothing was run',
 ]
@@ -80,4 +80,30 @@ test('say refuses and points at the pane while TYPED_SAY_OK is false (typed text
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   const out = await $.command.run({ command: 'coroh', args: 'say hi', ...CMD })
   expect(out.text).toBe('use the chat box in the coroh pane')
+})
+
+// C7: `/coroh code` is a person-only verb, save `code off`, which only
+// narrows and so runs from any origin. Neither reaches the network while
+// nothing is shared.
+test('/coroh code is person-only; /coroh code off runs from any origin; neither echoes what was typed', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const run = (args: string, origin: any) => $.command.run({ command: 'coroh', args, ...CMD, origin })
+  for (const origin of [{ kind: 'plugin', name: 'other' }, { kind: 'peer' }, { kind: 'sdk' }, { kind: 'channel', server: 's' }]) {
+    for (const args of ['code', 'code on MARKER-T2', 'code off now']) {
+      const out = await run(args, origin)
+      expect(out.isTextDisplayOnly).toBe(true)
+      expect(out.context).toBe(undefined)
+      expect(out.text).toBe('only you, typing it, can run that /coroh command; nothing was done')
+    }
+    expect((await run('code off', origin)).text).toBe('not sharing')
+  }
+  for (const origin of [{ kind: 'composer' }, { kind: 'bridge' }]) {
+    expect((await run('code', origin)).text).toBe('not sharing')
+    const usage = await run('code on MARKER-T2', origin)
+    expect(usage.text).toBe('usage: /coroh code (asks first, then a second /coroh code turns it on) | /coroh code off')
+    expect(usage.text?.includes('MARKER-T2')).toBe(false)
+  }
+  expect(eng.fetches).toEqual([])
+  expect(eng.runs).toEqual([])
 })

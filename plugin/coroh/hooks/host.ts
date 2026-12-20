@@ -23,12 +23,10 @@ import { setToolResults, stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
 import { guestEnded } from './guest'
-import { PANE, S, clearStatus, getRoom, isLive, setLink, setRoom } from './shared'
+import { CONFIRM_TOOL_RESULTS, PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
-/** The first press of the tool results switch: what it will expose. */
-export const CONFIRM_TOOL_RESULTS =
-  'Guests will also read what tools return (file contents, command output) from now on. Press again to share.'
+export { CONFIRM_TOOL_RESULTS }
 export const COPIED = 'invite copied'
 export const NOT_COPIED = 'could not copy here: select the ticket above'
 export const KICK_NO_MATCH = 'no single guest has that name: the Kick buttons in the coroh pane remove one by one'
@@ -36,13 +34,6 @@ export const KICK_NO_MATCH = 'no single guest has that name: the Kick buttons in
 /** Show a notice line (the local daemon's fixed error code, never peer text). */
 async function note($: $T, text: string): Promise<void> {
   await setRoom($, v => (v ? { ...v, notice: text } : v))
-}
-
-/** Any action other than the switch's own press cancels its pending first press. */
-async function cancelPending($: $T): Promise<void> {
-  if (!S.pendingToolResults) return
-  S.pendingToolResults = false
-  await setRoom($, v => (v && v.notice === CONFIRM_TOOL_RESULTS ? { ...v, notice: undefined } : v))
 }
 
 /** The host's live conn, or undefined. */
@@ -133,6 +124,7 @@ export async function setLock($: $T, locked: boolean): Promise<void> {
 export async function toolResultsPress($: $T): Promise<void> {
   const conn = hostConn()
   if (!conn) return
+  await cancelPending($, 'tool_results')
   const view = await getRoom($)
   const on = view?.session.tool_results === true
   if (!on && !S.pendingToolResults) {
@@ -238,13 +230,16 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   const wasGuest = S.mode === 'guest'
   stopFeed()
   stopCapture()
-  S.pendingToolResults = false
+  dropPending()
   S.mode = 'off'
   S.conn = undefined
   S.ticket = undefined
+  S.grantKey = undefined
   clearStatus($)
   if (wasGuest) await guestEnded($, opts).catch(() => undefined)
   await setLink($, () => null)
+  // No Code section outlives the room.
+  await setRoom($, v => (v?.code || v?.guestCode ? codeOff(v) : v)).catch(() => undefined)
 }
 
 /** `/coroh stop`, the host's `Stop sharing` and the guest's `Leave` button. */

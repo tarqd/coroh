@@ -7,7 +7,9 @@
 //! signature and counter, and every row frame against the protocol's
 //! bounds ([`RowGate`]: per-row checks, seqs that only go up, a bounded
 //! backlog, nothing after its last chunk, no rows in a chat room; a bad
-//! frame ends the connection with [`FailKind::BadRows`]), and talks to its
+//! frame ends the connection with [`FailKind::BadRows`]), and every code
+//! grant against its bounds (`coroh_proto::sync::check_code`, `CoClaude`
+//! rooms only; else [`FailKind::BadCode`]), and talks to its
 //! client through [`GuestCmd`]s in and [`GuestEvent`]s out. A failure
 //! carries a fixed [`FailKind`] next to its message, so a client can say
 //! why without repeating host text.
@@ -28,8 +30,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::text::clean_chat;
 use coroh_proto::{
-    ChatEntry, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, PROTO_VERSION, RoomKind, Row,
-    SessionInfo,
+    ChatEntry, CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, Oid,
+    PROTO_VERSION, RoomKind, Row, SessionInfo,
 };
 use tokio::sync::mpsc;
 
@@ -72,8 +74,9 @@ pub(crate) enum GuestEvent {
     Denied(String),
     /// Let in. `host` is the hosting identity, proven for this connection;
     /// `you` is this guest's own endpoint (a Welcome naming anyone else is
-    /// refused).
-    Welcome { kind: RoomKind, you: EndpointId, host: IdentityId },
+    /// refused). `conn` is the connection, for the guest's own SYNC streams
+    /// (`coroh_net::open_sync`); it is closed when the session ends.
+    Welcome { kind: RoomKind, you: EndpointId, host: IdentityId, conn: iroh::endpoint::Connection },
     /// Chat so far, each entry with whether it checks out.
     History(Vec<(ChatEntry, bool)>),
     /// One chat entry and whether its signature and counter check out.
@@ -92,6 +95,9 @@ pub(crate) enum GuestEvent {
         done: bool,
     },
     Session(SessionInfo),
+    /// What the host shares of its code (already checked against the
+    /// protocol's bounds).
+    Code { grant: CodeGrant, head: Option<Oid>, branch: String },
     /// Removed (kicked, or refused after being let in).
     Kicked(String),
     /// The connection is closed: `None` when it ended cleanly (either side),
@@ -268,7 +274,8 @@ impl Session {
                         conn.endpoint.close().await;
                         return Some(Failure::new(FailKind::UnexpectedFrame, "the host's Welcome names another member as us; disconnected"));
                     }
-                    self.emit(GuestEvent::Welcome { kind, you: self.me, host: host_proof.identity }).await;
+                    self.emit(GuestEvent::Welcome { kind, you: self.me, host: host_proof.identity, conn: conn.conn.clone() })
+                        .await;
                     break (conn, kind);
                 }
                 Some(HostMsg::NeedCode) if code.is_none() => {
@@ -380,6 +387,10 @@ impl Session {
                             Ok(()) => self.emit(GuestEvent::RowHistory { rows, done }).await,
                             Err(e) => break Some(Failure::new(FailKind::BadRows, format!("the host sent bad rows: {e}"))),
                         },
+                        HostMsg::Code { grant, head, branch } => match check_code_frame(kind, grant, head.as_ref(), &branch) {
+                            Ok(()) => self.emit(GuestEvent::Code { grant, head, branch }).await,
+                            Err(e) => break Some(Failure::new(FailKind::BadCode, format!("the host sent a bad code grant: {e}"))),
+                        },
                         _ => {}
                     },
                 },
@@ -422,6 +433,9 @@ pub(crate) enum FailKind {
     HostProof,
     /// The host sent rows outside the protocol's bounds ([`RowGate`]).
     BadRows,
+    /// The host sent a code grant outside the protocol's bounds, or in a
+    /// chat room.
+    BadCode,
     /// A frame that has no place where it came.
     UnexpectedFrame,
 }
@@ -434,6 +448,7 @@ impl FailKind {
             FailKind::Protocol => "the host speaks another protocol version",
             FailKind::HostProof => "the host's identity proof didn't check out",
             FailKind::BadRows => "the host sent rows outside the protocol's bounds",
+            FailKind::BadCode => "the host sent a code grant outside the protocol's bounds",
             FailKind::UnexpectedFrame => "the host sent an unexpected frame",
         }
     }
@@ -457,7 +472,17 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::Rows(_) => "Rows",
         HostMsg::RowHistory { .. } => "RowHistory",
         HostMsg::Session(_) => "Session",
+        HostMsg::Code { .. } => "Code",
     }
+}
+
+/// A `Code` frame: only in a `CoClaude` room, and within the protocol's
+/// bounds.
+fn check_code_frame(kind: RoomKind, grant: CodeGrant, head: Option<&Oid>, branch: &str) -> Result<(), String> {
+    if kind != RoomKind::CoClaude {
+        return Err("code grant in a chat room".into());
+    }
+    coroh_proto::sync::check_code(grant, head, branch).map_err(|e| e.to_string())
 }
 
 /// The row frames of one joined connection, checked against the protocol's
@@ -655,7 +680,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                 Some(GuestEvent::Notice(text)) => lineio::print_notice(&text),
                 // Transcript frames belong to CoClaude rooms, which this
                 // client refused at Welcome: a host sending them is broken.
-                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Session(_)) => {
+                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Session(_) | GuestEvent::Code { .. }) => {
                     if end.is_none() {
                         end = Some(End::Error("unexpected frame from host (transcript rows in a chat room)".into()));
                         // Hang up without a Bye.
@@ -980,5 +1005,16 @@ mod tests {
         // Signed for another room: flagged.
         let mut other = EntryChecker { room: EndpointId([9; 32]), last: HashMap::new() };
         assert!(!other.check(&first));
+    }
+
+    #[test]
+    fn code_frames_are_checked() {
+        let commits = CodeGrant { commits: true, uncommitted: false };
+        assert_eq!(check_code_frame(RoomKind::CoClaude, commits, Some(&[1; 20]), "main"), Ok(()));
+        assert_eq!(check_code_frame(RoomKind::CoClaude, CodeGrant::NONE, None, ""), Ok(()));
+        assert!(check_code_frame(RoomKind::Chat, commits, None, "").is_err(), "no code in a chat room");
+        let uncommitted = CodeGrant { commits: false, uncommitted: true };
+        assert!(check_code_frame(RoomKind::CoClaude, uncommitted, Some(&[1; 20]), "").is_err());
+        assert!(check_code_frame(RoomKind::CoClaude, commits, None, "a\u{1b}b").is_err());
     }
 }

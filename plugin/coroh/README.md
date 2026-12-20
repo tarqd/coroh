@@ -3,8 +3,10 @@
 Share a Claude Code session with other people over [iroh](https://www.iroh.computer/),
 peer to peer. The host types `/coroh share`; people they let in watch the
 conversation from that point on and chat with the host in a pane. Only the
-host's own input ever reaches the host's Claude: a guest cannot reach the
-host's Claude, files or shell.
+host's own input ever reaches the host's Claude. A guest can never reach the
+host's Claude or shell. A guest reaches the host's repository only after the
+host turns code sharing on, only to read, and only through the host's
+daemon, which decides what is served.
 
 coroh is this mod plus a small `coroh` daemon (a Rust binary) that holds the
 room. The mod talks to its own daemon over a private Unix socket. macOS and
@@ -18,13 +20,20 @@ Linux only.
 | `/coroh join <ticket>` | Asks to join someone's room. The pane shows a pairing code to read to the host. |
 | `/coroh lock`, `/coroh unlock` | Host: refuse or allow new requests. |
 | `/coroh kick <name>` | Host: remove the one guest with that name (the pane's Kick buttons do the same by row). |
+| `/coroh code` | Host: share code with the people you let in. The first run shows what would be shared; a second `/coroh code` turns it on. |
+| `/coroh code off` | Host: stop sharing code. |
+| `/coroh worktree` | Guest: move this session into a worktree of your own repository, on a new branch `coroh/<room8>` at your HEAD (`<room8>`: the first 8 characters of the room's id). Only you, typing it, can run it. |
+| `/coroh worktree leave` | Go back from coroh's worktree to where the session was; the worktree stays, with everything in it. |
+| `/coroh worktree discard` | Remove coroh's worktree and its branch. The first run shows what would be lost; a second `/coroh worktree discard` removes it. Only you, typing it, can run it. |
 | `/coroh stop` | Ends this session's room, or leaves one. |
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
-`share`, `join`, `trust`, `install` and `unlock` run only when you type them
-(or from your Remote Control), never from another plugin, a channel or a
-schedule.
+`share`, `join`, `trust`, `install`, `unlock`, `code`, `worktree` and
+`worktree discard` run only when you type them (or from your Remote
+Control), never from another plugin, a channel or a schedule. `lock`,
+`kick`, `stop`, `code off` and `worktree leave` only narrow, end or go
+back, so they run from anywhere.
 
 ## Chat and codes go through the pane
 
@@ -53,11 +62,175 @@ automatically.
   for the room in the pane (two presses), and only from then on.
 - Every text is passed through Claude Code's secret redaction first. That is
   best effort: share only what you would show the people you let in.
-- Guests never get your files, your shell or a way to make your Claude act.
+- Guests never get your shell or a way to make your Claude act, and never
+  your files unless you share code (below).
 
 A guest's own Claude gets three read-only tools over the rows the guest
 already holds (search, recent rows, a summary on the guest's own model),
 only while the guest is in a room.
+
+## Sharing code
+
+Off until you turn it on, for one room. `/coroh code` first answers what
+would be shared: the folder (the repository this session started in, fixed
+when you shared), the branch and commit your checkout is on, how many files
+you have changed and how many of those are new. Nothing is on until you
+type `/coroh code` again in the same room, at least a second and at most
+five minutes later; if your checkout changed in between (another branch or
+commit, other file counts), it shows the new answer instead and waits for
+one more `/coroh code`. The coroh pane's Code section
+shows the folder and has one switch per level (two presses on, one press
+off):
+
+- **Commits**: guests can copy the commits your checkout is on, with their
+  full history, each time they ask (a branch switch changes what they get).
+- **Uncommitted changes**: guests can list the files you have changed
+  (at most 2000 are listed) and read those changes, including **new files
+  that are not tracked yet: they are sent unless an ignore rule
+  (`.gitignore` and the like) excludes them.** A new file over 8 MiB
+  is left out of the snapshot (64 MiB of new files in all), a diff compares
+  files up to 8 MiB a side and reads at most 64 MiB in all, and one answer
+  carries at most 256 KiB of diff text. Ignored files never appear. Some repositories
+  refuse this level (line-ending or filter settings such as
+  `core.autocrlf` or a `filter=lfs` attribute, a sparse index, unmerged
+  files); the pane says why, and the commits level still works.
+
+What a guest gets is read-only: the list, the diffs, and (if it asks for the
+snapshot along with a fetch, with both levels on) a copy of your uncommitted
+work as a commit in its own repository. A guest never gets your ignored files,
+your `.git` folder, a path outside the project, or a way to run anything
+here. Submodules are not followed: only the commit each one points to is
+shared, not its contents.
+
+Turning code sharing on needs a key that only the session that shared
+holds, in memory. Any program running as you can read the daemon's token
+(it sits in a 0600 file in coroh's runtime folder), and so can your own
+Claude through its shell: with the token alone it can turn code sharing
+off, or let guests in, but not turn code sharing on. A reload of the mod
+loses the key, so in that room code sharing can then only be turned off;
+`/coroh stop` and `/coroh share` again to turn it on.
+
+Nothing shared as code is checked for secrets or redacted, and there is no
+list of file names that are held back: a `.env` file you have not
+committed and not ignored is an untracked file and is sent. Check the count
+of new files the first `/coroh code` shows.
+
+When a guest copies your uncommitted work, coroh saves a snapshot commit
+under `refs/coroh/<room>/wip` in your repository, and removes it when the
+room ends (or, if coroh was killed, at your next `/coroh share` in that
+repository). Nothing else in your repository changes: not your branches,
+HEAD or index. While it exists, `git log --all` and `git for-each-ref` show
+it, and **`git push --mirror` would send it** (as it would any ref under
+`refs/coroh/`); a plain `git push` of your branches does not.
+
+Code sharing follows admission, not the lock: anyone you let in, now or
+later, can use what is on, and guests you already let in can come back
+without asking again unless you kick them or lock the room. Locking stops
+new joins; it does not stop code sharing for guests already in, so use
+the switches or `/coroh code off`. Each level stands as a warning line at
+the top of the pane while it is on, and the Code section lists what guests
+recently copied or read. It all ends with the room.
+
+As a guest, your Claude gets up to three more tools while the host shares
+code: `code_changes` and `code_diff` read the host's uncommitted changes
+(while that level is on), and `code_fetch` copies the host's commits into
+your own repository as `refs/coroh/<room>/host` (while commits are on and
+this session is in a git repository: a full clone of the same project, not
+shallow or partial). That ref is private to coroh but stays after the room
+ends; like the host's, `git push --mirror` would send it, and `git
+update-ref -d` removes it. Nothing is merged or checked out. The pane's Code
+section shows the host's checkout, whether your last fetch is behind it,
+and which project settings the fetched commits change.
+
+`/coroh worktree` moves a guest's session, while in a room, into a new
+worktree of the guest's own repository (under the plugin's data folder, on
+a branch `coroh/<room8>`, starting at the guest's own HEAD), so the guest's Claude can work beside the host's
+without touching the guest's checkout. Nothing of the host's is checked
+out there; fetched commits are visible from it because the repository is
+shared. The worktree holds committed files only: uncommitted edits stay in
+the original folder. A session in a linked worktree moves too, starting
+from that worktree's HEAD. A session that is already in a worktree session
+of Claude Code's own is not moved. After the move, your own shell (`!`
+commands) and the desktop app's Changes panel may still be in the old
+folder: the answer and the pane give the `cd` command. Here `<room8>` is the
+first 8 characters of `<room>`, the room's 16-character id in
+`refs/coroh/<room>/…`: for `refs/coroh/0123456789abcdef/host` the worktree
+is `coroh-01234567` on branch `coroh/01234567`.
+
+The worktree is yours. When the room ends the session stays in it, and the
+pane says how to go back (`/coroh worktree leave`, which keeps it). When you
+quit inside it, a worktree with nothing of its own (no changes, no commits)
+is removed with its branch; one with work is kept, after Claude Code asks,
+and the next start names where it is. Commits count wherever the worktree
+keeps them: on its checkout, on `coroh/<room8>` after you switched or
+detached away from it, or on refs private to that worktree
+(`refs/worktree/`, `refs/bisect/`). **Ignored files are not counted**, as
+with `git worktree remove`: a worktree whose only new files are ignored
+(build output, but also an ignored `.env.local` or notes folder) counts as
+having nothing of its own, and quitting removes them with it. Start Claude
+Code in your repository with `--worktree coroh-<room8>` (or `--resume <id>
+--worktree coroh-<room8>`) to open it again. coroh removes work only when
+you type `/coroh worktree discard` twice inside the worktree, and the first
+one counts what would be lost: Claude's own ExitWorktree, and the quit
+dialog's Remove, keep a worktree that holds work. coroh only ever removes
+worktrees it made, under its data folder.
+
+One Claude Code session at a time works in a worktree. While a session is
+in it, another session's `/coroh worktree` or `--worktree coroh-<room8>` is
+refused, its start names the worktree as in use instead of offering to
+open it, and nothing that session does (its quit, or a discard) removes
+it. Leaving lets go of it, and so does the session ending, however it
+ends. If making the worktree is cut off part way (Claude Code killed, or
+the run stopped at its time limit on a very large repository), the next
+`/coroh worktree` for that room clears what was made and starts over, and
+the next start removes it and says so.
+
+### Limits
+
+- **Pack size.** coroh makes packs without searching for new deltas, so a pack
+  can be several times the size git would make for a long history. A pack
+  over 512 MiB is refused ("too big"), and the packs one room's fetches keep
+  add up to at most 1 GiB per room on the guest's disk; past that a fetch
+  answers that the room's limit is reached. A very large history may not fit.
+  An accepted pack stays on disk until the guest runs `git gc`, even once a
+  later fetch leaves it unused.
+- **Slow links.** A guest that takes a pack slower than 16 KiB a second (after
+  30 seconds of waiting on it) is cut off, and so is one that goes silent for
+  30 seconds. A fetch is a job of its own on the guest that goes on after the
+  tool call stops waiting (the tool waits up to 5 minutes, then says it is
+  still running). Nobody has measured this over a relay or a slow link.
+- **The same repository.** A guest's fetch is refused, with nothing
+  downloaded, if its repository does not contain the host's HEAD, one of its
+  root commits or a sparse sample of its ancestors. The check is by shared
+  history, never by remote URL, and it is not a gate: a guest that knows one
+  commit id of your history passes it, and you have already agreed to share
+  your history with everyone you let in.
+- **Not supported.** Shallow and partial clones and SHA-256 repositories
+  (neither side), a session in a folder that is not the top of a repository
+  (the host's, at share), submodule contents, LFS objects (a pointer file is
+  committed text; the objects are not sent), and a guest whose session has no
+  folder in a repository: it joins, chats and reads the host's changes, but
+  cannot fetch commits and `/coroh worktree` has nothing to copy. A clone
+  coroh would make for such a guest, and a guest offering work back to the
+  host, are not built.
+- **Your repository's own settings.** coroh reads your repository's
+  configuration when you share and again when `.git/config` (or your user or
+  system git config) changes. A change in a file that config pulls in with
+  `include.path` is not noticed: share again.
+- **Two sessions on one machine.** Two guest sessions of the same room, in one
+  repository, share one snapshot ref (`refs/coroh/<room>/host-wip`): when one
+  leaves, the other's is removed until its next fetch.
+- **What has not been tried.** Linux and a relay: every test ran on one Mac
+  over loopback. The desktop app is
+  untested: see `docs/phase3-desktop-checklist.md`.
+
+### What a guest's tools return
+
+What a guest's own tools return is framed. Commits a guest copies are not:
+once they are in the guest's repository, the guest's Claude reads them with
+its own git, unframed, like a colleague's branch. If the guest merges or
+checks them out, the host's `.claude/` settings and hooks, `.mcp.json`,
+`CLAUDE.md` and `CLAUDE.local.md` become live in the guest's session.
 
 ## When a connection drops
 

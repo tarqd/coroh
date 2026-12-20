@@ -10,29 +10,51 @@
 //! Exposure notices ([`Exposure`]) are feed `notice`s with `exposure: true`
 //! and a `code`, and stand in [`Mirror::exposure`] (one entry per code, the
 //! newest `ts`) until what they announce is undone or the room ends.
+//!
+//! Code sharing ([`set_grant`], [`sync_host`](super::sync_host)): the
+//! room's grant, mirrored with the host's HEAD and branch for `/v1/state`;
+//! each level turned on puts up its exposure notice (`code_commits`,
+//! `code_uncommitted`) and turning it off takes it down. While `commits` is
+//! on, HEAD is read every [`HEAD_POLL`] and handed to the room, which tells
+//! guests when it changes. Every `HostMsg::Code` the room broadcasts becomes
+//! a `code` feed event with the host's own HEAD and branch. Ending the role
+//! deletes the room's snapshot ref (`refs/coroh/<room>/wip`) and its ledger
+//! entry, after the room's transfers are cut.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::{
-    ChatEntry, ChatKind, EndpointId, HostMsg, IdentityId, JoinRequest, Member, Role, RoomKind,
-    SessionInfo, SessionStatus,
+    ChatEntry, ChatKind, CodeGrant, EndpointId, HostMsg, IdentityId, JoinRequest, Member, Role,
+    RoomKind, SessionInfo, SessionStatus,
 };
-use coroh_room::{HostAction, HostActionError, KnownPeer, RowDraft, RowsError, RowsOutcome};
+use coroh_room::{
+    HostAction, HostActionError, KnownPeer, RoomInput, RowDraft, RowsError, RowsOutcome,
+};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::feed::{Feed, event};
 use super::store::ChatStore;
-use crate::host::{self, HostHandle, HostSetup, LoopIn, RoomSnapshot};
+use super::sync_host::{Code, Head};
+use crate::host::{self, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
 use crate::identity;
 
 /// Exposure notice texts (each widens what guests can read).
 pub(crate) const SHARED: &str = "sharing this session: anyone you admit can read this conversation from this point on, including the rest of a turn that is running now";
 pub(crate) const ADMITTED: &str =
     "a guest was let in: they can read this conversation since you started sharing";
+/// [`ADMITTED`] while any code sharing level is on.
+pub(crate) const ADMITTED_CODE: &str = "a guest was let in: they can read this conversation since you started sharing, and the code you share";
+pub(crate) const CODE_COMMITS: &str =
+    "guests can copy the commits your checkout is on, with their history, each time they ask";
+pub(crate) const CODE_UNCOMMITTED: &str = "guests can list and read your uncommitted changes, including new files that .gitignore does not exclude; they are not checked for secrets";
+
+/// How often HEAD is read while `commits` is shared.
+pub(crate) const HEAD_POLL: Duration = Duration::from_secs(5);
 pub(crate) const UNLOCKED: &str =
     "the room is unlocked: anyone with the ticket can ask to join again";
 pub(crate) const TOOL_RESULTS: &str = "tool results are now shared with guests";
@@ -42,30 +64,40 @@ pub(crate) const TOOL_RESULTS: &str = "tool results are now shared with guests";
 pub(crate) enum Exposure {
     /// `POST /v1/share` succeeded; stands until the room ends.
     Shared,
-    /// `POST /v1/admit` succeeded; stands until the room ends.
-    Admitted,
+    /// `POST /v1/admit` succeeded; stands until the room ends. `true`:
+    /// while code was shared (the text says so).
+    Admitted(bool),
     /// The room went from locked to unlocked; stands until it is locked.
     Unlocked,
     /// Tool results went from off to on; stands until they are turned off.
     ToolResults,
+    /// Code sharing's `commits` level went on; stands until it goes off.
+    CodeCommits,
+    /// Code sharing's `uncommitted` level went on; stands until it goes off.
+    CodeUncommitted,
 }
 
 impl Exposure {
     pub fn code(self) -> &'static str {
         match self {
             Exposure::Shared => "shared",
-            Exposure::Admitted => "admitted",
+            Exposure::Admitted(_) => "admitted",
             Exposure::Unlocked => "unlocked",
             Exposure::ToolResults => "tool_results",
+            Exposure::CodeCommits => "code_commits",
+            Exposure::CodeUncommitted => "code_uncommitted",
         }
     }
 
     pub fn text(self) -> &'static str {
         match self {
             Exposure::Shared => SHARED,
-            Exposure::Admitted => ADMITTED,
+            Exposure::Admitted(false) => ADMITTED,
+            Exposure::Admitted(true) => ADMITTED_CODE,
             Exposure::Unlocked => UNLOCKED,
             Exposure::ToolResults => TOOL_RESULTS,
+            Exposure::CodeCommits => CODE_COMMITS,
+            Exposure::CodeUncommitted => CODE_UNCOMMITTED,
         }
     }
 }
@@ -87,6 +119,10 @@ pub(crate) struct Mirror {
     pub session: SessionInfo,
     pub row_seq: u64,
     pub last_row: Option<([u8; 16], u16)>,
+    /// The room's code grant.
+    pub grant: CodeGrant,
+    /// The host's HEAD and branch, as last read.
+    pub head: Head,
 }
 
 impl Mirror {
@@ -116,6 +152,16 @@ pub(crate) struct HostCtl {
     /// Held across a `/v1/session` round trip, so the exposure it decides on
     /// follows the order the room applied the changes in.
     session_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The same for `/v1/sync/grant`.
+    grant_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The repository the share named, or why there is none.
+    pub code: Code,
+    /// The key the share was made with (`grant_key`): turning a code level
+    /// on needs it, turning one off does not. Only the client that shared
+    /// holds it (the mod, in memory); it is in no answer, no state, no file
+    /// and no log, so the token the info file gives every process of this
+    /// user is not enough to widen the grant. `None`: no level can go on.
+    pub grant_key: Option<Arc<str>>,
 }
 
 impl HostCtl {
@@ -130,9 +176,11 @@ pub(crate) struct HostRole {
     pub ctl: HostCtl,
     handle: Option<HostHandle>,
     pump: tokio::task::JoinHandle<()>,
+    head_poll: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// Open the room: the default identity, approval, `CoClaude`.
+/// Open the room: the default identity, approval, `CoClaude`, with the
+/// repository the share named and its grant key ([`HostCtl::grant_key`]).
 /// `on_end` is called if the room loop ends by itself.
 pub(crate) async fn start(
     feed: Arc<Feed>,
@@ -140,6 +188,7 @@ pub(crate) async fn start(
     anchor: Option<String>,
     no_relay: bool,
     guest_queue_bytes: usize,
+    (code, grant_key): (Code, Option<String>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
     let me_id = identity::resolve(None, None)?;
@@ -169,8 +218,22 @@ pub(crate) async fn start(
         ticket_file: None,
         kind: RoomKind::CoClaude,
         guest_queue_bytes,
+        sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
+        sync_server: code
+            .host()
+            .map(|h| h.clone() as Arc<dyn SyncServer>),
+        sync_idle: coroh_proto::sync::IDLE,
+        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
+        sync_min_rate: host::SYNC_MIN_RATE,
     })
     .await?;
+    if let Some(h) = code.host() {
+        h.set_room(handle.me);
+    }
+    let head = match code.host() {
+        Some(h) => read_head(h).await,
+        None => Head::default(),
+    };
     let snap = snapshot(&handle.loop_tx)
         .await
         .context("reading the new room")?;
@@ -184,7 +247,12 @@ pub(crate) async fn start(
         session: snap.session,
         row_seq: snap.row_seq,
         last_row: snap.last_row,
+        grant: CodeGrant::NONE,
+        head: head.clone(),
     }));
+    if code.host().is_some() {
+        let _ = handle.loop_tx.send(LoopIn::Input(head_input(&head)));
+    }
     let chat = Arc::new(Mutex::new(ChatStore::default()));
     let ctl = HostCtl {
         loop_tx: handle.loop_tx.clone(),
@@ -196,14 +264,133 @@ pub(crate) async fn start(
         anchor,
         feed: feed.clone(),
         session_lock: Default::default(),
+        grant_lock: Default::default(),
+        code: code.clone(),
+        grant_key: grant_key.map(Arc::from),
     };
     let host_rx = handle.take_host_rx();
     let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, handle.me, on_end));
+    let head_poll = code.host().is_some().then(|| tokio::spawn(poll_head(ctl.clone())));
     Ok(HostRole {
         ctl,
         handle: Some(handle),
         pump,
+        head_poll,
     })
+}
+
+/// HEAD and its branch, read off the runtime.
+pub(crate) async fn read_head(h: &Arc<super::sync_host::CodeHost>) -> Head {
+    let h = h.clone();
+    tokio::task::spawn_blocking(move || h.head())
+        .await
+        .unwrap_or_default()
+}
+
+fn head_input(head: &Head) -> RoomInput {
+    RoomInput::HostHead {
+        head: head.head,
+        branch: head.branch.clone().unwrap_or_default(),
+    }
+}
+
+/// Keep the mirror's HEAD fresh, and the room's (which tells guests). The
+/// mirror is only ever set here, so it always equals what the room was
+/// last told.
+pub(crate) fn note_head(ctl: &HostCtl, head: Head) {
+    let changed = {
+        let mut m = ctl.mirror.lock().unwrap();
+        std::mem::replace(&mut m.head, head.clone()) != head
+    };
+    if changed {
+        let _ = ctl.loop_tx.send(LoopIn::Input(head_input(&head)));
+    }
+}
+
+/// While `commits` is shared, read HEAD every [`HEAD_POLL`].
+async fn poll_head(ctl: HostCtl) {
+    let Some(h) = ctl.code.host().cloned() else {
+        return;
+    };
+    loop {
+        tokio::time::sleep(HEAD_POLL).await;
+        let commits = {
+            let m = ctl.mirror.lock().unwrap();
+            if m.ended {
+                return;
+            }
+            m.grant.commits
+        };
+        if commits {
+            note_head(&ctl, read_head(&h).await);
+        }
+    }
+}
+
+/// Why `POST /v1/sync/grant` refused to turn a level on: a fixed reason
+/// code (`open_room`, a `coroh_git::Unavailable` or `Refusal` code).
+pub(crate) type GrantRefused = &'static str;
+
+/// Merge the given levels into the room's code grant; `Err` if the room
+/// loop is gone. Turning a level on is refused when the repository can't
+/// be shared (or, for `uncommitted`, when that level is refused there now),
+/// or the room is not one where the host admits every guest. Each level
+/// going on puts up its exposure notice; going off takes it down.
+pub(crate) async fn set_grant(
+    ctl: &HostCtl,
+    commits: Option<bool>,
+    uncommitted: Option<bool>,
+) -> Result<std::result::Result<CodeGrant, GrantRefused>> {
+    let _order = ctl.grant_lock.lock().await;
+    let before = ctl.mirror.lock().unwrap().grant;
+    let want = CodeGrant {
+        commits: commits.unwrap_or(before.commits),
+        uncommitted: uncommitted.unwrap_or(before.uncommitted),
+    };
+    if want.widens(before) {
+        let h = match &ctl.code {
+            Code::Available(h) => h.clone(),
+            Code::Unavailable(u) => return Ok(Err(u.code())),
+        };
+        let check = h.clone();
+        let refused = tokio::task::spawn_blocking(move || check.check_uncommitted())
+            .await
+            .map_err(|e| anyhow!("checking the repository: {e}"))?;
+        match refused {
+            Err(u) => return Ok(Err(u.code())),
+            Ok(Some(r)) if want.uncommitted && !before.uncommitted => return Ok(Err(r.code())),
+            Ok(_) => {}
+        }
+        if want.commits {
+            // Before the grant, so the room's `Code` carries it.
+            note_head(ctl, read_head(&h).await);
+        }
+    }
+    match action(ctl, HostAction::CodeGrant(want)).await? {
+        Ok(()) => {}
+        Err(HostActionError::OpenRoom) => return Ok(Err("open_room")),
+        Err(e) => return Err(anyhow!("the room refused the grant: {e}")),
+    }
+    let mut on = Vec::new();
+    {
+        let mut m = ctl.mirror.lock().unwrap();
+        m.grant = want;
+        for (level, was, now) in [
+            (Exposure::CodeCommits, before.commits, want.commits),
+            (Exposure::CodeUncommitted, before.uncommitted, want.uncommitted),
+        ] {
+            let standing = m.exposure.iter().any(|(x, _)| *x == level);
+            if !now {
+                m.exposure.retain(|(x, _)| *x != level);
+            } else if !was || !standing {
+                on.push(level);
+            }
+        }
+    }
+    for x in on {
+        ctl.expose(x);
+    }
+    Ok(Ok(want))
 }
 
 impl HostRole {
@@ -216,8 +403,15 @@ impl HostRole {
             m.exposure.clear();
         }
         self.pump.abort();
+        if let Some(p) = self.head_poll.take() {
+            p.abort();
+        }
         if let Some(h) = self.handle.take() {
             h.shutdown().await;
+        }
+        // Transfers are cut; now the room's snapshot ref goes.
+        if let Some(h) = self.ctl.code.host().cloned() {
+            let _ = tokio::task::spawn_blocking(move || h.end_room()).await;
         }
     }
 }
@@ -314,7 +508,7 @@ pub(crate) async fn refresh(ctl: &HostCtl) {
 fn expose(feed: &Feed, mirror: &Mutex<Mirror>, x: Exposure) {
     {
         let mut m = mirror.lock().unwrap();
-        m.exposure.retain(|(y, _)| *y != x);
+        m.exposure.retain(|(y, _)| y.code() != x.code());
         m.exposure.push((x, crate::lineio::now_ms()));
     }
     feed.push(exposure_event(x));
@@ -364,6 +558,14 @@ async fn pump(
             HostMsg::Notice(text) => {
                 feed.push(event("notice", json!({ "text": text })));
             }
+            HostMsg::Code { grant, .. } => {
+                let ev = {
+                    let mut m = mirror.lock().unwrap();
+                    m.grant = grant;
+                    code_event(grant, &m.head)
+                };
+                feed.push(ev);
+            }
             // No row or session events on the host feed (the module doc);
             // typing isn't fed.
             _ => {}
@@ -379,6 +581,22 @@ async fn pump(
         feed.push(event("ended", json!({ "reason": "room_closed" })));
         on_end();
     }
+}
+
+/// The `code` feed event: the grant, and the host's own HEAD and branch.
+fn code_event(grant: CodeGrant, head: &Head) -> serde_json::Map<String, Value> {
+    event(
+        "code",
+        json!({
+            "grant": grant_json(grant),
+            "head": head.head.map(hex::encode),
+            "branch": head.branch,
+        }),
+    )
+}
+
+pub(crate) fn grant_json(g: CodeGrant) -> Value {
+    json!({ "commits": g.commits, "uncommitted": g.uncommitted })
 }
 
 /// An exposure notice event: something now lets guests read more.

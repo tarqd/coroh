@@ -14,6 +14,8 @@
 //! - `coroh bridge watch` (hidden): a client of a daemon's feed, printing
 //!   its events as JSON lines on stdout; the mod's third feed transport
 //!   (`bridge.rs`).
+//! - `coroh workspace add|status|release`: one-shot runs for the guest's
+//!   worktree, JSON on stdout (`workspace.rs`).
 //!
 //! Line mode is the interim interface: the Claude Code mod becomes the
 //! interface in Phase 2 (docs/co-clauding-plan.md). The binary never
@@ -28,6 +30,7 @@ mod host;
 mod identity;
 mod keyfile;
 mod lineio;
+mod workspace;
 
 use std::path::PathBuf;
 
@@ -70,6 +73,9 @@ enum Cmd {
     Bridge(BridgeArgs),
     /// The per-session daemon the Claude Code mod talks to: `start`, `stop`.
     Daemon(daemon::DaemonArgs),
+    /// A guest's own worktree for a room: `add`, `status`, `release` (JSON
+    /// on stdout; run by the Claude Code mod).
+    Workspace(workspace::WorkspaceArgs),
 }
 
 #[derive(clap::Args)]
@@ -259,6 +265,7 @@ async fn main() -> Result<()> {
         Cmd::Id(a) => run_id(a),
         Cmd::Room(a) => run_room(a),
         Cmd::Peer(a) => run_peer(a),
+        Cmd::Workspace(a) => workspace::run(a),
     }
 }
 
@@ -366,6 +373,28 @@ mod tests {
             &["coroh", "bridge", "--socket", "/s", "watch", "--token-file", "/t.json"],
             &["coroh", "bridge", "invite", "--socket", "/s", "--token-file", "/t.json"],
             &["coroh", "bridge", "tail", "--socket", "/s", "--token-file", "/t.json"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} parsed");
+        }
+    }
+
+    #[test]
+    fn workspace_argv_parses() {
+        for argv in [
+            &["coroh", "workspace", "add", "--data-dir", "/d", "--name", "coroh-0123abcd", "--from", "/r"][..],
+            &["coroh", "workspace", "status", "--data-dir", "/d", "--name", "n"],
+            &["coroh", "workspace", "release", "--data-dir", "/d", "--name", "n", "--path", "/d/wt/n"],
+            &["coroh", "workspace", "release", "--data-dir", "/d", "--name", "n", "--path", "/d/wt/n", "--discard"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} refused");
+        }
+        for argv in [
+            // Every path flag is required: nothing is guessed.
+            &["coroh", "workspace", "add", "--data-dir", "/d", "--name", "n"][..],
+            &["coroh", "workspace", "add", "--name", "n", "--from", "/r"],
+            &["coroh", "workspace", "release", "--data-dir", "/d", "--name", "n"],
+            &["coroh", "workspace", "status", "--name", "n"],
+            &["coroh", "workspace", "remove", "--data-dir", "/d", "--name", "n"],
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} parsed");
         }

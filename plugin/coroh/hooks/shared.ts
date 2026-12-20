@@ -5,16 +5,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohLink, CorohRoomView, CorohRowView } from '../types'
+import type { CorohChatLine, CorohGuestCodeView, CorohLink, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-3' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-5' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
 const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-1' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
+const workspace = atom({ plugin: 'coroh', key: 'workspace' } as const, null as CorohWorkspace | null, { shape: 'workspace-1' })
 
 // Every read and write of them goes through these (the validator reads a
 // state reference only in the file that makes it). A read while a render
@@ -45,6 +46,13 @@ export function getLink($: $T) {
 }
 export function setLink($: $T, fn: (v: CorohLink | null) => CorohLink | null) {
   return update($, link, fn)
+}
+/** The guest's repository and worktree move (workspace.ts); kept across a reload. */
+export function getWorkspace($: $T) {
+  return read($, workspace)
+}
+export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorkspace | null) {
+  return update($, workspace, fn)
 }
 
 /** The pane's id. */
@@ -95,6 +103,25 @@ export type Conn = {
 export type Mode = undefined | 'off' | 'host' | 'guest'
 
 /**
+ * What `/coroh worktree` arms the `vcs.isolate` hook with (workspace.ts),
+ * for one EnterWorktree call; the hook writes back what it made or why it
+ * refused.
+ */
+export type Armed = {
+  name: string
+  bin: string
+  dataDir: string
+  /** This Claude Code process (`CLAUDE_PID`), which then holds the copy; absent when the engine gave none. */
+  pid?: string
+  /** The folders an ask may come from: the recorded repository and, for a linked worktree, that worktree. */
+  folders: string[]
+  made?: { path: string; branch: string; revision: string; from: string }
+  /** The copy was already there (coroh kept it for this room): nothing was made. */
+  existing?: boolean
+  refused?: string
+}
+
+/**
  * This load's memory. `mode` undefined means not looked at yet: every hook
  * runs `init` first, which reads only `link` from $.state.
  */
@@ -123,6 +150,52 @@ export const S: {
    * second press in the next.
    */
   pendingToolResults: boolean
+  /**
+   * The first step of `/coroh code` (code.ts): the room it was asked in (its
+   * ticket) and whether its consent offered the uncommitted level too. Only
+   * the person's own run sets it; the next `/coroh code` from the person in
+   * the same room is the second step. Any other `/coroh` verb, any change to
+   * the grant and every room boundary drop it. `at` is when it was asked
+   * (`$.clock`) and `seen` the preview it showed: the second step counts
+   * only from one second to five minutes after `at`, and only if the
+   * preview is still `seen` (code.ts).
+   */
+  pendingCode: { room: string; uncommitted: boolean; at: number; seen: string } | undefined
+  /**
+   * The pending first press of one of the pane's two Code switches, with the
+   * consent it put in the notice line, when, and the preview it showed (the
+   * same lifetime as `pendingCode`). Dropped like `pendingToolResults`.
+   */
+  pendingCodePress: { level: 'commits' | 'uncommitted'; text: string; at: number; seen: string } | undefined
+  /**
+   * The key this load's share was made with (`grant_key` in POST
+   * /v1/share): the daemon turns a code level on only with it. Random per
+   * share, held here only, never in $.state or a file, so the daemon's
+   * token (in its info file, readable by any process of this user, the
+   * host's own Claude included) cannot widen the grant. A reload loses it:
+   * code sharing then can't be turned on in that room (off still works).
+   */
+  grantKey: string | undefined
+  /**
+   * Set only while `/coroh worktree`'s own EnterWorktree call runs, and
+   * cleared in its `finally`: the `vcs.isolate` hook answers nothing else.
+   */
+  pendingMove: Armed | undefined
+  /**
+   * The first step of `/coroh worktree discard` (workspace.ts): the
+   * worktree it was asked for, when (`$.clock`) and what it showed (the
+   * one-shot's status). Only the person's own run sets it; the next
+   * `/coroh worktree discard` from the person, one second to five minutes
+   * later, with the worktree unchanged, is the second step. Any other
+   * `/coroh` run drops it.
+   */
+  pendingDiscard: { name: string; at: number; seen: string } | undefined
+  /**
+   * Set only while the second step's own ExitWorktree call runs, and
+   * cleared in its `finally`: the `vcs.release` hook discards work only for
+   * this name, and only then; it writes back what became of it.
+   */
+  discarding: { name: string; released?: boolean; code?: string } | undefined
 } = {
   mode: undefined,
   conn: undefined,
@@ -132,6 +205,59 @@ export const S: {
   options: { bin_path: '' },
   ticket: undefined,
   pendingToolResults: false,
+  pendingCode: undefined,
+  pendingCodePress: undefined,
+  grantKey: undefined,
+  pendingMove: undefined,
+  pendingDiscard: undefined,
+  discarding: undefined,
+}
+
+/** A fresh share's grant key: 32 random bytes as hex. */
+export function newGrantKey(): string {
+  const bytes = new Uint8Array(32)
+  ;(globalThis as unknown as { crypto: { getRandomValues(a: Uint8Array): Uint8Array } }).crypto.getRandomValues(bytes)
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** The first press of the tool results switch: what it will expose. */
+export const CONFIRM_TOOL_RESULTS =
+  'Guests will also read what tools return (file contents, command output) from now on. Press again to share.'
+
+/**
+ * Any pane action but a switch's own press cancels that switch's pending
+ * first press (and takes its consent out of the notice line). `keep` is the
+ * switch being pressed, whose own press decides what its pending one means.
+ */
+export async function cancelPending($: $T, keep?: 'tool_results' | 'commits' | 'uncommitted'): Promise<void> {
+  const texts: string[] = []
+  if (S.pendingToolResults && keep !== 'tool_results') {
+    S.pendingToolResults = false
+    texts.push(CONFIRM_TOOL_RESULTS)
+  }
+  const press = S.pendingCodePress
+  if (press && keep !== press.level) {
+    S.pendingCodePress = undefined
+    texts.push(press.text)
+  }
+  if (texts.length === 0) return
+  await setRoom($, v => (v && v.notice !== undefined && texts.includes(v.notice) ? { ...v, notice: undefined } : v))
+}
+
+/** Every pending first step and first press goes (a room boundary). */
+export function dropPending(): void {
+  S.pendingToolResults = false
+  S.pendingCode = undefined
+  S.pendingCodePress = undefined
+}
+
+/**
+ * A room view with code sharing gone: no Code section (a host's or a
+ * guest's), and neither code exposure line. Every end path writes this, so no switch outlives its room.
+ */
+export function codeOff(v: CorohRoomView): CorohRoomView {
+  const { code: _code, guestCode: _guestCode, ...rest } = v
+  return { ...rest, exposure: v.exposure.filter(x => x.code !== 'code_commits' && x.code !== 'code_uncommitted') }
 }
 
 /** Sharing or a guest: the mod does anything at all only then. */
@@ -146,17 +272,29 @@ let shownStatus: string | undefined
 
 const GUEST_STATES = ['connecting', 'pending', 'need_code', 'joined', 'ended']
 
+/**
+ * A guest's staleness line (plan §7.3): the host's HEAD against the one
+ * this repository last fetched, while `commits` is on and both are known
+ * and differ. Short hex ids only (checked when kept): no host text.
+ */
+export function staleText(gc: CorohGuestCodeView | undefined): string | undefined {
+  if (!gc?.grant.commits || !gc.hostHead || !gc.fetchedHead || gc.hostHead === gc.fetchedHead) return undefined
+  return `host is at ${gc.hostHead.slice(0, 7)}; you fetched ${gc.fetchedHead.slice(0, 7)}`
+}
+
 /** The status line for a room view: counts and fixed words only. */
 export function statusText(v: CorohRoomView): string {
   if (v.role === 'guest') {
     const state = GUEST_STATES.includes(v.state) ? v.state : 'unknown'
-    return `coroh: watching · ${state}`
+    const stale = v.state === 'joined' ? staleText(v.guestCode) : undefined
+    return stale ? `coroh: watching · ${state} · ${stale}` : `coroh: watching · ${state}`
   }
   const n = v.members.filter(m => m.role === 'guest').length
   const m = v.requests.length
   const parts = [`coroh: sharing`, `${n} guest${n === 1 ? '' : 's'}`, `${m} waiting`]
   if (!v.locked) parts.push('unlocked')
   if (v.session.tool_results) parts.push('tool results shared')
+  if (v.code?.grant.commits || v.code?.grant.uncommitted) parts.push('code shared')
   if (v.capture?.stopped) parts.push('capture stopped')
   return parts.join(' · ')
 }

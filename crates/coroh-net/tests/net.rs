@@ -2,7 +2,11 @@
 
 use std::time::Duration;
 
-use coroh_net::{CorohTicket, GuestConn, HostConn, HostEndpoint, MAX_BIDI_STREAMS, NetOptions, STREAM_REFUSED, dial, peer_id};
+use coroh_net::{
+    CorohTicket, GuestConn, HostConn, HostEndpoint, MAX_BIDI_STREAMS, NetOptions, STREAM_REFUSED, STREAM_SYNC, SYNC_QUEUE,
+    dial, peer_id,
+};
+use coroh_proto::sync::SYNC_BUSY;
 use coroh_proto::{GuestMsg, HostMsg};
 use iroh::endpoint::{ReadError, RecvStream, SendStream, VarInt};
 
@@ -299,12 +303,18 @@ async fn control_flows(guest: &mut GuestConn, hc: &mut HostConn, n: u64) {
 /// The host refused this stream: it stopped our sending half and reset our
 /// receiving half, both with `STREAM_REFUSED`.
 async fn assert_refused(send: &mut SendStream, recv: &mut RecvStream) {
-    let refused = VarInt::from_u32(STREAM_REFUSED);
+    assert_reset_with(send, recv, STREAM_REFUSED).await;
+}
+
+/// The host stopped our sending half and reset our receiving half with
+/// `code`.
+async fn assert_reset_with(send: &mut SendStream, recv: &mut RecvStream, code: u32) {
+    let refused = VarInt::from_u32(code);
     assert_eq!(timed(send.stopped()).await.unwrap(), Some(refused));
     let mut buf = [0u8; 16];
     match timed(recv.read(&mut buf)).await {
         Err(ReadError::Reset(code)) => assert_eq!(code, refused),
-        other => panic!("expected a reset with STREAM_REFUSED, got {other:?}"),
+        other => panic!("expected a reset with code {code}, got {other:?}"),
     }
 }
 
@@ -324,9 +334,9 @@ async fn extra_bidi_stream_is_refused() {
 async fn many_extra_streams_are_refused_while_control_flows() {
     let host = HostEndpoint::bind(local()).await.unwrap();
     let (mut guest, mut hc) = connected(&host, "mallory").await;
-    for i in 0..20u8 {
+    for i in (0..=255u8).filter(|k| *k != STREAM_SYNC) {
         // Far more than MAX_BIDI_STREAMS in total: each refusal gives the
-        // stream credit back.
+        // stream credit back. Every kind but SYNC is refused.
         let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
         send.write_all(&[i, 0xde, 0xad]).await.unwrap();
         assert_refused(&mut send, &mut recv).await;
@@ -346,7 +356,7 @@ async fn silent_stream_is_refused_after_the_timeout_without_holding_up_others() 
     // `silent` never sends a byte, `loud` makes the host see both.
     let (mut silent_tx, mut silent_rx) = timed(guest.conn.open_bi()).await.unwrap();
     let (mut loud_tx, mut loud_rx) = timed(guest.conn.open_bi()).await.unwrap();
-    loud_tx.write_all(&[1]).await.unwrap();
+    loud_tx.write_all(&[2]).await.unwrap();
     assert_refused(&mut loud_tx, &mut loud_rx).await;
 
     // While the silent stream waits out its timeout: this guest's control
@@ -409,6 +419,182 @@ async fn host_holds_at_most_max_bidi_streams() {
     send.write_all(&[9]).await.unwrap();
     assert_refused(&mut send, &mut recv).await;
     control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+// ---------------------------------------------------------------- SYNC streams
+
+/// A SYNC stream reaches `accept_sync` with its peer's id and every byte
+/// after the kind byte still unread; the host answers on it.
+#[tokio::test]
+async fn sync_stream_is_handed_over_unread_past_the_kind_byte() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+    let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
+    send.write_all(&[STREAM_SYNC, 0xaa, 0xbb]).await.unwrap();
+    send.finish().unwrap();
+    let mut s = timed(host.accept_sync()).await.unwrap();
+    assert_eq!(s.peer, guest.me);
+    assert_eq!(format!("{s:?}"), format!("SyncStream {{ peer: {:?}, .. }}", guest.me));
+    let rest = timed(s.recv.read_to_end(64)).await.unwrap();
+    assert_eq!(rest, [0xaa, 0xbb], "the dispatcher read only the kind byte");
+    s.send.write_all(b"answer").await.unwrap();
+    s.send.finish().unwrap();
+    assert_eq!(timed(recv.read_to_end(64)).await.unwrap(), b"answer");
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// One SYNC stream per connection while the host holds it; once it is
+/// dropped, the next one is handed over.
+#[tokio::test]
+async fn a_second_sync_stream_is_busy_while_the_first_is_held() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+    let (mut a_send, _a_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    a_send.write_all(&[STREAM_SYNC]).await.unwrap();
+    let held = timed(host.accept_sync()).await.unwrap();
+
+    let (mut b_send, mut b_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    b_send.write_all(&[STREAM_SYNC, 1, 2, 3]).await.unwrap();
+    assert_reset_with(&mut b_send, &mut b_recv, SYNC_BUSY).await;
+    // Another guest is not affected by this one's slot.
+    let (other, _other_hc) = connected(&host, "bob").await;
+    let (mut o_send, _o_recv) = timed(other.conn.open_bi()).await.unwrap();
+    o_send.write_all(&[STREAM_SYNC]).await.unwrap();
+    let theirs = timed(host.accept_sync()).await.unwrap();
+    assert_eq!(theirs.peer, other.me);
+
+    held.refuse(7);
+    let (mut c_send, _c_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    c_send.write_all(&[STREAM_SYNC]).await.unwrap();
+    let next = timed(host.accept_sync()).await.unwrap();
+    assert_eq!(next.peer, guest.me);
+    control_flows(&mut guest, &mut hc, 1).await;
+    drop((next, theirs));
+    other.endpoint.close().await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// No one reading `accept_sync`: the queue holds SYNC_QUEUE streams, and the
+/// next is refused with SYNC_BUSY.
+#[tokio::test]
+async fn a_full_sync_queue_refuses_with_busy() {
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    // One SYNC stream on each of SYNC_QUEUE + 1 connections; each stream's
+    // fate is reported when the host stops it.
+    let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let mut guests = Vec::new();
+    for i in 0..=SYNC_QUEUE {
+        let (g, hc) = connected(&host, &format!("g{i}")).await;
+        let (mut send, recv) = timed(g.conn.open_bi()).await.unwrap();
+        send.write_all(&[STREAM_SYNC]).await.unwrap();
+        let tx = stopped_tx.clone();
+        let me = g.me;
+        tokio::spawn(async move {
+            let code = send.stopped().await;
+            let _ = tx.send((me, code));
+            drop(recv);
+        });
+        guests.push((g, hc));
+    }
+    // The first refusal can only come once the queue is full.
+    let (busy, code) = timed(stopped.recv()).await.unwrap();
+    assert_eq!(code.unwrap(), Some(VarInt::from_u32(SYNC_BUSY)));
+    let mut queued = Vec::new();
+    for _ in 0..SYNC_QUEUE {
+        queued.push(timed(host.accept_sync()).await.unwrap().peer);
+    }
+    assert!(!queued.contains(&busy));
+    let mut all: Vec<_> = guests.iter().map(|(g, _)| g.me).filter(|p| *p != busy).collect();
+    all.sort();
+    queued.sort();
+    assert_eq!(queued, all, "every other stream was queued");
+    for (g, _) in guests {
+        g.endpoint.close().await;
+    }
+    host.close().await;
+}
+
+/// A SYNC kind byte that never comes: the stream is refused after the
+/// timeout and never handed over.
+#[tokio::test]
+async fn a_silent_stream_is_never_handed_over() {
+    let wait = Duration::from_millis(500);
+    let host = HostEndpoint::bind_with_stream_kind_timeout(local(), wait).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "mallory").await;
+    let (mut silent_tx, mut silent_rx) = timed(guest.conn.open_bi()).await.unwrap();
+    let (mut loud_tx, mut loud_rx) = timed(guest.conn.open_bi()).await.unwrap();
+    loud_tx.write_all(&[0]).await.unwrap();
+    assert_refused(&mut loud_tx, &mut loud_rx).await;
+    assert_refused(&mut silent_tx, &mut silent_rx).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), host.accept_sync()).await.is_err(),
+        "nothing was handed over"
+    );
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// The guest side: `open_sync` writes the kind byte (the host gets the
+/// request right after it), the answer reads back, and every code the host
+/// ends a stream with comes out as its `SyncReset`.
+#[tokio::test]
+async fn open_sync_carries_a_request_and_maps_reset_codes() {
+    use coroh_net::{SyncError, SyncReset, open_sync};
+    use coroh_proto::sync::{SYNC_ABORTED, SYNC_BAD_REQUEST, SYNC_RATE, SYNC_REVOKED, SYNC_TIMEOUT};
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+
+    let mut call = timed(open_sync(&guest.conn)).await.unwrap();
+    timed(call.request(&coroh_proto::SyncReq::Status)).await.unwrap();
+    let mut s = timed(host.accept_sync()).await.unwrap();
+    let req = timed(coroh_proto::codec::read_frame::<coroh_proto::SyncReq, _>(&mut s.recv)).await.unwrap();
+    assert_eq!(req, Some(coroh_proto::SyncReq::Status));
+    s.send.write_all(b"ok").await.unwrap();
+    s.send.finish().unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(timed(call.read(&mut buf)).await.unwrap(), Some(2));
+    assert_eq!(timed(call.read(&mut buf)).await.unwrap(), None, "finished");
+    drop(s);
+
+    let codes = [
+        (STREAM_REFUSED, SyncReset::Refused),
+        (SYNC_BUSY, SyncReset::Busy),
+        (SYNC_REVOKED, SyncReset::Revoked),
+        (SYNC_RATE, SyncReset::Rate),
+        (SYNC_BAD_REQUEST, SyncReset::BadRequest),
+        (SYNC_TIMEOUT, SyncReset::Timeout),
+        (SYNC_ABORTED, SyncReset::Aborted),
+        (99, SyncReset::Other(99)),
+    ];
+    for (code, want) in codes {
+        assert_eq!(SyncReset::from_code(code), want);
+        let mut call = timed(open_sync(&guest.conn)).await.unwrap();
+        let s = timed(host.accept_sync()).await.unwrap();
+        s.refuse(code);
+        assert_eq!(timed(call.read(&mut buf)).await, Err(SyncError::Reset(want)), "{code}");
+        // The send side learns it too (the host stopped it).
+        let mut late = Err(SyncError::Closed);
+        for _ in 0..50 {
+            late = call.request(&coroh_proto::SyncReq::Info).await;
+            if late.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(late, Err(SyncError::Reset(r)) if r == want) || late == Err(SyncError::Closed), "{late:?}");
+    }
+    assert!(SyncReset::Busy.try_again() && SyncReset::Rate.try_again() && !SyncReset::Revoked.try_again());
+
+    // A closed connection.
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.conn.close(0u32.into(), b"bye");
+    assert_eq!(timed(open_sync(&guest.conn)).await.err(), Some(SyncError::Closed));
     guest.endpoint.close().await;
     host.close().await;
 }

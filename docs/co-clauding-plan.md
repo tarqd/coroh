@@ -3,7 +3,10 @@
 Status: Phase 0 and Phase 1 done; Phase 2 built and tested in a terminal
 on Claude Code 2.1.353, with the desktop checklist
 ([phase2-desktop-checklist.md](phase2-desktop-checklist.md)) and the first
-release still to do (results in `DESIGN.md` §9); Phases 3-4 proposed.
+release still to do (results in `DESIGN.md` §9); Phase 3 built and tested
+the same way, with its desktop checklist
+([phase3-desktop-checklist.md](phase3-desktop-checklist.md)) still to do;
+Phase 4 proposed.
 Claims about the Claude Code mod API came from reading the
 generated types for 2.1.353; the ones the design depends on were checked by
 the [Phase 0](#phase-0-probes) probes.
@@ -41,7 +44,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | Trust | Being admitted to a room means being trusted to read. Admission (pairing code, signed identities, kick, lock) is the boundary. |
 | Code sync | Real commits only, on demand, into a private ref on the guest. Nothing is merged or checked out automatically. |
 | Guest workspace | A coroh-made git worktree the guest's session moves into. Writable; it is the guest's own. |
-| Where a guest may join from | A session inside the same repo, or one inside no repo. A session in a different repo is refused. |
+| Where a guest may join from | Anywhere (as built). A session in a different repo, or in none, joins and chats; it cannot fetch commits. |
 | Git implementation | `gix` in the daemon, with our own small "have / want" exchange. No dependency on a git binary. |
 | Port forwarding | Explicit per port, raw TCP over iroh, shown to the guest as `<port>.<room>.coroh.localhost`. |
 | Socket writer | The `ClaudeSocket` delivery adapter is kept, unwired, for a later separate feature (a remote thing writing to a Claude session's socket over iroh). |
@@ -131,32 +134,38 @@ checklist), a real download, a marketplace install, real relays.
 
 ## Phase 3: code sync
 
-1. **Same-repo check** by shared history (the host's root commit or current
-   commit exists in the guest's clone), never by remote URL.
-2. **Guest workspace.** The daemon makes the worktree (same repo) or a fresh
-   clone under coroh's data directory (no repo). The mod supplies it through
-   the `vcs.isolate` hook and moves the session in, per probes 3 and 4. It
-   never writes into a folder coroh did not create. On desktop the
-   person's own `!` shell and the Changes panel do not follow the move
-   (probe 4), so the guest mod tells them to `cd` into the worktree.
-3. **Fetch tool.** The guest names what it has; the host packs the missing
-   objects for its current commit; the guest stores them under a private ref
-   such as `refs/coroh/host`. The result says what changed.
-4. **Peek tools.** List the host's uncommitted files; diff one file. Tracked
-   files are served as is. Untracked files follow the ignore rules and a
-   size cap. Paths are resolved first, and anything that leads outside the
-   project is refused.
-5. **Staleness.** The row above the prompt says when the host has commits
-   the guest has not fetched.
-6. **History.** A guest with no clone gets the current commit without
-   history by default; full history needs the host's approval.
+Built; the details are in `DESIGN.md` (§7 wire v9, §9 results, §10 security,
+§13 tests) and `plugin/coroh/README.md`. What it is:
 
-Not handled at first, and said so in the UI: submodules, LFS, line-ending
-filters.
+1. **Host.** `/coroh code` (two person-only steps) or the pane's switches turn
+   on two levels: `commits` and `uncommitted`. Admitted guests ask the host's
+   daemon over a SYNC stream. Turning a level on also needs a key the sharing
+   mod holds in memory.
+2. **Guest tools.** `code_changes` and `code_diff` read the host's uncommitted
+   changes; `code_fetch` stores the host's commits under a private
+   `refs/coroh/<room>/host` ref after a same-repository check by shared
+   history. Nothing is merged or checked out. The row above the prompt and the
+   pane say when the guest is behind.
+3. **Guest worktree.** `/coroh worktree` makes a worktree of the guest's own
+   repository on branch `coroh/<room8>` at the guest's HEAD, through the
+   `vcs.isolate` hook, and moves the session in. `leave` goes back and
+   `discard` removes it. Desktop's own shell does not follow, so the answer
+   gives a `cd` line (probe 4).
+4. **Limits, said in the UI or the README:** submodules, LFS and line-ending
+   filters, sparse indexes, shallow and partial clones, pack size.
 
-Done when a guest's Claude can fetch the host's commits, see what is
-uncommitted, and work in its own worktree, tested against a hostile client
-that asks for objects and paths it should not get.
+**Deferred**, with no trace on the wire or in the UI:
+
+- **The guest with no folder.** A clone coroh would make for a guest whose
+  session has no repository, and the history choice that went with it
+  ("current commit only, full history on approval") is dropped: if it is built
+  there will be one history mode. It waits for a probe of what the engine does
+  with settings, hooks and `env` in a mod-made clone.
+- **Offering work back.** A guest offering its branch to the host as a ref
+  (it would be protocol v10). It stays under "Later" below.
+
+Not verified: the desktop app, Linux, a relay (see the checklist and
+`DESIGN.md` §14).
 
 ## Phase 4: port forwarding
 
@@ -180,7 +189,10 @@ that asks for objects and paths it should not get.
   iroh, using the parked `ClaudeSocket` adapter. Needs session discovery
   for a Claude that coroh did not launch.
 - Sending work back: a guest's branch offered to the host as a ref, fetched
-  with approval.
+  with approval (deferred from Phase 3; needs its own review, since the host
+  would ingest a guest's pack, and a decision on whether accepting needs the
+  share's key).
+- A guest with no folder: a clone made by coroh (deferred from Phase 3).
 - "Ask the session": a question answered by a fork on the host's model. It
   sees the host's whole context and costs the host, so it needs its own
   gate.

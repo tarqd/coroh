@@ -14,12 +14,22 @@
 //!   once data is sent). The host takes the first bi stream as the control
 //!   stream. It has no kind byte: `Hello`'s frame is its first bytes, so any
 //!   version can still read a refusal (coroh-proto's pinned frames).
-//! - **Later bidi streams** start with one **stream-kind byte**, for later
-//!   phases (code sync, port forwarding). Protocol v8 defines no kinds: the
-//!   host reads the byte (at most [`STREAM_KIND_TIMEOUT`]), then resets the
-//!   send half and stops the receive half with [`STREAM_REFUSED`], whatever
-//!   the byte was. A per-connection task does this, so a hostile stream never
-//!   holds up the control stream or other guests.
+//! - **Later bidi streams** start with one **stream-kind byte**. A
+//!   per-connection dispatcher reads that byte (at most
+//!   [`STREAM_KIND_TIMEOUT`]) and nothing more, so a hostile stream never
+//!   holds up the control stream or other guests:
+//!   - [`STREAM_SYNC`] (protocol v9, code sync): the stream is handed,
+//!     unread past the kind byte, with the peer's id, to a bounded queue
+//!     the host reads with [`HostEndpoint::accept_sync`]. One SYNC stream
+//!     per connection at a time: while one is held (until its
+//!     [`SyncStream`] is dropped), another is reset with
+//!     [`coroh_proto::sync::SYNC_BUSY`], as is one that finds the queue
+//!     full. Whether the peer may use it at all (admitted, a grant on) is
+//!     the host's decision, made before it reads the request. The guest
+//!     opens one with [`open_sync`], which also writes the kind byte, and
+//!     reads how the host ended it as a [`SyncReset`].
+//!   - Every other byte, or none in time: the send half is reset and the
+//!     receive half stopped with [`STREAM_REFUSED`].
 //! - **Explicit limits**: the host's endpoint lets a guest hold at most
 //!   [`MAX_BIDI_STREAMS`] bidi streams open at once (control included) and
 //!   no uni streams: **uni streams are never accepted**. A guest's endpoint
@@ -54,28 +64,34 @@
 //!   lost, so call [`FrameSender::finish`] first (it waits, bounded, for the
 //!   peer to acknowledge everything written).
 //! - [`GuestConn::endpoint`] must outlive the guest's connection.
-//! - The task refusing a guest's later streams holds a connection handle; it
+//! - The task dispatching a guest's later streams holds a connection handle; it
 //!   is tied to [`HostConn::rx`] (the control stream's receiving half) and
 //!   aborted when that is dropped, so it never keeps a connection alive on
 //!   its own. A refused stream frees its slot once the guest closes its
 //!   side; a guest that never does only uses up its own
-//!   [`MAX_BIDI_STREAMS`].
+//!   [`MAX_BIDI_STREAMS`]. A [`SyncStream`] the host holds keeps its
+//!   connection's SYNC slot until it is dropped.
 
 use std::{
     marker::PhantomData,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use coroh_proto::{
     GuestMsg, HostMsg, EndpointId,
     codec::{CodecError, write_frame},
+    sync::SYNC_BUSY,
 };
 use iroh::{
     Endpoint,
     endpoint::{
         Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt,
-        presets,
+        WriteError, presets,
     },
 };
 use iroh_tickets::{ParseError, Ticket};
@@ -93,6 +109,13 @@ pub const ALPN: &[u8] = b"coroh/0";
 pub const MAX_BIDI_STREAMS: u32 = 4;
 /// Application error code the host resets and stops a refused stream with.
 pub const STREAM_REFUSED: u32 = 2;
+/// Stream-kind byte of a code-sync stream (protocol v9; coroh-proto's
+/// [`coroh_proto::sync`] says what it carries).
+pub const STREAM_SYNC: u8 = 1;
+/// SYNC streams (all connections together) waiting for
+/// [`HostEndpoint::accept_sync`]; one past this is refused with
+/// [`SYNC_BUSY`].
+pub const SYNC_QUEUE: usize = 8;
 /// How long the host waits for a later stream's kind byte before refusing
 /// it anyway.
 pub const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -266,7 +289,7 @@ impl<T: serde::Serialize> FrameSender<T> {
 /// Receiving half: reads `T` frames.
 pub struct FrameReceiver<T> {
     stream: RecvStream,
-    /// Host side: the task refusing the connection's later streams. It
+    /// Host side: the task dispatching the connection's later streams. It
     /// holds a connection handle, so it lives only as long as this half.
     _streams: Option<AbortOnDrop>,
     _t: PhantomData<fn() -> T>,
@@ -327,6 +350,7 @@ pub struct HostEndpoint {
     endpoint: Endpoint,
     no_relay: bool,
     incoming: Mutex<mpsc::Receiver<HostConn>>,
+    sync: Mutex<mpsc::Receiver<SyncStream>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -347,11 +371,14 @@ impl HostEndpoint {
     pub async fn bind_with_stream_kind_timeout(opts: NetOptions, kind_timeout: Duration) -> Result<Self, NetError> {
         let endpoint = bind_endpoint(&opts, vec![ALPN.to_vec()], HOST_STREAMS).await?;
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
-        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx, kind_timeout));
+        let (sync_tx, sync_rx) = mpsc::channel(SYNC_QUEUE);
+        let streams = Streams { kind_timeout, sync: sync_tx };
+        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx, streams));
         Ok(Self {
             endpoint,
             no_relay: opts.no_relay,
             incoming: Mutex::new(rx),
+            sync: Mutex::new(sync_rx),
             accept_task,
         })
     }
@@ -409,6 +436,13 @@ impl HostEndpoint {
         self.incoming.lock().await.recv().await
     }
 
+    /// Next SYNC stream a guest opened (see the contract), its kind byte
+    /// read and nothing else. Returns `None` once the endpoint is closed.
+    /// Cancel-safe. Nothing here checks that the peer may use it.
+    pub async fn accept_sync(&self) -> Option<SyncStream> {
+        self.sync.lock().await.recv().await
+    }
+
     pub async fn close(&self) {
         self.endpoint.close().await;
         self.accept_task.abort();
@@ -424,12 +458,20 @@ fn loopback_for(sock: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, sock.port())
 }
 
-async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, kind_timeout: Duration) {
+/// What a connection's stream dispatcher needs.
+#[derive(Clone)]
+struct Streams {
+    kind_timeout: Duration,
+    sync: mpsc::Sender<SyncStream>,
+}
+
+async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, streams: Streams) {
     while let Some(incoming) = endpoint.accept().await {
         let tx = tx.clone();
+        let streams = streams.clone();
         tokio::spawn(async move {
             let remote = incoming.remote_addr();
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming, kind_timeout)).await {
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming, streams)).await {
                 Ok(Ok(conn)) => {
                     debug!(peer = %conn.peer, "guest connected");
                     // Receiver gone = host shutting down; dropping closes it.
@@ -443,7 +485,7 @@ async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, kind_timeou
     debug!("accept loop ended (endpoint closed)");
 }
 
-async fn handshake(incoming: iroh::endpoint::Incoming, kind_timeout: Duration) -> Result<HostConn, NetError> {
+async fn handshake(incoming: iroh::endpoint::Incoming, streams: Streams) -> Result<HostConn, NetError> {
     let conn = incoming
         .await
         .map_err(|e| NetError::Connect(e.to_string()))?;
@@ -460,7 +502,7 @@ async fn handshake(incoming: iroh::endpoint::Incoming, kind_timeout: Duration) -
         .await
         .map_err(|e| NetError::Connect(format!("accept_bi from {peer}: {e}")))?;
     let mut rx = FrameReceiver::new(recv);
-    rx._streams = Some(AbortOnDrop(tokio::spawn(refuse_streams(conn.clone(), peer, kind_timeout))));
+    rx._streams = Some(AbortOnDrop(tokio::spawn(dispatch_streams(conn.clone(), peer, streams))));
     Ok(HostConn {
         peer,
         tx: FrameSender::new(send),
@@ -470,38 +512,111 @@ async fn handshake(incoming: iroh::endpoint::Incoming, kind_timeout: Duration) -
 }
 
 /// Every bidi stream after the control stream: read its kind byte (or give
-/// up after `kind_timeout`), then refuse it (see the contract). Each stream
-/// is handled on its own, so a silent one doesn't delay the next. Ends when
-/// the connection closes.
-async fn refuse_streams(conn: Connection, peer: EndpointId, kind_timeout: Duration) {
-    let mut streams = JoinSet::new();
+/// up after the timeout), then hand it over or refuse it (see the
+/// contract). Each stream is handled on its own, so a silent one doesn't
+/// delay the next. Ends when the connection closes.
+async fn dispatch_streams(conn: Connection, peer: EndpointId, streams: Streams) {
+    let mut tasks = JoinSet::new();
+    // This connection's SYNC slot: set while a handed-over stream is held.
+    let slot = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             accepted = conn.accept_bi() => match accepted {
                 Ok((send, recv)) => {
-                    streams.spawn(refuse_stream(send, recv, kind_timeout));
+                    tasks.spawn(dispatch_stream(send, recv, peer, streams.clone(), slot.clone()));
                 }
                 Err(e) => {
                     debug!(%peer, "no more streams: {e}");
                     break;
                 }
             },
-            // Reap finished refusals so the set stays small.
-            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            // Reap finished dispatches so the set stays small.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
 
-async fn refuse_stream(mut send: SendStream, mut recv: RecvStream, kind_timeout: Duration) {
+async fn dispatch_stream(
+    send: SendStream,
+    mut recv: RecvStream,
+    peer: EndpointId,
+    streams: Streams,
+    slot: Arc<AtomicBool>,
+) {
     let mut kind = [0u8; 1];
-    let kind = match tokio::time::timeout(kind_timeout, recv.read(&mut kind)).await {
+    let kind = match tokio::time::timeout(streams.kind_timeout, recv.read(&mut kind)).await {
         Ok(Ok(Some(1))) => Some(kind[0]),
         _ => None,
     };
-    debug!(?kind, "refusing stream (v8 defines no stream kinds)");
-    let code = VarInt::from_u32(STREAM_REFUSED);
+    if kind != Some(STREAM_SYNC) {
+        debug!(%peer, ?kind, "refusing stream (not a known stream kind)");
+        return refuse(send, recv, STREAM_REFUSED);
+    }
+    if slot.swap(true, Ordering::SeqCst) {
+        debug!(%peer, "refusing a second SYNC stream");
+        return refuse(send, recv, SYNC_BUSY);
+    }
+    let stream = SyncStream { peer, send, recv, _slot: SyncSlot(slot) };
+    match streams.sync.try_send(stream) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(s)) => {
+            debug!(%peer, "SYNC queue full");
+            s.refuse(SYNC_BUSY);
+        }
+        // The host is shutting down.
+        Err(mpsc::error::TrySendError::Closed(s)) => s.refuse(STREAM_REFUSED),
+    }
+}
+
+/// Reset the send half and stop the receive half with `code`.
+fn refuse(mut send: SendStream, mut recv: RecvStream, code: u32) {
+    let code = VarInt::from_u32(code);
     let _ = send.reset(code);
     let _ = recv.stop(code);
+}
+
+/// A code-sync stream a guest opened, its kind byte read and nothing else.
+/// Holding it holds the connection's one SYNC slot; dropping it,
+/// [`refuse`](Self::refuse) or [`release`](Self::release) frees the slot.
+pub struct SyncStream {
+    /// Who opened it (authenticated by QUIC/TLS).
+    pub peer: EndpointId,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    _slot: SyncSlot,
+}
+
+impl SyncStream {
+    /// Reset the send half and stop the receive half with `code`, and free
+    /// the slot.
+    pub fn refuse(self, code: u32) {
+        let SyncStream { send, recv, .. } = self;
+        refuse(send, recv, code);
+    }
+
+    /// Free the connection's SYNC slot and keep the stream. Do it just
+    /// before finishing the send half: the guest sees the end of the
+    /// answer only after the slot is free, so its next SYNC stream is never
+    /// refused as busy because of this one.
+    pub fn release(self) -> (SendStream, RecvStream) {
+        let SyncStream { send, recv, .. } = self;
+        (send, recv)
+    }
+}
+
+impl std::fmt::Debug for SyncStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncStream").field("peer", &self.peer).finish_non_exhaustive()
+    }
+}
+
+/// Frees a connection's SYNC slot when dropped.
+struct SyncSlot(Arc<AtomicBool>);
+
+impl Drop for SyncSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// One accepted guest connection, host's view.
@@ -578,6 +693,132 @@ async fn dial_on(
     // The stream is only announced to the host once data is written.
     tx.send(hello).await?;
     Ok((conn, tx, FrameReceiver::new(recv)))
+}
+
+// ---------------------------------------------------------------- guest SYNC
+
+/// How the host ended a SYNC stream, from the application error code it
+/// reset (or stopped) the stream with. [`STREAM_REFUSED`] and the codes in
+/// [`coroh_proto::sync`] each have a variant; anything else is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncReset {
+    /// [`STREAM_REFUSED`]: not an admitted guest, or nothing is shared; the
+    /// host read no request byte.
+    Refused,
+    /// [`coroh_proto::sync::SYNC_BUSY`]: another SYNC stream of this guest
+    /// is open, or the host's queue is full. Try again shortly.
+    Busy,
+    /// [`coroh_proto::sync::SYNC_REVOKED`]: the grant was narrowed or the
+    /// guest removed while the stream was open.
+    Revoked,
+    /// [`coroh_proto::sync::SYNC_RATE`]: over the per-guest rate. Try
+    /// again shortly.
+    Rate,
+    /// [`coroh_proto::sync::SYNC_BAD_REQUEST`].
+    BadRequest,
+    /// [`coroh_proto::sync::SYNC_TIMEOUT`]: the request was late, or the
+    /// answer stalled (the link too slow).
+    Timeout,
+    /// [`coroh_proto::sync::SYNC_ABORTED`]: the host could not finish a
+    /// pack; what arrived must be thrown away.
+    Aborted,
+    /// A code coroh does not use.
+    Other(u32),
+}
+
+impl SyncReset {
+    pub fn from_code(code: u32) -> Self {
+        use coroh_proto::sync::{SYNC_ABORTED, SYNC_BAD_REQUEST, SYNC_RATE, SYNC_REVOKED, SYNC_TIMEOUT};
+        match code {
+            STREAM_REFUSED => SyncReset::Refused,
+            SYNC_BUSY => SyncReset::Busy,
+            SYNC_REVOKED => SyncReset::Revoked,
+            SYNC_RATE => SyncReset::Rate,
+            SYNC_BAD_REQUEST => SyncReset::BadRequest,
+            SYNC_TIMEOUT => SyncReset::Timeout,
+            SYNC_ABORTED => SyncReset::Aborted,
+            other => SyncReset::Other(other),
+        }
+    }
+
+    /// Whether asking again shortly may work (busy or over the rate).
+    pub fn try_again(self) -> bool {
+        matches!(self, SyncReset::Busy | SyncReset::Rate)
+    }
+}
+
+/// Why a guest's SYNC stream failed. Carries no peer text.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    /// The host reset or stopped the stream with this code.
+    #[error("the host ended the stream ({0:?})")]
+    Reset(SyncReset),
+    /// The connection is gone (or the stream was already closed here).
+    #[error("the connection is closed")]
+    Closed,
+    /// The host finished its side early: before a whole answer arrived.
+    #[error("the answer ended early")]
+    Truncated,
+}
+
+impl From<ReadError> for SyncError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Reset(code) => SyncError::Reset(SyncReset::from_code(code.into_inner() as u32)),
+            _ => SyncError::Closed,
+        }
+    }
+}
+
+impl From<WriteError> for SyncError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::Stopped(code) => SyncError::Reset(SyncReset::from_code(code.into_inner() as u32)),
+            _ => SyncError::Closed,
+        }
+    }
+}
+
+/// A SYNC stream this guest opened on its connection to the host
+/// ([`open_sync`]): one request out, one answer (and for a pack, its bytes)
+/// in. Every failure is a [`SyncError`]: a reset or stop is mapped to its
+/// [`SyncReset`].
+#[derive(Debug)]
+pub struct SyncCall {
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
+
+/// Guest side: open a SYNC stream on `conn` and write its kind byte
+/// ([`STREAM_SYNC`]). Waits while the host's stream limit is reached; put a
+/// bound around it.
+pub async fn open_sync(conn: &Connection) -> Result<SyncCall, SyncError> {
+    let (mut send, recv) = conn.open_bi().await.map_err(|_| SyncError::Closed)?;
+    send.write_all(&[STREAM_SYNC]).await?;
+    Ok(SyncCall { send, recv })
+}
+
+impl SyncCall {
+    /// Write the one request (a length-prefixed postcard frame) and finish
+    /// the send side.
+    pub async fn request(&mut self, req: &coroh_proto::SyncReq) -> Result<(), SyncError> {
+        let frame = coroh_proto::codec::encode(req).map_err(|_| SyncError::Closed)?;
+        self.send.write_all(&frame).await?;
+        // Already closed by the host: the read says how.
+        let _ = self.send.finish();
+        Ok(())
+    }
+
+    /// Read some answer bytes: `Ok(None)` when the host finished its side.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, SyncError> {
+        Ok(self.recv.read(buf).await?)
+    }
+
+    /// Give up on the stream (both halves, code 0).
+    pub fn cancel(mut self) {
+        let _ = self.send.reset(VarInt::from_u32(0));
+        let _ = self.recv.stop(VarInt::from_u32(0));
+    }
 }
 
 /// Convert an iroh public key to a [`EndpointId`].

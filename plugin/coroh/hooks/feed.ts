@@ -23,9 +23,11 @@
 
 
 import { stopCapture } from './capture'
+import { activityOf, addActivity, applyCodeEvent, codeFromState } from './code'
 import { call, helloOk, readState } from './daemon'
 import { guestEnded, guestJoined } from './guest'
-import { KEEP, S, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import { applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
+import { KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
 
@@ -348,6 +350,10 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   const hostName = typeof st?.host?.name === 'string' ? st.host.name : join?.hostName
   const guest = st?.role === 'guest'
   const capture = !guest && kept?.role === 'host' ? kept.capture : undefined
+  // A host's code sharing (code.ts); the activity seen is carried over.
+  const code = guest ? undefined : codeFromState(st?.code, kept?.role === 'host' ? kept.code : undefined)
+  // A guest's view of the host's code sharing (guestcode.ts).
+  const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code) : undefined
   const ended = guest ? endedOf(st?.ended) : undefined
   return {
     role: guest ? 'guest' : 'host',
@@ -366,9 +372,12 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     ...(join ? { join } : {}),
     ...(notice ? { notice } : {}),
     ...(capture ? { capture } : {}),
+    ...(code ? { code } : {}),
+    ...(guestCode ? { guestCode } : {}),
     ...(ended ? { ended } : {}),
     ...(guest && kept?.role === 'guest' && kept.told ? { told: kept.told } : {}),
     ...(guest && kept?.role === 'guest' && kept.tools !== undefined ? { tools: kept.tools } : {}),
+    ...(guest && kept?.role === 'guest' && kept.codeTools !== undefined ? { codeTools: kept.codeTools } : {}),
   }
 }
 
@@ -393,6 +402,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   const got: CorohRowView[] = []
   let endedWith: string | undefined
   let joinSeen = false
+  let codeSeen = false
+  let jobDone = false
   for (const e of fresh) {
     F.cursor = e.n
     switch (e.t) {
@@ -429,7 +440,14 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         edits.push(v => ({ ...v, locked, exposure: locked ? v.exposure.filter(x => x.code !== 'unlocked') : v.exposure }))
         break
       }
-      case 'notice':
+      case 'notice': {
+        // A guest's use of the shared code: an activity line of the Code
+        // section (counts and an identity), never the notice line.
+        const activity = activityOf(e, Date.now())
+        if (activity) {
+          edits.push(addActivity(activity))
+          break
+        }
         if (e.exposure === true && typeof e.code === 'string') {
           const x = { code: str(e.code, 32), text: str(e.text, 300), ts: Date.now() }
           edits.push(v => ({ ...v, exposure: [...v.exposure.filter(y => y.code !== x.code), x] }))
@@ -437,6 +455,29 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           const notice = str(e.text, 300)
           edits.push(v => ({ ...v, notice }))
         }
+        break
+      }
+      case 'code':
+        // The host's grant, HEAD and branch: a host's own (code.ts), or the
+        // host's as a guest hears it (guestcode.ts; the code tools follow).
+        if (S.mode === 'guest') {
+          codeSeen = true
+          edits.push(applyGuestCodeEvent(e))
+        } else {
+          edits.push(applyCodeEvent(e))
+        }
+        break
+      case 'job':
+        // A guest's fetch job: its state, and a finished one's HEAD.
+        if (S.mode === 'guest') {
+          if (e.state === 'done' || e.state === 'failed') jobDone = true
+          edits.push(applyJobEvent(e))
+        }
+        break
+      case 'same_repo':
+        // A guest's same-repository answer (the check at join): the pane
+        // says "different repository" before any fetch is tried.
+        if (S.mode === 'guest') edits.push(applySameRepoEvent(e))
         break
       case 'session': {
         const session = { status: str(e.status, 16) || 'idle', tool_results: e.tool_results === true }
@@ -463,7 +504,11 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
     if (endedWith) break
   }
   if (gen !== F.gen) return 'ok'
+  // A guest's first `code` event with no code view yet (a state read before
+  // the daemon had one): the rest of it (`repo`, `fetched`) is read from /v1/state.
+  const firstCode = codeSeen && !(await getRoom($))?.guestCode
   if (edits.length) await setRoom($, v => (v ? edits.reduce((acc, f) => f(acc), v) : v))
+  if (firstCode && !endedWith) await refreshGuestCode($).catch(() => undefined)
   if (lines.length) await setChat($, list => [...list, ...lines].slice(-KEEP))
   if (got.length) await setRows($, list => mergeRows(list, got))
   if (endedWith) {
@@ -471,6 +516,9 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
     return 'ended'
   }
   if (joinSeen) await guestJoined($).catch(() => undefined)
+  else if (codeSeen) await syncCodeTools($)
+  // A finished fetch: its settings warning, `fetched` and `same_repo` are read from /v1/state.
+  if (jobDone) await refreshGuestCode($).catch(() => undefined)
   await saveLink($)
   return 'ok'
 }
@@ -489,7 +537,8 @@ export async function finishEnded($: $T, reason: string): Promise<void> {
   S.mode = 'off'
   S.conn = undefined
   S.ticket = undefined
-  S.pendingToolResults = false
+  S.grantKey = undefined
+  dropPending()
   await setLink($, () => null)
   const clean = reason.replace(/[^a-z0-9_ -]/gi, '')
   let ended: CorohRoomView['ended']
@@ -499,7 +548,7 @@ export async function finishEnded($: $T, reason: string): Promise<void> {
     ended = (st?.role === 'guest' ? endedOf(st.ended) : undefined) ?? endedOf({ reason: clean })
   }
   await setRoom($, v =>
-    v ? { ...v, state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
+    v ? { ...codeOff(v), state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
   )
 }
 

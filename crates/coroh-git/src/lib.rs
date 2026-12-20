@@ -1,0 +1,173 @@
+//! Every git operation coroh does, with gix and no git binary, and no
+//! networking: callers hand in readers and writers.
+//!
+//! What this crate guarantees, and the tests pin:
+//!
+//! - [`open`] opens exactly the folder it is given. It never searches
+//!   upward, never reads `GIT_DIR`, `GIT_WORK_TREE` or any other `GIT_*`
+//!   variable, and answers a fixed [`Unavailable`] reason for a folder it will
+//!   not serve.
+//! - [`Repo::status`], [`Repo::diff`] and [`Repo::info`] write nothing to
+//!   the repository: not the index, not an object, not a ref.
+//! - Working-tree files are read without following a symbolic link at any
+//!   component, and checked to be the kind of file the walk reported.
+//! - Ref names come only from [`refs`]; nothing here takes a ref name, a
+//!   path to open or an object id to trust from a caller's peer.
+//! - A received pack ([`Repo::ingest`]) is held in a quarantine folder,
+//!   walked in full and checked against [`IngestLimits`]; a refused pack
+//!   leaves no object, no ref and no file behind.
+//!
+//! Each of these is blocking work; the daemon runs it in `spawn_blocking`.
+
+mod diff;
+mod info;
+mod ingest;
+mod ledger;
+mod open;
+mod pack;
+mod read;
+pub mod refs;
+mod snapshot;
+mod status;
+mod summary;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+mod walk;
+pub mod workspace;
+
+#[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
+mod pack_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod workspace_tests;
+
+pub use diff::Diff;
+pub use gix::ObjectId;
+pub use gix::bstr::{BStr, BString};
+pub use info::Info;
+pub use ingest::{FetchedRefs, IngestError, IngestLimits, Quarantined, Rejection};
+pub use ledger::{Role, Sweep, sweep_root};
+pub use open::{Refusal, Repo, Unavailable, open};
+pub use pack::PackBuild;
+pub use refs::{PeerId, RoomId};
+pub use snapshot::{LeftOut, LeftOutReason, Snapshot};
+pub use status::{Entry, State, Status};
+pub use summary::{FetchSummary, is_project_setting};
+
+/// Bounds this crate applies on its own. Those the protocol also has (in
+/// `coroh_proto::sync`) must equal it; coroh-cli's `tests/bounds.rs` pins
+/// each pair.
+pub mod limits {
+    /// Most entries a [`Status`](crate::Status) lists.
+    pub const STATUS_ENTRIES: usize = 2000;
+    /// Most bytes of paths a [`Status`](crate::Status) lists (each entry
+    /// counts its path plus one).
+    pub const STATUS_BYTES: usize = 256 * 1024;
+    /// Longest path listed or read, in bytes.
+    pub const PATH_BYTES: usize = 4096;
+    /// Largest new (untracked) file taken into a snapshot.
+    pub const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    /// Largest total of new files taken into one snapshot.
+    pub const NEW_FILES_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    /// Largest changed tracked file taken into a snapshot. The plan bounds
+    /// only new files; this keeps one huge tracked file from being read
+    /// whole into memory, and such a file is reported like a new one.
+    pub const TRACKED_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    /// Longest symbolic-link target read.
+    pub const LINK_TARGET_BYTES: u64 = 4096;
+    /// Most bytes of diff text in one [`Diff`](crate::Diff).
+    pub const DIFF_BYTES: usize = 256 * 1024;
+    /// Most bytes of diff text one file takes when every changed file is
+    /// asked for (a file asked for alone may use all of [`DIFF_BYTES`]).
+    pub const DIFF_FILE_BYTES: usize = 64 * 1024;
+    /// Largest side of a file (HEAD's blob or the working-tree file) a
+    /// diff reads and compares; a larger one is left out as too large (a
+    /// snapshot still carries a changed tracked file up to
+    /// [`TRACKED_FILE_BYTES`]). Comparing two such files line by line costs
+    /// several times their size in memory, and one diff's text is
+    /// [`DIFF_BYTES`] at most anyway.
+    pub const DIFF_FILE_READ_BYTES: u64 = 8 * 1024 * 1024;
+    /// Most bytes one diff reads in all (both sides of every file); files
+    /// after that are left out as too large together.
+    pub const DIFF_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Most root commits [`Repo::info`](crate::Repo::info) lists.
+    pub const INFO_ROOTS: usize = 8;
+    /// Most first-parent ancestors [`Repo::info`](crate::Repo::info) lists.
+    pub const INFO_ANCESTORS: usize = 64;
+    /// Most commits one [`Repo::info`](crate::Repo::info) walk visits; past
+    /// this, the roots are not listed.
+    pub const INFO_WALK: u64 = 200_000;
+
+    /// Most `haves` a pack build looks at; the rest are ignored.
+    pub const HAVES: usize = 256;
+    /// Most objects one pack may hold (its 12-byte header is checked before
+    /// anything else is read).
+    pub const PACK_OBJECTS: u32 = 2_000_000;
+    /// Default byte cap of a received pack (fetch direction).
+    pub const PACK_BYTES: u64 = 512 * 1024 * 1024;
+    /// Largest single allocation gix may make while indexing a pack.
+    pub const ALLOC_BYTES: usize = 256 * 1024 * 1024;
+    /// Ingest plus walk, wall clock.
+    pub const INGEST_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    /// Tree entries and commit parent links the walk may visit in total.
+    pub const TREE_ENTRIES: u64 = 5_000_000;
+    /// Deepest nesting of trees (the root tree counts as 1).
+    pub const TREE_DEPTH: usize = 1024;
+    /// Longest tree entry name a received pack may carry, in bytes. No file
+    /// system coroh runs on stores a longer one (Linux takes 255 bytes;
+    /// APFS, HFS+ and NTFS 255 UTF-16 units, at most 765 bytes of UTF-8),
+    /// so no checkout could write it, and paths built from such names are
+    /// what a summary of the pack pays for.
+    pub const NAME_BYTES: usize = 1024;
+    /// Most entries in one tree.
+    pub const ENTRIES_PER_TREE: usize = 100_000;
+    /// Largest `.gitmodules` blob accepted.
+    pub const GITMODULES_BYTES: u64 = 1024 * 1024;
+    /// Free disk needed before an ingest starts.
+    pub const DISK_FLOOR: u64 = 128 * 1024 * 1024;
+    /// How often (in bytes received) free disk is checked again.
+    pub const DISK_CHECK_EVERY: u64 = 16 * 1024 * 1024;
+}
+
+/// What can go wrong after a repository was opened.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The uncommitted level is refused in this repository right now.
+    #[error("uncommitted changes can't be shared here ({})", .0.code())]
+    Refused(Refusal),
+    /// HEAD does not name a commit (a repository with no commits yet).
+    #[error("HEAD does not point at a commit yet")]
+    NoHead,
+    /// A diff was asked for a path that is not in the list of changed paths.
+    #[error("that path has no uncommitted changes")]
+    NotChanged,
+    /// The interrupt flag was set.
+    #[error("interrupted")]
+    Interrupted,
+    /// A pack would hold more objects than [`limits::PACK_OBJECTS`].
+    #[error("the pack would be too big")]
+    TooBig,
+    /// An id given to build a pack from is not a commit here.
+    #[error("not a commit: {0}")]
+    NotACommit(ObjectId),
+    /// The repository became shallow or partial after it was opened, so its
+    /// history can't be sent or added to.
+    #[error("history can't be shared here ({0})")]
+    Unavailable(Unavailable),
+    #[error(transparent)]
+    Git(#[from] gix::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl Error {
+    fn git(e: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Error::Git(gix::Error::from_error(e))
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;

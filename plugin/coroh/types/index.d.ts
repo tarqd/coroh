@@ -28,6 +28,77 @@ export type CorohRequest = {
 /** A standing exposure notice: something lets guests read more. */
 export type CorohExposure = { code: string; text: string; ts: number }
 
+/**
+ * One thing a guest did with the code the host shares, from the feed's
+ * activity notices: `fetch` (copied commits, maybe the uncommitted work) or
+ * `read` (listed or read the uncommitted changes). Counts and the guest's
+ * identity only; the pane looks the name up among the members when it draws.
+ */
+export type CorohCodeActivity = {
+  kind: 'fetch' | 'read'
+  /** `fetch`: how many commits were new to the guest. */
+  commits?: number
+  /** `fetch`: whether the uncommitted work went too. */
+  uncommitted?: boolean
+  /** The guest's identity (hex), or empty. */
+  identity: string
+  ts: number
+}
+
+/**
+ * Host only: code sharing as the daemon's /v1/state `code`, the feed's
+ * `code` events and the grant route's answers give it. Host-owned values:
+ * reason codes are fixed words; `root` is the absolute folder shared, drawn
+ * in the pane only.
+ */
+export type CorohCodeView = {
+  /** Whether the session's folder is a repository code can be shared from. */
+  available: boolean
+  /** Why not (`no_repo`, `bare`, `sha256`, `shallow`, `partial`). */
+  reason?: string
+  /** The folder being shared, absolute. */
+  root?: string
+  /** What guests may have now. */
+  grant: { commits: boolean; uncommitted: boolean }
+  /** Why the uncommitted level is refused here now (`filters`, `sparse`, `unmerged`). */
+  uncommittedReason?: string
+  /** HEAD as 40 hex digits, while known. */
+  head?: string
+  /** The branch HEAD is on; absent when detached or unknown. */
+  branch?: string
+  /** The newest activity notices, oldest first, at most 5. */
+  activity: CorohCodeActivity[]
+}
+
+/**
+ * Guest only: the code the host shares, as the guest daemon's /v1/state
+ * `code`, the feed's `code`, `job` and `same_repo` events give it. `hostBranch` and the
+ * settings paths are host text the daemon cleaned: drawn in the pane only,
+ * never in a model request or the status row.
+ */
+export type CorohGuestCodeView = {
+  /** What the host lets guests have now. */
+  grant: { commits: boolean; uncommitted: boolean }
+  /** The host's HEAD as 40 hex digits, while `commits` is on and it is known. */
+  hostHead?: string
+  /** The host's branch, cleaned by the daemon, while `commits` is on. */
+  hostBranch?: string
+  /** The host HEAD the room's refs in this repository name (the last fetch). */
+  fetchedHead?: string
+  /** This session's own repository for a fetch: `ok`, `none`, or why not (`no_repo`, `bare`, `sha256`, `shallow`, `partial`). */
+  repo: string
+  /** Whether this repository has the host's history (absent until checked). */
+  sameRepo?: boolean
+  /** The last fetch job's state. */
+  job?: 'running' | 'done' | 'failed'
+  /**
+   * The last finished fetch's project-settings paths (the daemon's cleaned
+   * list, at most 50) and how many there were; `incomplete` when not every
+   * new commit was checked (no summary, or its paths were cut).
+   */
+  settings?: { paths: string[]; total: number; incomplete?: boolean }
+}
+
 /** The room as the pane draws it. */
 export type CorohRoomView = {
   role: 'host' | 'guest'
@@ -55,6 +126,11 @@ export type CorohRoomView = {
    */
   capture?: { badIds: number; lost: number; stopped: boolean }
   /**
+   * Host only: code sharing (`/coroh code`, the pane's Code section). Gone
+   * on every end path, so no switch outlives its room.
+   */
+  code?: CorohCodeView
+  /**
    * Guest only: why the room ended, from the daemon's /v1/state (`reason`
    * is one of `denied`, `kicked`, `host_closed`, `left`, `failed`, `lease`,
    * `claude_exited`, `signal`; `detail` is the daemon's fixed sentence for
@@ -63,15 +139,23 @@ export type CorohRoomView = {
    */
   ended?: { reason: string; detail?: string }
   /**
-   * Guest only: whether the guest's Claude was told of the join and of the
-   * end (one appended row each, once per room; kept across a reload).
+   * Guest only: whether the guest's Claude was told of the join, of the end
+   * and that the code tools exist (one appended row each, once per room;
+   * kept across a reload).
    */
-  told?: { join: boolean; end: boolean }
+  told?: { join: boolean; end: boolean; code?: boolean }
   /**
    * Guest only: whether this load holds the guest tools (registered while
    * joined): true while any registered tool's dispose has not resolved.
    */
   tools?: boolean
+  /** Guest only: the host's code sharing as this guest sees it. Gone on every end path. */
+  guestCode?: CorohGuestCodeView
+  /**
+   * Guest only: the code tools this load holds (registered by the host's
+   * grant while joined), sorted: a name stays until its dispose resolved.
+   */
+  codeTools?: string[]
 }
 
 /** One chat line. */
@@ -98,6 +182,28 @@ export type CorohRowView = {
   truncated: boolean
 }
 
+/**
+ * Guest only: the repository the join named (`$.session.repo().root`, the
+ * same folder the daemon was given) and, once `/coroh worktree` moved this
+ * session, where to. The guest's own folders, drawn in the pane only; kept
+ * across a reload (the `vcs.isolate` guard reads `repoRoot`).
+ */
+export type CorohWorkspace = {
+  /** The session the record is for. */
+  session: string
+  /** Absent when a move is all that is recorded (a later join named no repository). */
+  repoRoot?: string
+  /** The worktree `coroh workspace add` made and the session moved into. */
+  moved?: {
+    path: string
+    branch: string
+    /** 40 hex: the HEAD it started from. */
+    revision: string
+    /** The folder the session moved from (its uncommitted edits stay there). */
+    from: string
+  }
+}
+
 /** How this session reaches its daemon; non-null exactly while it shares or is a guest. */
 export type CorohLink = {
   socket: string
@@ -116,6 +222,7 @@ declare module 'claude-code' {
       /** Guest only, the last 300. */
       rows: Shaped<CorohRowView[]>
       link: Shaped<CorohLink | null>
+      workspace: Shaped<CorohWorkspace | null>
     }
   }
 }

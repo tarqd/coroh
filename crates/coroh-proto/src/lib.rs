@@ -16,9 +16,11 @@
 //! A [`RoomKind::CoClaude`] room also carries the host's **transcript rows**
 //! ([`Row`], [`HostMsg::Rows`], [`HostMsg::RowHistory`]) and the host
 //! session's state ([`SessionInfo`]); rows are host-sequenced in their own
-//! space, apart from chat. Later phases add code sync and port forwarding
-//! on further QUIC streams (coroh-net's stream contract); no frames for
-//! them exist yet.
+//! space, apart from chat. A `CoClaude` room can also share the host's
+//! code ([`sync`], protocol v9): the grant travels on the control stream
+//! ([`HostMsg::Code`]), requests and answers on their own SYNC streams
+//! (coroh-net's stream contract). Port forwarding (Phase 4) has no frames
+//! yet.
 //!
 //! Compatibility: bump [`PROTO_VERSION`] on any breaking change to these enums
 //! (postcard is not self-describing; variant order matters). Both sides
@@ -32,12 +34,14 @@ use serde::{Deserialize, Serialize};
 
 pub mod codec;
 pub mod crypto;
+pub mod sync;
 pub mod text;
 
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
+pub use sync::{CodeGrant, Oid, SyncReq, SyncResp};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 8;
+pub const PROTO_VERSION: u16 = 9;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -285,6 +289,13 @@ pub enum HostMsg {
     /// `CoClaude` rooms: the host session's state. Sent to a joiner after
     /// `RoomState` and broadcast whenever it changes.
     Session(SessionInfo),
+    /// `CoClaude` rooms: what the host shares of its code. Sent to a joiner
+    /// directly after `Session` when `grant` is not empty, and broadcast
+    /// whenever the grant, or (with `commits` on) HEAD or its branch,
+    /// changes. `head` and `branch` are `None` and empty unless `commits`
+    /// is on ([`sync::check_code`]); `head` is also `None` in a repository
+    /// with no commits yet.
+    Code { grant: CodeGrant, head: Option<Oid>, branch: String },
 }
 
 /// One row of the host's Claude Code transcript, as a `CoClaude` room
@@ -523,6 +534,24 @@ mod tests {
         assert_eq!(b[4], 12);
         assert_eq!(codec::encode(&HostMsg::RowHistory { rows: vec![], done: true }).unwrap()[4], 13);
         assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+    }
+
+    /// v9 appended `Code` after `Session` (14): variant 15, then the grant's
+    /// two flags, the optional 20-byte head and the branch.
+    #[test]
+    fn code_frame_is_pinned() {
+        let m = HostMsg::Code { grant: CodeGrant { commits: true, uncommitted: false }, head: Some([0xcd; 20]), branch: "main".into() };
+        let b = codec::encode(&m).unwrap();
+        let mut want = vec![15, 1, 0, 1];
+        want.extend_from_slice(&[0xcd; 20]);
+        want.extend_from_slice(&[4, b'm', b'a', b'i', b'n']);
+        assert_eq!(&b[4..], &want[..]);
+        assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+        let off = HostMsg::Code { grant: CodeGrant::NONE, head: None, branch: String::new() };
+        assert_eq!(&codec::encode(&off).unwrap()[4..], &[15, 0, 0, 0, 0]);
+        // Everything before it keeps its v8 number.
+        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+        assert_eq!(PROTO_VERSION, 9);
     }
 
     #[test]

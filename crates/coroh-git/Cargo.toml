@@ -1,0 +1,21 @@
+[package]
+name = "coroh-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Hand-written packs (hostile ones included) for other crates' tests.
+testing = []
+
+[dependencies]
+gix = { version = "=0.90.0", features = ["sha1", "status", "worktree-mutation", "dirwalk", "index", "blob-diff", "revision", "max-performance"], default-features = false }
+gix-pack = { version = "=0.77.0", features = ["generate"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

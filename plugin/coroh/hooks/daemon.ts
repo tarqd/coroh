@@ -158,6 +158,50 @@ export function errorCode(r: Reply): string {
   return typeof code === 'string' && /^[a-z_]{1,40}$/.test(code) ? code : `http ${r.status}`
 }
 
+/**
+ * The repository a share or join names to its daemon (DESIGN.md §10 "Code
+ * sharing"): `repo_root` is the engine's own repository for the session
+ * (`$.session.repo()`, the main checkout's root), `work_tree` the working
+ * copy the session is in (`$.vcs.detect`), sent only when it differs (a
+ * linked worktree). Both absolute, else left out. The daemon opens exactly
+ * `repo_root` and takes `work_tree` only when it is one of that
+ * repository's own worktrees, so these select and never widen.
+ */
+export async function repoFolders($: $T): Promise<{ repo_root?: string; work_tree?: string }> {
+  let root: string | undefined
+  try {
+    const repo = await $.session.repo()
+    if (typeof repo?.root === 'string' && repo.root.startsWith('/')) root = repo.root
+  } catch {
+    root = undefined
+  }
+  if (!root) return {}
+  let tree: string | undefined
+  try {
+    const copy = await $.vcs.detect({ path: '.' })
+    if (typeof copy?.root === 'string' && copy.root.startsWith('/')) tree = copy.root
+  } catch {
+    tree = undefined
+  }
+  return tree && tree !== root ? { repo_root: root, work_tree: tree } : { repo_root: root }
+}
+
+/**
+ * The repository a join names to its daemon, for `code_fetch` (DESIGN.md
+ * §10 "Code sharing, guest side"): `repo_root` is the engine's own
+ * repository for the session (`$.session.repo()`, the main checkout's root),
+ * absolute, else left out. Nothing else names it: never a path from the
+ * room, the ticket or the host.
+ */
+export async function guestRepo($: $T): Promise<{ repo_root?: string }> {
+  try {
+    const repo = await $.session.repo()
+    return typeof repo?.root === 'string' && repo.root.startsWith('/') ? { repo_root: repo.root } : {}
+  } catch {
+    return {}
+  }
+}
+
 /** `GET /v1/state`, or undefined when the daemon does not answer. */
 export async function readState($: $T, conn: Conn): Promise<any> {
   try {

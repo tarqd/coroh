@@ -765,7 +765,11 @@ test('ensureDaemon idle: share posts the anchor and opens the pane', async ($, o
   await shared($, w)
   const share = w.calls.find(c => c.path === '/v1/share')
   expect(share?.method).toBe('POST')
-  expect(share?.body).toEqual({ anchor: ANCHOR })
+  const { grant_key: key, ...shareBody } = share?.body ?? {}
+  expect(shareBody).toEqual({ anchor: ANCHOR })
+  // The share's grant key: fresh, random, never in $.state.
+  expect(key).toMatch(/^[0-9a-f]{64}$/)
+  expect(JSON.stringify(w.value('link')) + JSON.stringify(w.value('room'))).not.toContain(key)
   expect(daemonRuns(w)).toEqual(['start'])
   expect(w.opened).toEqual(['coroh'])
   expect(w.value('link')).toEqual({ socket: SOCK, session: 'sess-1', cursor: 0, transport: 'stream' })
@@ -775,7 +779,7 @@ test('ensureDaemon idle: share posts the anchor and opens the pane', async ($, o
 test('share with no transcript row yet omits the anchor', async ($, on) => {
   const w = world(on, { ...TRUSTED, messages: [] })
   await shared($, w)
-  expect(w.calls.find(c => c.path === '/v1/share')?.body).toEqual({})
+  expect(Object.keys(w.calls.find(c => c.path === '/v1/share')?.body ?? {})).toEqual(['grant_key'])
 })
 
 test('ensureDaemon ended: daemon stop, then start, then share', async ($, on) => {
@@ -1185,7 +1189,7 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-3',
+  shape: 'room-5',
   value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: '/opt/coroh' },
 })
 

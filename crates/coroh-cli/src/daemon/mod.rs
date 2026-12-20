@@ -38,8 +38,8 @@
 //! | --- | --- | --- |
 //! | `GET /v1/hello` | | `{version, api, proto, pid, session, role}`; `role` is `none`, `starting` (a share is opening the room), `host` or `guest` |
 //! | `GET /v1/state` | | see "State" |
-//! | `POST /v1/share` | `{name?, no_relay?, anchor?}` | `{ticket, host: {id, identity, name}}`: an approval room of kind `co_claude` with the default identity; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor` (no role taken) |
-//! | `POST /v1/join` | `{ticket, name?, no_relay?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 409 if a role is set or a share is starting |
+//! | `POST /v1/share` | `{name?, no_relay?, anchor?, repo_root?, work_tree?, grant_key?}` | `{ticket, host: {id, identity, name}, code: {available, reason, root}}`: an approval room of kind `co_claude` with the default identity; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor`, or a `repo_root`/`work_tree` that is not a string or null, or a `grant_key` that is not 32 to 128 of `[A-Za-z0-9_-]` (no role taken) |
+//! | `POST /v1/join` | `{ticket, name?, no_relay?, repo_root?, work_tree?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 400 `bad_request` for a `repo_root`/`work_tree` that is not a string or null (no role taken); 409 if a role is set or a share is starting |
 //! | `POST /v1/code` | `{code}` | `{ok}`: the join code a `need_code` room asked for; 409 unless the state is `need_code`; 400 `bad_code` |
 //! | `POST /v1/say` | `{text}` | `{ok}`; host or guest; cleaned like any chat line; 400 `command_not_allowed` for a line starting with `/`, `too_long`, `empty`; a guest's 409 unless `joined` |
 //! | `POST /v1/admit` | `{code}` | `{ok}`, or 404 `no_such_request` |
@@ -55,6 +55,13 @@
 //! | `POST /v1/frame` | `{text}` | `{framed}`; guest; 409 until let in |
 //! | `GET /v1/feed` | `?after=<n>`, or `?after=<n>&wait=<s>` | a stream, or one long-poll answer |
 //! | `POST /v1/stop` | `{reason?}` | `{ok}`; then the room ends (`ended` event; a guest leaves politely first, also while pending) and the daemon exits |
+//! | `GET /v1/sync/preview` | | `{available, reason, root, head, branch, changed, new_files, uncommitted_reason}`; host |
+//! | `POST /v1/sync/grant` | `{commits?, uncommitted?, grant_key?}` | `{ok, grant: {commits, uncommitted}}`; host; 403 `grant_key` turning a level on without the share's key; 409 `code_unavailable` with a `reason` |
+//! | `GET /v1/sync/files` | `?framed=1` | `{host_head, host_branch, entries: [{state, path, alone}], truncated}`, plus `framed` when asked; guest |
+//! | `GET /v1/sync/diff` | `?path=<p>`, `&framed=1` | `{text, truncated, binary: [path], left_out: [{path, reason}]}`, plus `framed` when asked; guest |
+//! | `POST /v1/sync/fetch` | `{uncommitted?}` | 202 `{job, new}` (a running job is answered, `new: false`); guest; 409/502/503 with a fixed code |
+//! | `GET /v1/sync/job` | `?wait=<s>` (at most 25), `&framed=1` | `{job}` (`null` before the first), plus `framed` once it is done; guest |
+//! | `POST /v1/sync/cancel` | | `{cancelled}`; guest |
 //!
 //! Member: `{peer, identity, kind, name, role}`. Request:
 //! `{peer, identity, kind, name, known}`. Row: `{seq, ts, id, idx, kind,
@@ -89,6 +96,127 @@
 //! the given fields are merged into the room's session state, which guests
 //! receive. Tool results going on puts up the `tool_results` exposure
 //! notice; going off takes it down.
+//!
+//! **Code sharing** (host; protocol v9 SYNC streams, served by
+//! [`sync_host`]). `repo_root` on `share` is the session's repository (the
+//! mod sends the engine's own), `work_tree` the working copy the session is
+//! in. The daemon opens exactly `repo_root`, canonicalized, with no upward
+//! search and no `GIT_*` variables; `work_tree` is used only when it is one
+//! of that repository's own linked worktrees, else ignored. Absent, null,
+//! relative, or not the top of a repository: the share still succeeds, with
+//! `code.available: false` and `reason` one of `no_repo`, `bare`,
+//! `sha256`, `shallow`, `partial`. Fixed for the daemon's life (a change to
+//! the repository's configuration is picked up by opening it again; one in
+//! a file reached through `include.path` needs a new share). The stale-ref
+//! sweep runs once, at share.
+//! - `GET /v1/sync/preview`: host-owned values for the first step of
+//!   `/coroh code`: the folder (`root`), `head` (hex) and `branch`,
+//!   `changed` (every changed path) and `new_files` (those not in HEAD),
+//!   both `null` when the uncommitted level is refused (`uncommitted_reason`
+//!   `filters`, `sparse` or `unmerged`). With no repository: `available:
+//!   false`, `reason`, the rest `null`.
+//! - `POST /v1/sync/grant`: each given level is set, the other kept (`{}`
+//!   changes nothing). Any `true` needs `grant_key` equal to the share's
+//!   (constant-time), else 403 `grant_key`, and always for a share made
+//!   without one: the token is in the info file, readable by any process
+//!   of this user, and the key is in memory only (the client's and this
+//!   daemon's; in no answer, state, file or log). Turning a level on is 409 `code_unavailable`
+//!   (`{"error":{"code","reason","message"}}`) when `code.available` is
+//!   false (its reason), when the uncommitted level is refused here now
+//!   (`filters`, `sparse`, `unmerged`; commits can still go on), or
+//!   `open_room` unless the room is an approval room with no join code and
+//!   an empty allow list (the only kind the daemon opens). Turning levels
+//!   off always works. A level going on puts up its exposure notice
+//!   (`code_commits`, `code_uncommitted`); going off takes it down. While
+//!   `commits` is on, HEAD is read every 5 s and guests are told when it
+//!   changes.
+//! - What a guest can ask over SYNC, once admitted and while the grant
+//!   covers it (anything else: the stream is reset unread, or
+//!   `Refused(not_granted)`): `Info` (commits: HEAD, cleaned branch, up to 8
+//!   root commits, up to 64 first-parent ancestors), `Status` and `Diff`
+//!   (uncommitted: the changed paths; the diff of all of them or of one
+//!   path that is byte for byte in that list, else `Refused(not_changed)`).
+//!   No path a guest sends is ever joined to a folder or opened. Status,
+//!   diff and info write nothing to the repository. `Fetch` (commits): a
+//!   pack of HEAD's history less what the guest's `haves` reach (only ids
+//!   naming a commit here count), then, when the guest asked for
+//!   `uncommitted` and both levels are on, a snapshot commit of the working
+//!   tree on HEAD, kept as `refs/coroh/<room>/wip` (recorded first in
+//!   `<git common dir>/coroh/rooms/<room>.host`; deleted with that entry
+//!   when the room ends, or by the sweep of the next share after a crash).
+//!   Nothing else in the repository changes: no other ref, not HEAD, not
+//!   the index. At most two packs are built at once (`Refused(busy)`
+//!   beyond); a transfer is cut by revoke, kick, stop or the lease, and by
+//!   30 s without a byte moving to the guest. Each served fetch puts a
+//!   `notice` on the feed with `activity: "code_fetch"`, `identity`,
+//!   `commits` (the snapshot not counted) and `uncommitted`. A guest's
+//!   `Status` or `Diff` while the host's index has unmerged entries is
+//!   `Refused(unmerged)` (it clears by itself); other refusals of the
+//!   repository at run time are `Refused(unavailable)`.
+//!
+//! **The guest's code reads** (guest; [`sync_guest`]): what the host
+//! shares, asked on a SYNC stream of the guest daemon's own; no repository
+//! is needed on the guest's side. `GET /v1/sync/files` is the host's change
+//! list, `GET /v1/sync/diff` its uncommitted diff, of every changed file or
+//! of the one whose path is exactly `path` (UTF-8, 1 to 4096 bytes, no NUL,
+//! else 400 `bad_query`). `framed` as on `/v1/rows` (`1`, `0` or absent,
+//! else 400 `bad_query`). Both need the host's grant to include
+//! `uncommitted`. Paths are one clean line (lossy UTF-8) cut to 300
+//! characters; `alone: false` marks one not shown exactly as the host has
+//! it, which can't be asked for alone. `reason` is `too_large`,
+//! `total_too_large`, `changed_while_reading` (also a tracked file that is
+//! now a pipe, socket or device) or `unreadable`. `framed` is the
+//! model-facing block, `<coroh-code host="NAME" kind="changes"|"diff">`
+//! (`store::code_block`: the name attribute-escaped and every coroh tag
+//! look-alike between the tags escaped, as `<coroh-session>`): a fixed
+//! opening line, the host's HEAD (7 hex digits) and cleaned branch while
+//! `commits` is on, then `state path` lines, or the diff text
+//! (`clean_block`, lines cut to 2000 characters) after the binary and
+//! left-out files (40 of each named, then a count); cut at a line to
+//! 60,000 characters with a last line saying how much was left out and,
+//! for the whole diff, to ask for one path. Every failure is a fixed code
+//! and sentence, never the host's text: 409 `wrong_state` until let in
+//! (and after the role ended), `not_granted`, `fetch_running` (a fetch
+//! holds the host's one SYNC stream for this guest), `unavailable`,
+//! `unmerged` ("try again later"), `revoked`; 404 `not_changed` (one
+//! path's diff only); 503 `busy` once `busy`, `SYNC_BUSY` and `SYNC_RATE`
+//! were retried after 0.25, 0.5, 1 and 2 s; 502 `timeout` (30 s without a
+//! byte, or 60 s for the whole answer), `connection`, `bad_answer` (a
+//! header over 1 MiB, one that doesn't decode or breaks a bound, the wrong
+//! kind of answer, bytes after it, cut short). The daemon opens one SYNC
+//! stream at a time. 403 `guest_only` on a host.
+//!
+//! **The guest's fetch** (guest; [`fetch_guest`]): the host's commits copied
+//! into the guest's own repository (the one `POST /v1/join` named as
+//! `repo_root`) as `refs/coroh/<room>/host`, and with `uncommitted: true`
+//! (and that level granted) the host's snapshot as
+//! `refs/coroh/<room>/host-wip`; nothing is merged or checked out.
+//! `POST /v1/sync/fetch` starts a job; it runs on when the client hangs
+//! up, and while it runs the code reads answer `fetch_running`. Refused at
+//! the start: 409 `wrong_state`, `not_granted` (needs `commits`),
+//! `no_repository`, `shallow`, `partial`, `room_limit`. Job: `{id, state: "running"|
+//! "done"|"failed", phase, received, uncommitted, result?, error?}`;
+//! `result` is `{host_ref, head, wip_ref, wip, uncommitted: "fetched"|
+//! "none"|"not_granted"|"not_asked", summary: {commits, commits_complete,
+//! subjects: [{id, subject}], paths, paths_total, paths_complete,
+//! settings, settings_total} | null}` (subjects and paths cleaned to one
+//! line); `error` is `{code, message}`, a fixed sentence: `different_repo`
+//! (checked with `Info` before any pack is asked for), `busy`,
+//! `unavailable`, `too_big`, `room_limit` (the packs this room's fetches
+//! kept reached 1 GiB in all; also refused at the start once nothing is
+//! left), `revoked`, `timeout`, `connection`, `bad_answer`, `bad_pack`,
+//! `low_disk`, `cancelled`, `ended`, `local`, and the start's codes.
+//! `framed` is `<coroh-code host="NAME" kind="fetch">`: fixed sentences,
+//! the ref names and ids, how many commits are new (counted from the base
+//! of the last job whose frame was never handed out, if any, and then said
+//! so; handing `framed` out marks a job read), a warning listing up to 50 changed project-settings
+//! paths (under `.claude/`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitmodules`,
+//! `.gitattributes`, `.env…`, at any depth), up to 30 subjects and 100
+//! paths, git commands to look. The `Pack` header gets 10 minutes; the
+//! pack is kept only on a clean finish of the stream whose own header
+//! claimed `Pack.objects`. Room end cancels a job and deletes `host-wip`
+//! if this daemon set it. Two guest sessions of one room in one repository
+//! share `host-wip` (one leaving removes the other's; accepted).
 //!
 //! **`GET /v1/chat`**: the daemon's chat store (the newest 1000 entries):
 //! entries with `seq > after` (default 0), oldest first, at most `limit`
@@ -165,7 +293,9 @@
 //! - Host: `{role: "host", state: "hosting"|"ended", room: {kind:
 //!   "co_claude", locked, ticket}, me, host: {id, identity, name},
 //!   members[], requests[], cursor, chat_seq, exposure[], session: {status,
-//!   tool_results}, row_seq, last_row, anchor}`. `session`, `row_seq` and
+//!   tool_results}, row_seq, last_row, anchor, code: {available, reason,
+//!   root, grant: {commits, uncommitted}, uncommitted_reason, head,
+//!   branch}}`. `session`, `row_seq` and
 //!   `last_row` are read from the room loop (the last values read, once the
 //!   room has ended). `anchor` is the string `share` was given (1 to 128
 //!   printable ASCII characters, no space; opaque to the daemon: the newest
@@ -175,7 +305,18 @@
 //!   "joined"|"ended", room: {kind: "co_claude"|"chat", locked} | null, me,
 //!   host: {id, identity, name} | null, join: {code, host_name} | null,
 //!   members[], requests: [], cursor, chat_seq, exposure: [], session,
-//!   row_first, row_seq, last_row: null, ended: {reason, detail?} | null}`.
+//!   row_first, row_seq, last_row: null, ended: {reason, detail?} | null,
+//!   code: {grant: {commits, uncommitted}, host_head, host_branch, fetched:
+//!   {head, wip, ts} | null, same_repo, repo, job}}`. `code` is the host's last
+//!   `Code` frame (`host_head` hex and the cleaned `host_branch` only while
+//!   `commits` is on; all off until one arrives and once the role ended);
+//!   `repo` is `ok`, `none` (no `repo_root` on join) or why the guest's
+//!   own repository can't be used (`no_repo`, `bare`, `sha256`, `shallow`,
+//!   `partial`). `same_repo` is whether that repository has the host's
+//!   history (`null` until an `Info` was answered: once at join while
+//!   `commits` is granted, and at each fetch); `fetched` is what the room's
+//!   refs name (`ts` null when an earlier session set them); `job` the last
+//!   fetch job, as `GET /v1/sync/job` gives it.
 //!   `room`, `me` and `host` are set once let in (`host.identity` is the
 //!   one the host proved for this connection); `join` while `pending`;
 //!   `row_first`/`row_seq` are the oldest and newest row seq in the guest's
@@ -186,8 +327,10 @@
 //!   ts}]`, one entry per code with the newest `ts`: `shared` (until the room
 //!   ends), `admitted` (each admit renews it; until the room ends),
 //!   `unlocked` (until the room is locked again), `tool_results` (until they
-//!   are turned off). `[]` with no role, once the room has ended, and always
-//!   on a guest.
+//!   are turned off), `code_commits` and `code_uncommitted` (each until its
+//!   level is turned off). `admitted` says "and the code you share" when
+//!   the admit happened while a level was on. `[]` with no role, once the
+//!   room has ended, and always on a guest.
 //! - `cursor` is the feed's newest `n`.
 //!
 //! ## Feed
@@ -199,8 +342,14 @@
 //! - `{"n","t":"requests","requests":[…]}`,
 //! - `{"n","t":"room","locked"}`,
 //! - `{"n","t":"notice","text","exposure"?,"code"?}`: `exposure: true` and a
-//!   `code` (`shared`, `admitted`, `unlocked`, `tool_results`, as in State)
-//!   when guests can now read more; always announced,
+//!   `code` (`shared`, `admitted`, `unlocked`, `tool_results`,
+//!   `code_commits`, `code_uncommitted`, as in State) when guests can now
+//!   read more; always announced. A host's activity notice for a guest's
+//!   read of uncommitted work carries `activity: "code_read"` and the
+//!   guest's `identity` (hex) instead (at most one a minute per guest),
+//! - host daemons: `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}`
+//!   each time the room's grant changes, or HEAD while `commits` is on
+//!   (`head` hex or null; the host's own values),
 //! - `{"n","t":"ended","reason"}`: a host's reason is the `/v1/stop`
 //!   reason, `room_closed`, `lease`, `no_role`, `claude_exited` or
 //!   `signal`; a guest's is `denied`, `kicked`, `host_closed`, `left` (its
@@ -210,7 +359,14 @@
 //! - guest daemons only: `{"n","t":"row","row":{…}}` (one per row, backlog
 //!   and live alike), `{"n","t":"session","status","tool_results"}`,
 //!   `{"n","t":"join","state","code"?,"host_name"?}` (`state` `pending`
-//!   with the code and the host's name, `need_code`, or `joined`), and
+//!   with the code and the host's name, `need_code`, or `joined`),
+//!   `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}` (the
+//!   host's grant, as state's `code` has it, each time a `Code` frame
+//!   arrives: the mod registers the guest's code tools by it),
+//!   `{"n","t":"job","id","state"}` (a fetch job started, `running`, or
+//!   finished: `done` with `head`, `wip`, `commits`, `settings`, or
+//!   `failed` with `code`), `{"n","t":"same_repo","same"}` (state's
+//!   `same_repo` got a new answer: the check at join, or a fetch's), and
 //!   `{"n","t":"kicked","reason"}` (before its `ended`).
 //!
 //! The host feed carries no `row` and no `session` events: the host's
@@ -228,7 +384,8 @@
 //! feed; chat text is cleaned like any chat line; no error message from a
 //! guest daemon repeats host text; rows never touch disk, and nothing in
 //! them is run or followed. The only routes that reach the host are `say`,
-//! `code` and leaving.
+//! `code`, the code reads (`/v1/sync/files`, `/v1/sync/diff`), the fetch
+//! and leaving.
 //!
 //! **Stream** (`?after=<n>`, chunked NDJSON): first, at once,
 //! `{"t":"open","cursor":<newest n>}`; then `{"t":"reset"}` if `after` is
@@ -265,7 +422,9 @@
 //! The daemon exits on `POST /v1/stop`; when the room ends by itself, after
 //! a 30 s linger; when no role is taken within 60 s of start; on the
 //! **lease**: a role is set and for 2 minutes there was no open feed
-//! response (stream, or a pending long-poll) and no authenticated request,
+//! response (stream, or a pending long-poll), no pending
+//! `GET /v1/sync/job` wait (the only other request that counts as open)
+//! and no authenticated request,
 //! which ends the room (guests get a clean close) and exits at once; and,
 //! with `--claude-pid`, when that process has been gone 60 s (checked every
 //! 5 s). SIGTERM and SIGINT end it too. Every exit pushes the `ended`
@@ -289,17 +448,26 @@
 //! `COROH_START_WINDOW_MS`, `COROH_LINGER_MS`, `COROH_CLAUDE_GONE_MS`,
 //! `COROH_SHARE_DELAY_MS` (a pause before a share opens its room),
 //! `COROH_GUEST_QUEUE_BYTES` (each guest's outbound byte budget, default
-//! `host::GUEST_QUEUE_BYTES`), `COROH_NO_RELAY=1` (every `share` and `join`
+//! `host::GUEST_QUEUE_BYTES`), `COROH_SYNC_DELAY_MS` (a pause before each
+//! granted SYNC answer), `COROH_SYNC_IDLE_MS` (a guest's idle bound on its
+//! own SYNC calls; the whole answer gets twice it), `COROH_FETCH_WAIT_MS`,
+//! `COROH_PACK_BYTES` and `COROH_INGEST_WALL_MS` (lower a guest's wait for
+//! the `Pack` header, its pack byte cap and its ingest wall clock; never
+//! raise them), `COROH_FETCH_READ_DELAY_MS` (a pause after each chunk a
+//! guest's fetch reads), `COROH_NO_RELAY=1` (every `share` and `join`
 //! as if it asked `no_relay: true`: direct and loopback addresses only, so
 //! a test can run the mod, which never asks for it, on loopback; it can
 //! only make a room harder to reach), and the feed's (see [`feed`]).
 
 mod feed;
+mod fetch_guest;
 mod guest_role;
 mod host_role;
 pub(crate) mod http;
 mod paths;
 mod store;
+mod sync_guest;
+mod sync_host;
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -527,6 +695,9 @@ struct Config {
     share_delay: Duration,
     guest_queue_bytes: usize,
     no_relay: bool,
+    sync_delay: Duration,
+    sync_idle: Duration,
+    fetch: fetch_guest::FetchConfig,
 }
 
 impl Config {
@@ -557,6 +728,29 @@ impl Config {
                 .filter(|v| *v > 0)
                 .unwrap_or(crate::host::GUEST_QUEUE_BYTES),
             no_relay: std::env::var("COROH_NO_RELAY").is_ok_and(|v| v == "1"),
+            sync_delay: std::env::var("COROH_SYNC_DELAY_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_millis),
+            sync_idle: ms("COROH_SYNC_IDLE_MS", coroh_proto::sync::IDLE.as_millis() as u64),
+            fetch: {
+                // Test overrides that can only lower a bound.
+                let lower = |k: &str, default: u64| {
+                    std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0).map_or(default, |v| v.min(default))
+                };
+                let mut f = fetch_guest::FetchConfig::default();
+                let wait = lower("COROH_FETCH_WAIT_MS", f.header_wait.as_millis() as u64);
+                f.header_wait = Duration::from_millis(wait);
+                f.limits.max_bytes = lower("COROH_PACK_BYTES", f.limits.max_bytes);
+                f.room_bytes = lower("COROH_ROOM_FETCH_BYTES", f.room_bytes);
+                let wall = lower("COROH_INGEST_WALL_MS", f.limits.wall_clock.as_millis() as u64);
+                f.limits.wall_clock = Duration::from_millis(wall);
+                f.read_delay = std::env::var("COROH_FETCH_READ_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .map_or(Duration::ZERO, Duration::from_millis);
+                f
+            },
         }
     }
 }
@@ -603,6 +797,9 @@ const DRAIN_MAX: Duration = Duration::from_secs(2);
 pub(crate) struct Activity {
     last: Mutex<Instant>,
     open: AtomicUsize,
+    /// `GET /v1/sync/job` waits being answered: attached for the lease,
+    /// but not feed readers an ending daemon waits for.
+    waiting: AtomicUsize,
     /// When a feed response last ended without handing over an `ended`
     /// event (a stream's `reopen`, a subscriber dropped for lag, a client
     /// hanging up, every other long-poll answer): its reader may be
@@ -615,8 +812,16 @@ impl Activity {
         Arc::new(Activity {
             last: Mutex::new(Instant::now()),
             open: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             left_early: Mutex::new(None),
         })
+    }
+
+    /// Held while a `GET /v1/sync/job` wait is answered (plan section 9:
+    /// only that request counts as open, not every request).
+    pub fn waiting(self: &Arc<Self>) -> WaitGuard {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        WaitGuard(self.clone())
     }
 
     pub fn touch(&self) {
@@ -641,10 +846,19 @@ impl Activity {
 
     /// How long nobody has been attached; `None` while a feed is open.
     fn detached_for(&self) -> Option<Duration> {
-        if self.open.load(Ordering::SeqCst) > 0 {
+        if self.open.load(Ordering::SeqCst) > 0 || self.waiting.load(Ordering::SeqCst) > 0 {
             return None;
         }
         Some(self.last.lock().unwrap().elapsed())
+    }
+}
+
+pub(crate) struct WaitGuard(Arc<Activity>);
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -691,6 +905,17 @@ pub(crate) struct Daemon {
     pub guest_queue_bytes: usize,
     /// Test only (`COROH_NO_RELAY=1`): every share and join without relays.
     pub no_relay: bool,
+    /// Test only (`COROH_SYNC_DELAY_MS`): a pause before each granted SYNC
+    /// answer.
+    pub sync_delay: Duration,
+    /// A guest's bounds on its own SYNC calls (`COROH_SYNC_IDLE_MS` in
+    /// tests).
+    pub sync_timing: sync_guest::Timing,
+    /// A guest's fetch bounds (test overrides can only lower them).
+    pub fetch_cfg: fetch_guest::FetchConfig,
+    /// The lock file this daemon holds for its whole life (a snapshot
+    /// ref's ledger entry names it, for the stale sweep).
+    pub lock_path: std::path::PathBuf,
 }
 
 async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
@@ -717,6 +942,10 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
         share_delay: cfg.share_delay,
         guest_queue_bytes: cfg.guest_queue_bytes,
         no_relay: cfg.no_relay,
+        sync_delay: cfg.sync_delay,
+        sync_timing: sync_guest::Timing::new(cfg.sync_idle),
+        fetch_cfg: cfg.fetch.clone(),
+        lock_path: paths.lock.clone(),
     });
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
     let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;

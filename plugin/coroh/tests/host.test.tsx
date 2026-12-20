@@ -64,7 +64,20 @@ type Opts = {
   copy?: { isCopied: true } | { isCopied: false; reason: string }
   /** Holds the first feed answer until it settles. */
   gate?: Promise<void>
+  /** What GET /v1/sync/preview answers (absent: PREVIEW). */
+  preview?: any
+  /** POST /v1/sync/grant turning a level on is refused with this reason. */
+  grantRefuse?: string
+  /** What $.session.repo answers (absent: a stand-in that refuses). */
+  repo?: { root: string } | null
+  /** What $.vcs.detect answers: the folder asked about as the copy's root (`here`), or none. */
+  detect?: 'here' | null
+  /** $.state values a reload kept (raw, shape-wrapped). */
+  kept?: Record<string, unknown>
 }
+
+/** How `posts` shows the share's grant key wherever it was sent. */
+const SHARE_KEY = 'SHARE_KEY'
 
 function world(on: On, opts: Opts = {}) {
   const clock = mock.clock(on)
@@ -79,8 +92,19 @@ function world(on: On, opts: Opts = {}) {
   const commands: any[] = []
   const closed: string[] = []
   const answers: string[] = []
+  /** The folders $.vcs.detect was asked about. */
+  const detected: string[] = []
   const kv = new Map<string, { value: unknown; version: number }>()
-  const d = { state: { role: 'none', state: 'idle', cursor: 0 } as any, toolResults: false }
+  for (const [k, value] of Object.entries(opts.kept ?? {})) kv.set(k, { value, version: 1 })
+  const d = {
+    state: { role: 'none', state: 'idle', cursor: 0 } as any,
+    toolResults: false,
+    grant: { commits: false, uncommitted: false },
+    /** The share's grant_key, as the daemon keeps it (a turn-on needs it). */
+    grantKey: undefined as string | undefined,
+    /** What GET /v1/sync/preview answers from now on (absent: `opts.preview`, else PREVIEW). */
+    preview: undefined as any,
+  }
 
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('command.run', (_, e) => {
@@ -92,6 +116,17 @@ function world(on: On, opts: Opts = {}) {
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.state', (_, e) => ({ status: e.status }))
   on('session.root', () => ({ value: '/work' }))
+  if (opts.repo !== undefined) {
+    const repo = opts.repo
+    on('session.repo', () => ({ value: repo ? { root: repo.root, remote: null, internal: false, name: null } : null }))
+  }
+  if (opts.detect !== undefined) {
+    const copy = opts.detect
+    on('vcs.detect', (_, e) => {
+      detected.push(e.path)
+      return copy ? { vcs: 'git', root: e.path, mainRoot: null, revision: null, branch: null, defaultBranch: null, remote: null } : null
+    })
+  }
   on('session.redact', (_, e) => ({ value: e.text }))
   on('session.messages', () => ({ value: [] as any }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -161,10 +196,28 @@ function world(on: On, opts: Opts = {}) {
         return reply(200, d.state)
       case 'POST /v1/share':
         d.state = opts.shareState ?? HOSTING
+        d.grantKey = typeof c.body?.grant_key === 'string' ? c.body.grant_key : undefined
         return reply(200, { ticket: TICKET })
       case 'POST /v1/session':
         if (typeof c.body?.tool_results === 'boolean') d.toolResults = c.body.tool_results
         return reply(200, { ok: true, session: { status: 'idle', tool_results: d.toolResults } })
+      case 'GET /v1/sync/preview':
+        return reply(200, d.preview ?? opts.preview ?? PREVIEW)
+      case 'POST /v1/sync/grant': {
+        const want = {
+          commits: typeof c.body?.commits === 'boolean' ? c.body.commits : d.grant.commits,
+          uncommitted: typeof c.body?.uncommitted === 'boolean' ? c.body.uncommitted : d.grant.uncommitted,
+        }
+        const widens = (want.commits && !d.grant.commits) || (want.uncommitted && !d.grant.uncommitted)
+        if ((c.body?.commits === true || c.body?.uncommitted === true) && (!d.grantKey || c.body?.grant_key !== d.grantKey)) {
+          return reply(403, { error: { code: 'grant_key', message: 'MARKER-DAEMON-MESSAGE' } })
+        }
+        if (widens && opts.grantRefuse) {
+          return reply(409, { error: { code: 'code_unavailable', reason: opts.grantRefuse, message: 'MARKER-DAEMON-MESSAGE' } })
+        }
+        d.grant = want
+        return reply(200, { ok: true, grant: want })
+      }
       case 'GET /v1/feed':
         if (!fed && opts.events && !u.searchParams.has('wait')) {
           fed = true
@@ -176,18 +229,22 @@ function world(on: On, opts: Opts = {}) {
         return reply(200, { ok: true })
     }
   })
-  const run = async ($: Engine, args: string) => {
-    const out = await $.command.run({ command: 'coroh', args, ...CMD })
+  const run = async ($: Engine, args: string, origin: any = CMD.origin) => {
+    const out = await $.command.run({ command: 'coroh', args, ...CMD, origin })
     expect(out.isTextDisplayOnly).toBe(true)
     expect(out.context).toBe(undefined)
     answers.push(out.text ?? '')
     return out.text ?? ''
   }
-  const posts = (path: string) => calls.filter(c => c.method === 'POST' && c.path === path).map(c => c.body)
+  /** POST bodies to `path`; the share's grant key, where sent, reads SHARE_KEY. */
+  const posts = (path: string) =>
+    calls
+      .filter(c => c.method === 'POST' && c.path === path)
+      .map(c => (d.grantKey && c.body?.grant_key === d.grantKey ? { ...c.body, grant_key: SHARE_KEY } : c.body))
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
   /** Every $.state value, as JSON. */
   const stateText = () => JSON.stringify([...kv.values()].map(v => v.value))
-  return { clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, stateText }
+  return { detected, clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, stateText }
 }
 
 type W = ReturnType<typeof world>
@@ -554,4 +611,783 @@ test('/coroh kick while not sharing answers not sharing', async ($, on) => {
   expect(await w.run($, 'kick Ana')).toBe('not sharing')
   expect(w.calls).toEqual([])
   expect(w.statuses).toEqual([])
+})
+
+// ---- Code sharing (C7): /coroh code, /coroh code off, the Code section ---------------------
+//
+// Turning code sharing on is the person's own gesture only: two runs of
+// `/coroh code` from their Enter or Remote Control in one room, or two
+// presses of a pane switch. Nothing typed after `/coroh code` turns it on.
+// Every text is display only; the folder is drawn in the pane and in the
+// person's own command answers, never in a row a model reads.
+
+const ROOT = '/work/MARKER-FOLDER-Q4/repo'
+const HEAD = 'abcdef1234567890abcdef1234567890abcdef12'
+const PREVIEW = { available: true, reason: null, root: ROOT, head: HEAD, branch: 'main', changed: 12, new_files: 5, uncommitted_reason: null }
+const CODE_STATE = { available: true, reason: null, root: ROOT, grant: { commits: false, uncommitted: false }, uncommitted_reason: null, head: HEAD, branch: 'main' }
+const HOSTING_CODE = { ...HOSTING, code: CODE_STATE }
+const CODE_ON_STATE = (grant: { commits: boolean; uncommitted: boolean }) => ({
+  ...HOSTING,
+  code: { ...CODE_STATE, grant },
+  exposure: [
+    ...HOSTING.exposure,
+    ...(grant.commits ? [{ code: 'code_commits', text: EXPOSE_COMMITS, ts: 2 }] : []),
+    ...(grant.uncommitted ? [{ code: 'code_uncommitted', text: EXPOSE_UNCOMMITTED, ts: 3 }] : []),
+  ],
+})
+
+/** The daemon's standing exposure texts (host_role.rs CODE_COMMITS, CODE_UNCOMMITTED). */
+const EXPOSE_COMMITS = 'guests can copy the commits your checkout is on, with their history, each time they ask'
+const EXPOSE_UNCOMMITTED =
+  'guests can list and read your uncommitted changes, including new files that .gitignore does not exclude; they are not checked for secrets'
+
+/** Plan §2.3's first-step answer, word for word, with its placeholders. */
+const PLAN_CONSENT =
+  'Share code with guests? Folder: ABSOLUTE_PATH. Anyone you admit, now or later, will be able to copy the commits your checkout is on ' +
+  '(BRANCH at SHORTID) with their history, list the N files you have changed and read those changes, until you turn it off or the room ends. ' +
+  'M of them are new files; new files that .gitignore does not exclude are sent whole (up to 8 MiB each, 64 MiB together). ' +
+  'Nothing is checked for secrets. When a guest copies your uncommitted work, coroh saves a snapshot commit under refs/coroh/ in this ' +
+  'repository and removes it when the room ends. Guests you already let in can come back without asking again unless you kick them or ' +
+  'lock the room. Run /coroh code again to turn it on.'
+const CONSENT = PLAN_CONSENT.replace('ABSOLUTE_PATH', ROOT)
+  .replace('BRANCH', 'main')
+  .replace('SHORTID', 'abcdef1')
+  .replace(' N ', ' 12 ')
+  .replace('M of', '5 of')
+const CONSENT_COMMITS_ONLY =
+  `Share code with guests? Folder: ${ROOT}. Anyone you admit, now or later, will be able to copy the commits your checkout is on ` +
+  "(main at abcdef1) with their history, until you turn it off or the room ends. Uncommitted changes can't be shared here: line-ending or " +
+  'filter settings change file bytes, so only your commits are offered. Nothing is checked for secrets. Guests you already let in can ' +
+  'come back without asking again unless you kick them or lock the room. Run /coroh code again to turn it on.'
+
+const CODE_ON =
+  'code sharing is on: guests can copy the commits your checkout is on and read your uncommitted changes until you turn it off or the room ends. ' +
+  '/coroh code off, or the switches in the coroh pane, turn it off.'
+const CODE_ON_COMMITS =
+  'code sharing is on for commits: guests can copy the commits your checkout is on until you turn it off or the room ends; your uncommitted changes are not shared. ' +
+  '/coroh code off, or the switches in the coroh pane, turn it off.'
+const CODE_OFF = 'code sharing is off: guests can no longer copy your commits or read your uncommitted changes'
+const NO_REPO = "code sharing can't be turned on: this session's folder is not the top of a git repository"
+const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
+const CODE_USAGE = 'usage: /coroh code (asks first, then a second /coroh code turns it on) | /coroh code off'
+const LOCK_NOTE = 'Lock stops new joins. It does not stop code sharing; use the switches above.'
+const NO_KEY =
+  "code sharing can't be turned on in this room: coroh was reloaded since you shared, and the key that turns it on is kept only in the memory of the load that shared. " +
+  'Turning it off still works. To share code, /coroh stop and /coroh share again.'
+
+/** Every origin that is not the person's own Enter or Remote Control. */
+const NOT_PERSON = [
+  { kind: 'sdk' },
+  { kind: 'task-notification' },
+  { kind: 'scheduled-trigger' },
+  { kind: 'peer' },
+  { kind: 'peer-send-message' },
+  { kind: 'projects-relay' },
+  { kind: 'channel', server: 'slack' },
+  { kind: 'coordinator' },
+  { kind: 'observer' },
+  { kind: 'observer-activity' },
+  { kind: 'auto-continuation' },
+  { kind: 'unclassified' },
+  { kind: 'slack-ping' },
+  { kind: 'plugin', name: 'other' },
+] as const
+
+async function codeShared($: Engine, w: W) {
+  await $.session.start(START)
+  expect(await w.run($, 'share')).toContain(TICKET)
+  await w.clock.settle()
+}
+
+const grants = (w: W) => w.posts('/v1/sync/grant')
+/** The person reads the consent before the second step (it is refused sooner than a second after the first). */
+const read = (w: W) => w.clock.advance(1000)
+const previews = (w: W) => w.calls.filter(c => c.path === '/v1/sync/preview').length
+/** No row any model reads holds the folder or a consent. */
+function nothingToModel(w: W) {
+  for (const row of w.session.appended()) {
+    const text = JSON.stringify(row)
+    expect(text.includes('MARKER-FOLDER-Q4')).toBe(false)
+    expect(text.includes('Share code with guests')).toBe(false)
+  }
+}
+
+// ---- The gesture -------------------------------------------------------------------------------
+
+for (const origin of [{ kind: 'composer' }, { kind: 'bridge' }] as const) {
+  test(`/coroh code from ${origin.kind}: the first run asks and turns nothing on; the second turns both levels on`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    expect(await w.run($, 'code', origin)).toBe(CONSENT)
+    expect(previews(w)).toBe(1)
+    expect(grants(w)).toEqual([])
+    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+    await read(w)
+    expect(await w.run($, 'code', origin)).toBe(CODE_ON)
+    expect(grants(w)).toEqual([{ commits: true, uncommitted: true, grant_key: SHARE_KEY }])
+    expect(w.room().code.grant).toEqual({ commits: true, uncommitted: true })
+    expect(w.statuses.at(-1)).toBe('coroh: sharing · 2 guests · 1 waiting · unlocked · code shared')
+    // A third run asks nothing and posts nothing.
+    expect(await w.run($, 'code', origin)).toBe('code sharing is already on. /coroh code off, or the switches in the coroh pane, turn it off.')
+    expect(grants(w).length).toBe(1)
+    nothingToModel(w)
+  })
+}
+
+test('/coroh code: the consent matches plan §2.3 word for word', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(CONSENT).toContain(`Folder: ${ROOT}.`)
+  expect(CONSENT).toContain('with their history')
+  expect(CONSENT).toContain('Guests you already let in can come back without asking again')
+})
+
+test('/coroh code: one file, one new file, a detached HEAD', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE, preview: { ...PREVIEW, changed: 1, new_files: 1, branch: null } })
+  await codeShared($, w)
+  const out = await w.run($, 'code')
+  expect(out).toContain('(a detached HEAD at abcdef1) with their history, list the 1 file you have changed and read those changes')
+  expect(out).toContain('. 1 of them is a new file; new files that .gitignore does not exclude are sent whole')
+})
+
+for (const origin of NOT_PERSON) {
+  test(`/coroh code from ${origin.kind}: refused, nothing read or posted, and a pending first step is neither spent nor advanced`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    for (const args of ['code', 'code on', 'code yes', 'code commits', 'code  off  now']) expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
+    expect(previews(w)).toBe(0)
+    expect(grants(w)).toEqual([])
+    // The person asks; a run from elsewhere is not the second step.
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    expect(await w.run($, 'code', origin)).toBe(FROM_PERSON_ONLY)
+    expect(grants(w)).toEqual([])
+    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+    // The person's own second run still is.
+    await read(w)
+    expect(await w.run($, 'code')).toBe(CODE_ON)
+    expect(grants(w)).toEqual([{ commits: true, uncommitted: true, grant_key: SHARE_KEY }])
+  })
+}
+
+test('/coroh code: words after it never turn anything on, and end a pending first step', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  for (const args of ['code on', 'code yes', 'code commits uncommitted', 'code confirm', 'code OFF', 'code off now']) {
+    expect(await w.run($, args)).toBe(CODE_USAGE)
+  }
+  expect(previews(w)).toBe(0)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(await w.run($, 'code yes')).toBe(CODE_USAGE)
+  // The step was spent: this run asks again.
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(grants(w)).toEqual([])
+})
+
+test('/coroh code: any other /coroh command between the two runs ends the first', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  for (const between of ['lock', 'unlock', 'kick nobody', 'say hi', '']) {
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    await w.run($, between)
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    expect(grants(w)).toEqual([])
+    // Spend the pending step without turning anything on.
+    await w.run($, 'code nothing')
+  }
+})
+
+test('/coroh code: the first step does not carry to the next room', async ($, on) => {
+  let open!: () => void
+  const gate = new Promise<void>(res => (open = res))
+  const w = world(on, { shareState: HOSTING_CODE, gate, events: [{ n: 1, t: 'ended', reason: 'lease' }] })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  w.d.state = { role: 'host', state: 'ended', cursor: 1 }
+  open()
+  await w.clock.settle()
+  expect(w.room().state).toBe('ended')
+  expect(await w.run($, 'code')).toBe('not sharing')
+  // A new room in the same load: the run asks again.
+  expect(await w.run($, 'share')).toContain(TICKET)
+  await w.clock.settle()
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(grants(w)).toEqual([])
+})
+
+test('/coroh code with the uncommitted level refused here: the consent says why and offers commits only', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE, preview: { ...PREVIEW, changed: null, new_files: null, uncommitted_reason: 'filters' } })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT_COMMITS_ONLY)
+  await read(w)
+  expect(await w.run($, 'code')).toBe(CODE_ON_COMMITS)
+  expect(grants(w)).toEqual([{ commits: true, grant_key: SHARE_KEY }])
+  expect(await w.run($, 'code')).toContain('already on')
+})
+
+test('/coroh code in a session with no repository: the fixed no_repo sentence, twice, and nothing posted', async ($, on) => {
+  const preview = { available: false, reason: 'no_repo', root: null, head: null, branch: null, changed: null, new_files: null, uncommitted_reason: null }
+  const w = world(on, { shareState: { ...HOSTING, code: { ...CODE_STATE, available: false, reason: 'no_repo', root: null } }, preview })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(NO_REPO)
+  expect(await w.run($, 'code')).toBe(NO_REPO)
+  expect(grants(w)).toEqual([])
+})
+
+const REFUSED: [string, string][] = [
+  ['unmerged', "code sharing was not turned on: uncommitted changes can't be shared now: the index has unmerged files"],
+  ['open_room', 'code sharing was not turned on: code sharing needs a room where you admit every guest'],
+  ['shallow', "code sharing was not turned on: the repository is a shallow clone, so its history can't be shared"],
+  ['MARKER-UNKNOWN', "code sharing was not turned on: code sharing can't be turned on here"],
+]
+
+for (const [reason, sentence] of REFUSED) {
+  test(`/coroh code refused at the second run (${reason}): the fixed sentence, never the daemon's message; nothing on`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE, grantRefuse: reason })
+    await codeShared($, w)
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    await read(w)
+    const out = await w.run($, 'code')
+    expect(out).toBe(sentence)
+    expect(out.includes('MARKER-DAEMON-MESSAGE')).toBe(false)
+    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+    // Spent: the next run asks again.
+    expect(await w.run($, 'code')).toBe(CONSENT)
+  })
+}
+
+test('/coroh code while not sharing, and as a guest: not sharing, nothing asked', async ($, on) => {
+  const w = world(on)
+  await $.session.start(START)
+  expect(await w.run($, 'code')).toBe('not sharing')
+  expect(await w.run($, 'code off')).toBe('not sharing')
+  expect(w.calls).toEqual([])
+})
+
+// ---- /coroh code off -----------------------------------------------------------------------
+
+for (const origin of [{ kind: 'composer' }, ...NOT_PERSON] as const) {
+  test(`/coroh code off from ${origin.kind}: both levels off, the exposure lines down`, async ($, on) => {
+    const w = world(on, { shareState: CODE_ON_STATE({ commits: true, uncommitted: true }) })
+    w.d.grant = { commits: true, uncommitted: true }
+    await codeShared($, w)
+    expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared', 'code_commits', 'code_uncommitted'])
+    expect(await w.run($, 'code off', origin)).toBe(CODE_OFF)
+    expect(grants(w)).toEqual([{ commits: false, uncommitted: false }])
+    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+    expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared'])
+    expect(w.statuses.at(-1)).toBe('coroh: sharing · 2 guests · 1 waiting · unlocked')
+  })
+}
+
+test('/coroh code off ends a pending first step', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  await w.run($, 'code off', { kind: 'plugin', name: 'other' })
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(grants(w)).toEqual([{ commits: false, uncommitted: false }])
+})
+
+// ---- The consent's lifetime -------------------------------------------------------------------
+
+const TOO_SOON =
+  'code sharing was not turned on: this /coroh code came less than a second after the question it answers, too soon to have been read. ' +
+  'Run /coroh code again to turn it on.'
+const CHANGED = 'Your checkout changed since you were asked. '
+
+test('/coroh code: a second run less than a second after the first is refused (two queued lines turn nothing on)', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(await w.run($, 'code')).toBe(TOO_SOON)
+  expect(grants(w)).toEqual([])
+  // Each run too soon starts the second over: a run of queued lines never turns it on.
+  await w.clock.advance(700)
+  expect(await w.run($, 'code')).toBe(TOO_SOON)
+  await w.clock.advance(700)
+  expect(await w.run($, 'code')).toBe(TOO_SOON)
+  expect(grants(w)).toEqual([])
+  expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+  // The person's own run after reading it does.
+  await read(w)
+  expect(await w.run($, 'code')).toBe(CODE_ON)
+  expect(grants(w)).toEqual([{ commits: true, uncommitted: true, grant_key: SHARE_KEY }])
+  nothingToModel(w)
+})
+
+test('/coroh code: the first step expires after five minutes; the next run asks again', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  await w.clock.advance(5 * 60_000 + 1)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  expect(grants(w)).toEqual([])
+  expect(previews(w)).toBe(2)
+  // Just inside the lifetime still counts.
+  await w.clock.advance(5 * 60_000)
+  expect(await w.run($, 'code')).toBe(CODE_ON)
+})
+
+const CHANGES: [string, object][] = [
+  ['a new HEAD', { head: 'fedcba9876543210fedcba9876543210fedcba98' }],
+  ['another branch', { branch: 'topic' }],
+  ['more changed files', { changed: 13 }],
+  ['more new files', { new_files: 6 }],
+  ['the uncommitted level refused now', { changed: null, new_files: null, uncommitted_reason: 'unmerged' }],
+]
+
+for (const [what, change] of CHANGES) {
+  test(`/coroh code: ${what} between the two runs shows the consent again instead of turning it on`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    w.d.preview = { ...PREVIEW, ...change }
+    await read(w)
+    const out = await w.run($, 'code')
+    expect(out.startsWith(`${CHANGED}Share code with guests? Folder: ${ROOT}.`)).toBe(true)
+    expect(out.endsWith('Run /coroh code again to turn it on.')).toBe(true)
+    expect(grants(w)).toEqual([])
+    // The new consent is the first step now: the run after it turns on what it offered.
+    await read(w)
+    expect(await w.run($, 'code')).toBe('uncommitted_reason' in change ? CODE_ON_COMMITS : CODE_ON)
+    expect(grants(w).length).toBe(1)
+  })
+}
+
+for (const surface of SURFACES) {
+  test(`pane (${surface}): a second press less than a second after the first does nothing; the consent stays up`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-commits' })
+    const consent = w.room().notice as string
+    expect(consent.endsWith('Press again to share.')).toBe(true)
+    await ui.press({ key: 'code-commits' })
+    expect(grants(w)).toEqual([])
+    expect(w.room().notice).toBe(consent)
+    await w.clock.advance(700)
+    await ui.press({ key: 'code-commits' })
+    expect(grants(w)).toEqual([])
+    await read(w)
+    await ui.press({ key: 'code-commits' })
+    expect(grants(w)).toEqual([{ commits: true, grant_key: SHARE_KEY }])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): a first press expires after five minutes; the next press asks again`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    const first = await $.ui.mount({ ...PANE, surface })
+    await first.press({ key: 'code-uncommitted' })
+    const consent = w.room().notice as string
+    await first.unmount()
+    await w.clock.advance(5 * 60_000 + 1)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-uncommitted' })
+    expect(grants(w)).toEqual([])
+    expect(w.room().notice).toBe(consent)
+    expect(previews(w)).toBe(2)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): a preview that changed since the first press asks again`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-uncommitted' })
+    // Two more changed files since that press.
+    w.d.preview = { ...PREVIEW, changed: 14 }
+    await read(w)
+    await ui.press({ key: 'code-uncommitted' })
+    expect(grants(w)).toEqual([])
+    const changed = w.room().notice as string
+    expect(changed.startsWith('Your checkout changed since the first press. Guests will be able to list the 14 files you have changed')).toBe(true)
+    // Any other pane action takes the changed consent down too.
+    await ui.press({ key: 'lock' })
+    expect(w.room().notice).not.toBe(changed)
+    await ui.press({ key: 'code-uncommitted' })
+    await read(w)
+    await ui.press({ key: 'code-uncommitted' })
+    expect(grants(w)).toEqual([{ uncommitted: true, grant_key: SHARE_KEY }])
+    await ui.unmount()
+  })
+}
+
+// ---- Locking ---------------------------------------------------------------------------------
+
+test('/coroh lock while code is shared says that it goes on for guests already in', async ($, on) => {
+  const w = world(on, { shareState: CODE_ON_STATE({ commits: true, uncommitted: false }) })
+  await codeShared($, w)
+  expect(await w.run($, 'lock')).toBe('the room is locked: no one new can ask to join. Code sharing goes on for guests already in: /coroh code off stops it.')
+  await w.run($, 'code off')
+  expect(await w.run($, 'lock')).toBe('the room is locked: no one new can ask to join')
+})
+
+// ---- The share names the repository ----------------------------------------------------------
+
+test('share: repo_root is the engine\'s repository, work_tree the linked worktree the session is in', async ($, on) => {
+  // The session runs in a linked worktree of the repository at /main.
+  const w = world(on, { repo: { root: '/main' }, detect: 'here' })
+  await codeShared($, w)
+  expect(w.detected.length).toBe(1)
+  expect(w.detected[0]!.startsWith('/')).toBe(true)
+  expect(w.posts('/v1/share')).toEqual([{ repo_root: '/main', work_tree: w.detected[0], grant_key: SHARE_KEY }])
+})
+
+test('share: no work_tree when the session is in the main checkout, or no working copy is found', async ($, on) => {
+  const w = world(on, { repo: { root: '/main' }, detect: null })
+  await codeShared($, w)
+  expect(w.posts('/v1/share')).toEqual([{ repo_root: '/main', grant_key: SHARE_KEY }])
+})
+
+test('share: a session with no repository sends neither field', async ($, on) => {
+  const w = world(on, { repo: null, detect: 'here' })
+  await codeShared($, w)
+  expect(w.posts('/v1/share')).toEqual([{ grant_key: SHARE_KEY }])
+})
+
+test('share: a relative repository root is not sent', async ($, on) => {
+  const w = world(on, { repo: { root: 'work' }, detect: 'here' })
+  await codeShared($, w)
+  expect(w.posts('/v1/share')).toEqual([{ grant_key: SHARE_KEY }])
+})
+
+// ---- The pane's Code section ---------------------------------------------------------------
+
+const ACT_FETCH = { n: 3, t: 'notice', text: 'a guest copied 12 commits', activity: 'code_fetch', identity: ANA, commits: 12, uncommitted: false }
+const ACT_READ = { n: 4, t: 'notice', text: 'a guest read your uncommitted changes', activity: 'code_read', identity: 'ab'.repeat(32) }
+const ACT_WIP = { n: 5, t: 'notice', text: 'a guest copied your uncommitted changes', activity: 'code_fetch', identity: GUEST2, commits: 0, uncommitted: true }
+
+for (const surface of SURFACES) {
+  test(`pane (${surface}): the Code section shows the folder, the checkout, both switches off and the lock sentence`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^Folder: / }))?.text).toBe(`Folder: ${ROOT}`)
+    expect((await ui.find({ type: 'Text', text: /^Checkout: / }))?.text).toBe('Checkout: main at abcdef1')
+    expect((await ui.find({ type: 'Text', text: /^Commits: / }))?.text).toBe('Commits: not shared')
+    expect((await ui.find({ type: 'Text', text: /^Uncommitted changes: / }))?.text).toBe('Uncommitted changes: not shared')
+    expect((await ui.find({ type: 'Button', key: 'code-commits' }))?.text).toBe('Share commits')
+    expect((await ui.find({ type: 'Button', key: 'code-uncommitted' }))?.text).toBe('Share uncommitted changes')
+    expect((await ui.find({ type: 'Text', text: /^Lock stops/ }))?.text).toBe(LOCK_NOTE)
+    await ui.unmount()
+    nothingToModel(w)
+  })
+
+  for (const level of ['commits', 'uncommitted'] as const) {
+    test(`pane (${surface}): ${level}: the first press posts nothing and says what it exposes; the second posts once; off is one press`, async ($, on) => {
+      const w = world(on, { shareState: HOSTING_CODE })
+      await codeShared($, w)
+      const ui = await $.ui.mount({ ...PANE, surface })
+      await ui.press({ key: `code-${level}` })
+      expect(grants(w)).toEqual([])
+      const first = w.room().notice as string
+      if (level === 'commits') {
+        expect(first).toBe(
+          `Guests will be able to copy the commits your checkout in ${ROOT} is on (main at abcdef1) with their history, each time they ask, ` +
+            'until you turn it off or the room ends. Nothing is checked for secrets. Guests you already let in can come back without asking ' +
+            'again unless you kick them or lock the room. Press again to share.',
+        )
+      } else {
+        expect(first).toBe(
+          `Guests will be able to list the 12 files you have changed in ${ROOT} and read those changes, until you turn it off or the room ends. ` +
+            '5 of them are new files; new files that .gitignore does not exclude are sent whole (up to 8 MiB each, 64 MiB together). ' +
+            'Nothing is checked for secrets. Guests you already let in can come back without asking again unless you kick them or lock the room. ' +
+            'Press again to share.',
+        )
+      }
+      await read(w)
+      await ui.press({ key: `code-${level}` })
+      expect(grants(w)).toEqual([{ [level]: true, grant_key: SHARE_KEY }])
+      const again = await redraw($, ui, surface)
+      const label = level === 'commits' ? 'Commits' : 'Uncommitted changes'
+      expect((await again.find({ type: 'Text', text: new RegExp(`^${label}: `) }))?.text).toBe(`${label}: shared`)
+      expect((await again.find({ type: 'Button', key: `code-${level}` }))?.text).toBe(
+        level === 'commits' ? 'Stop sharing commits' : 'Stop sharing uncommitted changes',
+      )
+      await again.press({ key: `code-${level}` })
+      expect(grants(w)).toEqual([{ [level]: true, grant_key: SHARE_KEY }, { [level]: false }])
+      const last = await redraw($, again, surface)
+      expect((await last.find({ type: 'Text', text: new RegExp(`^${label}: `) }))?.text).toBe(`${label}: not shared`)
+      await last.unmount()
+      nothingToModel(w)
+    })
+  }
+
+  test(`pane (${surface}): a press elsewhere between the two cancels the first; the other switch is elsewhere too`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const between of ['lock', 'tool-results', 'code-uncommitted']) {
+      await ui.press({ key: 'code-commits' })
+      await ui.press({ key: between })
+      await ui.press({ key: 'code-commits' })
+      expect(grants(w)).toEqual([])
+      // Spend the pending press of whichever switch holds one.
+      await ui.press({ key: 'lock' })
+    }
+    expect(w.posts('/v1/session')).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): with commits on, the uncommitted switch's consent names the snapshot commit`, async ($, on) => {
+    const w = world(on, { shareState: CODE_ON_STATE({ commits: true, uncommitted: false }) })
+    w.d.grant = { commits: true, uncommitted: false }
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-uncommitted' })
+    expect(w.room().notice).toContain(
+      'When a guest copies your uncommitted work, coroh saves a snapshot commit under refs/coroh/ in this repository and removes it when the room ends.',
+    )
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): a refused uncommitted level shows its reason and has no switch; Check again reads the preview anew`, async ($, on) => {
+    const w = world(on, {
+      shareState: { ...HOSTING, code: { ...CODE_STATE, uncommitted_reason: 'unmerged' } },
+      preview: { ...PREVIEW, changed: null, new_files: null, uncommitted_reason: 'unmerged' },
+    })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^Uncommitted changes: / }))?.text).toBe(
+      "Uncommitted changes: not shared: uncommitted changes can't be shared now: the index has unmerged files",
+    )
+    expect(await ui.find({ type: 'Button', key: 'code-uncommitted' })).toBe(undefined)
+    expect((await ui.find({ type: 'Button', key: 'code-commits' }))?.text).toBe('Share commits')
+    await ui.press({ key: 'code-recheck' })
+    expect(previews(w)).toBe(1)
+    expect(grants(w)).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): a level that became refused by the first press says why and posts nothing`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE, preview: { ...PREVIEW, changed: null, new_files: null, uncommitted_reason: 'sparse' } })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-uncommitted' })
+    expect(w.room().notice).toBe("uncommitted changes not shared: uncommitted changes can't be shared here: the index is sparse")
+    await ui.unmount()
+    const again = await $.ui.mount({ ...PANE, surface })
+    expect(await again.find({ type: 'Button', key: 'code-uncommitted' })).toBe(undefined)
+    await again.unmount()
+    expect(grants(w)).toEqual([])
+  })
+
+  test(`pane (${surface}): a refused second press shows the fixed sentence, never the daemon's message`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE, grantRefuse: 'open_room' })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'code-commits' })
+    await read(w)
+    await ui.press({ key: 'code-commits' })
+    expect(w.room().notice).toBe('code sharing was not turned on: code sharing needs a room where you admit every guest')
+    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): code unavailable: the reason and no switches`, async ($, on) => {
+    const w = world(on, { shareState: { ...HOSTING, code: { ...CODE_STATE, available: false, reason: 'shallow', root: null } } })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^Code sharing is not available/ }))?.text).toBe(
+      "Code sharing is not available: the repository is a shallow clone, so its history can't be shared.",
+    )
+    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+    for (const k of ['code-commits', 'code-uncommitted', 'code-recheck']) expect(keys).not.toContain(k)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): the two exposure lines stand while their level is on and go when it goes off`, async ($, on) => {
+    const w = world(on, {
+      shareState: HOSTING_CODE,
+      events: [
+        { n: 1, t: 'notice', text: EXPOSE_COMMITS, exposure: true, code: 'code_commits' },
+        { n: 2, t: 'notice', text: EXPOSE_UNCOMMITTED, exposure: true, code: 'code_uncommitted' },
+        { n: 3, t: 'code', grant: { commits: true, uncommitted: true }, head: HEAD, branch: 'main' },
+      ],
+    })
+    await codeShared($, w)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^! guests can copy/ }))?.text).toBe(`! ${EXPOSE_COMMITS}`)
+    expect((await ui.find({ type: 'Text', text: /^! guests can list/ }))?.text).toBe(`! ${EXPOSE_UNCOMMITTED}`)
+    expect((await ui.find({ type: 'Text', text: /^Commits: / }))?.text).toBe('Commits: shared')
+    // The pane takes the commits line down with its switch.
+    w.d.grant = { commits: true, uncommitted: true }
+    await ui.press({ key: 'code-commits' })
+    const again = await redraw($, ui, surface)
+    expect(await again.find({ type: 'Text', text: /^! guests can copy/ })).toBe(undefined)
+    expect((await again.find({ type: 'Text', text: /^! guests can list/ }))?.text).toBe(`! ${EXPOSE_UNCOMMITTED}`)
+    await again.unmount()
+  })
+
+  test(`pane (${surface}): activity lines name the guest by identity, in the pane only; the notice line is not touched`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE, events: [ACT_FETCH, ACT_READ, ACT_WIP] })
+    await codeShared($, w)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const lines = (await ui.findAll({ type: 'Text', text: /^· / })).map(t => t.text)
+    expect(lines).toEqual(['· Ana copied 12 commits', '· a guest read your uncommitted changes', `· ${GUEST_MARK} copied your uncommitted changes`])
+    expect(w.room().notice).toBe(undefined)
+    await ui.unmount()
+    // $.state holds identities and counts, never a name.
+    expect(JSON.stringify(w.room().code.activity).includes(GUEST_MARK)).toBe(false)
+    for (const a of w.answers) expect(a.includes(GUEST_MARK)).toBe(false)
+    nothingToModel(w)
+  })
+}
+
+test('a host feed `code` event with a level off takes its exposure line down and updates the checkout', async ($, on) => {
+  const NEW = '1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  const w = world(on, {
+    shareState: CODE_ON_STATE({ commits: true, uncommitted: true }),
+    events: [{ n: 1, t: 'code', grant: { commits: false, uncommitted: true }, head: NEW, branch: 'topic' }],
+  })
+  await codeShared($, w)
+  await w.clock.settle()
+  expect(w.room().code.grant).toEqual({ commits: false, uncommitted: true })
+  expect(w.room().code.head).toBe(NEW)
+  expect(w.room().code.branch).toBe('topic')
+  expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared', 'code_uncommitted'])
+})
+
+test('activity notices beyond five keep the newest five', async ($, on) => {
+  const events = Array.from({ length: 7 }, (_, i) => ({ ...ACT_FETCH, n: i + 1, commits: i + 1 }))
+  const w = world(on, { shareState: HOSTING_CODE, events })
+  await codeShared($, w)
+  await w.clock.settle()
+  expect(w.room().code.activity.map((a: any) => a.commits)).toEqual([3, 4, 5, 6, 7])
+})
+
+// ---- Every end path turns the Code section off ------------------------------------------------
+
+const END_PATHS: [string, ($: Engine, w: W) => Promise<void>][] = [
+  ['/coroh stop', async ($, w) => void (await w.run($, 'stop'))],
+  [
+    'the pane\'s Stop sharing',
+    async $ => {
+      const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      await ui.press({ key: 'stop' })
+      await ui.unmount()
+    },
+  ],
+  ['session.end clear', async $ => void (await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: {} as any }))],
+]
+
+for (const [what, end] of END_PATHS) {
+  test(`${what}: no Code section, no code exposure line, no pending step or press outlives the room`, async ($, on) => {
+    const w = world(on, { shareState: CODE_ON_STATE({ commits: false, uncommitted: true }) })
+    await codeShared($, w)
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await ui.press({ key: 'code-commits' })
+    await ui.unmount()
+    await end($, w)
+    const v = w.room()
+    expect(v === null || v.code === undefined).toBe(true)
+    for (const x of v?.exposure ?? []) expect(String(x.code).startsWith('code_')).toBe(false)
+    expect(w.statuses.at(-1)).toBe(undefined)
+    expect(await w.run($, 'code')).toBe('not sharing')
+    // The next room asks again.
+    w.d.state = { role: 'none', state: 'idle', cursor: 0 }
+    expect(await w.run($, 'share')).toContain(TICKET)
+    await w.clock.settle()
+    expect(await w.run($, 'code')).toBe(CONSENT)
+    await w.run($, 'code nothing')
+    // And a single press only asks.
+    const next = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await next.press({ key: 'code-commits' })
+    await next.unmount()
+    expect(grants(w)).toEqual([])
+  })
+}
+
+test('the room ending under the pane: the Code section goes and no switch is left on', async ($, on) => {
+  const w = world(on, { shareState: CODE_ON_STATE({ commits: true, uncommitted: true }), events: [{ n: 1, t: 'ended', reason: 'room_closed' }] })
+  w.d.state = { role: 'host', state: 'ended', cursor: 1 }
+  await codeShared($, w)
+  await w.clock.settle()
+  expect(w.room().state).toBe('ended')
+  expect(w.room().code).toBe(undefined)
+  expect(w.room().exposure).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Folder: / })).toBe(undefined)
+  expect(await ui.find({ type: 'Button', key: 'code-commits' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('a reload into a live room: code sharing goes off but never on (the share key lived in the earlier load only)', async ($, on) => {
+  const keptRoom = {
+    shape: 'room-5',
+    value: {
+      role: 'host',
+      state: 'hosting',
+      locked: false,
+      members: [],
+      requests: [],
+      session: { status: 'idle', tool_results: false },
+      exposure: [{ code: 'code_commits', text: EXPOSE_COMMITS, ts: 1 }],
+      bin: '/opt/coroh',
+      code: { available: true, root: ROOT, grant: { commits: true, uncommitted: false }, activity: [] },
+    },
+  }
+  const w = world(on, { kept: { 'coroh.room': keptRoom, 'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 4, transport: 'stream' } } } })
+  w.d.state = CODE_ON_STATE({ commits: true, uncommitted: false })
+  w.d.grant = { commits: true, uncommitted: false }
+  w.d.grantKey = 'a'.repeat(64)
+  await $.session.start(START)
+  await w.clock.settle()
+  expect(w.room().state).toBe('hosting')
+  // The gesture offers nothing it could not turn on.
+  expect(await w.run($, 'code')).toBe(NO_KEY)
+  expect(await w.run($, 'code')).toBe(NO_KEY)
+  expect(grants(w)).toEqual([])
+  // Nor does a switch.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'code-uncommitted' })
+  expect(w.room().notice).toBe(NO_KEY)
+  await ui.press({ key: 'code-uncommitted' })
+  await ui.unmount()
+  expect(grants(w)).toEqual([])
+  // Off still works, with no key.
+  expect(await w.run($, 'code off')).toBe(CODE_OFF)
+  expect(grants(w)).toEqual([{ commits: false, uncommitted: false }])
+  nothingToModel(w)
+})
+
+test('a turn-on the daemon refuses for its key answers NO_KEY, never the daemon\'s message', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  expect(await w.run($, 'code')).toBe(CONSENT)
+  // The daemon holds another key (as if another load had shared).
+  w.d.grantKey = 'b'.repeat(64)
+  await read(w)
+  expect(await w.run($, 'code')).toBe(NO_KEY)
+  expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+  expect(JSON.stringify(w.room())).not.toContain('MARKER-DAEMON-MESSAGE')
+})
+
+test('a reload into an ended room: the kept Code section goes', async ($, on) => {
+  const keptRoom = {
+    shape: 'room-5',
+    value: {
+      role: 'host',
+      state: 'hosting',
+      locked: false,
+      members: [],
+      requests: [],
+      session: { status: 'idle', tool_results: false },
+      exposure: [{ code: 'code_commits', text: EXPOSE_COMMITS, ts: 1 }],
+      bin: '/opt/coroh',
+      code: { available: true, root: ROOT, grant: { commits: true, uncommitted: false }, activity: [] },
+    },
+  }
+  const w = world(on, { kept: { 'coroh.room': keptRoom, 'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 4, transport: 'stream' } } } })
+  w.d.state = { role: 'host', state: 'ended', cursor: 4 }
+  await $.session.start(START)
+  await w.clock.settle()
+  expect(w.room().state).toBe('ended')
+  expect(w.room().code).toBe(undefined)
+  expect(w.room().exposure).toEqual([])
 })

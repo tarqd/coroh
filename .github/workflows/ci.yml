@@ -51,6 +51,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 
+  # The release targets' musl builds compile (gix included), set up as in
+  # release.yml. A check, not a link: release.yml stays the only build.
+  musl:
+    name: musl (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: |
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo check --release --locked --workspace --target "$TARGET"
+
   # The tests that run the real Claude Code (against a mock Messages API).
   # Pinned: the seeded onboarding config they write and the inbox socket
   # they use track the Claude Code version; claude-latest.yml runs the same

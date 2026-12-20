@@ -1,0 +1,930 @@
+//! The host's repository behind the SYNC stream (protocol v9, plan C5a):
+//! opened once at share, read to answer `Info`, `Status` and `Diff`.
+//!
+//! - **Opened exactly once, exactly there.** `POST /v1/share` names
+//!   `repo_root` (and maybe `work_tree`); [`open`] opens that folder with
+//!   `coroh_git::open`: no upward search, no `GIT_*` variables, `work_tree`
+//!   honoured only when it is one of that repository's own linked
+//!   worktrees. A folder that is not itself the top of a repository, or
+//!   none, is [`Code::Unavailable`] with a fixed reason; the share still
+//!   succeeds. No later route takes a folder.
+//! - **The stale sweep** (`coroh_git::sweep_root`) runs once at share,
+//!   before the checks that may refuse the repository (a repository that
+//!   became shallow or partial still has a dead daemon's snapshot ref
+//!   removed); a failure is logged and changes nothing else.
+//! - **Configuration changes** after open are noticed by the stamps of the
+//!   configuration files (`coroh_git::Repo::config_changed`); the repository
+//!   is then opened again the same way before it answers anything (and may
+//!   become unavailable, if the change makes it so; it is tried again every
+//!   [`RETRY_OPEN`] after that, so undoing the change brings it back). Files
+//!   reached through `include.path` are not watched: a change there needs a
+//!   new share. The last repository that opened is kept for room end, so
+//!   the room's snapshot ref is deleted even while the repository is
+//!   unavailable.
+//! - **No peer path is opened.** `Diff.path` is only compared, byte for
+//!   byte, with the host's own list of changed paths (`coroh_git::Repo::diff`);
+//!   `Status` and `Info` take nothing. Nothing here writes to the
+//!   repository: status, diff and info are reads (coroh-git's tests pin
+//!   it, and `tests/daemon.rs` checks it end to end).
+//! - **Blocking work** runs in `spawn_blocking` with an interrupt flag that
+//!   is set when the answer is no longer wanted (the grant was narrowed, the
+//!   room ended), so revoke never waits on it.
+//! - `Status` answers are cached for 2 s per (HEAD, index stamp), and
+//!   `Diff` answers per (HEAD, index stamp, path), so a guest asking again
+//!   and again doesn't pin a core. One not in the cache needs one of the
+//!   room's [`READS`] permits for as long as it is made (a status walk, and
+//!   for a diff the files it reads), else it is answered `Refused(busy)`:
+//!   guests together can't make the host walk the tree, or hold files in
+//!   memory, more than [`READS`] times at once.
+//! - Reads put an activity notice on the feed (not an exposure): "a guest
+//!   read your uncommitted changes", at most once a minute per guest
+//!   identity.
+//!
+//! **`Fetch`** (plan C5b): a pack of HEAD and its history less what the
+//! guest's `haves` reach (only ids that name a commit here count; unknown
+//! ids, blobs and trees are ignored), plus, when the guest asked for
+//! `uncommitted` and the grant has both levels, a snapshot commit of the
+//! working tree whose only parent is HEAD (`wip`; none when the tree equals
+//! HEAD's, or the level is refused here now).
+//! - The snapshot is written, and `refs/coroh/<room>/wip` pointed at it
+//!   (the ledger entry first, coroh-git's `set_wip`), under one mutex per
+//!   repository: two guests fetching at once would otherwise race the
+//!   ref's compare-and-set. The grant is read again, and the interrupt flag
+//!   looked at, just before the ref is set. Room end deletes the ref and
+//!   the ledger entry under the same mutex, and no ref is set after it.
+//! - At most [`PACK_BUILDS`] builds run at once in a room; another `Fetch`
+//!   meanwhile is answered `Refused(busy)`. The permit is held until the
+//!   build thread has returned and its body was sent whole or cut, so the
+//!   memory a build holds is bounded by the permits even when a guest
+//!   takes the last bytes slowly.
+//! - The build runs in `spawn_blocking`, writing through the room's
+//!   [`Body`] bridge, with an interrupt flag set when the answer is dropped
+//!   (revoke, kick, stop, lease, a stalled guest): the snapshot, the count
+//!   and the write all stop, and a blocked write fails at once.
+//! - A served `Fetch` puts up an activity notice with the commit count: "a
+//!   guest copied 3 commits" (and "and your uncommitted changes" with a
+//!   snapshot). The snapshot commit is not counted.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use coroh_git::{Refusal, Repo, RoomId, Unavailable};
+use coroh_proto::sync::{
+    self, ChangeState, LeftOut, LeftOutReason, StatusEntry, SyncRefusal, STATUS_BYTES_MAX, STATUS_ENTRIES_MAX,
+};
+use coroh_proto::text::clean_line;
+use coroh_proto::{CodeGrant, EndpointId, IdentityId, Oid, SyncReq, SyncResp};
+use serde_json::json;
+use tokio::sync::{oneshot, watch};
+
+use super::feed::{Feed, event};
+use crate::host::{Answer, Body, BodyWriter, SyncAnswer, SyncServer};
+
+/// Pack builds that may run at once in one room.
+pub(crate) const PACK_BUILDS: usize = 2;
+/// `Status` and `Diff` answers that may be made at once in one room (not
+/// counting those answered from the cache).
+pub(crate) const READS: usize = 2;
+/// `Diff` answers kept in the cache.
+const DIFF_CACHE: usize = 8;
+
+/// The feed notice a read puts up (activity, not exposure).
+pub(crate) const READ_NOTICE: &str = "a guest read your uncommitted changes";
+/// At most one [`READ_NOTICE`] per guest identity in this long.
+const READ_NOTICE_EVERY: Duration = Duration::from_secs(60);
+/// How long a `Status` answer is reused for the same HEAD and index.
+const STATUS_CACHE: Duration = Duration::from_secs(2);
+/// While the repository is unavailable after a reopen, how often opening
+/// it is tried again.
+const RETRY_OPEN: Duration = Duration::from_secs(5);
+
+/// Whether code sharing can work in this room at all.
+#[derive(Clone)]
+pub(crate) enum Code {
+    Available(Arc<CodeHost>),
+    /// Every level is refused, for this fixed reason.
+    Unavailable(Unavailable),
+}
+
+impl Code {
+    pub fn host(&self) -> Option<&Arc<CodeHost>> {
+        match self {
+            Code::Available(h) => Some(h),
+            Code::Unavailable(_) => None,
+        }
+    }
+}
+
+/// HEAD and its branch (`None`: no commit yet, or detached).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub head: Option<Oid>,
+    pub branch: Option<String>,
+}
+
+/// What `GET /v1/sync/preview` answers.
+#[derive(Clone, Debug)]
+pub(crate) struct Preview {
+    pub unavailable: Option<Unavailable>,
+    pub head: Head,
+    pub uncommitted_reason: Option<Refusal>,
+    /// Changed paths and how many of them are new files, when the
+    /// uncommitted level can be shared.
+    pub counts: Option<(usize, usize)>,
+}
+
+/// Open the folder the share named (blocking). Never fails the share.
+/// `lock` is the daemon's lock file, held for its whole life: the ledger
+/// entry written before a snapshot ref names it.
+pub(crate) fn open(
+    repo_root: Option<&str>,
+    work_tree: Option<&str>,
+    feed: Arc<Feed>,
+    lock: PathBuf,
+    delay: Duration,
+) -> Code {
+    let Some(root) = repo_root.map(Path::new).filter(|p| p.is_absolute()) else {
+        return Code::Unavailable(Unavailable::NoRepo);
+    };
+    let work_tree = work_tree.map(Path::new).filter(|p| p.is_absolute());
+    // First, and whatever `open` decides: the sweep needs no level.
+    match coroh_git::sweep_root(root) {
+        Ok(s) if !s.refs.is_empty() || s.incoming > 0 => {
+            tracing::info!(refs = s.refs.len(), incoming = s.incoming, "swept what dead daemons left");
+        }
+        Ok(_) | Err(coroh_git::Error::Unavailable(_)) => {}
+        Err(e) => tracing::warn!("sweeping stale coroh refs: {e}"),
+    }
+    let repo = match coroh_git::open(root, work_tree) {
+        Ok(r) => r,
+        Err(u) => return Code::Unavailable(u),
+    };
+    let reason = repo.uncommitted_refusal().ok().flatten();
+    Code::Available(Arc::new(CodeHost {
+        root: repo.work_tree().to_path_buf(),
+        repo: Mutex::new(Slot { last: Arc::new(repo), now: Ok(()), tried: Instant::now() }),
+        feed,
+        read_notices: Mutex::new(HashMap::new()),
+        status_cache: Mutex::new(None),
+        diff_cache: Mutex::new(Vec::new()),
+        reads: tokio::sync::Semaphore::new(READS),
+        uncommitted_reason: Mutex::new(reason),
+        delay,
+        lock,
+        room: OnceLock::new(),
+        snapshots: Mutex::new(Snapshots::default()),
+        builds: Arc::new(tokio::sync::Semaphore::new(PACK_BUILDS)),
+    }))
+}
+
+/// The repository a share named, and what serving it needs.
+pub(crate) struct CodeHost {
+    /// The working copy in use (canonical; display only).
+    root: PathBuf,
+    /// Reopened when its configuration changes; unavailable if that fails.
+    repo: Mutex<Slot>,
+    feed: Arc<Feed>,
+    read_notices: Mutex<HashMap<IdentityId, Instant>>,
+    status_cache: Mutex<Option<CachedStatus>>,
+    /// The newest last.
+    diff_cache: Mutex<Vec<CachedDiff>>,
+    /// [`READS`] permits.
+    reads: tokio::sync::Semaphore,
+    /// Why the uncommitted level is refused, as last found.
+    uncommitted_reason: Mutex<Option<Refusal>>,
+    /// Test only (`COROH_SYNC_DELAY_MS`): a pause before each answer.
+    delay: Duration,
+    /// The daemon's lock file (named in the ledger).
+    lock: PathBuf,
+    /// The room, once it is open (its snapshot ref's name).
+    room: OnceLock<RoomId>,
+    /// Held from a snapshot to its ref being set, and to delete the ref at
+    /// room end.
+    snapshots: Mutex<Snapshots>,
+    /// [`PACK_BUILDS`] permits.
+    builds: Arc<tokio::sync::Semaphore>,
+}
+
+/// The repository as last opened, and whether it can be served now.
+struct Slot {
+    /// The last open that succeeded (for room end, and to open again).
+    last: Arc<Repo>,
+    /// Why the last reopen failed, if it did: then nothing is served.
+    now: Result<(), Unavailable>,
+    /// When opening was last tried.
+    tried: Instant,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    /// The room ended: no ref is set any more.
+    ended: bool,
+    /// A `wip` ref was set in this room.
+    set: bool,
+}
+
+/// What a cached read answer was made from.
+#[derive(Clone, PartialEq, Eq)]
+struct ReadKey {
+    head: Option<coroh_git::ObjectId>,
+    index: Option<(SystemTime, u64)>,
+}
+
+struct CachedStatus {
+    key: ReadKey,
+    at: Instant,
+    status: Arc<coroh_git::Status>,
+}
+
+struct CachedDiff {
+    key: ReadKey,
+    path: Option<Vec<u8>>,
+    at: Instant,
+    /// A `Diff` or `Refused(not_changed)`.
+    resp: SyncResp,
+}
+
+/// Sets its flag when dropped: the answer is no longer wanted.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn oid(id: coroh_git::ObjectId) -> Oid {
+    let mut out = [0u8; 20];
+    out.copy_from_slice(id.as_bytes());
+    out
+}
+
+/// A branch name as guests and the host's feed see it: one clean line, at
+/// most `sync::BRANCH_MAX` bytes (the room cuts it the same way).
+pub(crate) fn clean_branch(raw: &str) -> String {
+    let mut b = clean_line(raw);
+    if b.len() > sync::BRANCH_MAX {
+        let mut end = sync::BRANCH_MAX;
+        while !b.is_char_boundary(end) {
+            end -= 1;
+        }
+        b.truncate(end);
+        b = clean_line(&b);
+    }
+    b
+}
+
+fn change_state(s: coroh_git::State) -> ChangeState {
+    match s {
+        coroh_git::State::Modified => ChangeState::Modified,
+        coroh_git::State::TypeChange => ChangeState::TypeChange,
+        coroh_git::State::Deleted => ChangeState::Deleted,
+        coroh_git::State::Added => ChangeState::Added,
+        coroh_git::State::Untracked => ChangeState::Untracked,
+    }
+}
+
+fn left_out_reason(r: coroh_git::LeftOutReason) -> LeftOutReason {
+    match r {
+        coroh_git::LeftOutReason::TooLarge { .. } => LeftOutReason::TooLarge,
+        coroh_git::LeftOutReason::TotalTooLarge => LeftOutReason::TotalTooLarge,
+        coroh_git::LeftOutReason::ChangedWhileReading => LeftOutReason::ChangedWhileReading,
+        coroh_git::LeftOutReason::Unreadable => LeftOutReason::Unreadable,
+    }
+}
+
+fn unavailable() -> SyncResp {
+    SyncResp::Refused(SyncRefusal::Unavailable)
+}
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+impl CodeHost {
+    /// The working copy being shared (display only).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Name the room (the first 16 hex characters of the host's endpoint
+    /// id), once it is open.
+    pub fn set_room(&self, me: EndpointId) {
+        let hex = hex::encode(me.0);
+        if let Some(room) = RoomId::parse(&hex[..16]) {
+            let _ = self.room.set(room);
+        }
+    }
+
+    /// The room ended (blocking): delete its `wip` ref and ledger entry,
+    /// and set no ref after this. Done with the last repository that
+    /// opened, so it works while the repository is unavailable (its refs
+    /// are still where they were). A failure is logged; the next share of
+    /// this repository sweeps what is left.
+    pub fn end_room(&self) {
+        let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        snaps.ended = true;
+        let (Some(room), true) = (self.room.get(), snaps.set) else {
+            return;
+        };
+        let repo = self.repo.lock().unwrap_or_else(|e| e.into_inner()).last.clone();
+        if let Err(e) = repo.delete_wip(room) {
+            tracing::warn!("couldn't delete the room's snapshot ref (the next share sweeps it): {e}");
+        }
+    }
+
+    /// Why the uncommitted level is refused, as last found.
+    pub fn uncommitted_reason(&self) -> Option<Refusal> {
+        *self.uncommitted_reason.lock().unwrap()
+    }
+
+    fn set_reason(&self, r: Option<Refusal>) {
+        *self.uncommitted_reason.lock().unwrap() = r;
+    }
+
+    /// The repository, opened again first if its configuration changed
+    /// (or, while it is unavailable, every [`RETRY_OPEN`]) (blocking).
+    pub fn current(&self) -> Result<Arc<Repo>, Unavailable> {
+        let mut slot = self.repo.lock().unwrap_or_else(|e| e.into_inner());
+        let again = match slot.now {
+            Ok(()) => slot.last.config_changed(),
+            Err(_) => slot.tried.elapsed() >= RETRY_OPEN,
+        };
+        if again {
+            if slot.now.is_ok() {
+                tracing::info!("the repository's configuration changed; opening it again");
+            }
+            slot.tried = Instant::now();
+            slot.now = match slot.last.reopen() {
+                Ok(r) => {
+                    slot.last = Arc::new(r);
+                    Ok(())
+                }
+                Err(u) => Err(u),
+            };
+            *self.status_cache.lock().unwrap() = None;
+            self.diff_cache.lock().unwrap().clear();
+        }
+        slot.now.map(|()| slot.last.clone())
+    }
+
+    /// Why nothing can be shared now, if so (the last open's answer; no
+    /// reopen).
+    pub fn unavailable(&self) -> Option<Unavailable> {
+        self.repo.lock().unwrap_or_else(|e| e.into_inner()).now.err()
+    }
+
+    /// HEAD and its branch now (blocking).
+    pub fn head(&self) -> Head {
+        let Ok(repo) = self.current() else {
+            return Head::default();
+        };
+        Head {
+            head: repo.head().ok().flatten().map(oid),
+            branch: repo.branch().ok().flatten().map(|b| clean_branch(&b.to_string())),
+        }
+    }
+
+    /// Whether the uncommitted level is refused now, and why (blocking).
+    pub fn check_uncommitted(&self) -> Result<Option<Refusal>, Unavailable> {
+        let repo = self.current()?;
+        let r = repo.uncommitted_refusal().ok().flatten();
+        self.set_reason(r);
+        Ok(r)
+    }
+
+    /// What the first step of `/coroh code` shows (blocking).
+    pub fn preview(&self) -> Preview {
+        let repo = match self.current() {
+            Ok(r) => r,
+            Err(u) => {
+                return Preview { unavailable: Some(u), head: Head::default(), uncommitted_reason: None, counts: None };
+            }
+        };
+        let head = self.head();
+        let mut reason = repo.uncommitted_refusal().ok().flatten();
+        let mut counts = None;
+        if reason.is_none() {
+            match repo.status() {
+                Ok(s) => counts = Some((s.total, s.new_files)),
+                Err(coroh_git::Error::Refused(r)) => reason = Some(r),
+                Err(e) => tracing::warn!("status for the preview: {e}"),
+            }
+        }
+        self.set_reason(reason);
+        Preview { unavailable: None, head, uncommitted_reason: reason, counts }
+    }
+
+    fn read_key(repo: &Repo) -> coroh_git::Result<ReadKey> {
+        Ok(ReadKey { head: repo.head()?, index: stamp(&repo.index_path()) })
+    }
+
+    /// The `Status` answer, from the cache when HEAD and the index are as
+    /// they were under [`STATUS_CACHE`] ago; else made under a read permit
+    /// (`Refused(busy)` without one).
+    fn status(&self, repo: &Repo, stop: &Arc<AtomicBool>) -> coroh_git::Result<SyncResp> {
+        let key = Self::read_key(repo)?;
+        if let Some(c) = &*self.status_cache.lock().unwrap()
+            && c.key == key
+            && c.at.elapsed() < STATUS_CACHE
+        {
+            return Ok(status_resp(&c.status));
+        }
+        let Ok(_permit) = self.reads.try_acquire() else {
+            return Ok(SyncResp::Refused(SyncRefusal::Busy));
+        };
+        // The refusal is checked on every request made afresh.
+        if let Some(r) = repo.uncommitted_refusal()? {
+            return Err(coroh_git::Error::Refused(r));
+        }
+        let status = Arc::new(repo.status_interruptible(stop)?);
+        let resp = status_resp(&status);
+        *self.status_cache.lock().unwrap() = Some(CachedStatus { key, at: Instant::now(), status });
+        Ok(resp)
+    }
+
+    /// The `Diff` answer, from the cache as a `Status` is; else made under
+    /// a read permit (`Refused(busy)` without one).
+    fn diff(&self, repo: &Repo, path: Option<&[u8]>, stop: &Arc<AtomicBool>) -> coroh_git::Result<SyncResp> {
+        let key = Self::read_key(repo)?;
+        {
+            let mut cache = self.diff_cache.lock().unwrap();
+            cache.retain(|c| c.at.elapsed() < STATUS_CACHE);
+            if let Some(c) = cache.iter().find(|c| c.key == key && c.path.as_deref() == path) {
+                return Ok(c.resp.clone());
+            }
+        }
+        let Ok(_permit) = self.reads.try_acquire() else {
+            return Ok(SyncResp::Refused(SyncRefusal::Busy));
+        };
+        let resp = match repo.diff_interruptible(path, stop) {
+            Ok(d) => diff_resp(d),
+            Err(coroh_git::Error::NotChanged) => SyncResp::Refused(SyncRefusal::NotChanged),
+            Err(e) => return Err(e),
+        };
+        let mut cache = self.diff_cache.lock().unwrap();
+        cache.retain(|c| !(c.key == key && c.path.as_deref() == path));
+        if cache.len() >= DIFF_CACHE {
+            cache.remove(0);
+        }
+        cache.push(CachedDiff { key, path: path.map(<[u8]>::to_vec), at: Instant::now(), resp: resp.clone() });
+        Ok(resp)
+    }
+
+    /// Answer one granted request (blocking). Anything that goes wrong is
+    /// `Refused(unavailable)`; no error text reaches the guest.
+    fn serve(&self, req: &SyncReq, stop: &Arc<AtomicBool>) -> SyncResp {
+        let repo = match self.current() {
+            Ok(r) => r,
+            Err(_) => return unavailable(),
+        };
+        let out = match req {
+            SyncReq::Info => self.info(&repo, stop),
+            SyncReq::Status => self.status(&repo, stop),
+            SyncReq::Diff { path } => self.diff(&repo, path.as_deref(), stop),
+            // Served by `fetch`.
+            SyncReq::Fetch { .. } => return unavailable(),
+        };
+        match out {
+            Ok(resp) => {
+                let read = matches!(req, SyncReq::Status | SyncReq::Diff { .. });
+                if read && !matches!(resp, SyncResp::Refused(SyncRefusal::Busy)) {
+                    self.set_reason(None);
+                }
+                resp
+            }
+            // Unmerged entries clear by themselves: the guest is told to
+            // ask again later. Any other refusal stands until the
+            // repository's settings change.
+            Err(coroh_git::Error::Refused(r)) => {
+                self.set_reason(Some(r));
+                match r {
+                    Refusal::Unmerged => SyncResp::Refused(SyncRefusal::Unmerged),
+                    _ => unavailable(),
+                }
+            }
+            Err(coroh_git::Error::NoHead | coroh_git::Error::Interrupted | coroh_git::Error::Unavailable(_)) => {
+                unavailable()
+            }
+            Err(e) => {
+                tracing::warn!("serving a SYNC request: {e}");
+                unavailable()
+            }
+        }
+    }
+
+    /// Make the `Fetch` answer (blocking): the header goes to `header`
+    /// once the pack is counted, then the pack into `out`. Returns early,
+    /// with nothing more written, once `stop` is set.
+    fn fetch(
+        &self,
+        haves: &[Oid],
+        uncommitted: bool,
+        grant: &watch::Receiver<CodeGrant>,
+        stop: &Arc<AtomicBool>,
+        header: oneshot::Sender<(SyncResp, u32)>,
+        mut out: BodyWriter,
+    ) {
+        let (build, resp, commits) = match self.count(haves, uncommitted, grant, stop) {
+            Ok(counted) => counted,
+            Err(Some(r)) => {
+                let _ = header.send((SyncResp::Refused(r), 0));
+                return;
+            }
+            Err(None) => return,
+        };
+        if header.send((resp, commits)).is_err() {
+            return;
+        }
+        match build.write_to(&mut out, stop) {
+            Ok(_) => {
+                let _ = out.finish();
+            }
+            Err(coroh_git::Error::Interrupted) => {}
+            Err(e) => tracing::debug!("writing a pack ended: {e}"),
+        }
+    }
+
+    /// The snapshot (when asked and granted) and the counted pack, with its
+    /// header and the commits it carries (the snapshot not counted). `Err`:
+    /// the refusal to answer, or `None` once `stop` is set.
+    fn count(
+        &self,
+        haves: &[Oid],
+        uncommitted: bool,
+        grant: &watch::Receiver<CodeGrant>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(coroh_git::PackBuild, SyncResp, u32), Option<SyncRefusal>> {
+        let (repo, room) = match (self.current(), self.room.get()) {
+            (Ok(r), Some(room)) => (r, room.clone()),
+            _ => return Err(Some(SyncRefusal::Unavailable)),
+        };
+        let mut tip = match repo.head() {
+            Ok(Some(h)) => h,
+            Ok(None) => return Err(Some(SyncRefusal::Unavailable)),
+            Err(e) => {
+                tracing::warn!("reading HEAD for a fetch: {e}");
+                return Err(Some(SyncRefusal::Unavailable));
+            }
+        };
+        let both = |g: CodeGrant| g.commits && g.uncommitted;
+        let mut wip = None;
+        if uncommitted && both(*grant.borrow()) {
+            match self.snapshot(&repo, &room, grant, stop) {
+                Ok(Some(s)) => {
+                    tip = s.head;
+                    wip = Some(s.commit);
+                }
+                Ok(None) => {}
+                Err(coroh_git::Error::Interrupted) => return Err(None),
+                Err(e) => {
+                    tracing::warn!("snapshot for a fetch: {e}");
+                    return Err(Some(SyncRefusal::Unavailable));
+                }
+            }
+        }
+        let haves: Vec<coroh_git::ObjectId> = haves.iter().map(|h| coroh_git::ObjectId::from(*h)).collect();
+        let wants: Vec<coroh_git::ObjectId> = std::iter::once(tip).chain(wip).collect();
+        let build = match repo.build_pack(&wants, &haves, stop) {
+            Ok(b) => b,
+            Err(coroh_git::Error::Interrupted) => return Err(None),
+            Err(coroh_git::Error::TooBig) => return Err(Some(SyncRefusal::TooBig)),
+            Err(e) => {
+                tracing::warn!("counting a pack: {e}");
+                return Err(Some(SyncRefusal::Unavailable));
+            }
+        };
+        let commits = build.commits().saturating_sub(u32::from(wip.is_some()));
+        let resp = SyncResp::Pack { tip: oid(tip), wip: wip.map(oid), objects: build.objects() };
+        Ok((build, resp, commits))
+    }
+
+    /// The snapshot for a fetch and its ref, under the repository's mutex:
+    /// `None` when there is nothing uncommitted, the level is refused here
+    /// now, or the grant lost a level before the ref was set.
+    fn snapshot(
+        &self,
+        repo: &Repo,
+        room: &RoomId,
+        grant: &watch::Receiver<CodeGrant>,
+        stop: &Arc<AtomicBool>,
+    ) -> coroh_git::Result<Option<coroh_git::Snapshot>> {
+        let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if snaps.ended {
+            return Err(coroh_git::Error::Interrupted);
+        }
+        let snap = match repo.snapshot_interruptible(room, stop) {
+            Ok(s) => s,
+            Err(coroh_git::Error::Refused(r)) => {
+                self.set_reason(Some(r));
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if snap.clean {
+            return Ok(None);
+        }
+        // Looked at again just before the ref moves.
+        if stop.load(Ordering::SeqCst) {
+            return Err(coroh_git::Error::Interrupted);
+        }
+        let g = *grant.borrow();
+        if !(g.commits && g.uncommitted) {
+            return Ok(None);
+        }
+        repo.set_wip(room, &self.lock, snap.commit)?;
+        snaps.set = true;
+        Ok(Some(snap))
+    }
+
+    /// Put up the notice a served `Fetch` earns.
+    fn fetch_notice(&self, guest: IdentityId, commits: u32, wip: bool) {
+        self.feed.push(event(
+            "notice",
+            json!({
+                "text": fetch_text(commits, wip),
+                "activity": "code_fetch",
+                "identity": hex::encode(guest.0),
+                "commits": commits,
+                "uncommitted": wip,
+            }),
+        ));
+    }
+
+    fn info(&self, repo: &Repo, stop: &AtomicBool) -> coroh_git::Result<SyncResp> {
+        let i = repo.info(stop)?;
+        Ok(SyncResp::Info {
+            head: oid(i.head),
+            branch: i.branch.map(|b| clean_branch(&b.to_string())).unwrap_or_default(),
+            roots: i.roots.into_iter().take(sync::INFO_ROOTS_MAX).map(oid).collect(),
+            ancestors: i.ancestors.into_iter().take(sync::INFO_ANCESTORS_MAX).map(oid).collect(),
+        })
+    }
+
+    /// Put up [`READ_NOTICE`] unless this guest had one under a minute ago.
+    fn read_notice(&self, guest: IdentityId) {
+        let now = Instant::now();
+        {
+            let mut seen = self.read_notices.lock().unwrap();
+            if seen.get(&guest).is_some_and(|t| now.duration_since(*t) < READ_NOTICE_EVERY) {
+                return;
+            }
+            seen.retain(|_, t| now.duration_since(*t) < READ_NOTICE_EVERY);
+            seen.insert(guest, now);
+        }
+        self.feed.push(event(
+            "notice",
+            json!({ "text": READ_NOTICE, "activity": "code_read", "identity": hex::encode(guest.0) }),
+        ));
+    }
+}
+
+/// What the host is told a fetch took.
+fn fetch_text(commits: u32, wip: bool) -> String {
+    let n = match commits {
+        0 => "no new commits".to_string(),
+        1 => "1 commit".to_string(),
+        n => format!("{n} commits"),
+    };
+    match (commits, wip) {
+        (0, true) => "a guest copied your uncommitted changes".into(),
+        (_, true) => format!("a guest copied {n} and your uncommitted changes"),
+        (_, false) => format!("a guest copied {n}"),
+    }
+}
+
+fn status_resp(s: &coroh_git::Status) -> SyncResp {
+    SyncResp::Status {
+        entries: s
+            .entries
+            .iter()
+            .map(|e| StatusEntry { state: change_state(e.state), path: e.path.to_vec() })
+            .collect(),
+        truncated: s.truncated || s.omitted > 0,
+    }
+}
+
+/// The diff as the wire carries it: the binary and left-out lists cut to
+/// the bounds of a path list (marked `truncated`).
+fn diff_resp(d: coroh_git::Diff) -> SyncResp {
+    let mut truncated = d.truncated || d.omitted > 0;
+    let (mut n, mut bytes) = (0usize, 0usize);
+    let mut fits = |p: &[u8]| {
+        let ok = sync::check_path(p).is_ok() && n < STATUS_ENTRIES_MAX && bytes + p.len() < STATUS_BYTES_MAX;
+        if ok {
+            n += 1;
+            bytes += p.len() + 1;
+        }
+        ok
+    };
+    let mut binary = Vec::new();
+    for p in d.binary {
+        if fits(&p) {
+            binary.push(p.to_vec());
+        } else {
+            truncated = true;
+        }
+    }
+    let mut left_out = Vec::new();
+    for l in d.left_out {
+        if fits(&l.path) {
+            left_out.push(LeftOut { path: l.path.to_vec(), reason: left_out_reason(l.reason) });
+        } else {
+            truncated = true;
+        }
+    }
+    SyncResp::Diff { text: d.text, truncated, binary, left_out }
+}
+
+impl SyncServer for CodeHost {
+    fn answer(self: Arc<Self>, guest: IdentityId, req: SyncReq, grant: watch::Receiver<CodeGrant>) -> SyncAnswer {
+        Box::pin(async move {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if let SyncReq::Fetch { haves, uncommitted } = req {
+                return self.answer_fetch(guest, haves, uncommitted, grant).await;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let _stop = StopOnDrop(stop.clone());
+            let host = self.clone();
+            let is_read = matches!(req, SyncReq::Status | SyncReq::Diff { .. });
+            let resp = match tokio::task::spawn_blocking(move || host.serve(&req, &stop)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("a SYNC answer failed: {e}");
+                    unavailable()
+                }
+            };
+            if is_read && !matches!(resp, SyncResp::Refused(_)) {
+                self.read_notice(guest);
+            }
+            resp.into()
+        })
+    }
+}
+
+impl CodeHost {
+    /// `Fetch`: a build permit, then the snapshot, count and write on a
+    /// blocking thread. The answer's body (or, before the header, this
+    /// future) dropped sets the build's flag.
+    async fn answer_fetch(
+        self: Arc<Self>,
+        guest: IdentityId,
+        haves: Vec<Oid>,
+        uncommitted: bool,
+        grant: watch::Receiver<CodeGrant>,
+    ) -> Answer {
+        let Ok(permit) = self.builds.clone().try_acquire_owned() else {
+            return SyncResp::Refused(SyncRefusal::Busy).into();
+        };
+        // Held by the build and by its body: free once the build thread
+        // has returned and the body was sent whole or cut, not before (a
+        // finished build's last bytes may still be waiting on the guest).
+        let permit = Arc::new(permit);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (body, out) = Body::channel(stop.clone());
+        let (header_tx, header_rx) = oneshot::channel();
+        let host = self.clone();
+        let held = permit.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = held;
+            host.fetch(&haves, uncommitted, &grant, &stop, header_tx, out);
+        });
+        match header_rx.await {
+            Ok((resp @ SyncResp::Pack { wip, .. }, commits)) => {
+                let host = self.clone();
+                let body = body
+                    .on_done(move || host.fetch_notice(guest, commits, wip.is_some()))
+                    .keep(permit);
+                Answer { resp, body: Some(body) }
+            }
+            Ok((resp, _)) => resp.into(),
+            // The build stopped or failed before its header.
+            Err(_) => unavailable().into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A repository made with git in a temp folder (`None` without git):
+    /// `a.txt` committed, then changed.
+    fn repo() -> Option<(tempfile::TempDir, PathBuf)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            eprintln!("skipped: no git");
+            return None;
+        }
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert!(git(&["add", "a.txt"]) && git(&["commit", "-q", "-m", "first"]));
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        Some((tmp, root))
+    }
+
+    async fn ask(h: &Arc<CodeHost>, req: SyncReq) -> SyncResp {
+        let (_tx, grant) = watch::channel(CodeGrant::ALL);
+        let a = h.clone().answer(IdentityId([1; 32]), req, grant).await;
+        assert!(a.body.is_none());
+        a.resp
+    }
+
+    fn diff_text(r: &SyncResp) -> &str {
+        match r {
+            SyncResp::Diff { text, .. } => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read the cache can't answer needs one of the room's permits, and
+    /// is `busy` without one; the same read again within the cache's time
+    /// is answered from it, with or without a permit.
+    #[tokio::test]
+    async fn reads_past_the_permits_are_busy_and_repeats_come_from_the_cache() {
+        let Some((_tmp, root)) = repo() else { return };
+        let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
+        let code = open(root.to_str(), None, feed, root.join("lock"), Duration::ZERO);
+        let h = code.host().expect("available").clone();
+        let one = SyncReq::Diff { path: Some(b"a.txt".to_vec()) };
+        let first = ask(&h, one.clone()).await;
+        assert!(diff_text(&first).contains("+two"), "{first:?}");
+        // Changed on disk (the index is as it was): the cache answers.
+        std::fs::write(root.join("a.txt"), "three\n").unwrap();
+        assert_eq!(ask(&h, one.clone()).await, first);
+        assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
+
+        // Every permit taken: what the cache has is served, the rest is busy.
+        let held = h.reads.try_acquire_many(READS as u32).unwrap();
+        assert_eq!(ask(&h, one.clone()).await, first);
+        assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
+        let busy = SyncResp::Refused(SyncRefusal::Busy);
+        assert_eq!(ask(&h, SyncReq::Diff { path: None }).await, busy);
+        assert_eq!(ask(&h, SyncReq::Diff { path: Some(b"nope".to_vec()) }).await, busy);
+        drop(held);
+        assert_eq!(
+            ask(&h, SyncReq::Diff { path: Some(b"nope".to_vec()) }).await,
+            SyncResp::Refused(SyncRefusal::NotChanged)
+        );
+
+        // Past the cache's time, made afresh.
+        tokio::time::sleep(STATUS_CACHE + Duration::from_millis(100)).await;
+        let held = h.reads.try_acquire_many(READS as u32).unwrap();
+        assert_eq!(ask(&h, one.clone()).await, busy);
+        assert_eq!(ask(&h, SyncReq::Status).await, busy);
+        drop(held);
+        assert!(diff_text(&ask(&h, one).await).contains("+three"));
+    }
+
+    #[test]
+    fn branch_names_are_cleaned_and_cut() {
+        assert_eq!(clean_branch("main"), "main");
+        assert_eq!(clean_branch("a\u{1b}[31mb\nc"), clean_line("a\u{1b}[31mb\nc"));
+        let long = "é".repeat(sync::BRANCH_MAX);
+        let b = clean_branch(&long);
+        assert!(b.len() <= sync::BRANCH_MAX && b.chars().all(|c| c == 'é'), "{}", b.len());
+    }
+
+    #[test]
+    fn fetch_notices_count_commits() {
+        assert_eq!(fetch_text(0, false), "a guest copied no new commits");
+        assert_eq!(fetch_text(1, false), "a guest copied 1 commit");
+        assert_eq!(fetch_text(12, false), "a guest copied 12 commits");
+        assert_eq!(fetch_text(0, true), "a guest copied your uncommitted changes");
+        assert_eq!(fetch_text(3, true), "a guest copied 3 commits and your uncommitted changes");
+    }
+
+    #[test]
+    fn a_diff_with_too_many_named_files_is_cut_to_fit() {
+        let many = (0..STATUS_ENTRIES_MAX + 10).map(|i| format!("bin/{i:05}").into_bytes().into()).collect();
+        let d = coroh_git::Diff { text: "x".into(), truncated: false, binary: many, left_out: vec![], omitted: 0 };
+        let resp = diff_resp(d);
+        assert_eq!(resp.check(), Ok(()));
+        match resp {
+            SyncResp::Diff { binary, truncated, .. } => {
+                assert!(truncated);
+                assert_eq!(binary.len(), STATUS_ENTRIES_MAX);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

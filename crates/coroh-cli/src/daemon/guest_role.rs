@@ -13,20 +13,28 @@
 //! - a failure is reported with a fixed sentence
 //!   ([`crate::guest::FailKind::detail`]),
 //!   never the error text (which can carry what the host wrote);
-//! - rows are kept in memory only and nothing in them is run or followed.
+//! - rows are kept in memory only and nothing in them is run or followed;
+//! - the code grant (`HostMsg::Code`, checked by the connection) is kept
+//!   with its HEAD and cleaned branch and goes on the feed as a `code`
+//!   event, so the mod can register the code tools by level; what the host
+//!   answers on the guest's own SYNC streams is checked and framed by
+//!   [`super::sync_guest`].
 
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_chat, clean_line};
-use coroh_proto::{ChatEntry, ChatKind, EndpointId, IdentityId, Member, Role, RoomKind, SessionInfo};
+use coroh_proto::{ChatEntry, ChatKind, CodeGrant, EndpointId, IdentityId, Member, Oid, Role, RoomKind, SessionInfo};
 use coroh_room::{MAX_LINE_CHARS, MAX_NAME_CHARS};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::feed::{Feed, event};
-use super::host_role::member_json;
+use super::fetch_guest::{self, Fetcher};
+use super::host_role::{grant_json, member_json};
 use super::http::session_json;
 use super::store::{ChatStore, RowStore, row_json};
 use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
@@ -82,6 +90,63 @@ pub(crate) struct GuestMirror {
     pub ended: Option<(String, Option<String>)>,
     /// The daemon is ending: a connection made now leaves at once.
     pub leaving: bool,
+    /// What the host shares of its code, as its last `Code` frame said
+    /// (nothing until one arrives, and again once the role ended).
+    pub code: HostCode,
+    /// Whether the guest's repository shares the host's history (the
+    /// last `Info` answered; `None` until one was).
+    pub same_repo: Option<bool>,
+    /// What the room's refs name: the host commit, its snapshot, and when
+    /// this role fetched them (`None`: left by an earlier session).
+    pub fetched: Option<(Oid, Option<Oid>, Option<u64>)>,
+}
+
+/// The host's code grant and, while `commits` is on, its HEAD and cleaned
+/// branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostCode {
+    pub grant: CodeGrant,
+    pub head: Option<Oid>,
+    pub branch: String,
+}
+
+/// The guest's own repository, as `POST /v1/join` named it (`repo_root`,
+/// `work_tree`), opened the way the host opens its own: exactly that
+/// folder, no upward search, no `GIT_*` variables. Fixed for the role's
+/// life; a guest with none still lists and diffs the host's changes.
+pub(crate) struct GuestRepo {
+    /// `ok`, `none` (no folder given), or why it can't be used: `no_repo`,
+    /// `bare`, `sha256`, `shallow`, `partial`.
+    pub state: &'static str,
+    pub repo: Option<Arc<coroh_git::Repo>>,
+}
+
+impl GuestRepo {
+    /// Open what the join named (blocking). A relative folder is `no_repo`.
+    /// The stale-ref sweep runs first (a dead daemon's `host-wip` and old
+    /// quarantine folders), whatever `open` then decides; a failure is
+    /// logged and changes nothing else.
+    pub fn open(repo_root: Option<&str>, work_tree: Option<&str>) -> GuestRepo {
+        let Some(root) = repo_root else {
+            return GuestRepo { state: "none", repo: None };
+        };
+        let root = Path::new(root);
+        if !root.is_absolute() {
+            return GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None };
+        }
+        match coroh_git::sweep_root(root) {
+            Ok(s) if !s.refs.is_empty() || s.incoming > 0 => {
+                tracing::info!(refs = s.refs.len(), incoming = s.incoming, "swept what dead daemons left");
+            }
+            Ok(_) | Err(coroh_git::Error::Unavailable(_)) => {}
+            Err(e) => tracing::warn!("sweeping stale coroh refs: {e}"),
+        }
+        let work_tree = work_tree.map(Path::new).filter(|p| p.is_absolute());
+        match coroh_git::open(root, work_tree) {
+            Ok(r) => GuestRepo { state: "ok", repo: Some(Arc::new(r)) },
+            Err(u) => GuestRepo { state: u.code(), repo: None },
+        }
+    }
 }
 
 /// What a request handler needs to act on the connection (cheap to clone).
@@ -93,6 +158,18 @@ pub(crate) struct GuestCtl {
     pub chat: Arc<Mutex<ChatStore>>,
     pub rows: Arc<Mutex<RowStore>>,
     cmd: Arc<Mutex<Option<mpsc::Sender<GuestCmd>>>>,
+    /// The connection once let in, for the guest's own SYNC streams;
+    /// dropped when the role ends.
+    pub conn: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
+    /// Held for one SYNC call (retries included): the host takes one SYNC
+    /// stream per guest at a time, so this daemon never opens two.
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// A fetch job is running: reads answer a fixed sentence meanwhile
+    /// rather than waiting behind it.
+    pub fetch_running: Arc<AtomicBool>,
+    pub repo: Arc<GuestRepo>,
+    /// The fetch job and the room's refs ([`fetch_guest`]).
+    pub fetch: Arc<Fetcher>,
 }
 
 impl GuestCtl {
@@ -134,6 +211,19 @@ impl GuestCtl {
             "row_first": row_first,
             "row_seq": row_seq,
             "last_row": null,
+            "code": {
+                "grant": grant_json(m.code.grant),
+                "host_head": m.code.head.map(hex::encode),
+                "host_branch": (!m.code.branch.is_empty()).then_some(&m.code.branch),
+                "fetched": m.fetched.map(|(head, wip, ts)| json!({
+                    "head": hex::encode(head),
+                    "wip": wip.map(hex::encode),
+                    "ts": ts,
+                })),
+                "same_repo": m.same_repo,
+                "repo": self.repo.state,
+                "job": self.fetch.current().map(|j| j.json()),
+            },
             "ended": m.ended.as_ref().map(|(reason, detail)| {
                 let mut v = json!({ "reason": reason });
                 if let Some(d) = detail {
@@ -155,11 +245,14 @@ pub(crate) struct GuestRole {
 /// Become a guest of the room `ticket` names: state `connecting` now, the
 /// dial and everything after in a task of its own. `on_end` is called if
 /// the role ends by itself (refused, kicked, the host closing, a failure).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     feed: Arc<Feed>,
     ticket: CorohTicket,
     name: Option<String>,
     no_relay: bool,
+    repo: GuestRepo,
+    fetch: Fetcher,
     on_end: impl FnOnce() + Send + 'static,
 ) -> GuestRole {
     let ctl = GuestCtl {
@@ -168,6 +261,11 @@ pub(crate) fn start(
         chat: Default::default(),
         rows: Default::default(),
         cmd: Default::default(),
+        conn: Default::default(),
+        sync_lock: Default::default(),
+        fetch_running: Default::default(),
+        repo: Arc::new(repo),
+        fetch: Arc::new(fetch),
     };
     let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
@@ -192,6 +290,10 @@ impl GuestRole {
         };
         let _ = tokio::time::timeout(wait, &mut self.task).await;
         self.task.abort();
+        // Room end's deletion of `host-wip`, before the daemon exits.
+        if let Some(t) = self.ctl.fetch.take_end_task() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+        }
     }
 }
 
@@ -208,8 +310,12 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<String>) -> 
         m.ended = Some((reason.to_string(), detail));
         m.join = None;
         m.members.clear();
+        m.code = HostCode::default();
+        m.same_repo = None;
     }
     ctl.cmd.lock().unwrap().take();
+    ctl.conn.lock().unwrap().take();
+    fetch_guest::end_room(ctl);
     feed.push(event("ended", json!({ "reason": reason })));
     true
 }
@@ -309,7 +415,7 @@ impl Pump<'_> {
                 }
                 self.feed.push(event("join", json!({ "state": "need_code" })));
             }
-            GuestEvent::Welcome { kind, you, host } => {
+            GuestEvent::Welcome { kind, you, host, conn } => {
                 {
                     let mut m = self.ctl.mirror.lock().unwrap();
                     m.state = GuestState::Joined;
@@ -318,6 +424,7 @@ impl Pump<'_> {
                     m.me = Some(you);
                     m.host_identity = Some(host);
                 }
+                *self.ctl.conn.lock().unwrap() = Some(conn);
                 self.feed.push(event("join", json!({ "state": "joined" })));
             }
             GuestEvent::History(h) => h.iter().for_each(|(e, ok)| self.chat(e, *ok)),
@@ -363,6 +470,25 @@ impl Pump<'_> {
                 };
                 for v in kept {
                     self.feed.push(event("row", json!({ "row": v })));
+                }
+            }
+            // Checked by the connection (bounds, clean branch, blank
+            // without `commits`); cleaned again as every host string is.
+            GuestEvent::Code { grant, head, branch } => {
+                let code = HostCode { grant, head, branch: super::sync_host::clean_branch(&branch) };
+                let ev = json!({
+                    "grant": grant_json(code.grant),
+                    "head": code.head.map(hex::encode),
+                    "branch": (!code.branch.is_empty()).then_some(&code.branch),
+                });
+                let check = {
+                    let mut m = self.ctl.mirror.lock().unwrap();
+                    m.code = code;
+                    grant.commits && m.same_repo.is_none()
+                };
+                self.feed.push(event("code", ev));
+                if check {
+                    fetch_guest::check_at_join(self.ctl);
                 }
             }
             GuestEvent::Kicked(reason) => {

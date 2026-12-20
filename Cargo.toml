@@ -33,5 +33,8 @@ clap = { version = "4.6", features = ["derive"] }
 
 # Release binaries (.github/workflows/release.yml): no symbols, thin LTO.
 [profile.release]
+# Leave `panic` at its default, unwind: coroh-git catches a panic inside gix
+# while it indexes a received pack (a deep delta chain) and refuses the
+# pack; with `abort` that would end the daemon.
 strip = true
 lto = "thin"

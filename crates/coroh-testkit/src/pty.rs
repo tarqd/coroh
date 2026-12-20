@@ -86,6 +86,11 @@ impl Term {
         self.emu.name()
     }
 
+    /// The program's process id (to kill it hard, as a crash would).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Process output for up to `wait` (returns early once something
     /// arrived and the stream went quiet for a moment). Query answers due by
     /// now are written back.

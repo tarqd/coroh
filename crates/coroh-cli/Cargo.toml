@@ -28,8 +28,10 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 sha2.workspace = true
 rustix = { version = "1", features = ["process", "fs"] }
+coroh-git = { version = "0.1.0", path = "../coroh-git" }
 
 [dev-dependencies]
+coroh-git = { path = "../coroh-git", features = ["testing"] }
 coroh-testkit.workspace = true
 portable-pty.workspace = true
 serde_json.workspace = true

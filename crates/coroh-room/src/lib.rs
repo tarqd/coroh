@@ -33,7 +33,9 @@
 //!   3. `Broadcast(Presence)`: the joiner's (only) copy of Presence
 //!   4. `SendTo(joiner, RoomState { locked })`
 //!   5. `CoClaude` rooms only: `SendTo(joiner, Session)`, then
-//!      `SendTo(joiner, RowHistory)` chunks (see "Transcript rows")
+//!      `SendTo(joiner, Code)` while code sharing is on (see "Code
+//!      sharing"), then `SendTo(joiner, RowHistory)` chunks (see
+//!      "Transcript rows")
 //!   6. `Broadcast(Chat)`: the System "x joined" line
 //! - `/lock`, `/unlock` changing the value → System line +
 //!   `Broadcast(RoomState)`.
@@ -80,6 +82,31 @@
 //!   empty log sends one empty chunk with `done: true`.
 //! - Bots can't join a `CoClaude` room: a Hello whose kind (after a known
 //!   peer's override) is `Kind::Bot` is denied.
+//!
+//! ## Code sharing (`RoomKind::CoClaude`, protocol v9)
+//! The room holds the host's [`CodeGrant`] (two levels, `commits` and
+//! `uncommitted`) and the host's HEAD and branch as the integration last
+//! read them ([`RoomInput::HostHead`]). It serves no code itself: the
+//! integration answers SYNC streams, and asks [`Room::code_grant`] and
+//! [`Room::guest_identity`] before it reads a request.
+//! - [`HostAction::CodeGrant`] sets the grant. Turning a level **on** is
+//!   refused ([`HostActionError::OpenRoom`], nothing changes) unless the
+//!   room is a `CoClaude` approval room with no join code and an empty
+//!   allow list: in such a room every new identity needs the host's
+//!   `/admit`, so the grant follows admission and nothing else. Turning
+//!   levels off is always allowed. A join code set later
+//!   ([`RoomInput::SetJoinCode`]) turns the grant off.
+//! - A change of grant is broadcast as `HostMsg::Code`; so is a change of
+//!   HEAD or branch while `commits` is on. `head` and `branch` are `None`
+//!   and empty unless `commits` is on. The branch is cleaned
+//!   ([`coroh_proto::text::clean_line`]) and cut to
+//!   [`coroh_proto::sync::BRANCH_MAX`] bytes.
+//! - The grant follows admission, not the lock. Locking or unlocking
+//!   doesn't touch it; locking stops new joins, not serving guests already
+//!   in. An identity the host let in this session gets `Code` again when it
+//!   reconnects (unless kicked, or the room is locked), with no host
+//!   action. A new identity always waits for `/admit`, and gets `Code`
+//!   only then.
 //!
 //! ## Approval (`RoomConfig::approve`)
 //! The ticket is only the room's address, and it's fine to share openly:
@@ -177,9 +204,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
-    ChatEntry, ChatKind, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest, Kind,
-    Member, MsgSig, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind, Row,
-    RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, text::clean_chat,
+    ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
+    Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
+    Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, sync::BRANCH_MAX,
+    text::clean_chat,
 };
 
 pub(crate) use coroh_proto::text::{clean_line as sanitize_text, clean_multiline as sanitize_multiline};
@@ -317,6 +345,11 @@ pub enum RoomInput {
     HostRows(Vec<RowDraft>),
     /// `CoClaude` rooms: the host session's state.
     HostSession(SessionInfo),
+    /// The host repository's HEAD and its branch name, as the integration
+    /// last read them (`None` and empty: detached with no commits, or no
+    /// repository). Stored in any room; announced only while `commits` is
+    /// shared.
+    HostHead { head: Option<Oid>, branch: String },
 }
 
 /// A transcript row before the room gives it its seq: a
@@ -385,6 +418,8 @@ pub enum HostAction {
     Kick(EndpointId),
     /// `/lock` (`true`) or `/unlock` (`false`).
     Lock(bool),
+    /// Set what the host shares of its code (see "Code sharing").
+    CodeGrant(CodeGrant),
 }
 
 /// Why a [`HostAction`] found nothing to act on. The effects still carry
@@ -395,6 +430,10 @@ pub enum HostActionError {
     NoSuchRequest,
     #[error("no guest matches")]
     NoSuchPeer,
+    /// Code sharing can't be turned on in this room: it must be a
+    /// `CoClaude` approval room with no join code and an empty allow list.
+    #[error("code sharing needs a room where the host admits every guest")]
+    OpenRoom,
 }
 
 /// Who a frame goes to. The host's own client is a recipient too, so the
@@ -550,6 +589,11 @@ pub struct Room {
     /// `(id, idx)` of the last accepted row. Never reset.
     last_row: Option<([u8; 16], u16)>,
     session: SessionInfo,
+    /// What the host shares of its code.
+    grant: CodeGrant,
+    /// The host's HEAD and (cleaned) branch, last read.
+    head: Option<Oid>,
+    branch: String,
 }
 
 impl Room {
@@ -582,6 +626,9 @@ impl Room {
             row_seq: 0,
             last_row: None,
             session: SessionInfo::default(),
+            grant: CodeGrant::NONE,
+            head: None,
+            branch: String::new(),
         }
     }
 
@@ -608,6 +655,7 @@ impl Room {
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
             RoomInput::HostRows(drafts) => fx = self.host_rows(drafts).1,
             RoomInput::HostSession(info) => self.on_host_session(info, now_ms, &mut fx),
+            RoomInput::HostHead { head, branch } => self.on_host_head(head, &branch, &mut fx),
         }
         fx
     }
@@ -629,6 +677,7 @@ impl Room {
                 self.set_lock(want, now_ms, &mut fx);
                 Ok(())
             }
+            HostAction::CodeGrant(grant) => self.set_grant(grant, &mut fx),
         };
         (result, fx)
     }
@@ -716,6 +765,17 @@ impl Room {
     /// The host session's state as guests last heard it.
     pub fn session(&self) -> SessionInfo {
         self.session
+    }
+
+    /// What the host shares of its code now.
+    pub fn code_grant(&self) -> CodeGrant {
+        self.grant
+    }
+
+    /// The identity behind a joined guest's connection; `None` for anyone
+    /// else (waiting, pre-Hello, gone, the host).
+    pub fn guest_identity(&self, peer: EndpointId) -> Option<IdentityId> {
+        self.guest(peer).map(|g| g.identity)
     }
 
     /// The current join code (`None` if the room has none or it's rotating).
@@ -952,6 +1012,9 @@ impl Room {
         fx.push(Effect::SendTo(to, self.room_state()));
         if self.cfg.kind == RoomKind::CoClaude {
             fx.push(Effect::SendTo(to, HostMsg::Session(self.session)));
+            if !self.grant.is_empty() {
+                fx.push(Effect::SendTo(to, self.code_msg()));
+            }
             for chunk in self.row_backlog() {
                 fx.push(Effect::SendTo(to, chunk));
             }
@@ -1027,6 +1090,55 @@ impl Room {
         fx.push(Effect::Broadcast(HostMsg::Session(info)));
         if shared_now {
             self.system("tool results are now shared".into(), now_ms, fx);
+        }
+    }
+
+    // ---- code sharing ---------------------------------------------------
+
+    /// `HostMsg::Code` as guests see it now.
+    fn code_msg(&self) -> HostMsg {
+        let (head, branch) = if self.grant.commits { (self.head, self.branch.clone()) } else { (None, String::new()) };
+        HostMsg::Code { grant: self.grant, head, branch }
+    }
+
+    /// Whether this room may share code at all: every new identity needs
+    /// the host's `/admit` (see "Code sharing").
+    fn admits_every_guest(&self) -> bool {
+        self.cfg.kind == RoomKind::CoClaude
+            && self.cfg.approve
+            && matches!(self.code, CodeState::Open)
+            && self.cfg.allow.is_empty()
+    }
+
+    /// [`HostAction::CodeGrant`].
+    fn set_grant(&mut self, grant: CodeGrant, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        if grant.widens(self.grant) && !self.admits_every_guest() {
+            return Err(HostActionError::OpenRoom);
+        }
+        if grant != self.grant {
+            self.grant = grant;
+            fx.push(Effect::Broadcast(self.code_msg()));
+        }
+        Ok(())
+    }
+
+    fn on_host_head(&mut self, head: Option<Oid>, branch: &str, fx: &mut Vec<Effect>) {
+        let mut branch = sanitize_text(branch);
+        if branch.len() > BRANCH_MAX {
+            let mut end = BRANCH_MAX;
+            while !branch.is_char_boundary(end) {
+                end -= 1;
+            }
+            branch.truncate(end);
+            branch = sanitize_text(&branch);
+        }
+        if head == self.head && branch == self.branch {
+            return;
+        }
+        self.head = head;
+        self.branch = branch;
+        if self.grant.commits {
+            fx.push(Effect::Broadcast(self.code_msg()));
         }
     }
 
@@ -1314,6 +1426,12 @@ impl Room {
         let was_set = !matches!(self.code, CodeState::Open);
         Self::notice(fx, Target::Host, format!("join code is now {code} (share it only with people you want in)"));
         self.code = CodeState::Active(code);
+        // Anyone with the code could join now: code sharing needs a room
+        // where the host admits every guest.
+        if !self.grant.is_empty() {
+            self.grant = CodeGrant::NONE;
+            fx.push(Effect::Broadcast(self.code_msg()));
+        }
         self.code_fails.clear();
         if was_set {
             self.system("the join code was changed".into(), now_ms, fx);

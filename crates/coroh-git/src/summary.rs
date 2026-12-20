@@ -1,0 +1,520 @@
+//! What a guest needs around a fetch, read from its own repository: the
+//! `haves` it names (so a pack carries only what is new), and, once a
+//! checked pack is in, what the new commits are and which paths they
+//! touch, including the project-settings paths a person should know about
+//! before they merge or check anything out.
+//!
+//! Everything here reads; nothing writes. Every walk is bounded (commits,
+//! commits diffed, tree entries compared) and interruptible, since the
+//! objects came from a peer (checked by the ingest walk, but still the
+//! peer's shape). Text read back (subjects, paths) is raw: the caller
+//! cleans it before showing it.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::object::Kind;
+
+use crate::open::Repo;
+use crate::{Error, ObjectId, Result, RoomId, limits, refs};
+
+/// Most commits a summary counts (past this it says "more than").
+pub const SUMMARY_COMMITS: usize = 10_000;
+/// Most commits whose changed paths are read.
+pub const SUMMARY_DIFFS: usize = 2_000;
+/// Most tree entries compared while reading changed paths.
+pub const SUMMARY_ENTRIES: u64 = 1_000_000;
+/// Most subjects kept.
+pub const SUMMARY_SUBJECTS: usize = 30;
+/// Longest subject kept, in bytes (before cleaning).
+pub const SUBJECT_BYTES: usize = 400;
+/// Most changed paths kept.
+pub const SUMMARY_PATHS: usize = 100;
+/// Most project-settings paths kept.
+pub const SUMMARY_SETTINGS: usize = 50;
+/// Most distinct paths counted (the counts say "at least" past it).
+const DISTINCT_MAX: usize = 100_000;
+
+/// Most bytes of names read and paths built while reading changed paths.
+/// A tree's entries count their names; each changed path counts its length
+/// (a folder's path again for every path built under it). This bounds the
+/// memory the paths held take as well as the work, since the objects came
+/// from a peer: a few long names nested deep, or one tree reached by many
+/// paths, would otherwise build gigabytes of paths from a small pack.
+pub const SUMMARY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The budgets one summary spends; [`Default`] is the public constants.
+#[derive(Clone, Debug)]
+pub(crate) struct Bounds {
+    /// Tree entries compared ([`SUMMARY_ENTRIES`]).
+    pub(crate) entries: u64,
+    /// Name and path bytes ([`SUMMARY_BYTES`]).
+    pub(crate) bytes: u64,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds {
+            entries: SUMMARY_ENTRIES,
+            bytes: SUMMARY_BYTES,
+        }
+    }
+}
+
+/// What [`Repo::fetch_summary`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchSummary {
+    /// Commits reachable from the tips and not from `hidden`, counted up
+    /// to [`SUMMARY_COMMITS`].
+    pub commits: usize,
+    /// `commits` is exact (the walk ended before the bound).
+    pub commits_complete: bool,
+    /// The first [`SUMMARY_SUBJECTS`] of those commits in walk order
+    /// (nearest the tips first): id and raw first line of the message.
+    pub subjects: Vec<(ObjectId, BString)>,
+    /// Paths those commits add, change or remove (each against its first
+    /// parent; a root commit against nothing), first
+    /// [`SUMMARY_PATHS`] found.
+    pub paths: Vec<BString>,
+    /// Distinct changed paths found (at least, when not `paths_complete`).
+    pub paths_total: usize,
+    /// Every commit counted had all its paths read, within the entry and
+    /// byte budgets, and no path was longer than
+    /// [`limits::PATH_BYTES`](crate::limits::PATH_BYTES) (a longer one is
+    /// neither listed nor looked into).
+    pub paths_complete: bool,
+    /// Of the changed paths, the project-settings ones
+    /// ([`is_project_setting`]), first [`SUMMARY_SETTINGS`] found.
+    pub settings: Vec<BString>,
+    /// Distinct project-settings paths found.
+    pub settings_total: usize,
+}
+
+/// Whether a path, if merged or checked out, can change how a Claude Code
+/// session in that folder behaves: a component named `.claude`, or a file
+/// named `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitmodules`, `.gitattributes` or
+/// `.env…` (`.env`, `.envrc`, `.env.local`), at any depth. Compared without
+/// ASCII case, trailing dots and spaces, and the code points HFS+ ignores,
+/// since a checkout on macOS or Windows would treat those as the same name.
+pub fn is_project_setting(path: &BStr) -> bool {
+    let parts: Vec<String> = path.split(|b| *b == b'/').map(fold_name).collect();
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    parts.iter().any(|p| p == ".claude")
+        || matches!(last.as_str(), ".mcp.json" | "claude.md" | "claude.local.md" | ".gitmodules" | ".gitattributes")
+        || last.starts_with(".env")
+}
+
+/// A name as a case-insensitive, HFS+/NTFS-tolerant file system sees it.
+fn fold_name(raw: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(raw);
+    let kept: String = lossy
+        .chars()
+        .filter(|c| !is_hfs_ignorable(*c))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    kept.trim_end_matches(['.', ' ']).to_string()
+}
+
+/// The code points HFS+ drops when it compares names (as git's
+/// `is_hfs_dotgit` does).
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
+impl Repo {
+    /// The `haves` a fetch for `room` names: the room's last fetched host
+    /// commit, HEAD, then local branch tips, each a commit here, at most
+    /// [`limits::HAVES`], no repeats. Only commits this repository has in
+    /// full (it is neither shallow nor partial, or [`Error::Unavailable`]).
+    pub fn haves(&self, room: &RoomId) -> Result<Vec<ObjectId>> {
+        if let Some(u) = self.history_unavailable() {
+            return Err(Error::Unavailable(u));
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut take = |id: ObjectId, out: &mut Vec<ObjectId>| {
+            if out.len() < limits::HAVES && seen.insert(id) && self.has_commit(id) {
+                out.push(id);
+            }
+        };
+        if let Some(prev) = self.read_ref(refs::host(room))? {
+            take(prev, &mut out);
+        }
+        if let Some(head) = self.head()? {
+            take(head, &mut out);
+        }
+        let repo = self.local();
+        let platform = repo.references().map_err(Error::git)?;
+        for r in platform.local_branches().map_err(Error::git)? {
+            if out.len() >= limits::HAVES {
+                break;
+            }
+            let Ok(mut r) = r else { continue };
+            if let Ok(id) = r.peel_to_id() {
+                take(id.detach(), &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The commits reachable from `tips` and not from `hidden`, and the
+    /// paths they touch (see [`FetchSummary`]). Reads only; bounded by
+    /// [`SUMMARY_COMMITS`], [`SUMMARY_DIFFS`], [`SUMMARY_ENTRIES`],
+    /// [`SUMMARY_BYTES`] and [`limits::PATH_BYTES`];
+    /// [`Error::Interrupted`] when `interrupt` is set.
+    pub fn fetch_summary(
+        &self,
+        tips: &[ObjectId],
+        hidden: &[ObjectId],
+        interrupt: &AtomicBool,
+    ) -> Result<FetchSummary> {
+        self.fetch_summary_within(tips, hidden, interrupt, &Bounds::default())
+    }
+
+    pub(crate) fn fetch_summary_within(
+        &self,
+        tips: &[ObjectId],
+        hidden: &[ObjectId],
+        interrupt: &AtomicBool,
+        bounds: &Bounds,
+    ) -> Result<FetchSummary> {
+        let repo = self.local();
+        let stopped = || interrupt.load(Ordering::Relaxed);
+        let hidden: Vec<ObjectId> = hidden.iter().copied().filter(|h| self.has_commit(*h)).collect();
+        let mut commits = Vec::new();
+        let mut complete = true;
+        for info in repo
+            .rev_walk(tips.iter().copied())
+            .with_hidden(hidden)
+            .all()
+            .map_err(Error::git)?
+        {
+            if stopped() {
+                return Err(Error::Interrupted);
+            }
+            if commits.len() >= SUMMARY_COMMITS {
+                complete = false;
+                break;
+            }
+            commits.push(info.map_err(Error::git)?.id);
+        }
+
+        let mut out = FetchSummary {
+            commits: commits.len(),
+            commits_complete: complete,
+            paths_complete: complete,
+            ..Default::default()
+        };
+        let mut distinct: HashSet<BString> = HashSet::new();
+        let mut settings: HashSet<BString> = HashSet::new();
+        let mut budget = bounds.clone();
+        for (n, id) in commits.iter().enumerate() {
+            if stopped() {
+                return Err(Error::Interrupted);
+            }
+            let (tree, first_parent, subject) = read_commit(&repo, *id)?;
+            if out.subjects.len() < SUMMARY_SUBJECTS {
+                out.subjects.push((*id, subject));
+            }
+            if n >= SUMMARY_DIFFS || budget.entries == 0 || budget.bytes == 0 {
+                out.paths_complete = false;
+                continue;
+            }
+            let parent_tree = match first_parent {
+                Some(p) => Some(read_commit(&repo, p)?.0),
+                None => None,
+            };
+            let mut found = Vec::new();
+            if !changed_paths(&repo, parent_tree, Some(tree), &mut budget, &mut found, interrupt)? {
+                out.paths_complete = false;
+            }
+            for p in found {
+                if is_project_setting(p.as_ref())
+                    && settings.len() < DISTINCT_MAX
+                    && settings.insert(p.clone())
+                    && out.settings.len() < SUMMARY_SETTINGS
+                {
+                    out.settings.push(p.clone());
+                }
+                if distinct.len() < DISTINCT_MAX {
+                    if distinct.insert(p.clone()) && out.paths.len() < SUMMARY_PATHS {
+                        out.paths.push(p);
+                    }
+                } else {
+                    out.paths_complete = false;
+                }
+            }
+        }
+        out.paths_total = distinct.len();
+        out.settings_total = settings.len();
+        Ok(out)
+    }
+}
+
+/// A commit's tree, first parent and raw subject.
+fn read_commit(repo: &gix::Repository, id: ObjectId) -> Result<(ObjectId, Option<ObjectId>, BString)> {
+    let obj = repo.find_object(id).map_err(Error::git)?;
+    if obj.kind != Kind::Commit {
+        return Err(Error::NotACommit(id));
+    }
+    let c = gix::objs::CommitRef::from_bytes(&obj.data, gix::hash::Kind::Sha1).map_err(|_| Error::NotACommit(id))?;
+    let first = c.parents().next();
+    let msg = c.message;
+    let line = msg.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = &line[..line.len().min(SUBJECT_BYTES)];
+    Ok((c.tree(), first, line.into()))
+}
+
+/// One raw tree as (name, is a tree, id), or empty for `None`.
+fn tree_entries(repo: &gix::Repository, id: Option<ObjectId>) -> Result<Vec<(BString, bool, ObjectId)>> {
+    let Some(id) = id else { return Ok(Vec::new()) };
+    let obj = repo.find_object(id).map_err(Error::git)?;
+    if obj.kind != Kind::Tree {
+        return Err(Error::git(std::io::Error::other("not a tree")));
+    }
+    let mut out = Vec::new();
+    for e in gix::objs::TreeRefIter::from_bytes(&obj.data, gix::hash::Kind::Sha1) {
+        let e = e.map_err(Error::git)?;
+        out.push((e.filename.to_owned(), e.mode.is_tree(), e.oid.to_owned()));
+    }
+    Ok(out)
+}
+
+/// Push onto `out` every path that differs between trees `a` and `b`
+/// (either may be absent). `false` when a budget ran out first or a path
+/// would have been longer than [`limits::PATH_BYTES`] (it is skipped, and
+/// nothing under it is read).
+fn changed_paths(
+    repo: &gix::Repository,
+    a: Option<ObjectId>,
+    b: Option<ObjectId>,
+    budget: &mut Bounds,
+    out: &mut Vec<BString>,
+    interrupt: &AtomicBool,
+) -> Result<bool> {
+    let mut complete = true;
+    let mut stack: Vec<(BString, Option<ObjectId>, Option<ObjectId>)> = vec![(BString::default(), a, b)];
+    while let Some((prefix, a, b)) = stack.pop() {
+        if a == b {
+            continue;
+        }
+        if interrupt.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
+        let left = tree_entries(repo, a)?;
+        let right = tree_entries(repo, b)?;
+        let cost = (left.len() + right.len()) as u64;
+        let name_bytes: u64 = left.iter().chain(&right).map(|(n, _, _)| n.len() as u64).sum();
+        if cost > budget.entries || name_bytes > budget.bytes {
+            budget.entries = 0;
+            return Ok(false);
+        }
+        budget.entries -= cost;
+        budget.bytes -= name_bytes;
+        let mut names: Vec<&BString> = left.iter().chain(&right).map(|(n, _, _)| n).collect();
+        names.sort();
+        names.dedup();
+        let left_map: std::collections::HashMap<&BString, (bool, ObjectId)> =
+            left.iter().map(|(n, t, id)| (n, (*t, *id))).collect();
+        let right_map: std::collections::HashMap<&BString, (bool, ObjectId)> =
+            right.iter().map(|(n, t, id)| (n, (*t, *id))).collect();
+        for n in names {
+            let l = left_map.get(n).copied();
+            let r = right_map.get(n).copied();
+            if l == r {
+                continue;
+            }
+            let len = prefix.len() + usize::from(!prefix.is_empty()) + n.len();
+            if len > limits::PATH_BYTES {
+                // No checkout could write it; it is neither listed nor
+                // looked into.
+                complete = false;
+                continue;
+            }
+            if len as u64 > budget.bytes {
+                budget.bytes = 0;
+                return Ok(false);
+            }
+            budget.bytes -= len as u64;
+            let mut path = BString::from(Vec::with_capacity(len));
+            path.extend_from_slice(&prefix);
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(n);
+            let lt = l.filter(|(t, _)| *t).map(|(_, id)| id);
+            let rt = r.filter(|(t, _)| *t).map(|(_, id)| id);
+            let file = l.is_some_and(|(t, _)| !t) || r.is_some_and(|(t, _)| !t);
+            if lt.is_some() || rt.is_some() {
+                if file {
+                    stack.push((path.clone(), lt, rt));
+                } else {
+                    stack.push((path, lt, rt));
+                    continue;
+                }
+            }
+            // A file on either side (not a tree) is a changed path itself.
+            if file {
+                out.push(path);
+            }
+        }
+    }
+    Ok(complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use gix::refs::transaction::PreviousValue;
+
+    use super::*;
+    use crate::tests::{commit, fixture, op, raw, room, write};
+
+    #[test]
+    fn project_settings_paths_at_any_depth_and_look_alikes() {
+        for p in [
+            ".claude/settings.json",
+            "a/b/.claude/commands/x.md",
+            ".claude",
+            ".mcp.json",
+            "CLAUDE.md",
+            "deep/down/CLAUDE.md",
+            "claude.md",
+            ".gitmodules",
+            "x/.gitattributes",
+            ".env",
+            ".envrc",
+            "app/.env.local",
+            ".CLAUDE/x",
+            ".claude./x",
+            "\u{200c}.claude/x",
+            "CLAUDE.md ",
+            "CLAUDE.local.md",
+            "sub/dir/claude.LOCAL.md",
+            "CLAUDE.local.md.",
+        ] {
+            assert!(is_project_setting(p.into()), "{p}");
+        }
+        for p in ["README.md", "src/claude.rs", "claude/x", ".claudex/y", "env", "x.env", "CLAUDE.mdx", "my.mcp.json", "CLAUDE.local.mdx", "x.CLAUDE.local.md"] {
+            assert!(!is_project_setting(p.into()), "{p}");
+        }
+    }
+
+    #[test]
+    fn haves_name_the_last_fetch_head_and_branches_once() {
+        let fx = fixture();
+        write(&fx.root, "a.txt", "a\n");
+        let first = commit(&fx.root, &["a.txt"]);
+        write(&fx.root, "b.txt", "b\n");
+        let second = commit(&fx.root, &["b.txt"]);
+        let repo = raw(&fx.root);
+        repo.reference("refs/heads/side", first, PreviousValue::Any, "t").unwrap();
+        // Not commits, and unknown: never named.
+        let blob = repo.write_blob(b"x").unwrap().detach();
+        repo.reference("refs/heads/odd", blob, PreviousValue::Any, "t").unwrap();
+        let r = op(&fx.root);
+        assert_eq!(r.haves(&room()).unwrap(), vec![second, first]);
+        repo.reference(refs::host(&room()), first, PreviousValue::Any, "t").unwrap();
+        assert_eq!(r.haves(&room()).unwrap(), vec![first, second], "the last fetch first, no repeats");
+    }
+
+    #[test]
+    fn a_summary_lists_new_commits_their_paths_and_settings() {
+        let fx = fixture();
+        write(&fx.root, "a.txt", "a\n");
+        write(&fx.root, "old/CLAUDE.md", "old\n");
+        let base = commit(&fx.root, &["a.txt", "old/CLAUDE.md"]);
+        write(&fx.root, ".claude/settings.json", "{}\n");
+        write(&fx.root, "src/x.rs", "x\n");
+        write(&fx.root, "nested/deep/CLAUDE.md", "be nice\n");
+        commit(&fx.root, &[".claude/settings.json", "src/x.rs", "nested/deep/CLAUDE.md"]);
+        std::fs::remove_file(fx.root.join("a.txt")).unwrap();
+        write(&fx.root, ".envrc", "export X=1\n");
+        let tip = commit(&fx.root, &["a.txt", ".envrc"]);
+        let r = op(&fx.root);
+        let no = AtomicBool::new(false);
+
+        let s = r.fetch_summary(&[tip], &[base], &no).unwrap();
+        assert_eq!((s.commits, s.commits_complete, s.paths_complete), (2, true, true));
+        assert_eq!(s.subjects.len(), 2);
+        assert_eq!(s.subjects[0], (tip, "fixture".into()));
+        let mut paths: Vec<String> = s.paths.iter().map(|p| p.to_string()).collect();
+        paths.sort();
+        assert_eq!(paths, [".claude/settings.json", ".envrc", "a.txt", "nested/deep/CLAUDE.md", "src/x.rs"]);
+        let mut settings: Vec<String> = s.settings.iter().map(|p| p.to_string()).collect();
+        settings.sort();
+        assert_eq!(settings, [".claude/settings.json", ".envrc", "nested/deep/CLAUDE.md"]);
+        assert_eq!((s.paths_total, s.settings_total), (5, 3));
+
+        // Nothing new: nothing listed, no warning.
+        let s = r.fetch_summary(&[tip], &[tip], &no).unwrap();
+        assert_eq!((s.commits, s.paths.len(), s.settings.len()), (0, 0, 0));
+        // From the start: the root commit counts against nothing, so the
+        // old CLAUDE.md is listed too.
+        let s = r.fetch_summary(&[tip], &[], &no).unwrap();
+        assert_eq!(s.commits, 3);
+        assert!(s.settings.iter().any(|p| p == "old/CLAUDE.md"), "{:?}", s.settings);
+        // Interrupted.
+        assert!(matches!(r.fetch_summary(&[tip], &[], &AtomicBool::new(true)), Err(Error::Interrupted)));
+    }
+
+    /// A root commit whose tree is a chain of `depth` folders, each named
+    /// by `name_len` bytes, ending in `files` files that share one blob.
+    fn long_chain(fx: &crate::tests::Fx, depth: usize, name_len: usize, files: usize) -> ObjectId {
+        use gix::prelude::Write;
+
+        use crate::testing::{commit_bytes, tree_bytes};
+        let repo = raw(&fx.root);
+        let blob = repo.write_blob(b"x").unwrap().detach();
+        let names: Vec<String> = (0..files).map(|i| format!("f{i:06}")).collect();
+        let rows: Vec<(&str, &[u8], ObjectId)> = names.iter().map(|n| ("100644", n.as_bytes(), blob)).collect();
+        let mut tree = repo.write_buf(Kind::Tree, &tree_bytes(&rows)).unwrap();
+        for level in 0..depth {
+            let mut name = vec![b'a' + (level % 26) as u8; name_len];
+            name[0] = b'd';
+            tree = repo.write_buf(Kind::Tree, &tree_bytes(&[("40000", &name, tree)])).unwrap();
+        }
+        repo.write_buf(Kind::Commit, &commit_bytes(tree, &[])).unwrap()
+    }
+
+    #[test]
+    fn a_summary_never_builds_a_path_past_the_path_bound() {
+        // 20 folders of 1000-byte names: every file's path would be about
+        // 20 KB. Nothing past the path bound is built or listed, and the
+        // summary says it is incomplete.
+        let fx = fixture();
+        let tip = long_chain(&fx, 20, 1000, 300);
+        let no = AtomicBool::new(false);
+        let s = op(&fx.root).fetch_summary(&[tip], &[], &no).unwrap();
+        assert_eq!(s.commits, 1);
+        assert!(!s.paths_complete);
+        assert!(s.paths.iter().all(|p| p.len() <= limits::PATH_BYTES), "a path past the bound");
+    }
+
+    #[test]
+    fn a_summary_holds_a_bounded_number_of_path_bytes() {
+        // Paths within the path bound, but many of them: the bytes built
+        // and read stop at the budget, and the counts say "at least".
+        let fx = fixture();
+        let tip = long_chain(&fx, 3, 1000, 2000);
+        let no = AtomicBool::new(false);
+        let r = op(&fx.root);
+        let bounds = Bounds {
+            bytes: 256 * 1024,
+            ..Bounds::default()
+        };
+        let s = r.fetch_summary_within(&[tip], &[], &no, &bounds).unwrap();
+        assert!(!s.paths_complete);
+        assert!(s.paths_total > 0);
+        // Each path is about 3 KB; 256 KiB holds fewer than 100 of them.
+        assert!(s.paths_total < 100, "{}", s.paths_total);
+        // With the real budget all 2000 are counted.
+        let s = r.fetch_summary(&[tip], &[], &no).unwrap();
+        assert_eq!((s.paths_total, s.paths_complete), (2000, true));
+    }
+}

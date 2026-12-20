@@ -386,10 +386,27 @@ pub(crate) fn frame_text(host: &str, text: &str) -> String {
 /// with the closing tag, and nothing in it can close the block or open a
 /// look-alike. `body` should end in `\n` (or be empty).
 pub(crate) fn session_block(host: &str, body: &str) -> String {
+    format!("<coroh-session host=\"{}\">\n{}</coroh-session>", attr_escape(host), escape_body(body))
+}
+
+/// The model-facing block of what a host shares of its code (the guest's
+/// code tools, built by `sync_guest`): `<coroh-code host="NAME"
+/// kind="KIND">`, a line break, `body`, `</coroh-code>`, escaped exactly as
+/// [`session_block`] escapes its block. `kind` is one of the daemon's own
+/// fixed words, never peer text.
+pub(crate) fn code_block(host: &str, kind: &'static str, body: &str) -> String {
+    format!("<coroh-code host=\"{}\" kind=\"{kind}\">\n{}</coroh-code>", attr_escape(host), escape_body(body))
+}
+
+/// `body` with every coroh tag look-alike escaped
+/// ([`coroh_room::delivery::escape_tags`]), as one text with a sentinel
+/// after it, so even a tag-opening character at its very end can't pair
+/// with the closing tag.
+fn escape_body(body: &str) -> String {
     const SENTINEL: &str = "coroh";
-    let escaped = coroh_room::delivery::escape_tags(&format!("{body}{SENTINEL}"));
-    let body = escaped.strip_suffix(SENTINEL).expect("escaping never touches letters");
-    format!("<coroh-session host=\"{}\">\n{body}</coroh-session>", attr_escape(host))
+    let mut escaped = coroh_room::delivery::escape_tags(&format!("{body}{SENTINEL}"));
+    escaped.truncate(escaped.len() - SENTINEL.len());
+    escaped
 }
 
 /// Text for a double-quoted attribute.
