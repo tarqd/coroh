@@ -473,6 +473,7 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::RowHistory { .. } => "RowHistory",
         HostMsg::Session(_) => "Session",
         HostMsg::Code { .. } => "Code",
+        HostMsg::Ports { .. } => "Ports",
     }
 }
 

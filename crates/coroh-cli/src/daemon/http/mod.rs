@@ -32,10 +32,12 @@ use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
+mod forward;
 mod sync;
 
 use super::feed::{self, POLL_MAX_WAIT_S, event};
 use super::fetch_guest;
+use super::forward_host;
 use super::guest_role::{self, GuestCtl, GuestState};
 use super::host_role::{self, Exposure, HostCtl};
 use super::sync_host::{self, Code};
@@ -141,6 +143,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/sync/files") => sync::sync_files(d, &query).await,
         (Method::GET, "/v1/sync/diff") => sync::sync_diff(d, &query).await,
         (Method::GET, "/v1/sync/job") => sync::sync_job(d, &query).await,
+        (Method::GET, "/v1/forward/preview") => forward::forward_preview(d, &query).await,
         (Method::POST, p) => {
             let limit = if p == "/v1/rows" { ROWS_MAX_BODY } else { MAX_BODY };
             let body = read_json(req, limit).await?;
@@ -160,6 +163,8 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/sync/grant" => sync::sync_grant(d, body).await,
                 "/v1/sync/fetch" => sync::sync_fetch(d, body).await,
                 "/v1/sync/cancel" => sync::sync_cancel(d).await,
+                "/v1/forward" => forward::forward_share(d, body).await,
+                "/v1/forward/stop" => forward::forward_stop(d, body).await,
                 _ => Err(not_found()),
             }
         }
@@ -206,6 +211,8 @@ async fn state(d: &Daemon) -> Resp {
     // Read the room loop without holding the role.
     drop(role);
     host_role::refresh(&ctl).await;
+    let ports = forward_host::ports_json(&ctl);
+    let shared = ctl.ports();
     let m = ctl.mirror.lock().unwrap();
     let host = m.members.iter().find(|x| x.role == coroh_proto::Role::Host);
     ok_json(json!({
@@ -219,7 +226,7 @@ async fn state(d: &Daemon) -> Resp {
             "name": host.map(|x| x.name.clone()),
         },
         "members": m.members.iter().map(host_role::member_json).collect::<Vec<_>>(),
-        "requests": m.requests.iter().map(host_role::request_json).collect::<Vec<_>>(),
+        "requests": m.requests.iter().map(|r| host_role::request_json(r, &shared)).collect::<Vec<_>>(),
         "cursor": cursor,
         "chat_seq": m.chat_seq,
         "exposure": m.exposure_json(),
@@ -228,6 +235,7 @@ async fn state(d: &Daemon) -> Resp {
         "last_row": last_row_json(m.last_row),
         "anchor": ctl.anchor,
         "code": code_json(&ctl.code, &m),
+        "ports": ports,
     }))
 }
 
@@ -815,10 +823,12 @@ async fn say(d: &Daemon, body: Value) -> Reply {
 async fn admit(d: &Daemon, body: Value) -> Reply {
     let ctl = host_ctl(d).await?;
     let code = str_field(&body, "code")?.to_string();
+    // The notice names the ports the guest got: none change meanwhile.
+    let _ports = ctl.ports_lock.lock().await;
     match act(&ctl, HostAction::Admit { code }).await? {
         Ok(()) => {
             let code = !ctl.mirror.lock().unwrap().grant.is_empty();
-            ctl.expose(Exposure::Admitted(code));
+            ctl.expose(Exposure::Admitted { code, ports: ctl.ports() });
             Ok(ok_true())
         }
         Err(e) => Err(action_error(e)),
@@ -1230,6 +1240,10 @@ fn action_error(e: HostActionError) -> Resp {
             error(StatusCode::NOT_FOUND, "no_such_peer", "no guest matches")
         }
         HostActionError::OpenRoom => code_unavailable("open_room"),
+        // The port routes answer these themselves first (`forward.rs`);
+        // the same answers here, so no code differs.
+        HostActionError::BadPort => bad_request("bad_port", "port 0 is never shared"),
+        HostActionError::TooManyPorts => forward::port_unavailable(crate::daemon::forward_host::Refused::TooMany),
     }
 }
 
@@ -1473,6 +1487,22 @@ mod tests {
         assert_eq!(s.next_line(), Some(&b"{\"t\":\"hb\"}"[..]));
         assert_eq!(s.next_line(), None);
         assert_eq!(s.pending(), 0);
+    }
+
+    /// The room's port refusals, should one reach `action_error`, answer
+    /// with the codes the port routes use for the same condition.
+    #[tokio::test]
+    async fn port_errors_answer_as_the_port_routes_do() {
+        async fn parts(r: Resp) -> (StatusCode, Value) {
+            let status = r.status();
+            let bytes = r.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let (status, v) = parts(action_error(HostActionError::TooManyPorts)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!((&v["error"]["code"], &v["error"]["reason"]), (&json!("port_unavailable"), &json!("too_many")), "{v}");
+        let (status, v) = parts(action_error(HostActionError::BadPort)).await;
+        assert_eq!((status, &v["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("bad_port")), "{v}");
     }
 
     #[test]

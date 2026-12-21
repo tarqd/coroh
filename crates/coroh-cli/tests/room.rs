@@ -381,9 +381,9 @@ async fn hostile_frames_are_bounded() {
         Some(HostMsg::Welcome { kind, .. }) => assert_eq!(kind, RoomKind::Chat),
         other => h.fail(&format!("want Welcome, got {other:?}")),
     }
-    // A chat room shares no code: a SYNC stream is refused unread, and
-    // the connection carries on.
-    for kind in [coroh_net::STREAM_SYNC, 2] {
+    // A chat room shares no code and no port: a SYNC or forward stream is
+    // refused unread, and the connection carries on.
+    for kind in [coroh_net::STREAM_SYNC, coroh_net::STREAM_FORWARD] {
         let (mut send, mut recv) = c.conn.open_bi().await.unwrap();
         send.write_all(&[kind]).await.unwrap();
         send.write_all(&coroh_proto::codec::encode(&coroh_proto::SyncReq::Status).unwrap()).await.unwrap();

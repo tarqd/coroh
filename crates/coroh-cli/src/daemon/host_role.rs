@@ -20,6 +20,16 @@
 //! a `code` feed event with the host's own HEAD and branch. Ending the role
 //! deletes the room's snapshot ref (`refs/coroh/<room>/wip`) and its ledger
 //! entry, after the room's transfers are cut.
+//!
+//! Shared ports ([`forward_host`](super::forward_host)): every
+//! `HostMsg::Ports` the room broadcasts becomes a `ports` feed event; the
+//! list itself, with each port's counters, is read from the room's forward
+//! counters ([`HostCtl::fwd`]), which the room loop keeps in step with it.
+//! While ports are shared, each join request in state and in the
+//! `requests` event names them (what admitting gives; while anyone waits,
+//! each change of the list sends the `requests` event again, after the
+//! `ports` event, so the latest one is never stale), and the `admitted`
+//! notice says the guest got them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,9 +48,10 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::feed::{Feed, event};
+use super::forward_host;
 use super::store::ChatStore;
 use super::sync_host::{Code, Head};
-use crate::host::{self, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
+use crate::host::{self, FwdShared, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
 use crate::identity;
 
 /// Exposure notice texts (each widens what guests can read).
@@ -60,13 +71,14 @@ pub(crate) const UNLOCKED: &str =
 pub(crate) const TOOL_RESULTS: &str = "tool results are now shared with guests";
 
 /// A change that widens what guests can read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Exposure {
     /// `POST /v1/share` succeeded; stands until the room ends.
     Shared,
-    /// `POST /v1/admit` succeeded; stands until the room ends. `true`:
-    /// while code was shared (the text says so).
-    Admitted(bool),
+    /// `POST /v1/admit` succeeded; stands until the room ends. `code`:
+    /// while code was shared; `ports`: the ports shared then (the text says
+    /// so).
+    Admitted { code: bool, ports: Vec<u16> },
     /// The room went from locked to unlocked; stands until it is locked.
     Unlocked,
     /// Tool results went from off to on; stands until they are turned off.
@@ -75,29 +87,41 @@ pub(crate) enum Exposure {
     CodeCommits,
     /// Code sharing's `uncommitted` level went on; stands until it goes off.
     CodeUncommitted,
+    /// Ports are shared, these now (`POST /v1/forward`); each port added
+    /// announces it again, stopping one corrects the standing text, and it
+    /// stands until the last is stopped.
+    Ports(Vec<u16>),
 }
 
 impl Exposure {
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Exposure::Shared => "shared",
-            Exposure::Admitted(_) => "admitted",
+            Exposure::Admitted { .. } => "admitted",
             Exposure::Unlocked => "unlocked",
             Exposure::ToolResults => "tool_results",
             Exposure::CodeCommits => "code_commits",
             Exposure::CodeUncommitted => "code_uncommitted",
+            Exposure::Ports(_) => "ports",
         }
     }
 
-    pub fn text(self) -> &'static str {
+    pub fn text(&self) -> String {
         match self {
-            Exposure::Shared => SHARED,
-            Exposure::Admitted(false) => ADMITTED,
-            Exposure::Admitted(true) => ADMITTED_CODE,
-            Exposure::Unlocked => UNLOCKED,
-            Exposure::ToolResults => TOOL_RESULTS,
-            Exposure::CodeCommits => CODE_COMMITS,
-            Exposure::CodeUncommitted => CODE_UNCOMMITTED,
+            Exposure::Shared => SHARED.into(),
+            Exposure::Admitted { code: false, ports } if ports.is_empty() => ADMITTED.into(),
+            Exposure::Admitted { code: true, ports } if ports.is_empty() => ADMITTED_CODE.into(),
+            Exposure::Admitted { code: false, ports } => {
+                format!("{ADMITTED}, and your local {}", forward_host::list_text(ports))
+            }
+            Exposure::Admitted { code: true, ports } => {
+                format!("{ADMITTED}, the code you share, and your local {}", forward_host::list_text(ports))
+            }
+            Exposure::Unlocked => UNLOCKED.into(),
+            Exposure::ToolResults => TOOL_RESULTS.into(),
+            Exposure::CodeCommits => CODE_COMMITS.into(),
+            Exposure::CodeUncommitted => CODE_UNCOMMITTED.into(),
+            Exposure::Ports(ports) => forward_host::exposure_text(ports),
         }
     }
 }
@@ -154,6 +178,13 @@ pub(crate) struct HostCtl {
     session_lock: Arc<tokio::sync::Mutex<()>>,
     /// The same for `/v1/sync/grant`.
     grant_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The same for the port routes (and an admit, whose notice names the
+    /// ports shared).
+    pub(super) ports_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The room's forward counters: the shared ports (kept in step with
+    /// the room's list by the room loop), each with its connections, bytes
+    /// and the family it keeps to.
+    pub fwd: Arc<FwdShared>,
     /// The repository the share named, or why there is none.
     pub code: Code,
     /// The key the share was made with (`grant_key`): turning a code level
@@ -165,6 +196,14 @@ pub(crate) struct HostCtl {
 }
 
 impl HostCtl {
+    /// The shared ports now, ascending (none once the room has ended).
+    pub fn ports(&self) -> Vec<u16> {
+        if self.mirror.lock().unwrap().ended {
+            return Vec::new();
+        }
+        self.fwd.listed()
+    }
+
     /// Announce `x` on the feed and keep it in the standing list.
     pub fn expose(&self, x: Exposure) {
         expose(&self.feed, &self.mirror, x);
@@ -206,7 +245,7 @@ pub(crate) async fn start(
             )
         })
         .collect();
-    let mut handle = host::start(HostSetup {
+    let handle = host::start(HostSetup {
         me_id,
         room_key: None,
         room_lock: None,
@@ -225,8 +264,23 @@ pub(crate) async fn start(
         sync_idle: coroh_proto::sync::IDLE,
         sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: host::SYNC_MIN_RATE,
+        fwd_limits: host::FwdLimits::DEFAULT,
+        fwd_notify: Some(forward_host::notifier(feed.clone())),
     })
     .await?;
+    attach(feed, handle, identity, anchor, (code, grant_key), on_end).await
+}
+
+/// The rest of [`start`] once the room is open: the mirror, the pump and
+/// the HEAD poll around `handle`, a room hosted by `identity`.
+pub(crate) async fn attach(
+    feed: Arc<Feed>,
+    mut handle: HostHandle,
+    identity: IdentityId,
+    anchor: Option<String>,
+    (code, grant_key): (Code, Option<String>),
+    on_end: impl FnOnce() + Send + 'static,
+) -> Result<HostRole> {
     if let Some(h) = code.host() {
         h.set_room(handle.me);
     }
@@ -265,11 +319,13 @@ pub(crate) async fn start(
         feed: feed.clone(),
         session_lock: Default::default(),
         grant_lock: Default::default(),
+        ports_lock: Default::default(),
+        fwd: handle.fwd.clone(),
         code: code.clone(),
         grant_key: grant_key.map(Arc::from),
     };
     let host_rx = handle.take_host_rx();
-    let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, handle.me, on_end));
+    let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, handle.fwd.clone(), handle.me, on_end));
     let head_poll = code.host().is_some().then(|| tokio::spawn(poll_head(ctl.clone())));
     Ok(HostRole {
         ctl,
@@ -506,12 +562,13 @@ pub(crate) async fn refresh(ctl: &HostCtl) {
 /// Announce `x` on the feed and keep it in the mirror's standing list (the
 /// list first, so a reader that sees the event finds it in `/v1/state`).
 fn expose(feed: &Feed, mirror: &Mutex<Mirror>, x: Exposure) {
+    let ev = exposure_event(&x);
     {
         let mut m = mirror.lock().unwrap();
         m.exposure.retain(|(y, _)| y.code() != x.code());
         m.exposure.push((x, crate::lineio::now_ms()));
     }
-    feed.push(exposure_event(x));
+    feed.push(ev);
 }
 
 async fn pump(
@@ -519,6 +576,7 @@ async fn pump(
     feed: Arc<Feed>,
     mirror: Arc<Mutex<Mirror>>,
     chat: Arc<Mutex<ChatStore>>,
+    fwd: Arc<FwdShared>,
     me: EndpointId,
     on_end: impl FnOnce(),
 ) {
@@ -538,7 +596,8 @@ async fn pump(
                 feed.push(event("presence", json!({ "members": v })));
             }
             HostMsg::JoinRequests(list) => {
-                let v = list.iter().map(request_json).collect::<Vec<_>>();
+                let ports = fwd.listed();
+                let v = list.iter().map(|r| request_json(r, &ports)).collect::<Vec<_>>();
                 mirror.lock().unwrap().requests = list;
                 feed.push(event("requests", json!({ "requests": v })));
             }
@@ -565,6 +624,22 @@ async fn pump(
                     code_event(grant, &m.head)
                 };
                 feed.push(ev);
+            }
+            HostMsg::Ports { ports } => {
+                // The standing exposure follows the room's list as it is
+                // now (this frame may be older than a route's change).
+                let now = fwd.listed();
+                forward_host::restate(&mirror, &now);
+                feed.push(event("ports", json!({ "ports": ports })));
+                // What admitting a waiting guest gives changed: their
+                // requests again, naming the list now.
+                let waiting = {
+                    let m = mirror.lock().unwrap();
+                    m.requests.iter().map(|r| request_json(r, &now)).collect::<Vec<_>>()
+                };
+                if !waiting.is_empty() {
+                    feed.push(event("requests", json!({ "requests": waiting })));
+                }
             }
             // No row or session events on the host feed (the module doc);
             // typing isn't fed.
@@ -600,7 +675,7 @@ pub(crate) fn grant_json(g: CodeGrant) -> Value {
 }
 
 /// An exposure notice event: something now lets guests read more.
-fn exposure_event(x: Exposure) -> serde_json::Map<String, Value> {
+fn exposure_event(x: &Exposure) -> serde_json::Map<String, Value> {
     event(
         "notice",
         json!({ "text": x.text(), "exposure": true, "code": x.code() }),
@@ -633,12 +708,15 @@ pub(crate) fn member_json(m: &Member) -> Value {
     })
 }
 
-pub(crate) fn request_json(r: &JoinRequest) -> Value {
+/// A join request as state and the feed show it; `ports` are the ports
+/// shared now, which admitting gives the guest.
+pub(crate) fn request_json(r: &JoinRequest, ports: &[u16]) -> Value {
     json!({
         "peer": hex::encode(r.peer.0),
         "identity": hex::encode(r.identity.0),
         "kind": r.kind.as_str(),
         "name": r.name,
         "known": r.known,
+        "ports": ports,
     })
 }

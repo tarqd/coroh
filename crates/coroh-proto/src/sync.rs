@@ -174,7 +174,7 @@ fn check_branch(branch: &str) -> Result<(), OutOfBounds> {
     Ok(())
 }
 
-/// A sync message broke one of the bounds; the field it names.
+/// A sync or forward message broke one of the bounds; the field it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0} is out of bounds")]
 pub struct OutOfBounds(pub &'static str);

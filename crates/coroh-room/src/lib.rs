@@ -34,7 +34,8 @@
 //!   4. `SendTo(joiner, RoomState { locked })`
 //!   5. `CoClaude` rooms only: `SendTo(joiner, Session)`, then
 //!      `SendTo(joiner, Code)` while code sharing is on (see "Code
-//!      sharing"), then `SendTo(joiner, RowHistory)` chunks (see
+//!      sharing"), then `SendTo(joiner, Ports)` while a port is shared
+//!      (see "Ports"), then `SendTo(joiner, RowHistory)` chunks (see
 //!      "Transcript rows")
 //!   6. `Broadcast(Chat)`: the System "x joined" line
 //! - `/lock`, `/unlock` changing the value → System line +
@@ -107,6 +108,30 @@
 //!   reconnects (unless kicked, or the room is locked), with no host
 //!   action. A new identity always waits for `/admit`, and gets `Code`
 //!   only then.
+//!
+//! ## Ports (`RoomKind::CoClaude`, protocol v10)
+//! The room holds the set of TCP ports the host shares on its own loopback
+//! with every admitted guest ([`Room::ports`]). It forwards nothing itself:
+//! the integration answers forward streams and checks each one against
+//! this set when it is opened.
+//! - [`HostAction::SharePort`] adds a port. It is refused, with nothing
+//!   changed, by the same rule as turning code sharing on
+//!   ([`HostActionError::OpenRoom`]: a `CoClaude` approval room with no
+//!   join code and an empty allow list), for port 0
+//!   ([`HostActionError::BadPort`]), and past
+//!   [`coroh_proto::forward::PORTS_MAX`] ports
+//!   ([`HostActionError::TooManyPorts`]). A port already shared is no
+//!   change.
+//! - [`HostAction::StopPort`] removes one port, or all of them. Narrowing
+//!   is never refused; stopping a port that isn't shared is no change.
+//! - Each change is broadcast as `HostMsg::Ports` with the whole list,
+//!   ascending (an empty list when the last port goes). A join code set
+//!   later ([`RoomInput::SetJoinCode`]) empties the list, as it turns the
+//!   code grant off.
+//! - A joiner (a new admission or a reconnect) gets `Ports` right after
+//!   `Code` while the list isn't empty. A waiting guest gets none until the
+//!   host admits it; a kicked identity never does. Like the code grant, the
+//!   list follows admission, not the lock, and a kick doesn't change it.
 //!
 //! ## Approval (`RoomConfig::approve`)
 //! The ticket is only the room's address, and it's fine to share openly:
@@ -201,9 +226,10 @@
 //!   if no name matches, hex prefix of the full peer id. >1 match → Notice
 //!   listing candidates; 0 → Notice.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
+    forward::PORTS_MAX,
     ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
     Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
     Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, sync::BRANCH_MAX,
@@ -420,6 +446,11 @@ pub enum HostAction {
     Lock(bool),
     /// Set what the host shares of its code (see "Code sharing").
     CodeGrant(CodeGrant),
+    /// Share this TCP port on the host's loopback with every admitted
+    /// guest (see "Ports").
+    SharePort(u16),
+    /// Stop sharing this port (`Some`) or every port (`None`).
+    StopPort(Option<u16>),
 }
 
 /// Why a [`HostAction`] found nothing to act on. The effects still carry
@@ -430,10 +461,16 @@ pub enum HostActionError {
     NoSuchRequest,
     #[error("no guest matches")]
     NoSuchPeer,
-    /// Code sharing can't be turned on in this room: it must be a
+    /// Code or port sharing can't be widened in this room: it must be a
     /// `CoClaude` approval room with no join code and an empty allow list.
-    #[error("code sharing needs a room where the host admits every guest")]
+    #[error("sharing code or ports needs a room where the host admits every guest")]
     OpenRoom,
+    /// Port 0 can't be shared.
+    #[error("port 0 can't be shared")]
+    BadPort,
+    /// [`PORTS_MAX`] ports are shared already.
+    #[error("at most {PORTS_MAX} ports can be shared at once")]
+    TooManyPorts,
 }
 
 /// Who a frame goes to. The host's own client is a recipient too, so the
@@ -594,6 +631,9 @@ pub struct Room {
     /// The host's HEAD and (cleaned) branch, last read.
     head: Option<Oid>,
     branch: String,
+    /// The TCP ports the host shares (see "Ports"); at most [`PORTS_MAX`],
+    /// never 0.
+    ports: BTreeSet<u16>,
 }
 
 impl Room {
@@ -629,6 +669,7 @@ impl Room {
             grant: CodeGrant::NONE,
             head: None,
             branch: String::new(),
+            ports: BTreeSet::new(),
         }
     }
 
@@ -678,6 +719,11 @@ impl Room {
                 Ok(())
             }
             HostAction::CodeGrant(grant) => self.set_grant(grant, &mut fx),
+            HostAction::SharePort(port) => self.share_port(port, &mut fx),
+            HostAction::StopPort(port) => {
+                self.stop_port(port, &mut fx);
+                Ok(())
+            }
         };
         (result, fx)
     }
@@ -770,6 +816,18 @@ impl Room {
     /// What the host shares of its code now.
     pub fn code_grant(&self) -> CodeGrant {
         self.grant
+    }
+
+    /// The TCP ports the host shares now, ascending.
+    pub fn ports(&self) -> &BTreeSet<u16> {
+        &self.ports
+    }
+
+    /// Identities let in and not kicked, online or not (the admitted and
+    /// the allow-list): who gets what the host shares, now or when they
+    /// next connect. Instances of one identity count once.
+    pub fn admitted_identities(&self) -> usize {
+        self.admitted.union(&self.cfg.allow).filter(|i| !self.kicked.contains(*i)).count()
     }
 
     /// The identity behind a joined guest's connection; `None` for anyone
@@ -1015,6 +1073,9 @@ impl Room {
             if !self.grant.is_empty() {
                 fx.push(Effect::SendTo(to, self.code_msg()));
             }
+            if !self.ports.is_empty() {
+                fx.push(Effect::SendTo(to, self.ports_msg()));
+            }
             for chunk in self.row_backlog() {
                 fx.push(Effect::SendTo(to, chunk));
             }
@@ -1120,6 +1181,45 @@ impl Room {
             fx.push(Effect::Broadcast(self.code_msg()));
         }
         Ok(())
+    }
+
+    // ---- ports ----------------------------------------------------------
+
+    /// `HostMsg::Ports` as guests see it now.
+    fn ports_msg(&self) -> HostMsg {
+        HostMsg::Ports { ports: self.ports.iter().copied().collect() }
+    }
+
+    /// [`HostAction::SharePort`]: widens, so only in a room where the host
+    /// admits every guest. A port already shared is no change.
+    fn share_port(&mut self, port: u16, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        if self.ports.contains(&port) {
+            return Ok(());
+        }
+        if !self.admits_every_guest() {
+            return Err(HostActionError::OpenRoom);
+        }
+        if port == 0 {
+            return Err(HostActionError::BadPort);
+        }
+        if self.ports.len() >= PORTS_MAX {
+            return Err(HostActionError::TooManyPorts);
+        }
+        self.ports.insert(port);
+        fx.push(Effect::Broadcast(self.ports_msg()));
+        Ok(())
+    }
+
+    /// [`HostAction::StopPort`]: narrows, so never refused. Stopping a port
+    /// that isn't shared is no change.
+    fn stop_port(&mut self, port: Option<u16>, fx: &mut Vec<Effect>) {
+        let changed = match port {
+            Some(p) => self.ports.remove(&p),
+            None => !std::mem::take(&mut self.ports).is_empty(),
+        };
+        if changed {
+            fx.push(Effect::Broadcast(self.ports_msg()));
+        }
     }
 
     fn on_host_head(&mut self, head: Option<Oid>, branch: &str, fx: &mut Vec<Effect>) {
@@ -1426,12 +1526,13 @@ impl Room {
         let was_set = !matches!(self.code, CodeState::Open);
         Self::notice(fx, Target::Host, format!("join code is now {code} (share it only with people you want in)"));
         self.code = CodeState::Active(code);
-        // Anyone with the code could join now: code sharing needs a room
-        // where the host admits every guest.
+        // Anyone with the code could join now: code and port sharing need a
+        // room where the host admits every guest.
         if !self.grant.is_empty() {
             self.grant = CodeGrant::NONE;
             fx.push(Effect::Broadcast(self.code_msg()));
         }
+        self.stop_port(None, fx);
         self.code_fails.clear();
         if was_set {
             self.system("the join code was changed".into(), now_ms, fx);

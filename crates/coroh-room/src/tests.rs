@@ -2140,3 +2140,357 @@ fn guest_identity_is_for_joined_guests_only() {
     r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Bye }, 2);
     assert_eq!(r.guest_identity(a), None, "left");
 }
+
+// ---- ports (CoClaude, v10) -------------------------------------------------
+
+fn share(r: &mut Room, port: u16) -> (Result<(), HostActionError>, Vec<Effect>) {
+    r.host_action(HostAction::SharePort(port), 10)
+}
+
+fn stop(r: &mut Room, port: Option<u16>) -> (Result<(), HostActionError>, Vec<Effect>) {
+    r.host_action(HostAction::StopPort(port), 10)
+}
+
+fn ports_msg(ports: &[u16]) -> HostMsg {
+    HostMsg::Ports { ports: ports.to_vec() }
+}
+
+fn shared(r: &Room) -> Vec<u16> {
+    r.ports().iter().copied().collect()
+}
+
+/// `Ports` frames that reach `p` (sent to it, or broadcast), in order.
+fn ports_to(fx: &[Effect], p: EndpointId) -> Vec<HostMsg> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), m @ HostMsg::Ports { .. }) if *q == p => Some(m.clone()),
+            Effect::Broadcast(m @ HostMsg::Ports { .. }) => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every `Ports` frame in `fx`, whoever it's for.
+fn any_ports(fx: &[Effect]) -> Vec<HostMsg> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(_, m @ HostMsg::Ports { .. }) | Effect::Broadcast(m @ HostMsg::Ports { .. }) => {
+                Some(m.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn share_and_stop_ports_broadcast_the_sorted_list() {
+    let mut r = shared_room();
+    assert!(r.ports().is_empty());
+    assert_eq!(share(&mut r, 5173), (Ok(()), vec![Effect::Broadcast(ports_msg(&[5173]))]));
+    assert_eq!(share(&mut r, 3000), (Ok(()), vec![Effect::Broadcast(ports_msg(&[3000, 5173]))]));
+    assert_eq!(shared(&r), [3000, 5173]);
+    // Sharing a port that's already shared changes nothing and says nothing.
+    assert_eq!(share(&mut r, 3000), (Ok(()), vec![]));
+    assert_eq!(stop(&mut r, Some(3000)), (Ok(()), vec![Effect::Broadcast(ports_msg(&[5173]))]));
+    // Stopping a port that isn't shared is no error, and says nothing.
+    assert_eq!(stop(&mut r, Some(3000)), (Ok(()), vec![]));
+    assert_eq!(stop(&mut r, Some(9999)), (Ok(()), vec![]));
+    assert_eq!(share(&mut r, 8080), (Ok(()), vec![Effect::Broadcast(ports_msg(&[5173, 8080]))]));
+    assert_eq!(stop(&mut r, None), (Ok(()), vec![Effect::Broadcast(ports_msg(&[]))]));
+    assert!(r.ports().is_empty());
+    assert_eq!(stop(&mut r, None), (Ok(()), vec![]));
+    // Ports and code are separate grants.
+    assert_eq!(r.code_grant(), CodeGrant::NONE);
+}
+
+#[test]
+fn port_sharing_needs_a_room_where_the_host_admits_everyone() {
+    let mut join_code = cfg();
+    join_code.kind = RoomKind::CoClaude;
+    let mut allow = cfg();
+    allow.kind = RoomKind::CoClaude;
+    allow.code = None;
+    allow.approve = true;
+    allow.allow.insert(id(pid(9)));
+    let mut no_approval = cfg();
+    no_approval.kind = RoomKind::CoClaude;
+    no_approval.code = None;
+    let mut chat = cfg();
+    chat.code = None;
+    chat.approve = true;
+    for (what, c) in [("join code", join_code), ("allow list", allow), ("no approval", no_approval), ("chat", chat)] {
+        let mut r = Room::new(c);
+        for port in [3000, 5173, 1, u16::MAX] {
+            assert_eq!(share(&mut r, port), (Err(HostActionError::OpenRoom), vec![]), "{what} {port}");
+        }
+        assert!(r.ports().is_empty(), "{what}");
+        // Narrowing is never refused.
+        assert_eq!(stop(&mut r, Some(3000)), (Ok(()), vec![]), "{what}");
+        assert_eq!(stop(&mut r, None), (Ok(()), vec![]), "{what}");
+    }
+}
+
+#[test]
+fn port_zero_is_refused() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 0), (Err(HostActionError::BadPort), vec![]));
+    assert!(r.ports().is_empty());
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    assert_eq!(share(&mut r, 0), (Err(HostActionError::BadPort), vec![]));
+    assert_eq!(shared(&r), [3000]);
+    // Stopping port 0 is a narrowing of nothing: fine, and silent.
+    assert_eq!(stop(&mut r, Some(0)), (Ok(()), vec![]));
+}
+
+#[test]
+fn at_most_ports_max_are_shared() {
+    use coroh_proto::forward::PORTS_MAX;
+    let mut r = shared_room();
+    let full: Vec<u16> = (0..PORTS_MAX as u16).map(|i| 3000 + i).collect();
+    for &p in &full {
+        assert_eq!(share(&mut r, p).0, Ok(()), "{p}");
+    }
+    assert_eq!(shared(&r), full);
+    assert_eq!(share(&mut r, 9000), (Err(HostActionError::TooManyPorts), vec![]));
+    assert_eq!(share(&mut r, 1024), (Err(HostActionError::TooManyPorts), vec![]));
+    assert_eq!(shared(&r), full);
+    // One already on the list is still fine: nothing widens.
+    assert_eq!(share(&mut r, full[0]), (Ok(()), vec![]));
+    // Room again after a stop.
+    assert_eq!(stop(&mut r, Some(full[0])).0, Ok(()));
+    let mut want = full[1..].to_vec();
+    want.push(9000);
+    assert_eq!(share(&mut r, 9000), (Ok(()), vec![Effect::Broadcast(ports_msg(&want))]));
+}
+
+#[test]
+fn a_join_code_set_later_empties_the_port_list() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    assert_eq!(share(&mut r, 5173).0, Ok(()));
+    assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
+    let fx = r.handle(RoomInput::SetJoinCode(code()), 5);
+    assert_eq!(any_ports(&fx), vec![ports_msg(&[])], "{fx:?}");
+    assert!(fx.contains(&Effect::Broadcast(ports_msg(&[]))), "{fx:?}");
+    assert!(r.ports().is_empty());
+    assert_eq!(r.code_grant(), CodeGrant::NONE, "both grants go");
+    // The room now has a join code: no widening, narrowing still fine.
+    assert_eq!(share(&mut r, 3000), (Err(HostActionError::OpenRoom), vec![]));
+    assert_eq!(stop(&mut r, None), (Ok(()), vec![]));
+
+    // With nothing shared, a join code says nothing about ports.
+    let mut r = shared_room();
+    let fx = r.handle(RoomInput::SetJoinCode(code()), 5);
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+}
+
+#[test]
+fn a_joiner_gets_ports_after_code_only_while_shared() {
+    let mut r = shared_room();
+    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    let a = pid(1);
+    // Nothing shared: no Ports frame at all, not even an empty one.
+    let fx = ask_and_admit(&mut r, a, "alice", 2);
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+
+    // Alice hears the change by broadcast.
+    let (_, fx) = share(&mut r, 3000);
+    assert_eq!(ports_to(&fx, a), vec![ports_msg(&[3000])]);
+    assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
+    assert_eq!(share(&mut r, 5173).0, Ok(()));
+
+    let b = pid(2);
+    let fx = ask_and_admit(&mut r, b, "bob", 3);
+    let to_b: Vec<&HostMsg> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(p), m) if *p == b => Some(m),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = to_b
+        .iter()
+        .map(|m| match m {
+            HostMsg::Welcome { .. } => "Welcome",
+            HostMsg::ChatHistory(_) => "ChatHistory",
+            HostMsg::RoomState { .. } => "RoomState",
+            HostMsg::Session(_) => "Session",
+            HostMsg::Code { .. } => "Code",
+            HostMsg::Ports { .. } => "Ports",
+            HostMsg::RowHistory { .. } => "RowHistory",
+            m => panic!("{m:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Session", "Code", "Ports", "RowHistory"]);
+    assert_eq!(*to_b[5], ports_msg(&[3000, 5173]));
+    // Only bob was sent it; alice already has the list.
+    assert!(ports_to(&fx, a).is_empty(), "{fx:?}");
+
+    // Ports without code: right after Session.
+    assert_eq!(grant(&mut r, CodeGrant::NONE).0, Ok(()));
+    let c = pid(3);
+    let fx = ask_and_admit(&mut r, c, "carol", 4);
+    let to_c: Vec<&HostMsg> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(p), m) if *p == c => Some(m),
+            _ => None,
+        })
+        .collect();
+    let session = to_c.iter().position(|m| matches!(m, HostMsg::Session(_))).unwrap();
+    assert_eq!(*to_c[session + 1], ports_msg(&[3000, 5173]), "{to_c:?}");
+}
+
+#[test]
+fn an_admitted_identity_gets_ports_again_on_reconnect_unless_locked() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 2);
+
+    // Unlocked: back in with Ports and no host action.
+    let fx = reconnect(&mut r, a, 3);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+    assert_eq!(ports_to(&fx, a), vec![ports_msg(&[3000])]);
+    assert!(fx.contains(&Effect::SendTo(Target::Peer(a), ports_msg(&[3000]))), "sent to the joiner itself");
+
+    // Locking and unlocking say nothing about ports and change nothing.
+    let fx = host(&mut r, "/lock");
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+    assert_eq!(shared(&r), [3000]);
+    assert_eq!(r.guest_identity(a), Some(id(a)), "the guest already in stays");
+    // Locked: the reconnect is refused, with no Ports.
+    let fx = reconnect(&mut r, a, 4);
+    assert!(denied_reason(&fx).is_some_and(|d| d.contains("locked")), "{fx:?}");
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+    assert_eq!(r.guest_identity(a), None);
+    let fx = host(&mut r, "/unlock");
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+    let fx = reconnect(&mut r, a, 5);
+    assert_eq!(ports_to(&fx, a), vec![ports_msg(&[3000])]);
+}
+
+/// Who gets a shared port: identities admitted and not kicked, counted
+/// once however many instances, and still counted while offline (they get
+/// the ports back on reconnect with no host action).
+#[test]
+fn admitted_identities_count_offline_ones_until_kicked() {
+    let mut r = shared_room();
+    assert_eq!(r.admitted_identities(), 0);
+    let a = pid(1);
+    ask(&mut r, a, "alice", 1);
+    assert_eq!(r.admitted_identities(), 0, "waiting is not admitted");
+    let mut r = shared_room();
+    ask_and_admit(&mut r, a, "alice", 1);
+    assert_eq!(r.admitted_identities(), 1);
+    r.handle(RoomInput::Disconnected { peer: a }, 2);
+    assert_eq!(r.admitted_identities(), 1, "offline still counts");
+    reconnect(&mut r, a, 3);
+    assert_eq!(r.admitted_identities(), 1, "a reconnect counts once");
+    let (res, _) = r.host_action(HostAction::Kick(a), 4);
+    assert_eq!(res, Ok(()));
+    assert_eq!(r.admitted_identities(), 0, "kicked");
+}
+
+#[test]
+fn waiting_and_kicked_peers_never_get_ports() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 1);
+
+    // A new identity asks: it waits, and its Hello gets no Ports.
+    let w = pid(2);
+    r.handle(RoomInput::Connected { peer: w }, 2);
+    let fx = r.handle(RoomInput::Guest { peer: w, msg: hello_with(w, "wanda", None) }, 2);
+    assert!(matches!(&fx[0], Effect::SendTo(Target::Peer(p), HostMsg::Pending { .. }) if *p == w), "{fx:?}");
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+    assert_eq!(r.guest_identity(w), None, "waiting is not joined");
+    // A change while it waits is a Broadcast (joined guests only) and
+    // nothing is addressed to it.
+    let (_, fx) = share(&mut r, 5173);
+    assert_eq!(fx, vec![Effect::Broadcast(ports_msg(&[3000, 5173]))]);
+    // A frame from the waiting guest gets nothing either.
+    let fx = r.handle(RoomInput::Guest { peer: w, msg: chat(w, "let me in") }, 3);
+    assert!(fx.is_empty(), "{fx:?}");
+
+    // Kick: Kicked and Disconnect, no Ports; the list stays as it is.
+    let (res, fx) = r.host_action(HostAction::Kick(a), 4);
+    assert_eq!(res, Ok(()));
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+    assert_eq!(shared(&r), [3000, 5173], "kicking leaves the list as it is");
+    // The kicked identity comes back: denied, no Ports.
+    r.handle(RoomInput::Connected { peer: a }, 5);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_with(a, "alice", None) }, 5);
+    assert!(denied(&fx, a).contains("kicked"));
+    // A later change goes by Broadcast, which the kicked peer (no longer
+    // joined) doesn't get, and nothing is addressed to it.
+    let (_, fx) = stop(&mut r, Some(5173));
+    assert_eq!(fx, vec![Effect::Broadcast(ports_msg(&[3000]))]);
+    assert_eq!(r.guest_identity(a), None);
+
+    // Only the host's admit lets the waiting guest in, and only then is
+    // Ports sent to it.
+    let pair = {
+        r.handle(RoomInput::Guest { peer: w, msg: GuestMsg::Bye }, 6);
+        ask(&mut r, w, "wanda", 6)
+    };
+    let (res, fx) = r.host_action(HostAction::Admit { code: pair }, 7);
+    assert_eq!(res, Ok(()));
+    assert!(fx.contains(&Effect::SendTo(Target::Peer(w), ports_msg(&[3000]))), "{fx:?}");
+}
+
+/// Every `Ports` frame the room sends passes the guest's check
+/// (`check_ports`: sorted, no duplicates, no 0, at most `PORTS_MAX`) and
+/// matches `Room::ports`.
+#[test]
+fn every_ports_frame_passes_the_wire_check() {
+    use coroh_proto::forward::check_ports;
+    let mut r = shared_room();
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 1);
+    let steps: &[(bool, Option<u16>)] = &[
+        (true, Some(9000)),
+        (true, Some(80)),
+        (true, Some(0)),
+        (true, Some(u16::MAX)),
+        (true, Some(3000)),
+        (true, Some(3000)),
+        (false, Some(80)),
+        (true, Some(1)),
+        (true, Some(5173)),
+        (true, Some(5174)),
+        (true, Some(5175)),
+        (true, Some(5176)),
+        (true, Some(5177)),
+        (true, Some(5178)),
+        (false, Some(1)),
+        (true, Some(2)),
+        (false, None),
+        (true, Some(4000)),
+    ];
+    let mut seen = 0;
+    for (i, &(add, port)) in steps.iter().enumerate() {
+        let (_, fx) = match (add, port) {
+            (true, Some(p)) => share(&mut r, p),
+            (false, p) => stop(&mut r, p),
+            (true, None) => unreachable!(),
+        };
+        for m in any_ports(&fx) {
+            let HostMsg::Ports { ports } = &m else { unreachable!() };
+            assert_eq!(check_ports(ports), Ok(()), "step {i}: {ports:?}");
+            assert_eq!(*ports, shared(&r), "step {i}");
+            seen += 1;
+        }
+        assert!(r.ports().len() <= coroh_proto::forward::PORTS_MAX);
+        assert!(!r.ports().contains(&0));
+    }
+    assert!(seen >= 10, "{seen}");
+    // And the joiner's copy.
+    let fx = ask_and_admit(&mut r, pid(2), "bob", 9);
+    for m in any_ports(&fx) {
+        let HostMsg::Ports { ports } = &m else { unreachable!() };
+        assert_eq!(check_ports(ports), Ok(()));
+        assert_eq!(*ports, [4000]);
+    }
+}

@@ -112,7 +112,7 @@ impl Env {
         let took = t0.elapsed();
         assert_eq!(
             (v["api"].as_u64(), v["proto"].as_u64()),
-            (Some(1), Some(9)),
+            (Some(1), Some(10)),
             "{v}"
         );
         assert!(v["version"].is_string(), "{v}");
@@ -541,6 +541,9 @@ fn every_route_needs_the_token() {
         ("POST", "/v1/sync/fetch"),
         ("GET", "/v1/sync/job"),
         ("POST", "/v1/sync/cancel"),
+        ("GET", "/v1/forward/preview?port=3000"),
+        ("POST", "/v1/forward"),
+        ("POST", "/v1/forward/stop"),
         ("GET", "/v1/nope"),
     ];
     let wrong = "0".repeat(64);
@@ -559,7 +562,7 @@ fn every_route_needs_the_token() {
     let v = d.get("/v1/hello").json();
     assert_eq!(
         (v["api"].as_u64(), v["proto"].as_u64(), v["role"].as_str()),
-        (Some(1), Some(9), Some("none")),
+        (Some(1), Some(10), Some("none")),
         "{v}"
     );
     assert_eq!(
@@ -2326,10 +2329,14 @@ fn role_errors() {
         ("POST", "/v1/rows", replies(1..=1, "x")),
         ("POST", "/v1/session", json!({ "status": "busy" })),
         ("POST", "/v1/sync/grant", json!({ "commits": true })),
+        ("POST", "/v1/forward", json!({ "port": 3000, "address": "127.0.0.1", "grant_key": GRANT_KEY })),
+        ("POST", "/v1/forward/stop", json!({ "port": 3000 })),
+        ("POST", "/v1/forward/stop", json!({})),
     ] {
         forbidden(&g, method, path, Some(body), "host_only");
     }
     forbidden(&g, "GET", "/v1/sync/preview", None, "host_only");
+    forbidden(&g, "GET", "/v1/forward/preview?port=3000", None, "host_only");
     for (method, path, body) in [
         ("POST", "/v1/join", Some(json!({ "ticket": ticket, "no_relay": true }))),
         ("POST", "/v1/code", Some(json!({ "code": "K7QM-3XPD" }))),
@@ -2357,6 +2364,13 @@ fn role_errors() {
     assert_eq!(n.error_code("GET", "/v1/rows", None), (409, Some("wrong_state".into())));
     assert_eq!(n.error_code("POST", "/v1/code", Some(json!({ "code": "K7QM-3XPD" }))), (409, Some("wrong_state".into())));
     assert_eq!(n.error_code("POST", "/v1/sync/grant", Some(json!({ "commits": true }))), (409, Some("wrong_state".into())));
+    for (method, path, body) in [
+        ("GET", "/v1/forward/preview?port=3000", None),
+        ("POST", "/v1/forward", Some(json!({ "port": 3000, "address": "127.0.0.1", "grant_key": GRANT_KEY }))),
+        ("POST", "/v1/forward/stop", Some(json!({}))),
+    ] {
+        assert_eq!(n.error_code(method, path, body), (409, Some("wrong_state".into())), "{method} {path}");
+    }
     stop_all(&[(&genv, &n), (&genv, &g), (&henv, &h)]);
 }
 
@@ -6024,4 +6038,859 @@ async fn the_packs_one_room_keeps_are_bounded_in_all() {
     let _ = g.post("/v1/stop", json!({}));
     wait_gone(g.pid, T);
     host.ep.close().await;
+}
+
+// ---------------------------------------------------------------- ports (P4-7)
+//
+// The host daemon's port routes, and forward streams through a real host
+// daemon with the raw guest. Test servers on the host's loopback stand for
+// its dev server; their ports are OS-assigned, never a fixed number a
+// server of the machine's own may hold.
+
+use coroh_net::{FwdCall, FwdError, FwdReset, open_fwd};
+use coroh_proto::forward::{FWD_BAD_REQUEST, FWD_REVOKED, FWD_TIMEOUT};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// How soon a cut must reach both ends.
+const CUT: Duration = Duration::from_secs(1);
+
+impl Daemon {
+    fn preview(&self, port: u16) -> uds::Response {
+        self.get(&format!("/v1/forward/preview?port={port}"))
+    }
+
+    /// `POST /v1/forward` with [`GRANT_KEY`] (as the mod sends the share's
+    /// key) for `port` as the preview showed it at `address`.
+    fn forward(&self, port: u16, address: &str) -> uds::Response {
+        self.post("/v1/forward", json!({ "port": port, "address": address, "grant_key": GRANT_KEY }))
+    }
+
+    /// Both steps of the gesture: the preview, then the share of what it
+    /// showed. The ports shared after it.
+    #[track_caller]
+    fn forward_ok(&self, port: u16) -> Value {
+        let p = self.preview(port);
+        assert_eq!(p.status, 200, "{}", p.text());
+        let address = p.json()["address"].as_str().expect("a listening port").to_string();
+        let r = self.forward(port, &address);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["ports"].clone()
+    }
+
+    /// The 409 `port_unavailable` reason a share gets.
+    #[track_caller]
+    fn port_refused(&self, port: u16, address: &str) -> String {
+        let r = self.forward(port, address);
+        assert_eq!(r.status, 409, "{}", r.text());
+        let e = &r.json()["error"];
+        assert_eq!(e["code"], "port_unavailable", "{e}");
+        assert!(e["message"].is_string(), "{e}");
+        e["reason"].as_str().unwrap().to_string()
+    }
+
+    fn stop_port(&self, body: Value) -> Value {
+        let r = self.post("/v1/forward/stop", body);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    }
+
+    /// `ports` in `/v1/state`.
+    fn ports(&self) -> Value {
+        self.get("/v1/state").json()["ports"].clone()
+    }
+
+    /// The standing exposure entry with `code`, if any.
+    fn exposure_entry(&self, code: &str) -> Option<Value> {
+        self.get("/v1/state").json()["exposure"].as_array().unwrap().iter().find(|x| x["code"] == code).cloned()
+    }
+
+    /// The `{status, error code}` a request gets.
+    fn status_code(&self, method: &str, path: &str, body: Value) -> (u16, String) {
+        let (s, c) = self.error_code(method, path, (method == "POST").then_some(body));
+        (s, c.unwrap_or_default())
+    }
+}
+
+/// A family case this machine can't run (no `::1`, or the second bind
+/// taken): skipped, unless `COROH_REQUIRE_IPV6` is set, where every family
+/// case must run and a skip is a failure.
+#[track_caller]
+fn family_case_skipped(why: &str) {
+    if std::env::var_os("COROH_REQUIRE_IPV6").is_some() {
+        panic!("{why}, and COROH_REQUIRE_IPV6 is set");
+    }
+    eprintln!("skipped: {why}");
+}
+
+/// The exposure text for these shared ports.
+fn ports_text(ports: &[u16]) -> String {
+    let list = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+    let s = if ports.len() == 1 { "" } else { "s" };
+    format!("guests can reach your local port{s} {list} as if they were on this machine")
+}
+
+/// A port nothing listens on, on either loopback.
+fn free_port() -> u16 {
+    loop {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let none = |a: &str| std::net::TcpStream::connect((a, p)).is_err();
+        if none("127.0.0.1") && none("::1") {
+            return p;
+        }
+    }
+}
+
+/// A listener on `127.0.0.1` nobody accepts on (the kernel completes the
+/// handshake, which is all the preview and the share need).
+fn listening_v4() -> (std::net::TcpListener, u16) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    (l, p)
+}
+
+/// A test server on the host's loopback; accepted connections come out of
+/// `accepted` for the test to serve.
+struct DevServer {
+    port: u16,
+    accepted: tokio::sync::mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DevServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl DevServer {
+    async fn on(addr: &str) -> std::io::Result<DevServer> {
+        let l = tokio::net::TcpListener::bind(addr).await?;
+        let port = l.local_addr()?.port();
+        let (tx, accepted) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                if tx.send(s).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(DevServer { port, accepted, task })
+    }
+
+    async fn v4() -> DevServer {
+        DevServer::on("127.0.0.1:0").await.unwrap()
+    }
+
+    async fn next(&mut self) -> tokio::net::TcpStream {
+        tokio::time::timeout(T, self.accepted.recv()).await.expect("no connection in time").unwrap()
+    }
+
+    async fn no_accept_within(&mut self, d: Duration) {
+        if let Ok(Some(s)) = tokio::time::timeout(d, self.accepted.recv()).await {
+            panic!("the server saw a connection from {:?}", s.peer_addr());
+        }
+    }
+
+    /// Take the connections the two steps of a share made (the preview's
+    /// and the share's own check): each sends nothing and closes.
+    async fn probed(&mut self) {
+        for _ in 0..2 {
+            let mut c = self.next().await;
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(T, c.read(&mut buf)).await.unwrap().unwrap_or(0);
+            assert_eq!(n, 0, "a probe sent bytes");
+        }
+    }
+}
+
+/// The server's end of a forwarded connection closes (end of file or an
+/// error) within `within`.
+async fn tcp_closed_within(tcp: &mut tokio::net::TcpStream, within: Duration) {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::time::timeout_at(deadline, tcp.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(_)) => continue,
+            Err(_) => panic!("the host's connection to the server is still open after {within:?}"),
+        }
+    }
+}
+
+/// The guest's end of a forwarded connection is cut within `within`: a
+/// reset with `code`, or (a kick, a room end) the connection itself gone.
+async fn stream_cut_within(recv: &mut RecvStream, code: u32, within: Duration, gone_ok: bool) {
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(deadline, recv.read(&mut buf)).await {
+            Ok(Err(ReadError::Reset(c))) => {
+                assert_eq!(c.into_inner() as u32, code);
+                return;
+            }
+            Ok(Err(e)) if gone_ok => {
+                let _ = e;
+                return;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("want a reset with {code} within {within:?}, got {other:?}"),
+        }
+    }
+}
+
+async fn ping_pong(call: &mut FwdCall, tcp: &mut tokio::net::TcpStream) {
+    call.send.write_all(b"ping").await.unwrap();
+    let mut b = [0u8; 4];
+    tokio::time::timeout(T, tcp.read_exact(&mut b)).await.unwrap().unwrap();
+    assert_eq!(&b, b"ping");
+    tcp.write_all(b"pong").await.unwrap();
+    tokio::time::timeout(T, call.recv.read_exact(&mut b)).await.unwrap().unwrap();
+    assert_eq!(&b, b"pong");
+}
+
+impl Guest {
+    /// A forward stream the host opened for us.
+    async fn fwd(&self, port: u16) -> FwdCall {
+        tokio::time::timeout(T, open_fwd(&self.c.conn, port)).await.expect("no answer in time").unwrap()
+    }
+
+    /// How the host refused a forward stream for `port`.
+    async fn fwd_refused(&self, port: u16) -> FwdReset {
+        match tokio::time::timeout(T, open_fwd(&self.c.conn, port)).await.expect("no answer in time") {
+            Err(FwdError::Reset(r)) => r,
+            other => panic!("want a reset, got {other:?}"),
+        }
+    }
+
+    /// A forward stream carrying the kind byte and `then`, nothing more.
+    async fn fwd_raw(&self, then: &[u8]) -> (SendStream, RecvStream) {
+        let (mut send, recv) = tokio::time::timeout(T, self.c.conn.open_bi()).await.unwrap().unwrap();
+        send.write_all(&[coroh_net::STREAM_FORWARD]).await.unwrap();
+        send.write_all(then).await.unwrap();
+        (send, recv)
+    }
+
+    /// The next `Ports` frame (skipping anything else).
+    async fn next_ports(&mut self) -> Vec<u16> {
+        loop {
+            if let Some(HostMsg::Ports { ports }) = self.recv().await {
+                return ports;
+            }
+        }
+    }
+}
+
+/// The identity (hex) of the host's only guest.
+fn guest_identity(d: &Daemon) -> String {
+    let st = d.get("/v1/state").json();
+    st["members"].as_array().unwrap().iter().find(|m| m["role"] == "guest").unwrap()["identity"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Sharing a port widens what guests reach, so it needs the share's key
+/// (the token alone can only narrow), a server listening on the port at
+/// the address the preview named, and a port of 1024 or more. Each refusal
+/// shares nothing. The share puts up the `ports` exposure (standing in
+/// state), a `ports` feed event, and the port in state's `ports`; stopping
+/// takes them down, with the token only.
+#[test]
+fn sharing_a_port_needs_the_key_a_server_and_a_high_port() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    d.share();
+    let (_srv, p) = listening_v4();
+
+    // The preview: listening, which loopback answered, how many guests.
+    let v = d.preview(p);
+    assert_eq!(v.status, 200, "{}", v.text());
+    assert_eq!(v.json(), json!({ "port": p, "listening": true, "address": "127.0.0.1", "shared": false, "guests": 0 }));
+
+    // The token alone, or a wrong key: 403, nothing shared.
+    for body in [
+        json!({ "port": p, "address": "127.0.0.1" }),
+        json!({ "port": p, "address": "127.0.0.1", "grant_key": null }),
+        json!({ "port": p, "address": "127.0.0.1", "grant_key": "f".repeat(32) }),
+    ] {
+        let r = d.post("/v1/forward", body.clone());
+        assert_eq!(r.status, 403, "{body}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "grant_key", "{}", r.text());
+    }
+    assert_eq!(d.ports(), json!([]));
+    assert_eq!(d.exposure_entry("ports"), None);
+
+    // Below 1024 (and 0): refused, in the preview and the share.
+    for port in [0, 1, 22, 80, 1023] {
+        assert_eq!(d.status_code("GET", &format!("/v1/forward/preview?port={port}"), json!(null)), (400, "bad_port".into()));
+        let body = json!({ "port": port, "address": "127.0.0.1", "grant_key": GRANT_KEY });
+        assert_eq!(d.status_code("POST", "/v1/forward", body), (400, "bad_port".into()), "{port}");
+    }
+    // Not a port, or no address the preview could have named.
+    for body in [
+        json!({ "port": 65536, "address": "127.0.0.1", "grant_key": GRANT_KEY }),
+        json!({ "port": -1, "address": "127.0.0.1", "grant_key": GRANT_KEY }),
+        json!({ "port": p.to_string(), "address": "127.0.0.1", "grant_key": GRANT_KEY }),
+        json!({ "address": "127.0.0.1", "grant_key": GRANT_KEY }),
+        json!({ "port": p, "grant_key": GRANT_KEY }),
+        json!({ "port": p, "address": "localhost", "grant_key": GRANT_KEY }),
+        json!({ "port": p, "address": "0.0.0.0", "grant_key": GRANT_KEY }),
+    ] {
+        assert_eq!(d.status_code("POST", "/v1/forward", body.clone()), (400, "bad_request".into()), "{body}");
+    }
+    for q in ["", "?port=", "?port=x", "?port=65536", "?port=-1"] {
+        assert_eq!(d.status_code("GET", &format!("/v1/forward/preview{q}"), json!(null)), (400, "bad_query".into()), "{q}");
+    }
+    assert_eq!(d.ports(), json!([]));
+
+    // Nothing listening: the preview says so, and the share is refused.
+    let free = free_port();
+    assert_eq!(
+        d.preview(free).json(),
+        json!({ "port": free, "listening": false, "address": null, "shared": false, "guests": 0 })
+    );
+    assert_eq!(d.port_refused(free, "127.0.0.1"), "not_listening");
+    assert_eq!(d.ports(), json!([]));
+    assert_eq!(d.exposure_entry("ports"), None);
+
+    // With the key and a listening server: shared.
+    let before = d.cursor();
+    assert_eq!(d.forward_ok(p), json!([p]));
+    assert_eq!(
+        d.ports(),
+        json!([{ "port": p, "address": "127.0.0.1", "listening": true, "open": 0, "bytes_in": 0, "bytes_out": 0 }])
+    );
+    assert_eq!(d.preview(p).json()["shared"], true);
+    // The exposure stands across state reads, and was announced once.
+    for _ in 0..2 {
+        let x = d.exposure_entry("ports").expect("the ports exposure stands");
+        assert_eq!(x["text"], ports_text(&[p]), "{x}");
+    }
+    let mut after = before;
+    let ev = d.wait_event(&mut after, "the ports exposure", |e| e["t"] == "notice" && e["code"] == "ports");
+    assert_eq!((&ev["exposure"], &ev["text"]), (&json!(true), &json!(ports_text(&[p]))), "{ev}");
+    let mut after = before;
+    let ev = d.wait_event(&mut after, "a ports event", |e| e["t"] == "ports");
+    assert_eq!(ev["ports"], json!([p]), "{ev}");
+    // Again: no change, no second notice.
+    assert_eq!(d.forward_ok(p), json!([p]));
+
+    // A second port: the exposure names both, ascending.
+    let (_srv2, p2) = listening_v4();
+    let mut both = [p, p2];
+    both.sort();
+    assert_eq!(d.forward_ok(p2), json!(both));
+    assert_eq!(d.exposure_entry("ports").unwrap()["text"], ports_text(&both));
+    let notices: Vec<Value> =
+        d.all_events().into_iter().filter(|e| e["t"] == "notice" && e["code"] == "ports").collect();
+    assert_eq!(notices.len(), 2, "one notice per widening: {notices:?}");
+
+    // The key is nowhere a same-user process could read it.
+    assert!(!d.get("/v1/state").text().contains(GRANT_KEY));
+    for dir in [env.rt.path(), env.cfg.path()] {
+        for e in walkdir_files(dir) {
+            let bytes = std::fs::read(&e).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&bytes).contains(GRANT_KEY), "{}", e.display());
+        }
+    }
+    assert!(!env.log().contains(GRANT_KEY));
+
+    // Narrowing needs the token only, and is never refused.
+    assert_eq!(d.stop_port(json!({ "port": p2 })), json!({ "ok": true, "ports": [p] }));
+    assert_eq!(d.exposure_entry("ports").unwrap()["text"], ports_text(&[p]));
+    assert_eq!(d.stop_port(json!({ "port": 80 })), json!({ "ok": true, "ports": [p] }), "not shared: no change");
+    assert_eq!(d.stop_port(json!({})), json!({ "ok": true, "ports": [] }));
+    assert_eq!(d.exposure_entry("ports"), None);
+    assert_eq!(d.ports(), json!([]));
+    assert_eq!(d.stop_port(json!({ "port": null })), json!({ "ok": true, "ports": [] }));
+    for body in [json!({ "port": 0 }), json!({ "port": "x" }), json!({ "port": 70000 })] {
+        assert_eq!(d.status_code("POST", "/v1/forward/stop", body.clone()).0, 400, "{body}");
+    }
+
+    // At most eight at once.
+    let servers: Vec<_> = (0..9).map(|_| listening_v4()).collect();
+    for (_, port) in &servers[..8] {
+        d.forward_ok(*port);
+    }
+    let ninth = servers[8].1;
+    assert_eq!(d.port_refused(ninth, "127.0.0.1"), "too_many");
+    assert_eq!(d.ports().as_array().unwrap().len(), 8);
+
+    // A share made without a key can never share a port; it can stop one.
+    let env2 = Env::new(&[]);
+    let (d2, _) = env2.start("d2", &[]);
+    let r = d2.post("/v1/share", json!({ "no_relay": true }));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = d2.forward(p, "127.0.0.1");
+    assert_eq!((r.status, r.json()["error"]["code"].as_str()), (403, Some("grant_key")), "{}", r.text());
+    assert_eq!(d2.stop_port(json!({})), json!({ "ok": true, "ports": [] }));
+    assert_eq!(d2.ports(), json!([]));
+    stop_all(&[(&env, &d), (&env2, &d2)]);
+}
+
+/// The consent names the loopback that answered the preview. When the
+/// share finds a different one answering (a second server came up on the
+/// other family, or the shown one went away), it is refused and the
+/// gesture starts again from the preview.
+#[test]
+fn a_changed_family_between_the_two_steps_restarts_the_gesture() {
+    let Ok(v6) = std::net::TcpListener::bind("[::1]:0") else {
+        return family_case_skipped("no IPv6 loopback");
+    };
+    let q = v6.local_addr().unwrap().port();
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    d.share();
+
+    // A server on ::1 only: the preview names it.
+    assert_eq!(d.preview(q).json()["address"], "::1");
+    // Now 127.0.0.1 answers too: guests would reach that server instead.
+    if let Ok(_v4) = std::net::TcpListener::bind(("127.0.0.1", q)) {
+        assert_eq!(d.port_refused(q, "::1"), "changed");
+        assert_eq!(d.ports(), json!([]));
+        assert_eq!(d.preview(q).json()["address"], "127.0.0.1");
+        assert_eq!(d.forward(q, "127.0.0.1").status, 200);
+        assert_eq!(d.ports()[0]["address"], "127.0.0.1");
+        d.stop_port(json!({}));
+    } else {
+        family_case_skipped(&format!("127.0.0.1:{q} is taken: the second-server case"));
+    }
+
+    // Shown on 127.0.0.1, then only ::1 answers.
+    let (v4, r) = listening_v4();
+    assert_eq!(d.preview(r).json()["address"], "127.0.0.1");
+    drop(v4);
+    if let Ok(_v6b) = std::net::TcpListener::bind(("::1", r)) {
+        assert_eq!(d.port_refused(r, "127.0.0.1"), "changed");
+        assert_eq!(d.ports(), json!([]));
+        assert_eq!(d.forward_ok(r), json!([r]));
+        assert_eq!(d.ports()[0]["address"], "::1");
+    } else {
+        family_case_skipped(&format!("[::1]:{r} is taken: the moved-server case"));
+    }
+    stop_all(&[(&env, &d)]);
+}
+
+/// "Now or later": while ports are shared, the waiting guest's request in
+/// the host's state and feed names them, and the admitted notice says the
+/// guest got them. With none shared the existing text is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admitting_tells_the_host_which_ports_the_guest_gets() {
+    const ADMITTED: &str = "a guest was let in: they can read this conversation since you started sharing";
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let (_a, pa) = listening_v4();
+    let (_b, pb) = listening_v4();
+    let mut both = [pa, pb];
+    both.sort();
+    d.forward_ok(pa);
+    d.forward_ok(pb);
+
+    let before = d.cursor();
+    let mut g = Guest::dial(&ticket, "gus").await;
+    let code = g.pending_code().await;
+    let st = d.wait_state("a request", |v| v["requests"].as_array().unwrap().len() == 1);
+    assert_eq!(st["requests"][0]["ports"], json!(both), "{st}");
+    let mut after = before;
+    let ev = d.wait_event(&mut after, "the request", |e| e["t"] == "requests" && e["requests"].as_array().unwrap().len() == 1);
+    assert_eq!(ev["requests"][0]["ports"], json!(both), "{ev}");
+
+    let r = d.post("/v1/admit", json!({ "code": code }));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let x = d.exposure_entry("admitted").unwrap();
+    assert_eq!(x["text"], format!("{ADMITTED}, and your local ports {}, {}", both[0], both[1]), "{x}");
+    // The joiner is told the list.
+    assert_eq!(g.next_ports().await, both.to_vec());
+
+    // One port: singular. The joined guest hears each change.
+    d.stop_port(json!({ "port": both[1] }));
+    assert_eq!(g.next_ports().await, vec![both[0]]);
+    let mut g2 = Guest::dial(&ticket, "ida").await;
+    let code = g2.pending_code().await;
+    d.wait_state("ida's request", |v| v["requests"][0]["ports"] == json!([both[0]]));
+    assert_eq!(d.post("/v1/admit", json!({ "code": code })).status, 200);
+    assert_eq!(d.exposure_entry("admitted").unwrap()["text"], format!("{ADMITTED}, and your local port {}", both[0]));
+    assert_eq!(g2.next_ports().await, vec![both[0]]);
+
+    // None shared: the request names none, and the text is as before.
+    d.stop_port(json!({}));
+    assert_eq!(g.next_ports().await, Vec::<u16>::new());
+    let mut g3 = Guest::dial(&ticket, "joe").await;
+    let code = g3.pending_code().await;
+    let st = d.wait_state("joe's request", |v| v["requests"].as_array().unwrap().len() == 1);
+    assert_eq!(st["requests"][0]["ports"], json!([]), "{st}");
+    assert_eq!(d.post("/v1/admit", json!({ "code": code })).status, 200);
+    assert_eq!(d.exposure_entry("admitted").unwrap()["text"], ADMITTED);
+    // The joiner of a room sharing nothing gets no `Ports` frame.
+    loop {
+        match g3.recv().await {
+            Some(HostMsg::Ports { ports }) => panic!("a Ports frame: {ports:?}"),
+            Some(HostMsg::RowHistory { done: true, .. }) => break,
+            Some(_) => continue,
+            None => panic!("closed"),
+        }
+    }
+    for g in [g, g2, g3] {
+        g.close().await;
+    }
+    stop_all(&[(&env, &d)]);
+}
+
+/// The latest `requests` event never goes stale: a guest waits while
+/// nothing is shared, and after each change of the list (a share, a stop)
+/// the requests come again, after the `ports` event, naming the list now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_requests_event_follows_the_port_list() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let (_srv, p) = listening_v4();
+    let mut after = d.cursor();
+    let mut g = Guest::dial(&ticket, "gus").await;
+    let _code = g.pending_code().await;
+    let ev = d.wait_event(&mut after, "the request", |e| e["t"] == "requests" && e["requests"].as_array().unwrap().len() == 1);
+    assert_eq!(ev["requests"][0]["ports"], json!([]), "{ev}");
+
+    d.forward_ok(p);
+    d.wait_event(&mut after, "the ports event", |e| e["t"] == "ports" && e["ports"] == json!([p]));
+    let ev = d.wait_event(&mut after, "the request again", |e| e["t"] == "requests");
+    assert_eq!(ev["requests"][0]["ports"], json!([p]), "{ev}");
+    assert_eq!(ev["requests"][0]["name"], "gus", "{ev}");
+
+    d.stop_port(json!({}));
+    d.wait_event(&mut after, "the ports event", |e| e["t"] == "ports" && e["ports"] == json!([]));
+    let ev = d.wait_event(&mut after, "the request again", |e| e["t"] == "requests");
+    assert_eq!(ev["requests"][0]["ports"], json!([]), "{ev}");
+    g.close().await;
+    stop_all(&[(&env, &d)]);
+}
+
+/// The preview's `guests` is who would get the port: every identity
+/// admitted and not kicked, still counted once it has gone offline (it
+/// gets the port back on reconnect with no notice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_preview_counts_admitted_guests_online_or_not() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let (_srv, p) = listening_v4();
+    assert_eq!(d.preview(p).json()["guests"], 0);
+    let (g, _) = Guest::admitted(&d, &ticket, "gus").await;
+    assert_eq!(d.preview(p).json()["guests"], 1);
+    g.close().await;
+    d.wait_state("gus gone", |v| !v["members"].as_array().unwrap().iter().any(|m| m["role"] == "guest"));
+    assert_eq!(d.preview(p).json()["guests"], 1, "offline, still admitted");
+    // Someone waiting is not counted.
+    let mut w = Guest::dial(&ticket, "ida").await;
+    let _ = w.pending_code().await;
+    d.wait_state("ida waits", |v| v["requests"].as_array().unwrap().len() == 1);
+    assert_eq!(d.preview(p).json()["guests"], 1);
+    w.close().await;
+    stop_all(&[(&env, &d)]);
+}
+
+/// Bytes through a real host daemon: a round trip, a half-close each way,
+/// the counters and the family in state, the activity notice (at most one
+/// a minute per guest and port), a server on `::1` only (and never a later
+/// one on `127.0.0.1` with the same number), and with two servers on one
+/// port the `127.0.0.1` one always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_connections_through_a_host_daemon() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let mut s = DevServer::v4().await;
+    d.forward_ok(s.port);
+    s.probed().await;
+    let (g, frames) = Guest::admitted(&d, &ticket, "gus").await;
+    assert!(frames.contains(&HostMsg::Ports { ports: vec![s.port] }), "{frames:?}");
+    let identity = guest_identity(&d);
+
+    // A round trip, and the counters.
+    let before = d.cursor();
+    let mut call = g.fwd(s.port).await;
+    let mut tcp = s.next().await;
+    ping_pong(&mut call, &mut tcp).await;
+    let port = s.port;
+    let st = d.wait_state("the counters", |v| v["ports"][0]["bytes_out"] == 4 && v["ports"][0]["bytes_in"] == 4);
+    assert_eq!(
+        st["ports"],
+        json!([{ "port": port, "address": "127.0.0.1", "listening": true, "open": 1, "bytes_in": 4, "bytes_out": 4 }])
+    );
+
+    // Half-close: the guest's finish is the server's end of file, and the
+    // server's answer after it still arrives, then its end of file.
+    call.send.write_all(b"request").await.unwrap();
+    call.send.finish().unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(T, tcp.read_to_end(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, b"request");
+    tcp.write_all(b"answer").await.unwrap();
+    tcp.shutdown().await.unwrap();
+    let got = tokio::time::timeout(T, call.recv.read_to_end(1024)).await.unwrap().unwrap();
+    assert_eq!(got, b"answer");
+    drop(tcp);
+    d.wait_state("the connection closed", |v| v["ports"][0]["open"] == 0);
+
+    // Activity: one notice for this guest and port, however many opens.
+    for _ in 0..3 {
+        let mut c = g.fwd(port).await;
+        let mut t = s.next().await;
+        ping_pong(&mut c, &mut t).await;
+    }
+    let mut after = before;
+    let ev = d.wait_event(&mut after, "the activity notice", |e| e["activity"] == "port_open");
+    assert_eq!(
+        ev,
+        json!({ "n": ev["n"], "t": "notice", "text": format!("a guest opened port {port}"), "activity": "port_open", "identity": identity, "port": port })
+    );
+    let opened: Vec<Value> = d.all_events().into_iter().filter(|e| e["activity"] == "port_open").collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(d.exposure_entry("ports").is_some(), "activity is not exposure");
+
+    // A server on ::1 only: reached, and state says which family.
+    if let Ok(mut v6) = DevServer::on("[::1]:0").await {
+        d.forward_ok(v6.port);
+        v6.probed().await;
+        let mut c = g.fwd(v6.port).await;
+        let mut t = v6.next().await;
+        ping_pong(&mut c, &mut t).await;
+        let v6port = v6.port;
+        let st = d.wait_state("the ::1 counters", |v| {
+            v["ports"].as_array().unwrap().iter().any(|p| p["port"] == v6port && p["bytes_out"] == 4)
+        });
+        let entry = st["ports"].as_array().unwrap().iter().find(|p| p["port"] == v6port).unwrap().clone();
+        assert_eq!(entry["address"], "::1", "{entry}");
+        // Its own notice: another port.
+        d.wait_event(&mut after, "the ::1 port's notice", |e| e["activity"] == "port_open" && e["port"] == v6port);
+        // A server that comes up later on 127.0.0.1 with the same number
+        // (another user's, say) is never reached: the share keeps to the
+        // ::1 the host consented to.
+        match DevServer::on(&format!("127.0.0.1:{v6port}")).await {
+            Ok(mut squatter) => {
+                for _ in 0..3 {
+                    let mut c = g.fwd(v6port).await;
+                    let mut t = v6.next().await;
+                    ping_pong(&mut c, &mut t).await;
+                }
+                squatter.no_accept_within(Duration::from_millis(300)).await;
+            }
+            Err(_) => family_case_skipped(&format!("127.0.0.1:{v6port} is taken: the later-server case")),
+        }
+
+        // Different servers on the two families of one port: the
+        // 127.0.0.1 one, every time.
+        let mut six = DevServer::on("[::1]:0").await.unwrap();
+        if let Ok(mut four) = DevServer::on(&format!("127.0.0.1:{}", six.port)).await {
+            d.forward_ok(four.port);
+            four.probed().await;
+            for _ in 0..3 {
+                let mut c = g.fwd(four.port).await;
+                let mut t = four.next().await;
+                ping_pong(&mut c, &mut t).await;
+            }
+            six.no_accept_within(Duration::from_millis(300)).await;
+            let p4 = four.port;
+            let entry = d.get("/v1/state").json()["ports"].as_array().unwrap().iter().find(|p| p["port"] == p4).unwrap().clone();
+            assert_eq!(entry["address"], "127.0.0.1", "{entry}");
+        } else {
+            family_case_skipped(&format!("127.0.0.1:{} is taken: the two-server case", six.port));
+        }
+    } else {
+        family_case_skipped("no IPv6 loopback: the ::1 cases");
+    }
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    g.close().await;
+    stop_all(&[(&env, &d)]);
+}
+
+/// The hostile list again, through a real daemon: a port that isn't
+/// shared is never connected to (a decoy listener sees nothing), a guest
+/// not let in, port 0, an oversized, a malformed and a silent request, a
+/// shared port nothing listens on, the stream cap, and the backstop rate
+/// (never within its burst).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_forward_streams_through_a_host_daemon() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let mut s = DevServer::v4().await;
+    let mut decoy = DevServer::v4().await;
+    d.forward_ok(s.port);
+    s.probed().await;
+    let (g, _) = Guest::admitted(&d, &ticket, "gus").await;
+
+    // The backstop rate first, with a full bucket: streams for a port that
+    // isn't shared pass the room's checks (and take a token) and are
+    // refused `NotShared`; the first `Rate` comes only past the burst.
+    let mut first_rate = None;
+    for i in 0..1000 {
+        match g.fwd_refused(decoy.port).await {
+            FwdReset::NotShared => {}
+            FwdReset::Rate => {
+                first_rate = Some(i);
+                break;
+            }
+            other => panic!("stream {i}: {other:?}"),
+        }
+    }
+    let i = first_rate.expect("never over the backstop rate");
+    assert!(i >= coroh_proto::forward::FWD_RATE_BURST as usize, "Rate at stream {i}");
+    decoy.no_accept_within(Duration::from_millis(200)).await;
+    // Let the bucket fill again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    // Not shared: refused, and never connected to.
+    for _ in 0..3 {
+        assert_eq!(g.fwd_refused(decoy.port).await, FwdReset::NotShared);
+    }
+    decoy.no_accept_within(Duration::from_millis(300)).await;
+
+    // Port 0, an oversized request, one that doesn't decode.
+    let deadline = Duration::from_secs(3);
+    let oversized = [&(17u32.to_be_bytes())[..], &[0u8; 17]].concat();
+    for (what, bytes) in [
+        ("port 0", codec::encode(&coroh_proto::FwdReq { port: 0 }).unwrap()),
+        ("oversized", oversized),
+        ("garbage", vec![0, 0, 0, 2, 0xff, 0xff]),
+    ] {
+        let (_send, mut recv) = g.fwd_raw(&bytes).await;
+        let mut buf = [0u8; 8];
+        match tokio::time::timeout(deadline, recv.read(&mut buf)).await {
+            Ok(Err(ReadError::Reset(c))) => assert_eq!(c.into_inner() as u32, FWD_BAD_REQUEST, "{what}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // Silent after the kind byte: cut after the request timeout (5 s).
+    let t0 = Instant::now();
+    let (_send, mut recv) = g.fwd_raw(&[]).await;
+    let mut buf = [0u8; 8];
+    match tokio::time::timeout(Duration::from_secs(10), recv.read(&mut buf)).await {
+        Ok(Err(ReadError::Reset(c))) => assert_eq!(c.into_inner() as u32, FWD_TIMEOUT),
+        other => panic!("silent: {other:?}"),
+    }
+    assert!(t0.elapsed() >= Duration::from_secs(4), "{:?}", t0.elapsed());
+    s.no_accept_within(Duration::from_millis(100)).await;
+
+    // A shared port nothing listens on any more: `Connect`, and state
+    // says nothing is listening.
+    let gone = DevServer::v4().await;
+    let gone_port = gone.port;
+    d.forward_ok(gone_port);
+    drop(gone);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(g.fwd_refused(gone_port).await, FwdReset::Connect);
+    let st = d.get("/v1/state").json();
+    let entry = st["ports"].as_array().unwrap().iter().find(|p| p["port"] == gone_port).unwrap().clone();
+    assert_eq!(entry["listening"], false, "{entry}");
+    d.stop_port(json!({ "port": gone_port }));
+
+    // A guest not let in: refused before any request byte.
+    let mut w = Guest::dial(&ticket, "ida").await;
+    let _ = w.pending_code().await;
+    assert_eq!(w.fwd_refused(s.port).await, FwdReset::Refused);
+    s.no_accept_within(Duration::from_millis(200)).await;
+
+    // The cap: 32 open streams, the 33rd is refused `Busy`; one closing
+    // makes room.
+    let mut open = Vec::new();
+    for _ in 0..coroh_proto::forward::FWD_STREAMS_PER_GUEST {
+        open.push((g.fwd(s.port).await, s.next().await));
+    }
+    assert_eq!(g.fwd_refused(s.port).await, FwdReset::Busy);
+    let (c, t) = open.pop().unwrap();
+    c.cancel();
+    drop(t);
+    let deadline = Instant::now() + T;
+    let mut again = loop {
+        match tokio::time::timeout(T, open_fwd(&g.c.conn, s.port)).await.unwrap() {
+            Ok(c) => break c,
+            Err(FwdError::Reset(FwdReset::Busy)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    let mut t = s.next().await;
+    ping_pong(&mut again, &mut t).await;
+    let st = d.wait_state("33 opened, 32 open", |v| v["ports"][0]["open"] == 32);
+    assert_eq!(st["ports"][0]["port"], s.port);
+    drop(open);
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    g.close().await;
+    w.close().await;
+    stop_all(&[(&env, &d)]);
+}
+
+/// Every cut through a real daemon reaches both ends within a second:
+/// stopping the port mid-stream, a guest that ignores the `Ports` frame
+/// and keeps opening streams for the stopped port, a kick, and the room
+/// ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_connections_are_cut_by_stop_kick_and_room_end() {
+    let env = Env::new(&[]);
+    let (d, _) = env.start("d", &[]);
+    let ticket = d.share();
+    let mut s = DevServer::v4().await;
+    let mut keep = DevServer::v4().await;
+    d.forward_ok(s.port);
+    d.forward_ok(keep.port);
+    s.probed().await;
+    keep.probed().await;
+    let (mut g, _) = Guest::admitted(&d, &ticket, "gus").await;
+
+    // Stop mid-stream: both ends cut, the other port's stream untouched.
+    let mut call = g.fwd(s.port).await;
+    let mut tcp = s.next().await;
+    ping_pong(&mut call, &mut tcp).await;
+    let mut other = g.fwd(keep.port).await;
+    let mut other_tcp = keep.next().await;
+    let t0 = Instant::now();
+    d.stop_port(json!({ "port": s.port }));
+    stream_cut_within(&mut call.recv, FWD_REVOKED, CUT, false).await;
+    tcp_closed_within(&mut tcp, CUT).await;
+    assert!(t0.elapsed() < CUT * 2, "{:?}", t0.elapsed());
+    ping_pong(&mut other, &mut other_tcp).await;
+    // A guest that ignores the new list gains nothing.
+    let _ = g.next_ports().await;
+    for _ in 0..3 {
+        assert_eq!(g.fwd_refused(s.port).await, FwdReset::NotShared);
+    }
+    s.no_accept_within(Duration::from_millis(300)).await;
+    d.wait_state("the stopped port's connection gone", |v| v["ports"].as_array().unwrap().len() == 1 && v["ports"][0]["open"] == 1);
+
+    // A kick: cut at once on both ends, not after the connection's close.
+    // The guest stops reading its control stream and the host talks past
+    // its window, so the host's writer is stuck and the connection closes
+    // only after the close grace (3 s): the cut must be the kick's own.
+    let big = "k".repeat(100 * 1024);
+    for k in 0..4u32 {
+        let a = d.rows(json!({ "rows": (2 * k + 1..=2 * k + 2).map(|i| jrow(i, "reply", &big)).collect::<Vec<_>>() }));
+        assert_eq!(a["accepted"], 2, "{a}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = Instant::now();
+    let r = d.post("/v1/kick", json!({ "peer": g.peer() }));
+    assert_eq!(r.status, 200, "{}", r.text());
+    stream_cut_within(&mut other.recv, FWD_REVOKED, CUT, false).await;
+    tcp_closed_within(&mut other_tcp, CUT).await;
+    assert!(t0.elapsed() < CUT * 2, "{:?}", t0.elapsed());
+    assert!(g.c.conn.close_reason().is_none(), "the connection closed first: {:?}", g.c.conn.close_reason());
+    g.close().await;
+
+    // The room ending: a new guest's open connection is cut too.
+    let (g2, _) = Guest::admitted(&d, &ticket, "ida").await;
+    let mut call = g2.fwd(keep.port).await;
+    let mut tcp = keep.next().await;
+    ping_pong(&mut call, &mut tcp).await;
+    let t0 = Instant::now();
+    let _ = d.post("/v1/stop", json!({}));
+    stream_cut_within(&mut call.recv, FWD_REVOKED, CUT * 3, true).await;
+    tcp_closed_within(&mut tcp, CUT * 3).await;
+    assert!(t0.elapsed() < CUT * 4, "{:?}", t0.elapsed());
+    wait_gone(d.pid, T);
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    g2.close().await;
+    assert_cleaned_up(&env);
 }

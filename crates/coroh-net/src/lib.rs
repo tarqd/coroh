@@ -28,12 +28,36 @@
 //!     the host's decision, made before it reads the request. The guest
 //!     opens one with [`open_sync`], which also writes the kind byte, and
 //!     reads how the host ended it as a [`SyncReset`].
+//!   - [`STREAM_FORWARD`] (protocol v10, port forwarding): the stream is
+//!     handed, unread past the kind byte, with the peer's id, to a bounded
+//!     queue ([`FWD_QUEUE`]) the host reads with
+//!     [`HostEndpoint::accept_fwd`]. At most [`FWD_STREAMS_PER_CONN`] per
+//!     connection at a time (each held until its [`FwdStream`] is
+//!     dropped); one past that, or one that finds the queue full, is reset
+//!     with [`coroh_proto::forward::FWD_BUSY`]. Whether the peer may use it
+//!     (joined, the port shared) is the host's decision, made before it
+//!     reads the request. The guest opens one with [`open_fwd`], which
+//!     writes the kind byte and the request and waits for the host's
+//!     answer, and reads how the host ended it as a [`FwdReset`].
 //!   - Every other byte, or none in time: the send half is reset and the
 //!     receive half stopped with [`STREAM_REFUSED`].
 //! - **Explicit limits**: the host's endpoint lets a guest hold at most
 //!   [`MAX_BIDI_STREAMS`] bidi streams open at once (control included) and
 //!   no uni streams: **uni streams are never accepted**. A guest's endpoint
-//!   accepts no streams of either kind (the host never opens one).
+//!   accepts no streams of either kind (the host never opens one; the
+//!   guest opens every SYNC and forward stream).
+//! - **Flow control**: both endpoints give their peer
+//!   [`STREAM_RECV_WINDOW`] of credit per stream and [`CONN_RECV_WINDOW`]
+//!   per connection, sized so that every stream stalled at a full window
+//!   still leaves the control stream [`CONTROL_HEADROOM`]: a peer that
+//!   stops reading its forward streams never blocks the control stream.
+//!   The control stream also sends first ([`CONTROL_PRIORITY`]); that is
+//!   ordering only and grants no credit. A frame larger than a stream
+//!   window is written only as fast as the peer reads it, so a sender's
+//!   deadline is on progress, not on the whole frame
+//!   ([`FrameSender::send_within`]). What an endpoint holds unacknowledged
+//!   toward its peer is capped per connection ([`SEND_WINDOW`]) whatever
+//!   windows the peer advertises.
 //! - **Halves are independent**: `FrameSender`/`FrameReceiver` can be moved to
 //!   separate tasks.
 //! - **Close**: [`FrameSender::finish`] flushes and finishes the send stream;
@@ -70,14 +94,15 @@
 //!   its own. A refused stream frees its slot once the guest closes its
 //!   side; a guest that never does only uses up its own
 //!   [`MAX_BIDI_STREAMS`]. A [`SyncStream`] the host holds keeps its
-//!   connection's SYNC slot until it is dropped.
+//!   connection's SYNC slot until it is dropped, and a [`FwdStream`] one of
+//!   its forward slots.
 
 use std::{
     marker::PhantomData,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -105,8 +130,44 @@ use tracing::{debug, warn};
 pub const ALPN: &[u8] = b"coroh/0";
 
 /// Most bidi streams a guest may hold open on the host at once, the control
-/// stream included (QUIC transport limit).
-pub const MAX_BIDI_STREAMS: u32 = 4;
+/// stream included (QUIC transport limit): control 1, SYNC 1,
+/// [`FWD_STREAMS_PER_CONN`], and 6 of slack for streams being refused.
+/// noq hands closed streams' credit back only once more than an eighth of
+/// this is free, so a guest can always reopen up to 35 at once, which
+/// covers control, SYNC and every forward slot. The host's counters are the
+/// rule; this limit is the backstop.
+pub const MAX_BIDI_STREAMS: u32 = 40;
+/// Flow-control credit an endpoint gives its peer on each stream
+/// (`stream_receive_window`): what one stalled stream can hold.
+pub const STREAM_RECV_WINDOW: u32 = 256 * 1024;
+/// Flow-control credit an endpoint gives its peer across a whole
+/// connection (`receive_window`). At least [`MAX_BIDI_STREAMS`] full
+/// stream windows plus [`CONTROL_HEADROOM`], so that every stream stalled
+/// at a full window still leaves the control stream credit.
+pub const CONN_RECV_WINDOW: u32 = 16 * 1024 * 1024;
+/// Connection credit left over when every stream is stalled at a full
+/// window (see [`CONN_RECV_WINDOW`]).
+pub const CONTROL_HEADROOM: u32 = 4 * 1024 * 1024;
+/// What an endpoint holds written but unacknowledged toward its peer, per
+/// connection (`send_window`), whatever windows the peer advertises. A
+/// well-behaved peer's own windows bound it already (one stream window per
+/// stream); this bounds one that gives itself huge windows and then reads
+/// slowly: a forward stream's copy waits once it is reached, so the host
+/// holds at most this much toward one guest connection, across all of its
+/// streams. Every stream the host lets a guest hold, at a full window, fits
+/// under it, so a well-behaved guest never meets it and the control stream
+/// never waits behind stalled streams to have a frame taken (a smaller value
+/// does make streams wait their turn: the stalled-stream tests show it).
+/// Set explicitly so a noq default change can't move it.
+pub const SEND_WINDOW: u64 = MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64;
+/// Send priority of the control stream on both ends; SYNC and forward
+/// streams keep noq's default, 0. Ordering only: it decides whose data is
+/// sent first when several streams have data and credit, and grants no
+/// credit (the windows above do that).
+pub const CONTROL_PRIORITY: i32 = 1;
+/// Stream-kind byte of a forward stream (protocol v10, port forwarding;
+/// coroh-proto's [`coroh_proto::forward`] says what it carries).
+pub const STREAM_FORWARD: u8 = 2;
 /// Application error code the host resets and stops a refused stream with.
 pub const STREAM_REFUSED: u32 = 2;
 /// Stream-kind byte of a code-sync stream (protocol v9; coroh-proto's
@@ -116,6 +177,15 @@ pub const STREAM_SYNC: u8 = 1;
 /// [`HostEndpoint::accept_sync`]; one past this is refused with
 /// [`SYNC_BUSY`].
 pub const SYNC_QUEUE: usize = 8;
+/// Forward streams one connection may hold at once (handed over and not
+/// yet dropped, or waiting in the queue); one past this is reset with
+/// [`coroh_proto::forward::FWD_BUSY`]. A guest's whole allowance: the
+/// host's room loop counts per identity across connections on top.
+pub const FWD_STREAMS_PER_CONN: usize = coroh_proto::forward::FWD_STREAMS_PER_GUEST;
+/// Forward streams (all connections together) waiting for
+/// [`HostEndpoint::accept_fwd`]; one past this is reset with
+/// [`coroh_proto::forward::FWD_BUSY`].
+pub const FWD_QUEUE: usize = coroh_proto::forward::FWD_QUEUE;
 /// How long the host waits for a later stream's kind byte before refusing
 /// it anyway.
 pub const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -217,11 +287,37 @@ const HOST_STREAMS: StreamLimits = StreamLimits { bidi: MAX_BIDI_STREAMS, uni: 0
 /// A guest's endpoint: the host never opens streams.
 const GUEST_STREAMS: StreamLimits = StreamLimits { bidi: 0, uni: 0 };
 
-async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>, limits: StreamLimits) -> Result<Endpoint, NetError> {
-    let transport = QuicTransportConfig::builder()
+// The control stream keeps credit with every stream stalled at a full
+// window (see CONN_RECV_WINDOW); a guest may hold a SYNC stream and all of
+// its forward streams at once.
+const _: () = assert!(
+    CONN_RECV_WINDOW as u64 >= MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64 + CONTROL_HEADROOM as u64
+);
+// A well-behaved peer never meets the send window: every stream at a full
+// window fits under it.
+const _: () = assert!(SEND_WINDOW >= MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64);
+// noq hands closed streams' credit back in batches: it announces a new
+// MAX_STREAMS only once more than an eighth of the limit is free. A guest
+// holding its control stream, a SYNC stream and every forward slot must
+// still be able to replace a closed stream without waiting for a batch.
+const _: () = assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 2 + FWD_STREAMS_PER_CONN);
+
+/// The QUIC transport both endpoints use (`limits`: what the peer may
+/// open).
+fn transport_config(limits: &StreamLimits) -> QuicTransportConfig {
+    // Both receive windows explicitly, on both endpoints: what the peer may
+    // send us before we read.
+    QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(limits.bidi))
         .max_concurrent_uni_streams(VarInt::from_u32(limits.uni))
-        .build();
+        .stream_receive_window(VarInt::from_u32(STREAM_RECV_WINDOW))
+        .receive_window(VarInt::from_u32(CONN_RECV_WINDOW))
+        .send_window(SEND_WINDOW)
+        .build()
+}
+
+async fn bind_endpoint(opts: &NetOptions, alpns: Vec<Vec<u8>>, limits: StreamLimits) -> Result<Endpoint, NetError> {
+    let transport = transport_config(&limits);
     let mut builder = if opts.no_relay {
         // Minimal = crypto provider only: no relays, no address lookup.
         Endpoint::builder(presets::Minimal).portmapper_config(PortmapperConfig::Disabled)
@@ -261,6 +357,15 @@ impl<T: serde::Serialize> FrameSender<T> {
         write_frame(&mut self.stream, msg).await?;
         Ok(())
     }
+
+    /// One frame, failing only once `stall` passes with no byte of it
+    /// taken. A deadline on the whole frame would depend on the link: a
+    /// frame larger than the peer's stream window goes one window per round
+    /// trip, so on a slow link a peer reading steadily would miss it.
+    pub async fn send_within(&mut self, msg: &T, stall: Duration) -> Result<(), NetError> {
+        let frame = coroh_proto::codec::encode(msg)?;
+        write_progressing(&mut self.stream, &frame, stall).await
+    }
     /// Flush and finish the stream. Further sends error.
     ///
     /// Waits (at most [`FINISH_TIMEOUT`]) for the peer to acknowledge all
@@ -284,6 +389,22 @@ impl<T: serde::Serialize> FrameSender<T> {
             }
         }
     }
+}
+
+/// Write all of `bytes`, failing once `stall` passes with none of them
+/// taken (see [`FrameSender::send_within`]).
+async fn write_progressing<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, bytes: &[u8], stall: Duration) -> Result<(), NetError> {
+    use tokio::io::AsyncWriteExt;
+    let mut done = 0;
+    while done < bytes.len() {
+        match tokio::time::timeout(stall, w.write(&bytes[done..])).await {
+            Ok(Ok(0)) => return Err(NetError::Other("write: closed".into())),
+            Ok(Ok(n)) => done += n,
+            Ok(Err(e)) => return Err(NetError::Other(format!("write: {e}"))),
+            Err(_) => return Err(NetError::Other(format!("write: nothing taken in {stall:?}"))),
+        }
+    }
+    Ok(())
 }
 
 /// Receiving half: reads `T` frames.
@@ -351,6 +472,7 @@ pub struct HostEndpoint {
     no_relay: bool,
     incoming: Mutex<mpsc::Receiver<HostConn>>,
     sync: Mutex<mpsc::Receiver<SyncStream>>,
+    fwd: Mutex<mpsc::Receiver<FwdStream>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -372,13 +494,15 @@ impl HostEndpoint {
         let endpoint = bind_endpoint(&opts, vec![ALPN.to_vec()], HOST_STREAMS).await?;
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
         let (sync_tx, sync_rx) = mpsc::channel(SYNC_QUEUE);
-        let streams = Streams { kind_timeout, sync: sync_tx };
+        let (fwd_tx, fwd_rx) = mpsc::channel(FWD_QUEUE);
+        let streams = Streams { kind_timeout, sync: sync_tx, fwd: fwd_tx };
         let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx, streams));
         Ok(Self {
             endpoint,
             no_relay: opts.no_relay,
             incoming: Mutex::new(rx),
             sync: Mutex::new(sync_rx),
+            fwd: Mutex::new(fwd_rx),
             accept_task,
         })
     }
@@ -443,6 +567,13 @@ impl HostEndpoint {
         self.sync.lock().await.recv().await
     }
 
+    /// Next forward stream a guest opened (see the contract), its kind
+    /// byte read and nothing else. Returns `None` once the endpoint is
+    /// closed. Cancel-safe. Nothing here checks that the peer may use it.
+    pub async fn accept_fwd(&self) -> Option<FwdStream> {
+        self.fwd.lock().await.recv().await
+    }
+
     pub async fn close(&self) {
         self.endpoint.close().await;
         self.accept_task.abort();
@@ -463,6 +594,7 @@ fn loopback_for(sock: SocketAddr) -> SocketAddr {
 struct Streams {
     kind_timeout: Duration,
     sync: mpsc::Sender<SyncStream>,
+    fwd: mpsc::Sender<FwdStream>,
 }
 
 async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, streams: Streams) {
@@ -501,6 +633,7 @@ async fn handshake(incoming: iroh::endpoint::Incoming, streams: Streams) -> Resu
         .accept_bi()
         .await
         .map_err(|e| NetError::Connect(format!("accept_bi from {peer}: {e}")))?;
+    control_priority(&send);
     let mut rx = FrameReceiver::new(recv);
     rx._streams = Some(AbortOnDrop(tokio::spawn(dispatch_streams(conn.clone(), peer, streams))));
     Ok(HostConn {
@@ -511,19 +644,34 @@ async fn handshake(incoming: iroh::endpoint::Incoming, streams: Streams) -> Resu
     })
 }
 
+/// Give a control stream's sending half [`CONTROL_PRIORITY`].
+fn control_priority(send: &SendStream) {
+    if let Err(e) = send.set_priority(CONTROL_PRIORITY) {
+        debug!("control stream priority: {e}");
+    }
+}
+
+/// A connection's slots for the later streams it may hold.
+#[derive(Clone, Default)]
+struct Slots {
+    /// Set while a handed-over SYNC stream is held.
+    sync: Arc<AtomicBool>,
+    /// Forward streams handed over (or queued) and not yet dropped.
+    fwd: Arc<AtomicUsize>,
+}
+
 /// Every bidi stream after the control stream: read its kind byte (or give
 /// up after the timeout), then hand it over or refuse it (see the
 /// contract). Each stream is handled on its own, so a silent one doesn't
 /// delay the next. Ends when the connection closes.
 async fn dispatch_streams(conn: Connection, peer: EndpointId, streams: Streams) {
     let mut tasks = JoinSet::new();
-    // This connection's SYNC slot: set while a handed-over stream is held.
-    let slot = Arc::new(AtomicBool::new(false));
+    let slots = Slots::default();
     loop {
         tokio::select! {
             accepted = conn.accept_bi() => match accepted {
                 Ok((send, recv)) => {
-                    tasks.spawn(dispatch_stream(send, recv, peer, streams.clone(), slot.clone()));
+                    tasks.spawn(dispatch_stream(send, recv, peer, streams.clone(), slots.clone()));
                 }
                 Err(e) => {
                     debug!(%peer, "no more streams: {e}");
@@ -541,17 +689,26 @@ async fn dispatch_stream(
     mut recv: RecvStream,
     peer: EndpointId,
     streams: Streams,
-    slot: Arc<AtomicBool>,
+    slots: Slots,
 ) {
     let mut kind = [0u8; 1];
     let kind = match tokio::time::timeout(streams.kind_timeout, recv.read(&mut kind)).await {
         Ok(Ok(Some(1))) => Some(kind[0]),
         _ => None,
     };
-    if kind != Some(STREAM_SYNC) {
-        debug!(%peer, ?kind, "refusing stream (not a known stream kind)");
-        return refuse(send, recv, STREAM_REFUSED);
+    match kind {
+        Some(STREAM_SYNC) => hand_sync(send, recv, peer, &streams, slots.sync),
+        Some(STREAM_FORWARD) => hand_fwd(send, recv, peer, &streams, &slots.fwd),
+        _ => {
+            debug!(%peer, ?kind, "refusing stream (not a known stream kind)");
+            refuse(send, recv, STREAM_REFUSED);
+        }
     }
+}
+
+/// A SYNC stream: hand it over if the connection's slot is free and the
+/// queue has room, else reset it with [`SYNC_BUSY`].
+fn hand_sync(send: SendStream, recv: RecvStream, peer: EndpointId, streams: &Streams, slot: Arc<AtomicBool>) {
     if slot.swap(true, Ordering::SeqCst) {
         debug!(%peer, "refusing a second SYNC stream");
         return refuse(send, recv, SYNC_BUSY);
@@ -562,6 +719,26 @@ async fn dispatch_stream(
         Err(mpsc::error::TrySendError::Full(s)) => {
             debug!(%peer, "SYNC queue full");
             s.refuse(SYNC_BUSY);
+        }
+        // The host is shutting down.
+        Err(mpsc::error::TrySendError::Closed(s)) => s.refuse(STREAM_REFUSED),
+    }
+}
+
+/// A forward stream: hand it over if the connection has a forward slot
+/// left and the queue has room, else reset it with `FWD_BUSY`.
+fn hand_fwd(send: SendStream, recv: RecvStream, peer: EndpointId, streams: &Streams, count: &Arc<AtomicUsize>) {
+    use coroh_proto::forward::FWD_BUSY;
+    let Some(slot) = FwdSlot::take(count) else {
+        debug!(%peer, "refusing a forward stream past the connection's cap");
+        return refuse(send, recv, FWD_BUSY);
+    };
+    let stream = FwdStream { peer, send, recv, _slot: slot };
+    match streams.fwd.try_send(stream) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(s)) => {
+            debug!(%peer, "forward queue full");
+            s.refuse(FWD_BUSY);
         }
         // The host is shutting down.
         Err(mpsc::error::TrySendError::Closed(s)) => s.refuse(STREAM_REFUSED),
@@ -616,6 +793,54 @@ struct SyncSlot(Arc<AtomicBool>);
 impl Drop for SyncSlot {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A forward stream a guest opened, its kind byte read and nothing else
+/// (the [`coroh_proto::FwdReq`] is still unread). Holding it holds one of
+/// its connection's [`FWD_STREAMS_PER_CONN`] forward slots; dropping it or
+/// [`refuse`](Self::refuse) frees the slot. Keep it for as long as the
+/// forwarded connection lives (the halves are public fields, so they can be
+/// borrowed apart).
+pub struct FwdStream {
+    /// Who opened it (authenticated by QUIC/TLS).
+    pub peer: EndpointId,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    _slot: FwdSlot,
+}
+
+impl FwdStream {
+    /// Reset the send half and stop the receive half with `code`, and free
+    /// the slot.
+    pub fn refuse(self, code: u32) {
+        let FwdStream { send, recv, .. } = self;
+        refuse(send, recv, code);
+    }
+}
+
+impl std::fmt::Debug for FwdStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FwdStream").field("peer", &self.peer).finish_non_exhaustive()
+    }
+}
+
+/// One of a connection's forward slots; frees it when dropped.
+struct FwdSlot(Arc<AtomicUsize>);
+
+impl FwdSlot {
+    /// Take a slot from `count`, unless [`FWD_STREAMS_PER_CONN`] are taken.
+    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
+        count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < FWD_STREAMS_PER_CONN).then_some(n + 1))
+            .ok()
+            .map(|_| FwdSlot(count.clone()))
+    }
+}
+
+impl Drop for FwdSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -689,6 +914,7 @@ async fn dial_on(
         .open_bi()
         .await
         .map_err(|e| NetError::Connect(format!("open_bi: {e}")))?;
+    control_priority(&send);
     let mut tx = FrameSender::new(send);
     // The stream is only announced to the host once data is written.
     tx.send(hello).await?;
@@ -821,7 +1047,227 @@ impl SyncCall {
     }
 }
 
+// ---------------------------------------------------------------- guest forward
+
+/// How the host ended a forward stream, from the application error code
+/// it reset (or stopped) the stream with. [`STREAM_REFUSED`] and the codes
+/// in [`coroh_proto::forward`] each have a variant; anything else is
+/// `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FwdReset {
+    /// [`STREAM_REFUSED`]: not a joined guest, or no port is shared; the
+    /// host read no request byte.
+    Refused,
+    /// [`coroh_proto::forward::FWD_NOT_SHARED`]: the port is not on the
+    /// host's list.
+    NotShared,
+    /// [`coroh_proto::forward::FWD_BUSY`]: a limit of open forward streams
+    /// (this connection's, this guest's, the room's) or the host's queue
+    /// is full. Try again shortly.
+    Busy,
+    /// [`coroh_proto::forward::FWD_RATE`]: over the host's backstop rate.
+    /// Try again shortly.
+    Rate,
+    /// [`coroh_proto::forward::FWD_REVOKED`]: the port was stopped, the
+    /// guest removed, or the room ended.
+    Revoked,
+    /// [`coroh_proto::forward::FWD_BAD_REQUEST`].
+    BadRequest,
+    /// [`coroh_proto::forward::FWD_TIMEOUT`]: the request was late, or the
+    /// stream sat idle too long.
+    Timeout,
+    /// [`coroh_proto::forward::FWD_CONNECT`]: the port is shared, but the
+    /// host could not connect to it (or its connection to it failed after
+    /// the open).
+    Connect,
+    /// A code coroh does not use.
+    Other(u32),
+}
+
+impl FwdReset {
+    pub fn from_code(code: u32) -> Self {
+        use coroh_proto::forward::{
+            FWD_BAD_REQUEST, FWD_BUSY, FWD_CONNECT, FWD_NOT_SHARED, FWD_RATE, FWD_REVOKED, FWD_TIMEOUT,
+        };
+        match code {
+            STREAM_REFUSED => FwdReset::Refused,
+            FWD_NOT_SHARED => FwdReset::NotShared,
+            FWD_BUSY => FwdReset::Busy,
+            FWD_RATE => FwdReset::Rate,
+            FWD_REVOKED => FwdReset::Revoked,
+            FWD_BAD_REQUEST => FwdReset::BadRequest,
+            FWD_TIMEOUT => FwdReset::Timeout,
+            FWD_CONNECT => FwdReset::Connect,
+            other => FwdReset::Other(other),
+        }
+    }
+
+    /// Whether opening again shortly may work (busy or over the rate).
+    pub fn try_again(self) -> bool {
+        matches!(self, FwdReset::Busy | FwdReset::Rate)
+    }
+}
+
+/// Why a guest's forward stream failed. Carries no peer text.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FwdError {
+    /// The host reset or stopped the stream with this code.
+    #[error("the host ended the stream ({0:?})")]
+    Reset(FwdReset),
+    /// The connection is gone (or the stream was already closed here).
+    #[error("the connection is closed")]
+    Closed,
+    /// The host finished its side, or answered something other than
+    /// [`coroh_proto::forward::FWD_OPEN`], before the stream opened.
+    #[error("the host's answer was not an open")]
+    BadAnswer,
+}
+
+impl From<ReadError> for FwdError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Reset(code) => FwdError::Reset(FwdReset::from_code(code.into_inner() as u32)),
+            _ => FwdError::Closed,
+        }
+    }
+}
+
+impl From<WriteError> for FwdError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::Stopped(code) => FwdError::Reset(FwdReset::from_code(code.into_inner() as u32)),
+            _ => FwdError::Closed,
+        }
+    }
+}
+
+/// An open forward stream on the guest's side ([`open_fwd`]): the host
+/// answered [`coroh_proto::forward::FWD_OPEN`], so both halves now carry
+/// the raw bytes of one TCP connection to the host's port. A reset read
+/// or written later maps to a [`FwdReset`] through [`FwdError`]'s `From`
+/// impls.
+#[derive(Debug)]
+pub struct FwdCall {
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
+
+impl FwdCall {
+    /// Give up on the stream (both halves, code 0).
+    pub fn cancel(mut self) {
+        let _ = self.send.reset(VarInt::from_u32(0));
+        let _ = self.recv.stop(VarInt::from_u32(0));
+    }
+}
+
+/// Guest side: open a forward stream on `conn` to the host's shared
+/// `port`: write the kind byte ([`STREAM_FORWARD`]) and the request
+/// ([`coroh_proto::FwdReq`]), then wait for the host's one answer byte.
+/// The request is sent as given (port 0 included; the host refuses it):
+/// checking it is the caller's job. Waits while the host's stream limit is
+/// reached and while the host connects; put a bound around it
+/// ([`coroh_proto::forward::FWD_OPEN_WAIT`]). Dropping the future drops
+/// the stream.
+pub async fn open_fwd(conn: &Connection, port: u16) -> Result<FwdCall, FwdError> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| FwdError::Closed)?;
+    let mut head = vec![STREAM_FORWARD];
+    head.extend(coroh_proto::codec::encode(&coroh_proto::FwdReq { port }).map_err(|_| FwdError::Closed)?);
+    send.write_all(&head).await?;
+    let mut answer = [0u8; 1];
+    match recv.read(&mut answer).await? {
+        Some(1) if answer[0] == coroh_proto::forward::FWD_OPEN => Ok(FwdCall { send, recv }),
+        _ => {
+            FwdCall { send, recv }.cancel();
+            Err(FwdError::BadAnswer)
+        }
+    }
+}
+
 /// Convert an iroh public key to a [`EndpointId`].
 pub fn peer_id(key: &iroh::PublicKey) -> EndpointId {
     EndpointId(*key.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every stream the host lets a guest hold, stalled at a full stream
+    /// window, still leaves the control stream [`CONTROL_HEADROOM`] of
+    /// connection credit (and the same on the guest's endpoint, which sets
+    /// the same windows).
+    #[test]
+    fn windows_leave_the_control_stream_credit() {
+        assert_eq!((STREAM_RECV_WINDOW, CONN_RECV_WINDOW, CONTROL_HEADROOM), (256 << 10, 16 << 20, 4 << 20));
+        let stalled = MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64;
+        assert_eq!(stalled, 10 << 20, "40 x 256 KiB");
+        assert!(CONN_RECV_WINDOW as u64 >= stalled + CONTROL_HEADROOM as u64);
+        // Control, SYNC and every forward slot fit under the stream limit,
+        // less the credit noq may hold back (up to an eighth of it).
+        const { assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 1 + 1 + FWD_STREAMS_PER_CONN) };
+        // Above SYNC's and forward's default, 0.
+        const { assert!(CONTROL_PRIORITY > 0) };
+    }
+
+    /// What an endpoint holds unacknowledged toward its peer, per
+    /// connection, is bounded by [`SEND_WINDOW`] whatever windows the peer
+    /// advertises (set, not left to noq's default), and every stream a
+    /// guest may hold at a full window fits under it.
+    #[test]
+    fn the_send_window_is_set_on_both_endpoints() {
+        for limits in [&HOST_STREAMS, &GUEST_STREAMS] {
+            let cfg = format!("{:?}", transport_config(limits));
+            assert!(cfg.contains(&format!("send_window: {}", 10u64 << 20)), "{cfg}");
+            assert_eq!(SEND_WINDOW, 10 << 20);
+        }
+    }
+
+    /// A frame many times the peer's window, read steadily but slowly, is
+    /// written as long as each piece is taken within the stall bound, where
+    /// a deadline of that length on the whole frame fails; a peer that
+    /// stops reading fails it once the bound passes.
+    #[tokio::test]
+    async fn a_frame_sender_times_progress_not_the_whole_frame() {
+        let stall = Duration::from_millis(300);
+        let frame = vec![0x5a; 1 << 20];
+        let slow_reader = |mut r: tokio::io::DuplexStream| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 64 << 10];
+            let mut got = 0;
+            while got < (1 << 20) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            got
+        };
+        // The whole-frame deadline the host had: missed.
+        let (mut w, r) = tokio::io::duplex(64 << 10);
+        let reader = tokio::spawn(slow_reader(r));
+        let whole = tokio::time::timeout(stall, tokio::io::AsyncWriteExt::write_all(&mut w, &frame)).await;
+        assert!(whole.is_err(), "the whole frame went within {stall:?}");
+        drop(w);
+        reader.abort();
+        // On progress: written, and all of it read.
+        let (mut w, r) = tokio::io::duplex(64 << 10);
+        let reader = tokio::spawn(slow_reader(r));
+        let start = std::time::Instant::now();
+        write_progressing(&mut w, &frame, stall).await.unwrap();
+        assert!(start.elapsed() > stall * 2, "{:?}", start.elapsed());
+        assert_eq!(reader.await.unwrap(), 1 << 20);
+        // A reader that stops: an error once the bound passes.
+        let (mut w, _r) = tokio::io::duplex(64 << 10);
+        let start = std::time::Instant::now();
+        assert!(write_progressing(&mut w, &frame, stall).await.is_err());
+        assert!(start.elapsed() >= stall, "{:?}", start.elapsed());
+    }
+
+    /// The stream-kind bytes are wire values: a renumbering breaks every
+    /// older peer.
+    #[test]
+    fn stream_kind_bytes_are_pinned() {
+        assert_eq!((STREAM_SYNC, STREAM_FORWARD, STREAM_REFUSED), (1, 2, 2));
+    }
 }

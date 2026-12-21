@@ -62,9 +62,13 @@
 //! | `POST /v1/sync/fetch` | `{uncommitted?}` | 202 `{job, new}` (a running job is answered, `new: false`); guest; 409/502/503 with a fixed code |
 //! | `GET /v1/sync/job` | `?wait=<s>` (at most 25), `&framed=1` | `{job}` (`null` before the first), plus `framed` once it is done; guest |
 //! | `POST /v1/sync/cancel` | | `{cancelled}`; guest |
+//! | `GET /v1/forward/preview` | `?port=<n>` | `{port, listening, address, shared, guests}`; host; 400 `bad_port` below 1024, `bad_query` |
+//! | `POST /v1/forward` | `{port, address, grant_key}` | `{ok, ports}`; host; 403 `grant_key` without the share's key; 400 `bad_port`, `bad_request`; 409 `port_unavailable` with a `reason` |
+//! | `POST /v1/forward/stop` | `{port?}` | `{ok, ports}`; host; every port when `port` is absent or null |
 //!
 //! Member: `{peer, identity, kind, name, role}`. Request:
-//! `{peer, identity, kind, name, known}`. Row: `{seq, ts, id, idx, kind,
+//! `{peer, identity, kind, name, known}`, and on a host `ports` (what
+//! admitting gives: the ports shared now). Row: `{seq, ts, id, idx, kind,
 //! name?, is_error?, text, truncated}` (`id` lowercase hyphenated; `name`
 //! for `tool` and `tool_result`, `is_error` for `tool_result`).
 //!
@@ -153,6 +157,42 @@
 //!   `Status` or `Diff` while the host's index has unmerged entries is
 //!   `Refused(unmerged)` (it clears by itself); other refusals of the
 //!   repository at run time are `Refused(unavailable)`.
+//!
+//! **Ports** (host; protocol v10 forward streams, served by
+//! `host/forward.rs`; the daemon's side is [`forward_host`]). A port on
+//! this machine's loopback is shared with every guest admitted now or
+//! later, until it is stopped or the room ends.
+//! - `GET /v1/forward/preview`: the first step of `/coroh forward`. The
+//!   daemon connects to the port on loopback, `127.0.0.1` then `::1`,
+//!   sends nothing and hangs up: `listening`, `address` (`127.0.0.1`, `::1`
+//!   or `null`: the one that answered), `shared`, and `guests` (how many
+//!   would get the port: every identity admitted and not kicked, online or
+//!   not, each once however many instances). A port
+//!   below 1024 (or 0) is 400 `bad_port`; a missing or malformed one 400
+//!   `bad_query`.
+//! - `POST /v1/forward`: the second step. Widens, so it needs `grant_key`
+//!   equal to the share's (as `POST /v1/sync/grant`; 403 `grant_key`
+//!   otherwise). `address` is what the preview showed. The daemon connects
+//!   again; 409 `port_unavailable` (`{"error":{"code","reason","message"}}`)
+//!   with `reason` `not_listening`, `changed` (a different loopback answers
+//!   now: the gesture starts again from the preview), `open_room` (the
+//!   room is not one where the host admits every guest) or `too_many` (8
+//!   are shared). A port already shared is no change. `ports` is the list
+//!   after it, ascending. Each port added puts up the `ports` exposure
+//!   notice naming the whole list. Every forward stream to the port
+//!   connects to the address the share found and no other: a server that
+//!   comes up later on the other family is never reached, and once the
+//!   shown one is gone the port shows `listening: false` until it is
+//!   stopped and shared again.
+//! - `POST /v1/forward/stop`: narrows, the token alone; never refused (a
+//!   port not shared is no change; 0 is 400 `bad_port`). The standing
+//!   `ports` exposure follows the list, and goes with the last port.
+//! - Each forwarded connection that opens puts a `notice` on the feed with
+//!   `activity: "port_open"`, the guest's `identity` (hex) and `port`, at
+//!   most one a minute per guest and port. No forwarded byte reaches the
+//!   daemon's HTTP side, a feed event or state: only port numbers, counts
+//!   and fixed codes do. Forward streams and their TCP connections count
+//!   as nothing for the lease.
 //!
 //! **The guest's code reads** (guest; [`sync_guest`]): what the host
 //! shares, asked on a SYNC stream of the guest daemon's own; no repository
@@ -295,7 +335,13 @@
 //!   members[], requests[], cursor, chat_seq, exposure[], session: {status,
 //!   tool_results}, row_seq, last_row, anchor, code: {available, reason,
 //!   root, grant: {commits, uncommitted}, uncommitted_reason, head,
-//!   branch}}`. `session`, `row_seq` and
+//!   branch}, ports: [{port, address, listening, open, bytes_in,
+//!   bytes_out}]}`. `ports` lists the shared ports, ascending (`[]` once
+//!   the room has ended): `address` the loopback the port keeps to (the
+//!   one the share found; every forwarded connection goes there and
+//!   nowhere else), `listening` whether the last connect found a server, `open` the
+//!   forwarded connections now, `bytes_in` from guests and `bytes_out` to
+//!   them. `session`, `row_seq` and
 //!   `last_row` are read from the room loop (the last values read, once the
 //!   room has ended). `anchor` is the string `share` was given (1 to 128
 //!   printable ASCII characters, no space; opaque to the daemon: the newest
@@ -328,9 +374,11 @@
 //!   ends), `admitted` (each admit renews it; until the room ends),
 //!   `unlocked` (until the room is locked again), `tool_results` (until they
 //!   are turned off), `code_commits` and `code_uncommitted` (each until its
-//!   level is turned off). `admitted` says "and the code you share" when
-//!   the admit happened while a level was on. `[]` with no role, once the
-//!   room has ended, and always on a guest.
+//!   level is turned off), `ports` (naming the ports shared now; until the
+//!   last is stopped). `admitted` says "and the code you share" when
+//!   the admit happened while a level was on, and names the ports shared
+//!   at the admit ("and your local ports 3000, 5173"). `[]` with no role,
+//!   once the room has ended, and always on a guest.
 //! - `cursor` is the feed's newest `n`.
 //!
 //! ## Feed
@@ -343,13 +391,17 @@
 //! - `{"n","t":"room","locked"}`,
 //! - `{"n","t":"notice","text","exposure"?,"code"?}`: `exposure: true` and a
 //!   `code` (`shared`, `admitted`, `unlocked`, `tool_results`,
-//!   `code_commits`, `code_uncommitted`, as in State) when guests can now
-//!   read more; always announced. A host's activity notice for a guest's
-//!   read of uncommitted work carries `activity: "code_read"` and the
-//!   guest's `identity` (hex) instead (at most one a minute per guest),
+//!   `code_commits`, `code_uncommitted`, `ports`, as in State) when guests
+//!   can now read more; always announced. A host's activity notice for a
+//!   guest's read of uncommitted work carries `activity: "code_read"` and
+//!   the guest's `identity` (hex) instead (at most one a minute per guest);
+//!   one for a forwarded connection `activity: "port_open"`, `identity` and
+//!   `port` (at most one a minute per guest and port),
 //! - host daemons: `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}`
 //!   each time the room's grant changes, or HEAD while `commits` is on
-//!   (`head` hex or null; the host's own values),
+//!   (`head` hex or null; the host's own values), and
+//!   `{"n","t":"ports","ports":[…]}` each time the shared ports change
+//!   (the list after the change, ascending),
 //! - `{"n","t":"ended","reason"}`: a host's reason is the `/v1/stop`
 //!   reason, `room_closed`, `lease`, `no_role`, `claude_exited` or
 //!   `signal`; a guest's is `denied`, `kicked`, `host_closed`, `left` (its
@@ -461,6 +513,7 @@
 
 mod feed;
 mod fetch_guest;
+mod forward_host;
 mod guest_role;
 mod host_role;
 pub(crate) mod http;

@@ -19,8 +19,10 @@
 //! space, apart from chat. A `CoClaude` room can also share the host's
 //! code ([`sync`], protocol v9): the grant travels on the control stream
 //! ([`HostMsg::Code`]), requests and answers on their own SYNC streams
-//! (coroh-net's stream contract). Port forwarding (Phase 4) has no frames
-//! yet.
+//! (coroh-net's stream contract). It can share TCP ports on the host's
+//! loopback too ([`forward`], protocol v10): the list travels on the
+//! control stream ([`HostMsg::Ports`]), each forwarded connection on a
+//! forward stream of its own.
 //!
 //! Compatibility: bump [`PROTO_VERSION`] on any breaking change to these enums
 //! (postcard is not self-describing; variant order matters). Both sides
@@ -34,14 +36,16 @@ use serde::{Deserialize, Serialize};
 
 pub mod codec;
 pub mod crypto;
+pub mod forward;
 pub mod sync;
 pub mod text;
 
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
+pub use forward::FwdReq;
 pub use sync::{CodeGrant, Oid, SyncReq, SyncResp};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 9;
+pub const PROTO_VERSION: u16 = 10;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -296,6 +300,12 @@ pub enum HostMsg {
     /// is on ([`sync::check_code`]); `head` is also `None` in a repository
     /// with no commits yet.
     Code { grant: CodeGrant, head: Option<Oid>, branch: String },
+    /// `CoClaude` rooms: the TCP ports the host shares on its own loopback.
+    /// Sent to a joiner directly after `Code` when the list is not empty,
+    /// and broadcast to every joined guest whenever it changes; an empty
+    /// list means nothing is shared. At most [`forward::PORTS_MAX`],
+    /// strictly ascending, no 0 ([`forward::check_ports`]).
+    Ports { ports: Vec<u16> },
 }
 
 /// One row of the host's Claude Code transcript, as a `CoClaude` room
@@ -551,7 +561,24 @@ mod tests {
         assert_eq!(&codec::encode(&off).unwrap()[4..], &[15, 0, 0, 0, 0]);
         // Everything before it keeps its v8 number.
         assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
-        assert_eq!(PROTO_VERSION, 9);
+    }
+
+    /// v10 appended `Ports` after `Code` (15): variant 16, then the list's
+    /// length and each port as a varint.
+    #[test]
+    fn ports_frame_is_pinned() {
+        let m = HostMsg::Ports { ports: vec![3000, 5173] };
+        let b = codec::encode(&m).unwrap();
+        assert_eq!(&b[4..], &[16, 2, 0xb8, 0x17, 0xb5, 0x28]);
+        assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+        let none = HostMsg::Ports { ports: vec![] };
+        assert_eq!(&codec::encode(&none).unwrap()[4..], &[16, 0]);
+        assert_eq!(&codec::encode(&HostMsg::Ports { ports: vec![1, 127, 128] }).unwrap()[4..], &[16, 3, 1, 0x7f, 0x80, 0x01]);
+        // Everything before it keeps its v9 number.
+        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+        let code = HostMsg::Code { grant: CodeGrant::NONE, head: None, branch: String::new() };
+        assert_eq!(codec::encode(&code).unwrap()[4], 15);
+        assert_eq!(PROTO_VERSION, 10);
     }
 
     #[test]

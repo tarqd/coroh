@@ -12,11 +12,10 @@ use coroh_net::{HostEndpoint, STREAM_REFUSED, SyncStream};
 use coroh_proto::sync::{
     self, SYNC_ABORTED, SYNC_BAD_REQUEST, SYNC_BUSY, SYNC_RATE, SYNC_REVOKED, SYNC_TIMEOUT, SyncRefusal,
 };
-use coroh_proto::{CodeGrant, EndpointId, IdentityId, SyncReq, SyncResp, TimestampMs};
+use coroh_proto::{CodeGrant, EndpointId, IdentityId, SyncReq, SyncResp};
 use coroh_room::Room;
 use tokio::sync::{mpsc, watch};
 
-use crate::lineio;
 
 use super::{Ctx, LoopIn};
 
@@ -56,11 +55,11 @@ enum Chunk {
 }
 
 /// How many chunks a [`BodyWriter`] may be ahead of the guest.
-const BODY_CHUNKS: usize = 8;
+pub(super) const BODY_CHUNKS: usize = 8;
 /// A [`BodyWriter`] hands its bytes on in pieces of at most this size, so
 /// a body holds at most `BODY_CHUNKS + 1` of them however large one write
 /// is (a pack entry is written whole, and may be a large object).
-const BODY_CHUNK: usize = 64 * 1024;
+pub(super) const BODY_CHUNK: usize = 64 * 1024;
 
 /// The bytes after a response header, made by a [`BodyWriter`] on a
 /// blocking thread. Dropping it sets `stop` (the maker's interrupt flag)
@@ -168,7 +167,7 @@ pub(super) fn let_sync_in(room: &Room, stream: SyncStream, ctx: &mut Ctx) {
         tracing::debug!(%peer, "a second SYNC stream for one guest");
         return stream.refuse(SYNC_BUSY);
     };
-    if !ctx.sync_rate.take(identity, lineio::now_ms()) {
+    if !ctx.sync_rate.take(identity, Mono::now()) {
         tracing::debug!(%peer, "SYNC stream over the rate");
         return stream.refuse(SYNC_RATE);
     }
@@ -184,7 +183,7 @@ pub(super) fn let_sync_in(room: &Room, stream: SyncStream, ctx: &mut Ctx) {
 
 /// An identity's one open SYNC stream: taken in the room loop, given back
 /// when dropped.
-struct OneStream {
+pub(super) struct OneStream {
     open: Arc<std::sync::Mutex<HashSet<IdentityId>>>,
     identity: IdentityId,
 }
@@ -204,7 +203,7 @@ impl Drop for OneStream {
 }
 
 /// What a SYNC stream being served watches.
-struct Watch {
+pub(super) struct Watch {
     grant: watch::Receiver<CodeGrant>,
     joined: watch::Receiver<Arc<HashSet<EndpointId>>>,
 }
@@ -239,25 +238,47 @@ fn too_slow(written: u64, waited: Duration, grace: Duration, min_rate: u64) -> b
 }
 
 /// SYNC streams per identity: a token bucket of [`sync::RATE_BURST`],
-/// refilled at [`sync::RATE_PER_SEC`], in milli-streams so integer refill is
-/// exact. Instances of one identity share it.
-#[derive(Default)]
-pub(super) struct SyncRate {
-    buckets: HashMap<IdentityId, (u64, TimestampMs)>,
+/// refilled at [`sync::RATE_PER_SEC`]. Instances of one identity share it.
+pub(super) type SyncRate = Rate<{ sync::RATE_BURST }, { sync::RATE_PER_SEC }>;
+
+/// A reading of a monotonic clock, in milliseconds since the first one:
+/// the time the stream buckets refill by. Not the wall clock, which can
+/// step back (an NTP correction) and would stop every refill until it
+/// caught up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Mono(u64);
+
+impl Mono {
+    pub(super) fn now() -> Mono {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Mono(START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn at(ms: u64) -> Mono {
+        Mono(ms)
+    }
 }
 
-impl SyncRate {
-    const CAP: u64 = sync::RATE_BURST * 1000;
+/// Streams per identity: a token bucket of `BURST`, refilled at `PER_SEC`
+/// a second, in milli-streams so integer refill is exact.
+#[derive(Default)]
+pub(super) struct Rate<const BURST: u64, const PER_SEC: u64> {
+    buckets: HashMap<IdentityId, (u64, Mono)>,
+}
+
+impl<const BURST: u64, const PER_SEC: u64> Rate<BURST, PER_SEC> {
+    const CAP: u64 = BURST * 1000;
     /// Forget full buckets once the map reaches this size.
     const PRUNE_AT: usize = 4096;
 
-    fn level(milli: u64, last: TimestampMs, now: TimestampMs) -> u64 {
-        // RATE_PER_SEC streams/s == RATE_PER_SEC milli-streams/ms.
-        milli.saturating_add(now.saturating_sub(last).saturating_mul(sync::RATE_PER_SEC)).min(Self::CAP)
+    fn level(milli: u64, last: Mono, now: Mono) -> u64 {
+        // PER_SEC streams/s == PER_SEC milli-streams/ms.
+        milli.saturating_add(now.0.saturating_sub(last.0).saturating_mul(PER_SEC)).min(Self::CAP)
     }
 
     /// Take one stream's worth for `identity`, if there is one.
-    fn take(&mut self, identity: IdentityId, now: TimestampMs) -> bool {
+    pub(super) fn take(&mut self, identity: IdentityId, now: Mono) -> bool {
         if self.buckets.len() >= Self::PRUNE_AT && !self.buckets.contains_key(&identity) {
             self.buckets.retain(|_, (m, last)| Self::level(*m, *last, now) < Self::CAP);
         }
@@ -317,7 +338,7 @@ async fn uncovered(grant: &mut watch::Receiver<CodeGrant>, req: &SyncReq, resp: 
 
 /// Returns once `peer` is no longer a joined member (kicked, gone), or the
 /// room loop is gone.
-async fn left(joined: &mut watch::Receiver<Arc<HashSet<EndpointId>>>, peer: EndpointId) {
+pub(super) async fn left(joined: &mut watch::Receiver<Arc<HashSet<EndpointId>>>, peer: EndpointId) {
     loop {
         if !joined.borrow_and_update().contains(&peer) {
             return;
@@ -391,7 +412,7 @@ async fn pump(send: &mut iroh::endpoint::SendStream, body: &mut Body, limits: Sy
 
 /// Read one request (bounded in size and time), check it, and answer it.
 /// The stream is reset with a fixed code on anything else.
-async fn serve_sync(
+pub(super) async fn serve_sync(
     mut stream: SyncStream,
     guest: IdentityId,
     one: OneStream,
@@ -579,6 +600,8 @@ mod sync_tests {
             sync_idle,
             sync_pack_bytes,
             sync_min_rate,
+            fwd_limits: crate::host::FwdLimits::DEFAULT,
+            fwd_notify: None,
         })
         .await
         .unwrap()
@@ -1346,23 +1369,33 @@ mod sync_tests {
         assert_eq!(Arc::strong_count(&kept), 1);
     }
 
+    /// The buckets' clock is monotonic: it only moves on, whatever the
+    /// wall clock does.
+    #[test]
+    fn the_rate_clock_only_moves_on() {
+        let a = Mono::now();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let b = Mono::now();
+        assert!(b > a, "{a:?} then {b:?}");
+    }
+
     #[test]
     fn the_rate_is_a_burst_then_a_trickle() {
         let mut r = SyncRate::default();
         let a = IdentityId([1; 32]);
         for _ in 0..sync::RATE_BURST {
-            assert!(r.take(a, 1000));
+            assert!(r.take(a, Mono::at(1000)));
         }
-        assert!(!r.take(a, 1000));
-        assert!(r.take(IdentityId([2; 32]), 1000), "per identity");
+        assert!(!r.take(a, Mono::at(1000)));
+        assert!(r.take(IdentityId([2; 32]), Mono::at(1000)), "per identity");
         // 2 a second: one more after 500 ms.
-        assert!(!r.take(a, 1499));
-        assert!(r.take(a, 1500));
-        assert!(!r.take(a, 1500));
+        assert!(!r.take(a, Mono::at(1499)));
+        assert!(r.take(a, Mono::at(1500)));
+        assert!(!r.take(a, Mono::at(1500)));
         // Full again after long enough, never past the burst.
         for _ in 0..sync::RATE_BURST {
-            assert!(r.take(a, 100_000));
+            assert!(r.take(a, Mono::at(100_000)));
         }
-        assert!(!r.take(a, 100_000));
+        assert!(!r.take(a, Mono::at(100_000)));
     }
 }

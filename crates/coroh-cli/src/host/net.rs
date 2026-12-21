@@ -165,13 +165,13 @@ pub(super) trait FrameSink {
 }
 
 impl FrameSink for FrameSender<HostMsg> {
-    /// A deadline, so a non-reading peer can't pin the writer.
+    /// A deadline on progress, so a non-reading peer can't pin the
+    /// writer: [`SEND_TIMEOUT`] with no byte of the frame taken. Not on the
+    /// whole frame: a large one (a history chunk) goes one stream window
+    /// per round trip, and a guest reading steadily over a slow relayed
+    /// link must not be dropped as too slow for it.
     async fn send(&mut self, m: &HostMsg) -> Result<(), String> {
-        match tokio::time::timeout(SEND_TIMEOUT, FrameSender::send(self, m)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("send timed out".into()),
-        }
+        FrameSender::send_within(self, m, SEND_TIMEOUT).await.map_err(|e| e.to_string())
     }
 
     async fn finish(&mut self) {

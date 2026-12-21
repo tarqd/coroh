@@ -24,10 +24,12 @@
 //!
 //! Hostile-guest bounds: Hello must arrive within [`HELLO_TIMEOUT`] and fit in
 //! [`HELLO_MAX`] bytes; later guest frames are capped at [`GUEST_FRAME_MAX`];
-//! at most [`MAX_PENDING`] connections may be pre-Hello at once; every write
-//! to a guest has [`SEND_TIMEOUT`]; each guest's outbound queue is bounded
+//! at most [`MAX_PENDING`] connections may be pre-Hello at once; a write
+//! to a guest that takes no byte for [`SEND_TIMEOUT`] ends it (a deadline
+//! on progress, not on the whole frame, so a large frame read steadily over
+//! a slow link is not cut); each guest's outbound queue is bounded
 //! by [`GUEST_QUEUE`] frames and a byte budget of frame cost
-//! ([`GUEST_QUEUE_BYTES`] by default, [`frame_cost`]), and a guest whose
+//! ([`GUEST_QUEUE_BYTES`] by default, [`net::frame_cost`]), and a guest whose
 //! next frame would pass either bound is evicted and its connection closed
 //! (a frame into an empty queue is always taken); broadcast frames are
 //! shared between guests, not copied; a disconnected guest's connection is force-closed
@@ -41,10 +43,10 @@
 //! [`LoopIn::Sync`]. The room loop decides before one request byte is
 //! read: the peer must be a joined guest and the grant not empty (else
 //! the stream is reset with `STREAM_REFUSED`), the guest's identity must
-//! have no other SYNC stream open, from any of its instances ([`OneStream`];
+//! have no other SYNC stream open, from any of its instances ([`sync::OneStream`];
 //! else `SYNC_BUSY`, as coroh-net already answers a second stream on one
 //! connection), and be within its rate ([`SyncRate`]; else `SYNC_RATE`).
-//! Only then does a task read the request ([`serve_sync`]: at most
+//! Only then does a task read the request ([`sync::serve_sync`]: at most
 //! `sync::REQ_MAX` bytes, within [`HostSetup::sync_request_timeout`]),
 //! re-check the grant, and answer. An op the grant doesn't cover is
 //! answered `Refused(not_granted)` and never reaches the repository; one it
@@ -57,8 +59,8 @@
 //! `commits` for as long as it is being sent. The guest leaving the room
 //! (kicked, gone) and the room ending (stop, lease) reset it the same way.
 //! A `Pack`'s bytes come from the server's [`Body`] (a blocking pack build
-//! on the other end of a channel bounded in bytes, [`BODY_CHUNKS`] pieces
-//! of at most [`BODY_CHUNK`]): dropping the body sets the build's
+//! on the other end of a channel bounded in bytes, [`sync::BODY_CHUNKS`] pieces
+//! of at most [`sync::BODY_CHUNK`]): dropping the body sets the build's
 //! interrupt flag and makes its next write fail, so revoke, kick and stop
 //! never wait on it. Every write to the guest has [`HostSetup::sync_idle`]
 //! ([`coroh_proto::sync::IDLE`] outside tests) without a byte moving, and the guest must
@@ -66,14 +68,25 @@
 //! that long (both `SYNC_TIMEOUT`); a body is cut at
 //! [`HostSetup::sync_pack_bytes`] (`SYNC_ABORTED`, as when the build fails
 //! part way).
+//!
+//! **Forward streams** (port forwarding, protocol v10) arrive the same way
+//! ([`HostEndpoint::accept_fwd`]) as [`LoopIn::Fwd`] and are let in or
+//! refused by the room loop before their request is read, then served by
+//! a task that connects to the host's own loopback and copies bytes;
+//! `forward.rs` has the checks, the limits and the cuts. The room loop
+//! publishes the room's port list on a third watch channel for them, next
+//! to the grant and the joined members, after every input and before it
+//! answers a host action: a stop is in force (and its cuts begun) by the
+//! time its caller hears back, and [`FwdShared::listed`] already shows the
+//! new list.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use coroh_net::{HostEndpoint, NetOptions, SyncStream};
+use coroh_net::{FwdStream, HostEndpoint, NetOptions, SyncStream};
 use coroh_proto::{CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, Member, RoomKind, Seq, SessionInfo, SessionStatus};
 use coroh_room::{
     Effect, HostAction, HostActionError, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, RowDraft, RowsError,
@@ -86,10 +99,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{HostArgs, identity, keyfile, lineio};
 
 mod client;
+mod forward;
 mod net;
 mod sync;
 
 use client::line_loop;
+use forward::{FwdCtx, FwdRate, fwd_accept_loop, let_fwd_in};
+pub(crate) use forward::{Family, FwdLimits, FwdNotify, FwdShared, probe_loopback};
 use net::{GuestQueue, GuestSlot, accept_loop, close_slot};
 pub(crate) use sync::{Answer, Body, BodyWriter, SYNC_MIN_RATE, SyncAnswer, SyncServer};
 use sync::{SyncLimits, SyncRate, let_sync_in, sync_accept_loop};
@@ -97,12 +113,13 @@ use sync::{SyncLimits, SyncRate, let_sync_in, sync_accept_loop};
 /// Per-guest outbound queue (frames). A guest that falls this far behind on
 /// room frames is evicted.
 pub(crate) const GUEST_QUEUE: usize = 256;
-/// Per-guest outbound budget of queued [`frame_cost`] (the default for
+/// Per-guest outbound budget of queued [`net::frame_cost`] (the default for
 /// [`HostSetup::guest_queue_bytes`]). A guest whose next frame would take it
 /// past this is evicted; 8 MiB is the whole row log, and a guest further
 /// behind than that does better to rejoin and take the backlog.
 pub(crate) const GUEST_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-/// Max time for one frame write to a guest before we give up on it.
+/// How long a frame write to a guest may go with no byte taken before we
+/// give up on the guest.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// After `Disconnect`, how long the writer gets to flush before we close.
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
@@ -156,8 +173,12 @@ pub(crate) enum LoopIn {
         reply: oneshot::Sender<SessionInfo>,
     },
     /// A SYNC stream a guest opened (kind byte read, nothing else): let it
-    /// through to [`serve_sync`] or refuse it, before its request is read.
+    /// through to [`sync::serve_sync`] or refuse it, before its request is read.
     Sync(SyncStream),
+    /// A forward stream a guest opened (kind byte read, nothing else): let
+    /// it through to the task that serves it or refuse it, before its
+    /// request is read (`forward.rs`).
+    Fwd(FwdStream),
 }
 
 /// The room's state, read inside the room loop.
@@ -207,6 +228,12 @@ pub(crate) struct HostSetup {
     /// waiting on it, once it has had `sync_idle` of such time
     /// ([`SYNC_MIN_RATE`] outside tests).
     pub sync_min_rate: u64,
+    /// The time bounds of a forward stream ([`FwdLimits::DEFAULT`] outside
+    /// tests).
+    pub fwd_limits: FwdLimits,
+    /// Told of each forwarded connection that opens (the host daemon's
+    /// activity notice); `None`: nobody is.
+    pub fwd_notify: Option<FwdNotify>,
 }
 
 /// A running room: its loops and endpoint.
@@ -220,6 +247,8 @@ pub(crate) struct HostHandle {
     pub host_name: String,
     /// The join code, for a room that uses one.
     pub code: Option<JoinCode>,
+    /// The room's forward counters (open streams, and per shared port).
+    pub fwd: Arc<FwdShared>,
     endpoint: Arc<HostEndpoint>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _room_lock: Option<std::fs::File>,
@@ -295,6 +324,8 @@ pub async fn run(a: HostArgs) -> Result<()> {
         sync_idle: coroh_proto::sync::IDLE,
         sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: SYNC_MIN_RATE,
+        fwd_limits: FwdLimits::DEFAULT,
+        fwd_notify: None,
     })
     .await?;
     let ticket = &handle.ticket;
@@ -336,6 +367,8 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         sync_idle,
         sync_pack_bytes,
         sync_min_rate,
+        fwd_limits,
+        fwd_notify,
     } = setup;
 
     let endpoint = Arc::new(
@@ -370,6 +403,7 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
 
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopIn>();
     let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMsg>();
+    let fwd = Arc::new(FwdShared::default());
 
     let ctx = Ctx {
         guests: HashMap::new(),
@@ -378,6 +412,7 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         ticket_file,
         grant: watch::channel(CodeGrant::NONE).0,
         joined: watch::channel(Arc::new(HashSet::new())).0,
+        ports: watch::channel(Arc::new(BTreeSet::new())).0,
         sync_rate: SyncRate::default(),
         sync_open: Arc::default(),
         sync_server,
@@ -387,10 +422,12 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
             pack_bytes: sync_pack_bytes,
             min_rate: sync_min_rate,
         },
+        fwd: FwdCtx { shared: fwd.clone(), rate: FwdRate::default(), limits: fwd_limits, notify: fwd_notify },
     };
     let tasks = vec![
         tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), guest_queue_bytes)),
         tokio::spawn(sync_accept_loop(endpoint.clone(), loop_tx.clone())),
+        tokio::spawn(fwd_accept_loop(endpoint.clone(), loop_tx.clone())),
         tokio::spawn(room_loop(room, loop_rx, ctx)),
     ];
 
@@ -401,6 +438,7 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         me,
         host_name,
         code,
+        fwd,
         endpoint,
         tasks,
         _room_lock: room_lock,
@@ -430,28 +468,51 @@ struct Ctx {
     /// The room's joined members, published the same way: a SYNC stream
     /// ends when its guest is no longer among them.
     joined: watch::Sender<Arc<HashSet<EndpointId>>>,
+    /// The room's shared ports, published the same way: a forward stream
+    /// ends when its port is no longer among them.
+    ports: watch::Sender<Arc<BTreeSet<u16>>>,
     sync_rate: SyncRate,
     /// The identities with a SYNC stream open (one each, whichever
     /// instance opened it).
     sync_open: Arc<std::sync::Mutex<HashSet<IdentityId>>>,
     sync_server: Option<Arc<dyn SyncServer>>,
     sync_limits: SyncLimits,
+    fwd: FwdCtx,
 }
 
 async fn room_loop(mut room: Room, mut rx: mpsc::UnboundedReceiver<LoopIn>, mut ctx: Ctx) {
     while let Some(inp) = rx.recv().await {
         step(&mut room, inp, &mut ctx);
-        let now = room.code_grant();
-        ctx.grant.send_if_modified(|g| std::mem::replace(g, now) != now);
-        let members = room.members();
-        ctx.joined.send_if_modified(|j| {
-            let same = j.len() == members.len() && members.iter().all(|m| j.contains(&m.peer));
-            if !same {
-                *j = Arc::new(members.iter().map(|m| m.peer).collect());
-            }
-            !same
-        });
+        publish(&room, &ctx);
     }
+}
+
+/// Publish the room's grant, joined members and ports to the streams being
+/// served (and the port counters), where they changed. After every input,
+/// and before a host action is answered, so whoever asked for a change
+/// finds it in force (and the open streams it cuts already being cut).
+fn publish(room: &Room, ctx: &Ctx) {
+    let now = room.code_grant();
+    ctx.grant.send_if_modified(|g| std::mem::replace(g, now) != now);
+    let members = room.members();
+    ctx.joined.send_if_modified(|j| {
+        let same = j.len() == members.len() && members.iter().all(|m| j.contains(&m.peer));
+        if !same {
+            *j = Arc::new(members.iter().map(|m| m.peer).collect());
+        }
+        !same
+    });
+    let ports = room.ports();
+    let fwd = &ctx.fwd.shared;
+    fwd.set_audience(room.admitted_identities());
+    ctx.ports.send_if_modified(|p| {
+        let changed = **p != *ports;
+        if changed {
+            *p = Arc::new(ports.clone());
+            fwd.track(ports);
+        }
+        changed
+    });
 }
 
 /// One input to the room loop.
@@ -499,6 +560,7 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
         LoopIn::Action { action, reply } => {
             let (result, effects) = room.host_action(action, lineio::now_ms());
             execute(room, effects, ctx);
+            publish(room, ctx);
             let _ = reply.send(result);
             return;
         }
@@ -532,6 +594,7 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
             return;
         }
         LoopIn::Sync(stream) => return let_sync_in(room, stream, ctx),
+        LoopIn::Fwd(stream) => return let_fwd_in(room, stream, ctx),
     };
     apply(room, input, ctx);
 }
