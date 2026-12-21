@@ -48,6 +48,7 @@ use super::store::{
 use super::{Daemon, Exit, OpenGuard, RoleState, paths};
 use crate::guest::GuestCmd;
 use crate::host::LoopIn;
+use crate::identity::{self, PickError};
 
 /// The header every request must carry.
 pub(crate) const TOKEN_HEADER: &str = "x-coroh-token";
@@ -230,6 +231,7 @@ async fn state(d: &Daemon) -> Resp {
     ok_json(json!({
         "role": "host",
         "state": if m.ended { "ended" } else { "hosting" },
+        "identity_name": &*ctl.identity_name,
         "room": { "kind": "co_claude", "locked": m.locked, "ticket": ctl.ticket },
         "me": hex::encode(ctl.me.0),
         "host": {
@@ -505,22 +507,18 @@ async fn share(d: &Arc<Daemon>, body: Value) -> Reply {
             ));
         }
     };
+    // `as` is checked like the other fields; a role already held is refused
+    // before the identity store is read; the identity is picked before the
+    // role is claimed, so an identity refusal takes no role.
+    let as_ = as_field(&body)?;
+    share_blocked(&*d.role.lock().await)?;
+    let me_id = pick_identity(as_).await?;
     // Claim the role under a short lock; open the room without it, so hello
     // and state never wait on a share (binding, and up to 5 s for a relay).
     {
         let mut role = d.role.lock().await;
-        match *role {
-            RoleState::None => *role = RoleState::Starting,
-            RoleState::Starting => {
-                return Err(wrong_state("a share is already starting the room"));
-            }
-            RoleState::Host(_) => {
-                return Err(wrong_state(
-                    "this daemon already has a role: one room per daemon",
-                ));
-            }
-            RoleState::Guest(_) => return Err(host_only()),
-        }
+        share_blocked(&role)?;
+        *role = RoleState::Starting;
     }
     // A starting share counts as a role (the start window), until it fails.
     d.has_role.store(true, Ordering::SeqCst);
@@ -528,6 +526,7 @@ async fn share(d: &Arc<Daemon>, body: Value) -> Reply {
     // leave the role stuck at Starting.
     let task = tokio::spawn(open_room(
         d.clone(),
+        me_id,
         name,
         anchor,
         no_relay,
@@ -552,10 +551,33 @@ async fn share(d: &Arc<Daemon>, body: Value) -> Reply {
     }
 }
 
+/// Why a share can't claim the role, if it can't.
+fn share_blocked(role: &RoleState) -> std::result::Result<(), Resp> {
+    match role {
+        RoleState::None => Ok(()),
+        RoleState::Starting => Err(wrong_state("a share is already starting the room")),
+        RoleState::Host(_) => Err(wrong_state("this daemon already has a role: one room per daemon")),
+        RoleState::Guest(_) => Err(host_only()),
+    }
+}
+
+/// Why a join can't take the role, if it can't.
+fn join_blocked(role: &RoleState) -> std::result::Result<(), Resp> {
+    match role {
+        RoleState::None => Ok(()),
+        RoleState::Host(_) => Err(guest_only()),
+        RoleState::Starting | RoleState::Guest(_) => {
+            Err(wrong_state("this daemon already has a role: one room per daemon"))
+        }
+    }
+}
+
 /// The body of `share` once the role is `Starting`: open the room and store
 /// it (or go back to `None`).
+#[allow(clippy::too_many_arguments)]
 async fn open_room(
     d: Arc<Daemon>,
+    me_id: identity::Identity,
     name: Option<String>,
     anchor: Option<String>,
     no_relay: bool,
@@ -574,6 +596,7 @@ async fn open_room(
     .unwrap_or(Code::Unavailable(coroh_git::Unavailable::NoRepo));
     let started = host_role::start(
         d.feed.clone(),
+        me_id,
         name,
         anchor,
         no_relay,
@@ -610,6 +633,7 @@ async fn open_room(
     };
     let answer = json!({
         "ticket": h.ctl.ticket,
+        "identity_name": &*h.ctl.identity_name,
         "host": { "id": hex::encode(h.ctl.me.0), "identity": hex::encode(h.ctl.identity.0), "name": host_name },
         "code": { "available": code["available"], "reason": code["reason"], "root": code["root"] },
     });
@@ -654,6 +678,11 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
         Some(Value::String(k)) if sync::grant_key_ok(k) => Some(k.clone()),
         Some(_) => return Err(bad_request("bad_request", "join_key: 32 to 128 letters, digits, - or _")),
     };
+    // As in `share`: `as`, a held role, then the identity, before the role
+    // is taken.
+    let as_ = as_field(&body)?;
+    join_blocked(&*d.role.lock().await)?;
+    let me_id = pick_identity(as_).await?;
     // Opened before the role is taken (a quick read of the folder; no
     // walk), so the role starts with it.
     let repo = tokio::task::spawn_blocking(move || {
@@ -662,29 +691,63 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
     .await
     .unwrap_or(guest_role::GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None });
     let mut role = d.role.lock().await;
-    match *role {
-        RoleState::None => {}
-        RoleState::Host(_) => return Err(guest_only()),
-        RoleState::Starting | RoleState::Guest(_) => {
-            return Err(wrong_state(
-                "this daemon already has a role: one room per daemon",
-            ));
-        }
-    }
+    join_blocked(&role)?;
     if d.closing.load(Ordering::SeqCst) {
         return Err(wrong_state("the daemon is stopping"));
     }
     let exit = d.exit.clone();
     let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone());
-    let g = guest_role::start(d.feed.clone(), ticket, name, no_relay, repo, fetch, (join_key, d.fwd_guest), move || {
+    let identity_name = me_id.name.clone();
+    let g = guest_role::start(d.feed.clone(), ticket, me_id, name, no_relay, repo, fetch, (join_key, d.fwd_guest), move || {
         let _ = exit.send(Exit::RoomEnded);
     });
     *role = RoleState::Guest(Box::new(g));
     d.has_role.store(true, Ordering::SeqCst);
     Ok(json_resp(
         StatusCode::ACCEPTED,
-        &json!({ "state": GuestState::Connecting.as_str() }),
+        &json!({ "state": GuestState::Connecting.as_str(), "identity_name": identity_name }),
     ))
+}
+
+/// A share's or join's `as`: an identity name, or none for the default. A
+/// fixed 400 that never echoes it.
+fn as_field(body: &Value) -> std::result::Result<Option<String>, Resp> {
+    match body.get("as") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if coroh_room::valid_label(s) => Ok(Some(s.clone())),
+        Some(_) => Err(bad_request(
+            "bad_identity",
+            "as: an identity name (1 to 32 letters, digits, '.', '_' or '-', not starting with '.' or '-')",
+        )),
+    }
+}
+
+/// The identity a share or join runs as (`as`, else the default). Never
+/// asks and never makes one; each refusal is a fixed 400 that never echoes
+/// the name.
+async fn pick_identity(as_: Option<String>) -> std::result::Result<identity::Identity, Resp> {
+    let picked = tokio::task::spawn_blocking(move || identity::pick(as_.as_deref())).await;
+    match picked {
+        Ok(Ok(i)) => Ok(i),
+        Ok(Err(PickError::Unknown)) => {
+            Err(bad_request("unknown_identity", "no identity of that name: `coroh id new <name>` makes one"))
+        }
+        Ok(Err(PickError::Failed(e))) => {
+            tracing::warn!("identity: {e:#}");
+            Err(bad_request("identity_failed", "that coroh identity could not be loaded"))
+        }
+        Ok(Err(PickError::NoDefault(e))) => {
+            tracing::warn!("identity: {e:#}");
+            Err(bad_request(
+                "no_identity",
+                "no default coroh identity: `coroh id new <name>` makes one, `coroh id default <name>` picks one",
+            ))
+        }
+        Err(e) => {
+            tracing::warn!("identity: {e}");
+            Err(bad_request("identity_failed", "that coroh identity could not be loaded"))
+        }
+    }
 }
 
 /// `POST /v1/code`: the join code a `need_code` room asked for.

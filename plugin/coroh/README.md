@@ -16,8 +16,8 @@ Linux only.
 
 | Command | What it does |
 | --- | --- |
-| `/coroh share` | Opens a room for this session and prints its ticket (an approval room: the ticket only lets people ask). |
-| `/coroh join <ticket>` | Asks to join someone's room. The pane shows a pairing code to read to the host. |
+| `/coroh share [--as <identity>]` | Opens a room for this session and prints its ticket (an approval room: the ticket only lets people ask). |
+| `/coroh join <ticket> [--as <identity>]` | Asks to join someone's room. The pane shows a pairing code to read to the host. |
 | `/coroh lock`, `/coroh unlock` | Host: refuse or allow new requests. |
 | `/coroh kick <name>` | Host: remove the one guest with that name (the pane's Kick buttons do the same by row). |
 | `/coroh code` | Host: share code with the people you let in. The first run shows what would be shared; a second `/coroh code` turns it on. |
@@ -40,6 +40,48 @@ from your Remote Control), never from another plugin, a channel or a
 schedule. `lock`, `kick`, `stop`, `code off`, `forward off`, the bare
 `forward` list, `worktree leave` and `clone cancel` only narrow, end, read
 or go back, so they run from anywhere.
+
+## Which identity
+
+A room is shared, or joined, as one of your own coroh identities: your
+default identity, unless `--as <name>` (or `--as=<name>`) names another of
+yours. Identities are made in a terminal, `coroh id new <name>`; `coroh id
+ls` lists yours and `coroh id default <name>` picks the default. The mod
+never makes one: a name you have no identity for (names are exact, case
+included), or no default at all, is refused and nothing is shared or joined. The pane's `identity` line, under
+`binary`, names the identity in use.
+
+The host's room refuses the identity that hosts it. To share and join on one
+machine (say, a terminal session hosting and a desktop session joining),
+make a second identity and join as it:
+
+```
+coroh id new second
+/coroh join <ticket> --as second
+```
+
+`--as` is typed after `/coroh`, so it reaches your Claude like the ticket
+does: it names one of your own identities and is not a secret.
+
+### When the host does not let you in
+
+The guest pane says why, from a fixed list (the host's own words are never
+shown):
+
+- the same identity: this room is hosted by the identity you joined with;
+  join as another with `--as`;
+- the join code was not accepted;
+- the room is locked;
+- you were removed from this room earlier;
+- the host runs another version of the coroh protocol (with both version
+  numbers when they could be read);
+- too many join attempts right now;
+- the host did not let you in in time;
+- the host has too many join requests waiting;
+- the host turned down your request;
+- this identity is a bot, and bots cannot join a shared Claude session;
+- the host could not verify your coroh identity;
+- anything else: the host did not let you in.
 
 ## Chat and codes go through the pane
 

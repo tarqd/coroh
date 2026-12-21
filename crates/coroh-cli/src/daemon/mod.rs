@@ -38,8 +38,8 @@
 //! | --- | --- | --- |
 //! | `GET /v1/hello` | | `{version, api, proto, pid, session, role}`; `role` is `none`, `starting` (a share is opening the room), `host` or `guest` |
 //! | `GET /v1/state` | | see "State" |
-//! | `POST /v1/share` | `{name?, no_relay?, anchor?, repo_root?, work_tree?, grant_key?}` | `{ticket, host: {id, identity, name}, code: {available, reason, root}}`: an approval room of kind `co_claude` with the default identity; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor`, or a `repo_root`/`work_tree` that is not a string or null, or a `grant_key` that is not 32 to 128 of `[A-Za-z0-9_-]` (no role taken) |
-//! | `POST /v1/join` | `{ticket, name?, no_relay?, repo_root?, work_tree?, join_key?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 400 `bad_request` for a `repo_root`/`work_tree` that is not a string or null, or a `join_key` that is not 32 to 128 of `[A-Za-z0-9_-]` (no role taken); 409 if a role is set or a share is starting |
+//! | `POST /v1/share` | `{name?, no_relay?, anchor?, repo_root?, work_tree?, grant_key?, as?}` | `{ticket, identity_name, host: {id, identity, name}, code: {available, reason, root}}`: an approval room of kind `co_claude` with the identity `as` names, else the default one; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor`, or a `repo_root`/`work_tree` that is not a string or null, or a `grant_key` that is not 32 to 128 of `[A-Za-z0-9_-]`; 400 with an identity code (see "Identity"); no role taken on any 400 |
+//! | `POST /v1/join` | `{ticket, name?, no_relay?, repo_root?, work_tree?, join_key?, as?}` | 202 `{state: "connecting", identity_name}`: become a guest of that room with the identity `as` names, else the default one (`name` defaults to its display name); 400 `bad_ticket`; 400 `bad_request` for a `repo_root`/`work_tree` that is not a string or null, or a `join_key` that is not 32 to 128 of `[A-Za-z0-9_-]`; 400 with an identity code (see "Identity"); no role taken on any 400; 409 if a role is set or a share is starting |
 //! | `POST /v1/code` | `{code}` | `{ok}`: the join code a `need_code` room asked for; 409 unless the state is `need_code`; 400 `bad_code` |
 //! | `POST /v1/say` | `{text}` | `{ok}`; host or guest; cleaned like any chat line; 400 `command_not_allowed` for a line starting with `/`, `too_long`, `empty`; a guest's 409 unless `joined` |
 //! | `POST /v1/admit` | `{code}` | `{ok}`, or 404 `no_such_request` |
@@ -382,6 +382,18 @@
 //! the room ended too; 409 with no role or while starting; 403 `host_only`
 //! on a guest.
 //!
+//! **Identity** (`share`, `join`): `as` is the name of one of this person's
+//! own saved identities (a string of 1 to 32 letters, digits, `.`, `_` or
+//! `-`, not starting with `.` or `-`); absent or `null`, the default
+//! identity. It is picked before any role is taken, never by asking and
+//! never by making one. Refusals, each a 400 with a fixed message that
+//! never repeats the name: `bad_identity` (`as` is not such a string),
+//! `unknown_identity` (no identity of that name), `identity_failed` (it
+//! exists but could not be loaded), `no_identity` (no `as`, and no default
+//! identity to use). `identity_name` (in both answers and in a host's or
+//! guest's state) is the name of the identity in use: an own-machine
+//! value.
+//!
 //! **`POST /v1/join`** answers at once and dials in the role's own task; a
 //! dial failure ends the role (`ended`, reason `failed`). The state then
 //! follows the connection: `connecting`, `pending` (an approval room: tell
@@ -432,7 +444,7 @@
 //! - No role, or a share starting: `{role: "none"|"starting", state:
 //!   "idle"|"starting", room: null, me: null, host: null, members: [],
 //!   requests: [], cursor, chat_seq: 0, exposure: []}`.
-//! - Host: `{role: "host", state: "hosting"|"ended", room: {kind:
+//! - Host: `{role: "host", state: "hosting"|"ended", identity_name, room: {kind:
 //!   "co_claude", locked, ticket}, me, host: {id, identity, name},
 //!   members[], requests[], cursor, chat_seq, exposure[], session: {status,
 //!   tool_results}, row_seq, last_row, anchor, code: {available, reason,
@@ -450,10 +462,11 @@
 //!   transcript id at share time), or `null`; fixed for the room's life,
 //!   never sent to guests, and absent from a guest's state.
 //! - Guest: `{role: "guest", state: "connecting"|"pending"|"need_code"|
-//!   "joined"|"ended", room: {kind: "co_claude"|"chat", locked} | null, me,
+//!   "joined"|"ended", identity_name, room: {kind: "co_claude"|"chat", locked} | null, me,
 //!   host: {id, identity, name} | null, join: {code, host_name} | null,
 //!   members[], requests: [], cursor, chat_seq, exposure: [], session,
-//!   row_first, row_seq, last_row: null, ended: {reason, detail?} | null,
+//!   row_first, row_seq, last_row: null, ended: {reason, detail?, code?,
+//!   host_proto?, own_proto?} | null,
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
 //!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
 //!   repo, job, clone}}`. A guest port is `{port, local, opened, loopback, links,
@@ -488,8 +501,14 @@
 //!   one the host proved for this connection); `join` while `pending`;
 //!   `row_first`/`row_seq` are the oldest and newest row seq in the guest's
 //!   store; `members` is emptied when it ends. `ended.detail` is a fixed
-//!   sentence for `failed`, or the host's (cleaned, capped) deny or kick
-//!   reason.
+//!   sentence, for `failed` only. `ended.code`, for `denied` only, is what
+//!   the refusal's text is among the room's own (`coroh_room::deny`):
+//!   `same_identity`, `wrong_code`, `locked`, `kicked`, `proto_mismatch`,
+//!   `rate_limited`, `request_timeout`, `requests_full`, `rejected`,
+//!   `no_bots`, `identity_proof`, or `other` for any other text; for
+//!   `proto_mismatch`, `host_proto` is the host's version as parsed
+//!   (strictly) and `own_proto` this build's. No host-written text is in
+//!   `ended`.
 //! - `exposure` is the standing list of exposure notices, `[{code, text,
 //!   ts}]`, one entry per code with the newest `ts`: `shared` (until the room
 //!   ends), `admitted` (each admit renews it; until the room ends),
@@ -545,7 +564,8 @@
 //!   `{"n","t":"ports","role":"guest","ports":[<guest port>]}` (when what
 //!   it shows changed: the offered list, an open port, or a prediction;
 //!   the entries as state has them; a frame repeating the list pushes
-//!   nothing), and `{"n","t":"kicked","reason"}` (before its `ended`).
+//!   nothing), and `{"n","t":"kicked"}` (before its `ended`; the host's
+//!   reason is not kept).
 //!
 //! The host feed carries no `row` and no `session` events: the host's
 //! client is their source, `/v1/rows` and `/v1/session` answer them, and
@@ -558,8 +578,9 @@
 //! chunk of backlog text, no backlog after its `done` chunk, no rows in a
 //! `chat` room) and a violation ends the role with `failed`; names are
 //! cleaned to one line and cut to 32 characters, the pairing code to 16,
-//! notices and kick or deny reasons to 200, before they reach state or the
-//! feed; chat text is cleaned like any chat line; no error message from a
+//! notices to 200, before they reach state or the feed; a deny reason is
+//! classified to a code and dropped, a kick reason dropped (neither is in
+//! state, the feed or the log); chat text is cleaned like any chat line; no error message from a
 //! guest daemon repeats host text; rows never touch disk, and nothing in
 //! them is run or followed. The only routes that reach the host are `say`,
 //! `code`, the code reads (`/v1/sync/files`, `/v1/sync/diff`), the fetch,

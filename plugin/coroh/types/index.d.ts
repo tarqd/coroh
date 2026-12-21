@@ -209,11 +209,18 @@ export type CorohRoomView = {
   /**
    * Guest only: why the room ended, from the daemon's /v1/state (`reason`
    * is one of `denied`, `kicked`, `host_closed`, `left`, `failed`, `lease`,
-   * `claude_exited`, `signal`; `detail` is the daemon's fixed sentence for
-   * `failed`, or the host's cleaned and capped deny or kick reason: peer
-   * text, drawn in the pane only).
+   * `claude_exited`, `signal`). `detail` is the daemon's fixed sentence, for
+   * `failed` only; `code`, for `denied` only, is one of the closed deny
+   * codes (`DENY_CODES`, `other` for anything else); `hostProto` and
+   * `ownProto`, for `proto_mismatch` only, are the protocol versions the
+   * daemon parsed (integers 1 to 65535). No peer text.
    */
-  ended?: { reason: string; detail?: string }
+  ended?: { reason: string; detail?: string; code?: string; hostProto?: number; ownProto?: number }
+  /**
+   * The name of this person's own coroh identity the room runs as: an
+   * own-machine value (checked against the identity-name pattern).
+   */
+  identity?: string
   /**
    * Guest only: whether the guest's Claude was told of the join, of the end
    * and that the code tools exist (one appended row each, once per room;

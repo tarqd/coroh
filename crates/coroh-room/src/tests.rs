@@ -2559,3 +2559,157 @@ fn every_ports_frame_passes_the_wire_check() {
         assert_eq!(*ports, [4000]);
     }
 }
+
+// ---- refusal codes --------------------------------------------------------
+
+/// The refusal sent to `p` in `fx`, classified as the guest daemon does.
+fn deny_code_to(fx: &[Effect], p: EndpointId) -> DenyCode {
+    deny_code_as(fx, p, PROTO_VERSION)
+}
+
+/// [`deny_code_to`] for a guest that speaks protocol `own`.
+fn deny_code_as(fx: &[Effect], p: EndpointId, own: u16) -> DenyCode {
+    let reason = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), HostMsg::Denied { reason }) if *q == p => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no refusal to {p:?}: {fx:?}"));
+    DenyCode::classify(&reason, own)
+}
+
+#[test]
+fn every_refusal_path_classifies_to_its_code() {
+    let mut got: Vec<(&str, DenyCode, DenyCode)> = Vec::new();
+
+    // Another protocol version (classified by that guest, which speaks it).
+    let mut r = room();
+    let p = pid(1);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let GuestMsg::Hello { name, code: c, identity, .. } = hello(p, "x") else { unreachable!() };
+    let msg = GuestMsg::Hello { proto: PROTO_VERSION + 1, name, code: c, identity };
+    let fx = r.handle(RoomInput::Guest { peer: p, msg }, 0);
+    got.push(("proto", deny_code_as(&fx, p, PROTO_VERSION + 1), DenyCode::ProtoMismatch { host: PROTO_VERSION }));
+
+    // A proof for another endpoint.
+    let mut r = room();
+    let p = pid(1);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_as(&key_of(p), Kind::Person, pid(2), "a", Some(CODE)) }, 0);
+    got.push(("proof", deny_code_to(&fx, p), DenyCode::IdentityProof));
+
+    // Kicked, then back.
+    let mut r = room();
+    let a = pid(1);
+    join(&mut r, a, "alice");
+    host(&mut r, "/kick alice");
+    r.handle(RoomInput::Disconnected { peer: a }, 0);
+    r.handle(RoomInput::SetJoinCode(code()), 0);
+    let fx = join(&mut r, a, "alice");
+    got.push(("kicked", deny_code_to(&fx, a), DenyCode::Kicked));
+
+    // The host's own identity.
+    let mut r = room();
+    let p = pid(4);
+    r.handle(RoomInput::Connected { peer: p }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_as(&cfg().host_key, Kind::Person, p, "me", Some(CODE)) }, 0);
+    got.push(("same identity", deny_code_to(&fx, p), DenyCode::SameIdentity));
+
+    // Locked: a Hello, and a waiting request when the host locks.
+    let mut r = room();
+    host(&mut r, "/lock");
+    let fx = join(&mut r, pid(1), "a");
+    got.push(("locked hello", deny_code_to(&fx, pid(1)), DenyCode::Locked));
+    let mut r = approve_room();
+    ask(&mut r, pid(1), "a", 0);
+    let fx = host(&mut r, "/lock");
+    got.push(("locked request", deny_code_to(&fx, pid(1)), DenyCode::Locked));
+
+    // Wrong code; the code rotating.
+    let mut r = room();
+    r.handle(RoomInput::Connected { peer: pid(1) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(1), msg: hello_with(pid(1), "x", Some("0000-0000")) }, 0);
+    got.push(("wrong code", deny_code_to(&fx, pid(1)), DenyCode::WrongCode));
+    host(&mut r, "/rotate");
+    let fx = join(&mut r, pid(2), "y");
+    got.push(("code changing", deny_code_to(&fx, pid(2)), DenyCode::WrongCode));
+
+    // Too many wrong codes room-wide.
+    let mut r = room();
+    for i in 0..CODE_FAIL_MAX {
+        let p = pid(i as u8 + 1);
+        r.handle(RoomInput::Connected { peer: p }, 100);
+        r.handle(RoomInput::Guest { peer: p, msg: hello_with(p, "g", Some("0000-0000")) }, 100);
+    }
+    let p = pid(200);
+    r.handle(RoomInput::Connected { peer: p }, 200);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello(p, "ok") }, 200);
+    got.push(("code fails", deny_code_to(&fx, p), DenyCode::RateLimited));
+
+    // A Hello burst over the bucket.
+    let mut r = room();
+    let a = pid(1);
+    let mut burst = None;
+    for _ in 0..(RATE_BURST + 2) {
+        r.handle(RoomInput::Connected { peer: a }, 5);
+        let fx = r.handle(RoomInput::Guest { peer: a, msg: hello(a, "a") }, 5);
+        if matches!(fx[0], Effect::SendTo(_, HostMsg::Denied { .. })) {
+            burst = Some(deny_code_to(&fx, a));
+            break;
+        }
+        r.handle(RoomInput::Disconnected { peer: a }, 5);
+    }
+    got.push(("too fast", burst.expect("the bucket ran out"), DenyCode::RateLimited));
+
+    // Too many requests room-wide.
+    let mut r = approve_room();
+    for b in 0..REQUEST_RATE_MAX as u8 {
+        ask(&mut r, pid(100 + b), "x", 1000);
+    }
+    let p = pid(200);
+    r.handle(RoomInput::Connected { peer: p }, 1000);
+    let fx = r.handle(RoomInput::Guest { peer: p, msg: hello_with(p, "x", None) }, 1000);
+    got.push(("request rate", deny_code_to(&fx, p), DenyCode::RateLimited));
+
+    // The fifth waiting request pushes out the oldest.
+    let mut r = approve_room();
+    for b in 1..=MAX_REQUESTS as u8 {
+        ask(&mut r, pid(b), &format!("g{b}"), 0);
+    }
+    r.handle(RoomInput::Connected { peer: pid(50) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(50), msg: hello_with(pid(50), "late", None) }, 0);
+    got.push(("requests full", deny_code_to(&fx, pid(1)), DenyCode::RequestsFull));
+
+    // A request nobody answers.
+    let mut r = approve_room();
+    ask(&mut r, pid(1), "a", 0);
+    let fx = r.handle(RoomInput::HostLine { text: "later".into() }, REQUEST_TTL_MS);
+    got.push(("request timeout", deny_code_to(&fx, pid(1)), DenyCode::RequestTimeout));
+
+    // /reject.
+    let mut r = approve_room();
+    ask(&mut r, pid(4), "dave", 0);
+    let fx = host(&mut r, "/reject dave");
+    got.push(("rejected", deny_code_to(&fx, pid(4)), DenyCode::Rejected));
+
+    // A bot in a shared Claude session.
+    let mut r = coclaude();
+    let bot = SigningKey::from_bytes(&[0x42; 32]);
+    r.handle(RoomInput::Connected { peer: pid(1) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(1), msg: hello_as(&bot, Kind::Bot, pid(1), "ci", Some(CODE)) }, 0);
+    got.push(("bots", deny_code_to(&fx, pid(1)), DenyCode::NoBots));
+
+    for (what, code, want) in &got {
+        assert_ne!(*code, DenyCode::Other, "{what}");
+        assert_eq!(code, want, "{what}");
+    }
+    assert_eq!(got.len(), 15);
+}
+
+#[test]
+fn denied_is_built_in_one_place() {
+    let src = include_str!("lib.rs");
+    let code = &src[..src.find("#[cfg(test)]").expect("a test module")];
+    assert_eq!(code.matches("HostMsg::Denied {").count(), 1);
+}

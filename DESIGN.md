@@ -424,6 +424,25 @@ copy them):
   same block; and the host's offered ports: `ports` and `can_open_ports` in
   `/v1/state`, a `ports` feed event, `POST /v1/forward/open` (needs the
   join's key) and `POST /v1/forward/close`.
+- **Which identity.** A share and a join run as the identity `as` names
+  (one of the person's own saved identities, by its exact name: another
+  casing is unknown even where the file system ignores case), else the
+  default one; the daemon picks it before any role is taken, never by
+  asking and never by making one, and refuses with a fixed 400 that never
+  repeats the name: `bad_identity`, `unknown_identity`, `identity_failed`
+  or `no_identity`. A malformed `as` is refused first, then a role already
+  held (409 or 403, the identity store unread), then the identity.
+  The identity's name is `identity_name` in both answers and in either
+  role's `/v1/state` (an own-machine value). A room refuses the identity
+  that hosts it, so sharing and joining on one machine needs two
+  identities (`/coroh join <ticket> --as <second>`).
+- **Why a join ended.** A guest's `/v1/state` `ended` carries the reason,
+  a fixed `detail` for `failed` only, and for `denied` a `code` from a
+  closed set (`same_identity`, `wrong_code`, `locked`, `kicked`,
+  `proto_mismatch` with the parsed `host_proto` and this build's
+  `own_proto`, `rate_limited`, `request_timeout`, `requests_full`,
+  `rejected`, `no_bots`, `identity_proof`, `other`); the guest's `kicked`
+  feed event has no reason. No host-written text is in either.
 - **Every frame a model sees is built by the daemon**, once per kind: the
   `<coroh-message …>` a forwarded chat line becomes, and the
   `<coroh-session host="…">` block of every guest tool's answer. The mod
@@ -1115,13 +1134,21 @@ no protocol change and no change on the host:
   checks, seqs that only go up, a backlog of at most 500 rows and 2 MiB plus
   one chunk, nothing after its last chunk, no rows in a chat room) and hangs
   up on a violation. Host-chosen short strings (names, the pairing code,
-  notices, kick and deny reasons) are cleaned to one line and capped before
-  they reach state or the feed; chat keeps its signature check and an
-  unverified line is shown flagged; no error message from the guest daemon
-  repeats host text (a failure is a fixed sentence). The `framed` block
-  escapes the host name as an attribute and every `<coroh…`/`</coroh…`
-  look-alike in row text and tool names, so row text can't close the block
-  or open another. Rows stay in memory and nothing in them is run or
+  notices) are cleaned to one line and capped before they reach state or
+  the feed. A refusal's reason (`Denied`) is compared, exactly, with the
+  room's own texts (`coroh_room::deny`, the one place the room builds
+  them) and only the code it matches is kept, `other` for anything else; a
+  protocol-mismatch text counts only in its exact form with canonical
+  numbers, this build's own version as the guest's and another as the
+  host's. A kick's reason is dropped. Neither text reaches state, the feed
+  or either log (stderr and `COROH_LOG`), so neither reaches the pane.
+  There is no wire change for this (the texts are today's wire strings):
+  the cost is that a host of another build whose wording differs shows as
+  `other`. Chat keeps its signature check and an unverified line is shown
+  flagged; no error message from the guest daemon repeats host text (a
+  failure is a fixed sentence). The `framed` block escapes the host name
+  as an attribute and every `<coroh…`/`</coroh…` look-alike in row text
+  and tool names, so row text can't close the block or open another. Rows stay in memory and nothing in them is run or
   followed. The guest's code reads (`GET /v1/sync/files`, `/v1/sync/diff`,
   `crates/coroh-cli/src/daemon/sync_guest.rs`) are asked on the guest
   daemon's own SYNC streams, one at a time, only while the host's last
@@ -1457,6 +1484,9 @@ examples of host and guest mods):
   registered `immediate` (the probe's immediate case loads a test-only
   fixture plugin, `crates/coroh-cli/tests/fixtures/coroh-immediate`), and
   `/coroh join <ticket>` puts the ticket in the guest's next request.
+  `--as <name>` on `share` and `join` is typed text like the ticket and
+  reaches the person's own model too; it names one of their own
+  identities and is not a secret.
 - A hooks module may import sibling files statically (`./daemon`);
   `claude plugin validate` follows the imports and lists the `$` calls each
   sibling makes. It reads a `$.state` reference only in the file that makes

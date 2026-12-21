@@ -45,7 +45,7 @@ async fn role(join_code: bool, allow: HashSet<IdentityId>, kind: RoomKind) -> (A
     .await
     .unwrap();
     let code = (Code::Unavailable(coroh_git::Unavailable::NoRepo), Some("k".repeat(32)));
-    let r = host_role::attach(feed.clone(), handle, identity, None, code, || {}).await.unwrap();
+    let r = host_role::attach(feed.clone(), handle, (identity, "hana".into()), None, code, || {}).await.unwrap();
     (feed, r)
 }
 

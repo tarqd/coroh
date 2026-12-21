@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { DENIED_SENTENCES, protoSentence } from '../hooks/view'
+
 // Checkpoint L: the guest mod (hooks/guest.ts, the guest pane in view.tsx)
 // against a stand-in guest daemon. The tools are registered only while
 // joined and taken off on every end path; each answers the daemon's
@@ -80,6 +82,10 @@ const STATE = {
   },
   ended(reason: string, detail?: string): any {
     return { ...this.joined(), state: 'ended', ended: detail ? { reason, detail } : { reason } }
+  },
+  /** Ended, with `ended` exactly as given (a code, numbers, an older daemon's detail). */
+  endedAs(ended: object): any {
+    return { ...this.joined(), state: 'ended', ended }
   },
 }
 
@@ -395,12 +401,14 @@ test('end path: the feed\'s ended', async ($, on) => {
 test('end path: kicked, then ended', async ($, on) => {
   const w = world(on)
   await joined($, w)
+  // An older daemon still sent the host's reason, in the event and in state.
   w.d.state = STATE.ended('kicked', 'MARKER-KICK-REASON')
   await feedLater(w, [
     { n: 13, t: 'kicked', reason: 'MARKER-KICK-REASON' },
     { n: 14, t: 'ended', reason: 'kicked' },
   ])
-  expect(w.room().ended).toEqual({ reason: 'kicked', detail: 'MARKER-KICK-REASON' })
+  expect(w.room().ended).toEqual({ reason: 'kicked' })
+  expect(JSON.stringify(w.writes).includes('MARKER-KICK-REASON')).toBe(false)
   await toolsOff($, w)
   expect(w.appended()).toEqual([JOIN_ROW, LEAVE_ROW])
 })
@@ -762,22 +770,158 @@ const SENTENCES: [string, string][] = [
 
 for (const surface of SURFACES) {
   for (const [reason, sentence] of SENTENCES) {
-    test(`pane (${surface}): ended ${reason}: its sentence, the daemon's detail beside it, no chat Input, no Leave`, async ($, on) => {
+    test(`pane (${surface}): ended ${reason}: its sentence, the daemon's detail beside it for failed only, no chat Input, no Leave`, async ($, on) => {
       const w = world(on)
       await joined($, w)
+      // An older daemon put the host's words in `detail` for denied and kicked: never drawn.
       const detail = reason === 'denied' || reason === 'kicked' ? `MARKER-DETAIL-${reason}` : reason === 'failed' ? 'the host sent something it should not' : undefined
       w.d.state = STATE.ended(reason, detail)
       await feedLater(w, [{ n: 13, t: 'ended', reason }])
       const ui = await $.ui.mount({ ...PANE, surface })
       const t = await texts(ui)
       expect(t).toContain(sentence)
-      if (detail) expect(t[t.indexOf(sentence) + 1]).toBe(detail)
-      else expect(t.some(x => x.startsWith('MARKER-DETAIL'))).toBe(false)
+      if (reason === 'failed') expect(t[t.indexOf(sentence) + 1]).toBe(detail)
+      expect(t.some(x => x.startsWith('MARKER-DETAIL'))).toBe(false)
       expect(await ui.find({ type: 'Input', key: 'say' })).toBe(undefined)
       expect(await ui.find({ type: 'Button', key: 'leave' })).toBe(undefined)
       await ui.unmount()
       // Peer text stays in the pane: not in the status row's words, not in a row.
       for (const a of w.appended()) expect(a.includes('MARKER-DETAIL')).toBe(false)
+    })
+  }
+}
+
+// ---- Why a join was refused: the daemon's code, never the host's words --------------------------
+
+const DENY_CODES = [
+  'same_identity',
+  'wrong_code',
+  'locked',
+  'kicked',
+  'proto_mismatch',
+  'rate_limited',
+  'request_timeout',
+  'requests_full',
+  'rejected',
+  'no_bots',
+  'identity_proof',
+  'other',
+]
+
+/** Joined, then the room ends `denied` with state's `ended` as given; the pane's texts. */
+async function deniedPane($: Engine, w: W, ended: object, surface: (typeof SURFACES)[number]) {
+  await joined($, w)
+  w.d.state = STATE.endedAs(ended)
+  await feedLater(w, [{ n: 13, t: 'ended', reason: (ended as any).reason ?? 'denied' }])
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const t = await texts(ui)
+  await ui.unmount()
+  return t
+}
+
+test('the denied sentences: one per code, the same-identity one says what to do', () => {
+  expect(Object.keys(DENIED_SENTENCES).sort()).toEqual([...DENY_CODES].sort())
+  expect(DENIED_SENTENCES.same_identity).toContain('--as <name>')
+  expect(DENIED_SENTENCES.same_identity).toContain('coroh id new <name>')
+  expect(DENIED_SENTENCES.other).toBe('The host did not let you in.')
+  expect(protoSentence(11, 10)).toContain('(host 11, this side 10)')
+})
+
+for (const surface of SURFACES) {
+  for (const code of DENY_CODES) {
+    test(`pane (${surface}): denied ${code}: that code's sentence, and nothing else about it`, async ($, on) => {
+      const w = world(on)
+      const ended = code === 'proto_mismatch' ? { reason: 'denied', code, host_proto: 11, own_proto: 10 } : { reason: 'denied', code }
+      const t = await deniedPane($, w, ended, surface)
+      const want = code === 'proto_mismatch' ? protoSentence(11, 10) : (DENIED_SENTENCES[code] ?? 'no such sentence')
+      expect(t).toContain(want)
+      const at = t.indexOf(want)
+      expect(t[at - 1]?.startsWith('The host') ?? false).toBe(false)
+      expect(w.room().ended).toEqual(ended.code === 'proto_mismatch' ? { reason: 'denied', code, hostProto: 11, ownProto: 10 } : { reason: 'denied', code })
+    })
+  }
+
+  for (const nums of [{ host_proto: '11', own_proto: 10 }, { host_proto: 70000, own_proto: 10 }, { host_proto: 0, own_proto: 10 }, { host_proto: 1.5, own_proto: 10 }, { own_proto: 10 }, { host_proto: 11 }]) {
+    test(`pane (${surface}): proto_mismatch with ${JSON.stringify(nums)}: the sentence without numbers`, async ($, on) => {
+      const w = world(on)
+      const t = await deniedPane($, w, { reason: 'denied', code: 'proto_mismatch', ...nums }, surface)
+      expect(t).toContain(DENIED_SENTENCES.proto_mismatch)
+      expect(w.room().ended).toEqual({ reason: 'denied', code: 'proto_mismatch' })
+    })
+  }
+
+  for (const code of ['zzz', 5, undefined]) {
+    test(`pane (${surface}): denied with code ${String(code)}: the other sentence`, async ($, on) => {
+      const w = world(on)
+      const t = await deniedPane($, w, code === undefined ? { reason: 'denied' } : { reason: 'denied', code }, surface)
+      expect(t).toContain(DENIED_SENTENCES.other)
+      expect(w.room().ended).toEqual({ reason: 'denied', code: 'other' })
+    })
+  }
+
+  for (const ended of [{ reason: 'denied', code: 'locked', detail: 'MARKER-DETAIL' }, { reason: 'kicked', detail: 'MARKER-DETAIL' }]) {
+    test(`pane (${surface}): an older daemon's ${ended.reason} detail is dropped: not in the view, the pane, a row or $.state`, async ($, on) => {
+      const w = world(on)
+      const t = await deniedPane($, w, ended, surface)
+      expect(w.room().ended.detail).toBe(undefined)
+      expect(t.some(x => x.includes('MARKER-DETAIL'))).toBe(false)
+      for (const a of w.appended()) expect(a.includes('MARKER-DETAIL')).toBe(false)
+      expect(JSON.stringify(w.writes).includes('MARKER-DETAIL')).toBe(false)
+    })
+  }
+
+  test(`pane (${surface}): a kicked event's reason reaches nothing`, async ($, on) => {
+    const w = world(on)
+    await joined($, w)
+    w.d.state = STATE.endedAs({ reason: 'kicked' })
+    await feedLater(w, [
+      { n: 13, t: 'kicked', reason: 'MARKER-KICK-REASON' },
+      { n: 14, t: 'ended', reason: 'kicked' },
+    ])
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    await ui.unmount()
+    expect(w.room().ended).toEqual({ reason: 'kicked' })
+    expect(t).toContain('The host removed you from the room.')
+    expect(t.some(x => x.includes('MARKER-KICK-REASON'))).toBe(false)
+    for (const a of w.appended()) expect(a.includes('MARKER-KICK-REASON')).toBe(false)
+    expect(JSON.stringify(w.writes).includes('MARKER-KICK-REASON')).toBe(false)
+  })
+
+  test(`pane (${surface}): failed keeps its detail line`, async ($, on) => {
+    const w = world(on)
+    const t = await deniedPane($, w, { reason: 'failed', detail: "couldn't reach the host" }, surface)
+    const at = t.indexOf('The connection to the room failed.')
+    expect(at).toBeGreaterThan(-1)
+    expect(t[at + 1]).toBe("couldn't reach the host")
+    expect(w.room().ended).toEqual({ reason: 'failed', detail: "couldn't reach the host" })
+  })
+
+  for (const [name, shown] of [['second', true], ['two words', false], ['x'.repeat(40), false]] as const) {
+    test(`pane (${surface}): the guest's identity line for ${name.slice(0, 12)}: ${shown ? 'under the binary line' : 'none'}`, async ($, on) => {
+      const routes = {
+        'POST /v1/join': () => {
+          w.d.state = { ...STATE.connecting(), identity_name: name }
+          return { status: 202, body: { state: 'connecting', identity_name: name } }
+        },
+      }
+      const w = world(on, { routes })
+      await $.session.start(START)
+      w.d.feeds.push(joinEvents())
+      const answer = await w.run($, `join ${TICKET}`)
+      expect(answer).toBe(
+        shown
+          ? `asking to join as the coroh identity ${name}: the coroh pane shows a pairing code to read to the host`
+          : 'asking to join: the coroh pane shows a pairing code to read to the host',
+      )
+      w.d.state = { ...STATE.joined(), identity_name: name }
+      await w.clock.settle()
+      const ui = await $.ui.mount({ ...PANE, surface })
+      const t = await texts(ui)
+      await ui.unmount()
+      if (shown) expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe(`identity ${name}`)
+      else expect(t.some(x => x.startsWith('identity '))).toBe(false)
+      expect(w.room().identity).toBe(shown ? name : undefined)
     })
   }
 }
@@ -1054,7 +1198,7 @@ const END_PATHS: [string, ($: Engine, w: W) => Promise<void>][] = [
   [
     'kicked, then ended',
     async (_$, w) => {
-      w.d.state = STATE.ended('kicked', 'MARKER-KICK-REASON')
+      w.d.state = STATE.ended('kicked')
       await codeFeed(w, [
         { n: 20, t: 'kicked', reason: 'MARKER-KICK-REASON' },
         { n: 21, t: 'ended', reason: 'kicked' },

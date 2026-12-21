@@ -12,7 +12,7 @@ import { runCodeTool } from './guestcode'
 import { clearLink, kickByName, stop } from './host'
 import { install } from './install'
 import { forwardCommand } from './ports'
-import { PANE, S, dropPending, getLink, getRoom, isLive, newGrantKey, setChat, setLink, setRoom, setRows } from './shared'
+import { IDENTITY_NAME, PANE, S, dropPending, getLink, getRoom, isIdentityName, isLive, newGrantKey, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import { drawPane } from './view'
 import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, tellKept, worktreeCommand } from './workspace'
@@ -21,8 +21,8 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // Phase 2). The mod is a client of the local `coroh daemon` (HTTP over its
 // Unix socket); the daemon holds the room.
 //
-//   /coroh share            open a room for this session (prints the ticket)
-//   /coroh join <ticket>    ask to join someone's room (the pane shows the code)
+//   /coroh share [--as <identity>]          open a room for this session (prints the ticket)
+//   /coroh join <ticket> [--as <identity>]  ask to join someone's room (the pane shows the code)
 //   /coroh lock | unlock    host: refuse or allow new requests
 //   /coroh kick <name>      host: remove the one guest of that name
 //   /coroh code             host: share code with guests (asks first, then a second run turns it on)
@@ -39,6 +39,11 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
 //   /coroh say <text>       refused: chat goes through the pane
+//
+// `--as <identity>` (or `--as=<identity>`) names one of the person's own saved
+// coroh identities to share or join as (default: the default identity); the
+// mod never creates one, and the identity shown is the daemon's, never the
+// typed word.
 //
 // Nothing happens while this session neither shares nor is a guest: every
 // hook first runs `init` (which reads only `link` from $.state), then passes
@@ -125,7 +130,75 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
 export const USAGE =
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install'
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install'
+export const SHARE_USAGE = 'usage: /coroh share [--as <identity>]'
+export const JOIN_USAGE = 'usage: /coroh join <ticket> [--as <identity>]'
+export const BAD_IDENTITY_NAME =
+  'that is not a coroh identity name (1 to 32 letters, digits, ".", "_" or "-", not starting with "." or "-"); nothing was done'
+export const UNKNOWN_IDENTITY =
+  'you have no coroh identity of that name; nothing was done. In a terminal, `coroh id new <name>` makes one and `coroh id ls` lists yours.'
+export const NO_DEFAULT_IDENTITY =
+  'coroh found no default identity; nothing was done. In a terminal, `coroh id new <name>` makes one and `coroh id default <name>` picks one; or name one with --as <name>.'
+export const IDENTITY_FAILED = 'coroh could not load that identity; nothing was done'
+export const AS_TOO_OLD = 'this coroh binary does not know --as; the room was closed and nothing is shared or joined'
+export const AS_NOT_APPLIED = 'this session already has a room, so --as was not applied: /coroh stop first to change identity.'
+
+/** The fixed sentence for a daemon's identity refusal, if `code` is one. */
+function identityRefusal(code: string): string | undefined {
+  switch (code) {
+    case 'unknown_identity':
+      return UNKNOWN_IDENTITY
+    case 'no_identity':
+      return NO_DEFAULT_IDENTITY
+    case 'identity_failed':
+      return IDENTITY_FAILED
+    case 'bad_identity':
+      return BAD_IDENTITY_NAME
+    default:
+      return undefined
+  }
+}
+
+/**
+ * The words after `share` or `join`: at most one `--as <name>` (or
+ * `--as=<name>`) anywhere, the rest in `rest`. A missing or second `--as`,
+ * or any other `--` word, is `usage`; a name that is not an identity name
+ * is `bad_name`.
+ */
+export function parseAs(words: readonly string[]): { as?: string; rest: string[] } | 'usage' | 'bad_name' {
+  let as: string | undefined
+  let bad = false
+  const rest: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    let name: string | undefined
+    if (w === '--as') {
+      name = words[++i]
+      if (name === undefined) return 'usage'
+    } else if (w.startsWith('--as=')) {
+      name = w.slice('--as='.length)
+      if (!name) return 'usage'
+    } else if (w.startsWith('--')) {
+      return 'usage'
+    } else {
+      rest.push(w)
+      continue
+    }
+    if (as !== undefined || bad) return 'usage'
+    if (IDENTITY_NAME.test(name)) as = name
+    else bad = true
+  }
+  if (bad) return 'bad_name'
+  return as === undefined ? { rest } : { as, rest }
+}
+
+/** The identity a daemon answer or state names, when it is an identity name. */
+const identityOf = (v: any): string | undefined => (isIdentityName(v?.identity_name) ? v.identity_name : undefined)
+
+/** Attach to a live room: `AS_NOT_APPLIED` first when a typed `--as` is not the room's identity. */
+function attachPrefix(as: string | undefined, st: any): string {
+  return as !== undefined && identityOf(st) !== as ? `${AS_NOT_APPLIED} ` : ''
+}
 
 /**
  * Where a run may come from to trust a binary, approve a download, open or
@@ -304,7 +377,12 @@ function named(r: { answer: string; untrusted?: string }): string {
   return r.answer
 }
 
-async function share($: $T): Promise<string> {
+/** The share answer's identity line (the daemon's name only). */
+function sharingAs(name: string | undefined): string {
+  return name ? `\nYou are sharing as the coroh identity ${name}.` : ''
+}
+
+async function share($: $T, as?: string): Promise<string> {
   const resolved = await resolveBin($)
   if ('answer' in resolved) return named(resolved)
   const bin = resolved.bin
@@ -313,7 +391,7 @@ async function share($: $T): Promise<string> {
   if ('attach' in got) {
     await attach($, 'host', got.conn, bin, got.state)
     await resumeCapture($, got.state).catch(() => undefined)
-    return ticketAnswer(got.state)
+    return attachPrefix(as, got.state) + ticketAnswer(got.state) + sharingAs(identityOf(got.state))
   }
   const conn = got.ready
   // The share point: the newest transcript row now. Nothing before it is
@@ -335,15 +413,30 @@ async function share($: $T): Promise<string> {
   armCapture()
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/share', { ...(anchor === undefined ? {} : { anchor }), ...folders, grant_key: grantKey }, 30_000)
+    r = await call(
+      $,
+      conn,
+      'POST',
+      '/v1/share',
+      { ...(anchor === undefined ? {} : { anchor }), ...folders, grant_key: grantKey, ...(as ? { as } : {}) },
+      30_000,
+    )
   } catch {
     stopCapture()
     return 'the coroh daemon did not answer the share'
   }
   if (!r.ok) {
     stopCapture()
+    const refused = identityRefusal(errorCode(r))
+    if (refused) return refused
     const msg = typeof r.json?.error?.message === 'string' ? `: ${r.json.error.message.slice(0, 300)}` : ''
     return `the share failed (${errorCode(r)})${msg}`
+  }
+  // An older binary ignores `as` and would share as the default identity.
+  if (as !== undefined && r.json?.identity_name !== as) {
+    stopCapture()
+    await call($, conn, 'POST', '/v1/stop', { reason: 'stop' }, 5000).catch(() => undefined)
+    return AS_TOO_OLD
   }
   const read = await readState($, conn)
   const st = read ?? { role: 'host', state: 'hosting', room: { ticket: r.json?.ticket } }
@@ -356,11 +449,11 @@ async function share($: $T): Promise<string> {
     throw err
   }
   await startCapture($, st).catch(() => undefined)
-  return ticketAnswer({ room: { ticket: r.json?.ticket } })
+  return ticketAnswer({ room: { ticket: r.json?.ticket } }) + sharingAs(identityOf(r.json) ?? identityOf(read))
 }
 
-async function join($: $T, ticket: string): Promise<string> {
-  if (!ticket) return 'usage: /coroh join <ticket>'
+async function join($: $T, ticket: string, as?: string): Promise<string> {
+  if (!ticket) return JOIN_USAGE
   const resolved = await resolveBin($)
   if ('answer' in resolved) return named(resolved)
   const bin = resolved.bin
@@ -368,7 +461,12 @@ async function join($: $T, ticket: string): Promise<string> {
   if ('answer' in got) return got.answer
   if ('attach' in got) {
     await attach($, 'guest', got.conn, bin, got.state)
-    return 'this session is already a guest in a room: the coroh pane shows it'
+    const name = identityOf(got.state)
+    return (
+      attachPrefix(as, got.state) +
+      'this session is already a guest in a room: the coroh pane shows it' +
+      (name ? `\nYou are in the room as the coroh identity ${name}.` : '')
+    )
   }
   const conn = got.ready
   // The guest's own repository, for code_fetch (read now; the daemon opens it).
@@ -377,19 +475,29 @@ async function join($: $T, ticket: string): Promise<string> {
   const joinKey = newGrantKey()
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/join', { ticket, ...repo, join_key: joinKey })
+    r = await call($, conn, 'POST', '/v1/join', { ticket, ...repo, join_key: joinKey, ...(as ? { as } : {}) })
   } catch {
     return 'the coroh daemon did not answer the join'
   }
   if (!r.ok) {
-    return errorCode(r) === 'bad_ticket' ? 'that is not a coroh ticket' : `the join failed (${errorCode(r)})`
+    const code = errorCode(r)
+    return identityRefusal(code) ?? (code === 'bad_ticket' ? 'that is not a coroh ticket' : `the join failed (${code})`)
+  }
+  // An older binary ignores `as` and would join as the default identity.
+  if (as !== undefined && r.json?.identity_name !== as) {
+    await call($, conn, 'POST', '/v1/stop', { reason: 'stop' }, 5000).catch(() => undefined)
+    return AS_TOO_OLD
   }
   // The same folder, kept for `/coroh worktree`'s guard (workspace.ts).
   await recordRepo($, repo.repo_root)
   S.joinKey = joinKey
-  const st = (await readState($, conn)) ?? { role: 'guest', state: 'connecting' }
+  const read = await readState($, conn)
+  const st = read ?? { role: 'guest', state: 'connecting' }
   await begin($, 'guest', conn, bin, st)
-  return 'asking to join: the coroh pane shows a pairing code to read to the host'
+  const name = identityOf(r.json) ?? identityOf(read)
+  return name
+    ? `asking to join as the coroh identity ${name}: the coroh pane shows a pairing code to read to the host`
+    : 'asking to join: the coroh pane shows a pairing code to read to the host'
 }
 
 export const LOCKED = 'the room is locked: no one new can ask to join'
@@ -439,10 +547,18 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
-    case 'share':
-      return share($)
-    case 'join':
-      return join($, rest[0] ?? '')
+    case 'share': {
+      const p = parseAs(rest)
+      if (p === 'usage' || (p !== 'bad_name' && p.rest.length > 0)) return SHARE_USAGE
+      if (p === 'bad_name') return BAD_IDENTITY_NAME
+      return share($, p.as)
+    }
+    case 'join': {
+      const p = parseAs(rest)
+      if (p === 'usage' || (p !== 'bad_name' && p.rest.length !== 1)) return JOIN_USAGE
+      if (p === 'bad_name') return BAD_IDENTITY_NAME
+      return join($, p.rest[0]!, p.as)
+    }
     case 'lock':
       return lock($, true)
     case 'unlock':

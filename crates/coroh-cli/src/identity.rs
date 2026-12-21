@@ -145,6 +145,12 @@ fn key_names(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Whether `name` is a saved identity, by its exact name: on a file system
+/// that ignores case, `WORK.key` opens `work.key`, which is not `WORK`.
+fn has_key(dir: &Path, name: &str) -> bool {
+    key_names(&identities_dir(dir)).iter().any(|k| k == name)
+}
+
 /// Bring an older config dir up to date (once; cheap when there's nothing
 /// to do):
 /// - the single `key` file from before identities becomes an identity named
@@ -188,7 +194,7 @@ fn default_in(dir: &Path) -> Result<Option<String>> {
     Ok(doc
         .get("default")
         .and_then(|v| v.as_str())
-        .filter(|n| valid_label(n) && key_path(dir, n).exists())
+        .filter(|n| valid_label(n) && has_key(dir, n))
         .map(str::to_string))
 }
 
@@ -216,11 +222,10 @@ pub fn load(name: &str) -> Result<Identity> {
     check_name(name)?;
     let dir = config_dir()?;
     migrate(&dir)?;
-    let path = key_path(&dir, name);
-    if !path.exists() {
+    if !has_key(&dir, name) {
         bail!("{}", not_found(Store::Identities, name, &key_names(&identities_dir(&dir))));
     }
-    let key = load_signing_key(&path)?;
+    let key = load_signing_key(&key_path(&dir, name))?;
     let doc = read_toml(&identities_toml(&dir))?;
     let t = doc.get(name);
     let display = t.and_then(|t| t.get("name")).and_then(|v| v.as_str()).unwrap_or(name).to_string();
@@ -317,6 +322,45 @@ pub fn resolve(as_: Option<&str>, key: Option<&Path>) -> Result<Identity> {
             "you don't have a default identity\n\nhint: Pick one: coroh id default <name>\nhint: Or say which: --as <name>"
         ),
         None => first_run(),
+    }
+}
+
+/// Why [`pick`] has no identity.
+#[derive(Debug)]
+pub enum PickError {
+    /// `as_` names no saved identity.
+    Unknown,
+    /// No `as_`, and there is no default to use (none saved, or none picked).
+    NoDefault(anyhow::Error),
+    /// It exists (or the store does) but could not be read.
+    Failed(anyhow::Error),
+}
+
+/// The identity a daemon role runs as: `as_`, else the default. Never asks
+/// on a terminal and never creates one (unlike [`resolve`]).
+pub fn pick(as_: Option<&str>) -> std::result::Result<Identity, PickError> {
+    let dir = || -> std::result::Result<PathBuf, PickError> {
+        let dir = config_dir().map_err(PickError::Failed)?;
+        migrate(&dir).map_err(PickError::Failed)?;
+        Ok(dir)
+    };
+    match as_ {
+        Some(n) => {
+            if check_name(n).is_err() {
+                return Err(PickError::Unknown);
+            }
+            if !has_key(&dir()?, n) {
+                return Err(PickError::Unknown);
+            }
+            load(n).map_err(PickError::Failed)
+        }
+        None => {
+            let dir = dir()?;
+            let n = default_in(&dir)
+                .map_err(PickError::Failed)?
+                .ok_or_else(|| PickError::NoDefault(anyhow::anyhow!("no default identity")))?;
+            load(&n).map_err(|e| if has_key(&dir, &n) { PickError::Failed(e) } else { PickError::NoDefault(e) })
+        }
     }
 }
 
@@ -774,12 +818,17 @@ fn table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table> {
 mod tests {
     use super::*;
 
+    /// Tests share the process env: each test that points
+    /// `COROH_CONFIG_DIR` at its own temp dir holds this while it runs.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Tests share the process env: one test drives everything in its own
     /// config dir.
     #[test]
     fn identities_rooms_and_peers_round_trip() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: the only test in this binary that touches the env.
+        // SAFETY: tests that touch the env hold `ENV_LOCK`.
         unsafe {
             std::env::set_var("COROH_CONFIG_DIR", dir.path());
             std::env::set_var("USER", "Tarq Q");
@@ -912,5 +961,43 @@ mod tests {
         assert_eq!(label_from("tarq"), "tarq");
         assert_eq!(label_from("Jo Ann!"), "Jo-Ann");
         assert_eq!(label_from("!!!"), "me");
+    }
+
+    /// `pick` (a daemon role's identity) never asks and never makes one.
+    #[test]
+    fn pick_never_asks_or_creates() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: tests that touch the env hold `ENV_LOCK`.
+        unsafe {
+            std::env::set_var("COROH_CONFIG_DIR", dir.path());
+        }
+        // Nothing saved: no default, and nothing was made.
+        assert!(matches!(pick(None), Err(PickError::NoDefault(_))));
+        assert!(matches!(pick(Some("work")), Err(PickError::Unknown)));
+        assert!(list().unwrap().is_empty());
+        // A made one, by name; the first is the default.
+        let work = create("work", None, Kind::Person).unwrap();
+        let got = pick(Some("work")).unwrap();
+        assert_eq!((got.name.as_str(), got.id()), ("work", work.id()));
+        assert_eq!(pick(None).unwrap().name, "work");
+        // Another: by name it is that one, the default stays.
+        let second = create("second", None, Kind::Person).unwrap();
+        assert_eq!(pick(Some("second")).unwrap().id(), second.id());
+        assert_eq!(pick(None).unwrap().id(), work.id());
+        // Unknown and invalid names.
+        assert!(matches!(pick(Some("nobody")), Err(PickError::Unknown)));
+        assert!(matches!(pick(Some("../x")), Err(PickError::Unknown)));
+        // Names are exact: another casing is unknown, even where the file
+        // system would open the key under it (and miss its kind and name).
+        create("ci", Some("CI bot"), Kind::Bot).unwrap();
+        assert!(matches!(pick(Some("CI")), Err(PickError::Unknown)));
+        assert!(matches!(pick(Some("WORK")), Err(PickError::Unknown)));
+        assert!(load("CI").is_err() && load("Second").is_err());
+        let ci = pick(Some("ci")).unwrap();
+        assert_eq!((ci.kind, ci.display.as_str()), (Kind::Bot, "CI bot"));
+        // A key file that can't be read is a failure, not unknown.
+        std::fs::write(key_path(dir.path(), "second"), "not a key").unwrap();
+        assert!(matches!(pick(Some("second")), Err(PickError::Failed(_))));
     }
 }

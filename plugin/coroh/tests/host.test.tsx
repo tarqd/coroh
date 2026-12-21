@@ -290,6 +290,30 @@ test('the share answer says the rest of a running turn is shared too', async ($,
 })
 
 for (const surface of SURFACES) {
+  for (const [name, shown] of [['hana', true], ['a b', false], ['x'.repeat(33), false], ['-x', false]] as const) {
+    test(`pane (${surface}): the host's identity line for ${name.slice(0, 8)}: ${shown ? 'under the binary line' : 'none'}`, async ($, on) => {
+      const w = world(on, { shareState: { ...HOSTING, identity_name: name } })
+      await shared($, w)
+      const ui = await $.ui.mount({ ...PANE, surface })
+      const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+      await ui.unmount()
+      if (shown) expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe(`identity ${name}`)
+      else expect(t.some(x => x.startsWith('identity '))).toBe(false)
+      expect(w.room().identity).toBe(shown ? name : undefined)
+    })
+  }
+}
+
+test('no identity_name in state: no identity line', async ($, on) => {
+  const w = world(on)
+  await shared($, w)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+  await ui.unmount()
+  expect(t.some(x => x.startsWith('identity '))).toBe(false)
+})
+
+for (const surface of SURFACES) {
   // ---- Invite ------------------------------------------------------------------------
 
   test(`pane (${surface}): Copy invite hands $.ui.copy exactly the ticket; the ticket is in no state value and no other answer`, async ($, on) => {

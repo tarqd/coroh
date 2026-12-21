@@ -398,7 +398,9 @@ test('origin bridge (Remote Control) at door prompt makes a Prompt row', async (
 
 test('a /coroh share extra-words command row then a prompt: one Prompt row, no command text', async ($, on) => {
   const w = world(on)
-  await shared($, w, 'share extra-words')
+  // Words after `share` are its usage line now: the room is opened bare,
+  // and the command rows below still carry them.
+  await shared($, w)
   await append($, {
     door: 'command',
     origin: { kind: 'composer' },

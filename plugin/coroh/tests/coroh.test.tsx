@@ -5,6 +5,7 @@ import { LineSplitter } from '../hooks/feed'
 import { NO_RELEASE, install, isPlaceholder, release, useRelease } from '../hooks/install'
 import type { Release } from '../hooks/install'
 import { RELEASE } from '../hooks/release'
+import { AS_NOT_APPLIED, AS_TOO_OLD, BAD_IDENTITY_NAME, IDENTITY_FAILED, NO_DEFAULT_IDENTITY, UNKNOWN_IDENTITY } from '../hooks/register'
 import { S } from '../hooks/shared'
 
 // Checkpoint G: the mod as a client of a stand-in daemon. Every hook here
@@ -830,6 +831,156 @@ test('join posts the ticket and never echoes it', async ($, on) => {
   expect(keyless(w.calls.find(c => c.path === '/v1/join')?.body)).toEqual({ ticket: 'TICKET-MARKER-J1' })
   expect(text.includes('MARKER-J1')).toBe(false)
   expect(w.value('room')?.role).toBe('guest')
+})
+
+// ---- Which identity: --as ------------------------------------------------------
+
+const IDENTITY_REFUSALS: [string, string][] = [
+  ['unknown_identity', UNKNOWN_IDENTITY],
+  ['no_identity', NO_DEFAULT_IDENTITY],
+  ['identity_failed', IDENTITY_FAILED],
+  ['bad_identity', BAD_IDENTITY_NAME],
+]
+
+const promptRow = (uuid: string, text: string) => ({
+  door: 'prompt',
+  origin: { kind: 'composer' },
+  uuid,
+  message: { type: 'user', role: 'user', content: [{ type: 'text', text }] },
+})
+
+for (const verb of ['share', 'join'] as const) {
+  for (const [code, sentence] of IDENTITY_REFUSALS) {
+    test(`${verb} --as refused by the daemon (${code}): the fixed sentence, no room, no pane, no capture`, async ($, on) => {
+      const w = world(on, TRUSTED)
+      w.d.routes[`POST /v1/${verb}`] = () => ({ status: 400, body: { error: { code, message: 'MARKER-DAEMON-MSG nobody-x1' } } })
+      await $.session.start(START)
+      const args = verb === 'share' ? 'share --as nobody-x1' : 'join TICKET-XYZ --as nobody-x1'
+      const text = await w.run($, args)
+      expect(text).toBe(sentence)
+      expect(text.includes('nobody-x1')).toBe(false)
+      expect(w.opened).toEqual([])
+      expect(w.value('link') ?? null).toBe(null)
+      expect(w.value('room') ?? null).toBe(null)
+      // Capture is not running: a prompt row posts nothing.
+      await $.session.append(promptRow('00000001-0000-4000-8000-000000000001', 'MARKER-AFTER-REFUSAL') as any)
+      await w.clock.settle()
+      expect(w.calls.some(c => c.path === '/v1/rows')).toBe(false)
+      // Mode off.
+      expect(await w.run($, 'lock')).toBe('not sharing')
+    })
+  }
+
+  test(`${verb} --as against a daemon that does not know it: the room is closed and nothing is shared or joined`, async ($, on) => {
+    const w = world(on, TRUSTED)
+    await $.session.start(START)
+    for (const [answerName, n] of [[undefined, 1], ['other', 2]] as const) {
+      w.d.routes[`POST /v1/${verb}`] = () => {
+        w.d.state = verb === 'share' ? { ...HOSTING } : { role: 'guest', state: 'connecting', cursor: 1, members: [], requests: [], exposure: [] }
+        return { status: verb === 'share' ? 200 : 202, body: { ticket: 'TICKET-ABC', ...(answerName ? { identity_name: answerName } : {}) } }
+      }
+      const text = await w.run($, verb === 'share' ? 'share --as work' : 'join TICKET-XYZ --as work')
+      expect(text).toBe(AS_TOO_OLD)
+      expect(w.calls.filter(c => c.path === '/v1/stop').length).toBe(n)
+      expect(w.opened).toEqual([])
+      expect(w.value('link') ?? null).toBe(null)
+      expect(await w.run($, 'lock')).toBe('not sharing')
+      w.d.state = { role: null, state: 'idle', cursor: 0 }
+    }
+  })
+}
+
+test('share --as work: the body names it; the answer and the pane name the daemon\'s identity', async ($, on) => {
+  const w = world(on, TRUSTED)
+  w.d.routes['POST /v1/share'] = () => {
+    w.d.state = { ...HOSTING, identity_name: 'work' }
+    return { status: 200, body: { ticket: 'TICKET-ABC', identity_name: 'work' } }
+  }
+  await $.session.start(START)
+  const text = await w.run($, 'share --as work')
+  await w.clock.settle()
+  const { grant_key: _k, ...body } = w.calls.find(c => c.path === '/v1/share')?.body ?? {}
+  expect(body).toEqual({ anchor: ANCHOR, as: 'work' })
+  expect(text).toContain('TICKET-ABC')
+  expect(text.endsWith('\nYou are sharing as the coroh identity work.')).toBe(true)
+  expect(w.value('room')?.identity).toBe('work')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+    expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe('identity work')
+    await ui.unmount()
+  }
+})
+
+test('plain share: the body has no as key', async ($, on) => {
+  const w = world(on, TRUSTED)
+  await shared($, w)
+  expect('as' in (w.calls.find(c => c.path === '/v1/share')?.body ?? {})).toBe(false)
+})
+
+for (const args of ['join TICKET-J2 --as work', 'join --as work TICKET-J2', 'join TICKET-J2 --as=work']) {
+  test(`${args}: the body carries the ticket intact and the identity; the answer names the daemon's identity`, async ($, on) => {
+    const w = world(on, TRUSTED)
+    w.d.routes['POST /v1/join'] = () => {
+      w.d.state = { role: 'guest', state: 'connecting', identity_name: 'work', cursor: 1, members: [], requests: [], exposure: [] }
+      return { status: 202, body: { state: 'connecting', identity_name: 'work' } }
+    }
+    await $.session.start(START)
+    const text = await w.run($, args)
+    const body = keyless(w.calls.find(c => c.path === '/v1/join')?.body)
+    expect(body).toEqual({ ticket: 'TICKET-J2', as: 'work' })
+    expect(text).toBe('asking to join as the coroh identity work: the coroh pane shows a pairing code to read to the host')
+    expect(text.includes('TICKET-J2')).toBe(false)
+    expect(w.value('room')?.identity).toBe('work')
+  })
+}
+
+for (const bad of ['a b', 'x'.repeat(40), 'work\nmore', '.dot', 5]) {
+  test(`a daemon identity name ${JSON.stringify(bad).slice(0, 20)} that is not a valid name is shown nowhere`, async ($, on) => {
+    const w = world(on, TRUSTED)
+    w.d.routes['POST /v1/share'] = () => {
+      w.d.state = { ...HOSTING, identity_name: bad }
+      return { status: 200, body: { ticket: 'TICKET-ABC', identity_name: bad } }
+    }
+    w.d.routes['POST /v1/join'] = () => {
+      w.d.state = { role: 'guest', state: 'connecting', identity_name: bad, cursor: 1, members: [], requests: [], exposure: [] }
+      return { status: 202, body: { state: 'connecting', identity_name: bad } }
+    }
+    await $.session.start(START)
+    const shareText = await w.run($, 'share')
+    await w.clock.settle()
+    expect(shareText.includes('coroh identity')).toBe(false)
+    expect(w.value('room')?.identity).toBe(undefined)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+    expect(t.some(x => x.startsWith('identity'))).toBe(false)
+    await ui.unmount()
+    await w.run($, 'stop')
+    w.d.state = { role: null, state: 'idle', cursor: 0 }
+    const joinText = await w.run($, 'join TICKET-XYZ')
+    expect(joinText).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+    expect(w.value('room')?.identity).toBe(undefined)
+  })
+}
+
+test('attach with another --as: the answer says --as was not applied, then names the room\'s identity', async ($, on) => {
+  const w = world(on, { ...TRUSTED, state: { ...HOSTING, identity_name: 'hana' } })
+  await $.session.start(START)
+  const text = await w.run($, 'share --as work')
+  expect(text.startsWith(`${AS_NOT_APPLIED} `)).toBe(true)
+  expect(text).toContain('TICKET-ABC')
+  expect(text.endsWith('\nYou are sharing as the coroh identity hana.')).toBe(true)
+  expect(w.calls.some(c => c.path === '/v1/share')).toBe(false)
+  // The same name: no such sentence.
+  expect((await w.run($, 'share --as hana')).startsWith(AS_NOT_APPLIED)).toBe(false)
+})
+
+test('attach as a guest with another --as: the answer says --as was not applied', async ($, on) => {
+  const w = world(on, { ...TRUSTED, state: { role: 'guest', state: 'joined', identity_name: 'hana', cursor: 4, members: [], requests: [], exposure: [] } })
+  await $.session.start(START)
+  const text = await w.run($, 'join TICKET-XYZ --as work')
+  expect(text.startsWith(`${AS_NOT_APPLIED} `)).toBe(true)
+  expect(w.calls.some(c => c.path === '/v1/join')).toBe(false)
 })
 
 // ---- Feed -----------------------------------------------------------------------

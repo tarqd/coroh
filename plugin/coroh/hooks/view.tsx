@@ -3,7 +3,8 @@
 // never sent to a model, so names and chat text may be shown here (never in
 // a command answer). The actions behind its buttons are in host.ts.
 //
-// Host, top to bottom: the state and binary lines; the standing exposure
+// Host, top to bottom: the state and binary lines; the identity line (the
+// name of this person's own identity the room runs as); the standing exposure
 // notices; capture health (rows not sent, and the standing line while
 // capture has stopped); the invite (the ticket in full and `Copy invite`);
 // waiting requests, each with `Reject`, above the pairing-code Input;
@@ -20,7 +21,7 @@
 // (`kick:<peer>`, `reject:<peer>`, `fwd:<seq>`, `port-stop:<port>`), never
 // a name; `fwd:` is only ever a chat line's `to Claude`.
 //
-// Guest (`drawGuest`), top to bottom: the state and binary lines; the fixed
+// Guest (`drawGuest`), top to bottom: the state, binary and identity lines; the fixed
 // notice of whose session this is, once the host's name is known; by state:
 // `asking to join`, the pairing code to read to the host, the join-code
 // Input, the host session's status and whether tool results are shared
@@ -34,7 +35,8 @@
 // an Open naming the local port it will take, `port-open:<port>`, or once
 // open its counts, both links (named first, plain second) each with Copy,
 // and Close, `port-close:<port>`), or
-// the sentence for why the room ended (the daemon's detail beside it);
+// the sentence for why the room ended (a denial's chosen by the daemon's
+// code; the daemon's fixed detail beside it for `failed` only);
 // once `/coroh worktree` moved the session, where it works now (after the
 // room ended too: the session stays there), that the person's own shell and
 // the Changes panel may not have followed, the `cd` command with `Copy cd
@@ -118,6 +120,42 @@ export const ENDED_SENTENCES: Readonly<Record<string, string>> = {
 }
 export const ENDED_OTHER = 'The room ended.'
 
+/** Why the host did not let a guest in, by the guest daemon's code (`ended.code`). */
+export const DENIED_SENTENCES: Readonly<Record<string, string>> = {
+  same_identity:
+    'The host did not let you in: this room is hosted by the same coroh identity you joined with. ' +
+    'Join as another identity: /coroh join <ticket> --as <name> (in a terminal, coroh id new <name> makes one).',
+  wrong_code: 'The host did not let you in: the join code was not accepted. Ask the host for the current code, then join again.',
+  locked: 'The host did not let you in: the room is locked. Ask the host to unlock it, then join again.',
+  kicked: 'The host did not let you in: you were removed from this room earlier and cannot come back to it.',
+  proto_mismatch: 'The host did not let you in: it runs another version of the coroh protocol. Both sides need the same coroh version.',
+  rate_limited: 'The host did not let you in: too many join attempts right now. Wait a minute, then join again.',
+  request_timeout: 'The host did not let you in in time. Ask them to be ready, then join again.',
+  requests_full: 'The host has too many join requests waiting. Join again in a moment.',
+  rejected: 'The host turned down your request to join.',
+  no_bots: 'The host did not let you in: this identity is a bot, and bots cannot join a shared Claude session.',
+  identity_proof: 'The host did not let you in: it could not verify your coroh identity.',
+  other: 'The host did not let you in.',
+}
+
+/** The proto sentence with both numbers (integers the daemon parsed and range-checked). */
+export function protoSentence(host: number, own: number): string {
+  return `The host did not let you in: it runs another version of the coroh protocol (host ${host}, this side ${own}). Both sides need the same coroh version.`
+}
+
+/** The pane's sentence for why a guest's room ended. */
+export function endedSentence(ended: CorohRoomView['ended']): string {
+  const own = (table: Readonly<Record<string, string>>, k: string | undefined) => (k !== undefined && Object.hasOwn(table, k) ? table[k] : undefined)
+  if (!ended) return ENDED_OTHER
+  if (ended.reason === 'denied') {
+    if (ended.code === 'proto_mismatch' && ended.hostProto !== undefined && ended.ownProto !== undefined) {
+      return protoSentence(ended.hostProto, ended.ownProto)
+    }
+    return own(DENIED_SENTENCES, ended.code) ?? DENIED_SENTENCES.other ?? ENDED_OTHER
+  }
+  return own(ENDED_SENTENCES, ended.reason) ?? ENDED_OTHER
+}
+
 /** The fixed notice of whose session a guest watches. */
 export function watching(host: string): string {
   return `You are watching ${host}'s Claude Code session. Chat goes to people, not to Claude. Only ${host} can send to their Claude.`
@@ -168,6 +206,7 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
     <Box flexDirection="column">
       <Text bold>coroh · {status}</Text>
       <Text dimColor>binary {view.bin}</Text>
+      {view.identity ? <Text dimColor>identity {view.identity}</Text> : null}
       {view.exposure.map(x => (
         <Text color="warning">! {x.text}</Text>
       ))}
@@ -601,6 +640,7 @@ function drawGuest(
     <Box flexDirection="column">
       <Text bold>coroh · {status}</Text>
       <Text dimColor>binary {view.bin}</Text>
+      {view.identity ? <Text dimColor>identity {view.identity}</Text> : null}
       {host ? <Text>{watching(host)}</Text> : null}
       {view.notice ? <Text dimColor>{view.notice}</Text> : null}
       {view.state === 'connecting' ? <Text>asking to join</Text> : null}
@@ -625,8 +665,8 @@ function drawGuest(
       {ws?.moved ? drawWorktree($, e, ws.moved, view.state === 'ended') : null}
       {view.state === 'ended' ? (
         <Box flexDirection="column">
-          <Text color="warning">{(ended && ENDED_SENTENCES[ended.reason]) || ENDED_OTHER}</Text>
-          {ended?.detail ? <Text dimColor>{ended.detail}</Text> : null}
+          <Text color="warning">{endedSentence(ended)}</Text>
+          {ended?.reason === 'failed' && ended.detail ? <Text dimColor>{ended.detail}</Text> : null}
         </Box>
       ) : null}
       {view.members.length ? (

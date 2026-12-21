@@ -166,6 +166,9 @@ pub(crate) struct HostCtl {
     pub ticket: String,
     pub me: EndpointId,
     pub identity: IdentityId,
+    /// The name of this person's own identity the room runs as (an
+    /// identity label: own-machine, strict charset).
+    pub identity_name: Arc<str>,
     pub mirror: Arc<Mutex<Mirror>>,
     pub chat: Arc<Mutex<ChatStore>>,
     /// The share point the client gave `POST /v1/share` (opaque: the
@@ -218,12 +221,15 @@ pub(crate) struct HostRole {
     head_poll: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// Open the room: the default identity, approval, `CoClaude`, with the
-/// repository the share named and its grant key ([`HostCtl::grant_key`]),
-/// each guest's outbound byte budget and the forward streams' time bounds.
-/// `on_end` is called if the room loop ends by itself.
+/// Open the room as `me_id` (the share route picked it: `as`, else the
+/// default identity): approval, `CoClaude`, with the repository the share
+/// named and its grant key ([`HostCtl::grant_key`]), each guest's outbound
+/// byte budget and the forward streams' time bounds. `on_end` is called if
+/// the room loop ends by itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start(
     feed: Arc<Feed>,
+    me_id: identity::Identity,
     name: Option<String>,
     anchor: Option<String>,
     no_relay: bool,
@@ -231,8 +237,8 @@ pub(crate) async fn start(
     (code, grant_key): (Code, Option<String>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
-    let me_id = identity::resolve(None, None)?;
     let identity = me_id.id();
+    let identity_name = me_id.name.clone();
     let host_name = name.unwrap_or_else(|| me_id.display.clone());
     let known: HashMap<IdentityId, KnownPeer> = identity::peers()?
         .into_iter()
@@ -269,15 +275,16 @@ pub(crate) async fn start(
         fwd_notify: Some(forward_host::notifier(feed.clone())),
     })
     .await?;
-    attach(feed, handle, identity, anchor, (code, grant_key), on_end).await
+    attach(feed, handle, (identity, identity_name), anchor, (code, grant_key), on_end).await
 }
 
 /// The rest of [`start`] once the room is open: the mirror, the pump and
-/// the HEAD poll around `handle`, a room hosted by `identity`.
+/// the HEAD poll around `handle`, a room hosted by `identity` (saved here
+/// as `identity_name`).
 pub(crate) async fn attach(
     feed: Arc<Feed>,
     mut handle: HostHandle,
-    identity: IdentityId,
+    (identity, identity_name): (IdentityId, String),
     anchor: Option<String>,
     (code, grant_key): (Code, Option<String>),
     on_end: impl FnOnce() + Send + 'static,
@@ -314,6 +321,7 @@ pub(crate) async fn attach(
         ticket: handle.ticket.clone(),
         me: handle.me,
         identity,
+        identity_name: Arc::from(identity_name),
         mirror: mirror.clone(),
         chat: chat.clone(),
         anchor,

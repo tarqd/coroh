@@ -29,7 +29,7 @@ import { guestEnded, guestJoined } from './guest'
 import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
-import { KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import { DENY_CODES, KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
 
@@ -343,12 +343,29 @@ function chatLine(v: any): CorohChatLine | undefined {
   }
 }
 
-/** A guest's `ended` from /v1/state: the reason, and the detail when there is one. */
+/** A protocol version as the daemon parsed it: an integer 1 to 65535. */
+const proto = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 65535
+
+/**
+ * A guest's `ended` from /v1/state: the reason; the daemon's fixed detail
+ * for `failed` only; for `denied`, the code from the closed list (else
+ * `other`) and, for `proto_mismatch`, both versions when both are in range.
+ * An older daemon's detail for any other reason (the host's words) is
+ * dropped.
+ */
 export function endedOf(v: any): CorohRoomView['ended'] {
   const reason = str(v?.reason, 32)
   if (!reason) return undefined
-  const detail = str(v?.detail, 300)
-  return detail ? { reason, detail } : { reason }
+  if (reason === 'failed') {
+    const detail = str(v?.detail, 300)
+    return detail ? { reason, detail } : { reason }
+  }
+  if (reason !== 'denied') return { reason }
+  const code = DENY_CODES.includes(v?.code) ? (v.code as string) : 'other'
+  if (code === 'proto_mismatch' && proto(v?.host_proto) && proto(v?.own_proto)) {
+    return { reason, code, hostProto: v.host_proto, ownProto: v.own_proto }
+  }
+  return { reason, code }
 }
 
 /**
@@ -372,6 +389,10 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   const guestPorts = guest && st?.state !== 'ended' ? guestPortsOf(st?.ports) : undefined
   const canOpenPorts = guest && st?.state === 'joined' && typeof st?.can_open_ports === 'boolean' ? st.can_open_ports : undefined
   const ended = guest ? endedOf(st?.ended) : undefined
+  // This person's own identity's name (the daemon's, checked here again);
+  // a state with none keeps the one the view of the same role had.
+  const keptIdentity = st?.identity_name == null && kept?.role === (guest ? 'guest' : 'host') ? kept.identity : undefined
+  const identity = isIdentityName(st?.identity_name) ? st.identity_name : isIdentityName(keptIdentity) ? keptIdentity : undefined
   return {
     role: guest ? 'guest' : 'host',
     state: str(st?.state, 16),
@@ -386,6 +407,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     },
     exposure: Array.isArray(st?.exposure) ? st.exposure.map(exposure) : [],
     bin,
+    ...(identity ? { identity } : {}),
     ...(join ? { join } : {}),
     ...(notice ? { notice } : {}),
     ...(capture ? { capture } : {}),

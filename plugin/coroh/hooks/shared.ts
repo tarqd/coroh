@@ -57,6 +57,30 @@ export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorks
 
 /** The pane's id. */
 export const PANE = 'coroh'
+/**
+ * What a guest's own daemon may say about a refused join (`ended.code`): a
+ * closed set; any other value is `other`.
+ */
+export const DENY_CODES: readonly string[] = [
+  'same_identity',
+  'wrong_code',
+  'locked',
+  'kicked',
+  'proto_mismatch',
+  'rate_limited',
+  'request_timeout',
+  'requests_full',
+  'rejected',
+  'no_bots',
+  'identity_proof',
+  'other',
+]
+/** A coroh identity name, as the daemon checks it (`valid_label`). */
+export const IDENTITY_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$/
+/** Whether `v` is a coroh identity name. */
+export function isIdentityName(v: unknown): v is string {
+  return typeof v === 'string' && IDENTITY_NAME.test(v)
+}
 /** Lines of chat and rows kept for drawing. */
 export const KEEP = 300
 /**

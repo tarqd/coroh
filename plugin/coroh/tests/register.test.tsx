@@ -37,7 +37,7 @@ function engine(on: On, env: Record<string, string> = {}) {
 const ANSWERS = [
   'not sharing (COROH-ANSWER-7Q)',
   'use the chat box in the coroh pane',
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install',
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install',
   'coroh is not installed: set COROH_BIN to a coroh binary',
   'coroh could not find its data folder; nothing was run',
 ]
@@ -128,6 +128,50 @@ test('/coroh clone is person-only; /coroh clone cancel runs from any origin; nei
     const usage = await run('clone now MARKER-T3', origin)
     expect(usage.text).toBe('usage: /coroh clone (asks first, then a second /coroh clone makes the copy) | /coroh clone cancel')
     expect(usage.text?.includes('MARKER-T3')).toBe(false)
+  }
+  expect(eng.fetches).toEqual([])
+  expect(eng.runs).toEqual([])
+})
+
+// `--as <name>`: the name and the words are checked before anything runs; a
+// refusal starts no process and makes no request, and never repeats the name.
+const SHARE_USAGE = 'usage: /coroh share [--as <identity>]'
+const JOIN_USAGE = 'usage: /coroh join <ticket> [--as <identity>]'
+const BAD_IDENTITY_NAME =
+  'that is not a coroh identity name (1 to 32 letters, digits, ".", "_" or "-", not starting with "." or "-"); nothing was done'
+const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
+
+test('--as: a bad name, a bad word or a missing ticket answers a fixed line and runs nothing', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const run = async (args: string) => {
+    const out = await $.command.run({ command: 'coroh', args, ...CMD })
+    expect(out.isTextDisplayOnly).toBe(true)
+    expect(out.context).toBe(undefined)
+    return out.text ?? ''
+  }
+  const long = 'a'.repeat(33)
+  for (const args of ['share --as bad/name', 'share --as .x', `share --as ${long}`, 'share --as=-x', 'join t --as bad/name', `join --as ${long} t`]) {
+    expect(await run(args)).toBe(BAD_IDENTITY_NAME)
+  }
+  for (const args of ['share --as', 'share extra', 'share --as a --as b', 'share --other', 'share --as=', 'share --as a b']) {
+    expect(await run(args)).toBe(SHARE_USAGE)
+  }
+  for (const args of ['join', 'join t1 t2', 'join --as a', 'join t --as', 'join t --as a --as b', 'join t --other', 'join --as=']) {
+    expect(await run(args)).toBe(JOIN_USAGE)
+  }
+  expect(eng.fetches).toEqual([])
+  expect(eng.runs).toEqual([])
+})
+
+test('--as adds no exemption: share and join with --as stay person-only', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  for (const origin of [{ kind: 'channel', server: 's' }, { kind: 'peer' }, { kind: '' }]) {
+    for (const args of ['share --as work', 'join t --as work', 'join --as=work t']) {
+      const out = await $.command.run({ command: 'coroh', args, ...CMD, origin: origin as any })
+      expect(out.text).toBe(FROM_PERSON_ONLY)
+    }
   }
   expect(eng.fetches).toEqual([])
   expect(eng.runs).toEqual([])

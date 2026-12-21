@@ -246,8 +246,10 @@ pub(crate) use coroh_proto::text::{clean_line as sanitize_text, clean_multiline 
 
 pub mod code;
 pub mod delivery;
+pub mod deny;
 
 pub use code::{JoinCode, PairCode};
+pub use deny::{DenyCode, DenyReason};
 
 /// Max characters kept from a guest's Hello name (before any
 /// [`RESERVED_NAME_SUFFIX`]).
@@ -275,8 +277,6 @@ pub const ROW_LOG_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BACKLOG: usize = 500;
 /// Most summed row text bytes sent to a joiner (the newest rows win).
 pub const ROW_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
-/// Said to a bot asking to join a `CoClaude` room.
-const NO_BOTS: &str = "bots can't join a shared Claude session";
 
 /// `/help` for guests (one notice per line).
 const GUEST_HELP: &str = "\
@@ -312,9 +312,6 @@ pub const REQUEST_TTL_MS: u64 = 5 * 60_000;
 pub const REQUEST_RATE_MAX: usize = 10;
 /// Approval rooms: the request limiter's window.
 pub const REQUEST_RATE_WINDOW_MS: u64 = 60_000;
-/// Said for a Hello without a code in a room that needs one (sent as
-/// `HostMsg::NeedCode`, not `Denied`, and not counted as a wrong code).
-const NEED_CODE: &str = "this room needs a join code";
 /// Prune idle rate buckets of absent peers once the map reaches this size.
 const BUCKET_PRUNE_AT: usize = 4096;
 
@@ -985,26 +982,26 @@ impl Room {
         code: Option<&str>,
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
-    ) -> Option<String> {
+    ) -> Option<Refusal> {
         if proto != PROTO_VERSION {
-            return Some(format!("protocol version mismatch (host {PROTO_VERSION}, you {proto})"));
+            return Some(Refusal::Deny(DenyReason::ProtoMismatch { host: PROTO_VERSION, you: proto }));
         }
         let Some(identity) = identity else {
-            return Some("your identity proof doesn't check out".into());
+            return Some(Refusal::Deny(DenyReason::IdentityProof));
         };
         if self.kicked.contains(&identity) {
-            return Some("you were kicked from this room".into());
+            return Some(Refusal::Deny(DenyReason::Kicked));
         }
         if *peer == self.cfg.host || identity == self.cfg.host_key.identity() {
-            return Some("that identity is hosting this room".into());
+            return Some(Refusal::Deny(DenyReason::SameIdentity));
         }
         if self.locked {
-            return Some("the room is locked; no new guests right now".into());
+            return Some(Refusal::Deny(DenyReason::Locked));
         }
         if !self.cfg.allow.contains(&identity)
-            && let Some(reason) = self.check_code(code, now_ms, fx)
+            && let Some(refusal) = self.check_code(code, now_ms, fx)
         {
-            return Some(reason);
+            return Some(refusal);
         }
         None
     }
@@ -1024,22 +1021,22 @@ impl Room {
         let proven = proof.verify(&peer, &self.cfg.host);
         let reason = self.deny_reason(&peer, proven.map(|p| p.0), proto, code, now_ms, fx).or_else(|| {
             let identity = proven.expect("deny_reason checked it").0;
-            (!self.bucket(identity, now_ms).take(now_ms))
-                .then(|| "joining too fast; try again in a few seconds".to_string())
+            (!self.bucket(identity, now_ms).take(now_ms)).then_some(Refusal::Deny(DenyReason::JoiningTooFast))
         });
-        if let Some(reason) = reason {
-            let msg = if reason == NEED_CODE { HostMsg::NeedCode } else { HostMsg::Denied { reason } };
-            fx.push(Effect::SendTo(Target::Peer(peer), msg));
-            fx.push(Effect::Disconnect(peer));
-            return;
+        match reason {
+            Some(Refusal::NeedCode) => {
+                fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::NeedCode));
+                fx.push(Effect::Disconnect(peer));
+                return;
+            }
+            Some(Refusal::Deny(why)) => return Self::deny(fx, peer, why),
+            None => {}
         }
         let (identity, claimed) = proven.expect("deny_reason checked it");
         let known = self.cfg.known.get(&identity);
         let kind = known.and_then(|k| k.kind).unwrap_or(claimed);
         if self.cfg.kind == RoomKind::CoClaude && kind == Kind::Bot {
-            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: NO_BOTS.into() }));
-            fx.push(Effect::Disconnect(peer));
-            return;
+            return Self::deny(fx, peer, DenyReason::NoBots);
         }
         let name = match known {
             Some(k) => k.label.clone(),
@@ -1273,15 +1270,12 @@ impl Room {
             self.request_times.pop_front();
         }
         if self.request_times.len() >= REQUEST_RATE_MAX {
-            let reason = "too many people are asking to join right now; try again in a minute".to_string();
-            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason }));
-            fx.push(Effect::Disconnect(peer));
-            return;
+            return Self::deny(fx, peer, DenyReason::RequestsRate);
         }
         self.request_times.push_back(now_ms);
         if self.requests.len() >= MAX_REQUESTS {
             let oldest = self.requests[0].peer;
-            self.drop_request(oldest, Some("the host has too many join requests waiting; try again"), fx);
+            self.drop_request(oldest, Some(DenyReason::RequestsFull), fx);
         }
         let code = loop {
             let c = PairCode::random();
@@ -1298,23 +1292,28 @@ impl Room {
     }
 
     /// Remove `peer`'s request, if any; with a reason, tell it and hang up.
-    fn drop_request(&mut self, peer: EndpointId, reason: Option<&str>, fx: &mut Vec<Effect>) {
+    fn drop_request(&mut self, peer: EndpointId, reason: Option<DenyReason>, fx: &mut Vec<Effect>) {
         let Some(pos) = self.requests.iter().position(|r| r.peer == peer) else {
             return;
         };
         self.requests.remove(pos);
-        if let Some(reason) = reason {
-            fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: reason.into() }));
-            fx.push(Effect::Disconnect(peer));
+        if let Some(why) = reason {
+            Self::deny(fx, peer, why);
         }
         self.send_requests(fx);
+    }
+
+    /// Refuse `peer` and hang up: the one place a refusal is sent.
+    fn deny(fx: &mut Vec<Effect>, peer: EndpointId, why: DenyReason) {
+        fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::Denied { reason: why.text() }));
+        fx.push(Effect::Disconnect(peer));
     }
 
     fn expire_requests(&mut self, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         let old: Vec<EndpointId> =
             self.requests.iter().filter(|r| now_ms.saturating_sub(r.at) >= REQUEST_TTL_MS).map(|r| r.peer).collect();
         for peer in old {
-            self.drop_request(peer, Some("the host didn't let you in in time; ask them and try again"), fx);
+            self.drop_request(peer, Some(DenyReason::RequestTimeout), fx);
         }
     }
 
@@ -1396,7 +1395,7 @@ impl Room {
             Self::notice(fx, Target::Host, format!("no one waiting matches {}", peer.short()));
             return Err(HostActionError::NoSuchRequest);
         };
-        self.drop_request(peer, Some("the host turned down your request"), fx);
+        self.drop_request(peer, Some(DenyReason::Rejected), fx);
         Self::notice(fx, Target::Host, format!("turned {name} away"));
         Ok(())
     }
@@ -1493,11 +1492,11 @@ impl Room {
 
     // ---- join codes -----------------------------------------------------
 
-    fn check_code(&mut self, input: Option<&str>, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> Option<String> {
+    fn check_code(&mut self, input: Option<&str>, now_ms: TimestampMs, fx: &mut Vec<Effect>) -> Option<Refusal> {
         let code = match &self.code {
             CodeState::Open => return None,
             CodeState::Rotating => {
-                return Some("the join code is changing; ask the host for the new code".into());
+                return Some(Refusal::Deny(DenyReason::CodeChanging));
             }
             CodeState::Active(c) => c,
         };
@@ -1505,10 +1504,10 @@ impl Room {
             self.code_fails.pop_front();
         }
         if self.code_fails.len() >= CODE_FAIL_MAX {
-            return Some("too many wrong join codes recently; try again in a minute".into());
+            return Some(Refusal::Deny(DenyReason::CodeFailsMax));
         }
         let Some(input) = input else {
-            return Some(NEED_CODE.into());
+            return Some(Refusal::NeedCode);
         };
         if code.matches(input) {
             return None;
@@ -1524,7 +1523,7 @@ impl Room {
                 ),
             );
         }
-        Some("wrong join code".into())
+        Some(Refusal::Deny(DenyReason::WrongCode))
     }
 
     /// Invalidate the current code now and ask the integration layer for a
@@ -1768,7 +1767,7 @@ impl Room {
         self.locked = want;
         if want {
             for peer in self.requests.iter().map(|r| r.peer).collect::<Vec<_>>() {
-                self.drop_request(peer, Some("the room is locked; no new guests right now"), fx);
+                self.drop_request(peer, Some(DenyReason::Locked), fx);
             }
         }
         let text = match (want, self.cfg.approve) {
@@ -1847,6 +1846,15 @@ impl Room {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+/// Why a Hello is not let in.
+enum Refusal {
+    /// The room needs a join code and the Hello had none (sent as
+    /// `HostMsg::NeedCode`; not counted as a wrong code).
+    NeedCode,
+    /// Refused, with this reason.
+    Deny(DenyReason),
+}
 
 /// [`sanitize_text`] minus the label delimiters `[ ] ( ) : "`.
 pub(crate) fn clean_name(raw: &str) -> String {

@@ -6,8 +6,12 @@
 //! guest-side hardening; [`crate::guest`] checks the frames themselves):
 //! - host-chosen short strings are [`clean_line`]d and capped before they
 //!   enter state or the feed: names at [`MAX_NAME_CHARS`], the pairing code
-//!   at [`CODE_MAX_CHARS`], notices and kick or deny reasons at
-//!   [`SHORT_MAX_CHARS`]; chat text is cleaned like any chat line;
+//!   at [`CODE_MAX_CHARS`], notices at [`SHORT_MAX_CHARS`]; chat text is
+//!   cleaned like any chat line;
+//! - a refusal's reason (`Denied`) is classified against the room's own
+//!   texts ([`coroh_room::deny`]) and only the code is kept (`ended.code`,
+//!   with the parsed numbers for a protocol mismatch); a kick's reason is
+//!   dropped. Neither text is kept in state, put on the feed or logged;
 //! - chat entries keep the `verified` flag [`crate::guest`]'s checker gave
 //!   them; an unverified line is delivered, flagged;
 //! - a failure is reported with a fixed sentence
@@ -44,7 +48,7 @@ use std::time::Duration;
 use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_chat, clean_line};
 use coroh_proto::{ChatEntry, ChatKind, CodeGrant, EndpointId, IdentityId, Member, Oid, Role, RoomKind, SessionInfo};
-use coroh_room::{MAX_LINE_CHARS, MAX_NAME_CHARS};
+use coroh_room::{DenyCode, MAX_LINE_CHARS, MAX_NAME_CHARS};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -55,11 +59,11 @@ use super::host_role::{grant_json, member_json};
 use super::http::session_json;
 use super::store::{ChatStore, RowStore, row_json};
 use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
-use crate::identity;
+use crate::identity::Identity;
 
 /// Longest pairing code kept, in characters.
 pub(crate) const CODE_MAX_CHARS: usize = 16;
-/// Longest notice, kick or deny reason kept, in characters.
+/// Longest notice kept, in characters.
 pub(crate) const SHORT_MAX_CHARS: usize = 200;
 
 /// Where the guest is.
@@ -102,9 +106,8 @@ pub(crate) struct GuestMirror {
     pub members: Vec<Member>,
     pub chat_seq: u64,
     pub session: SessionInfo,
-    /// Why it ended, and a detail (a fixed sentence, or a cleaned and capped
-    /// deny or kick reason).
-    pub ended: Option<(String, Option<String>)>,
+    /// Why it ended.
+    pub ended: Option<Ended>,
     /// The daemon is ending: a connection made now leaves at once.
     pub leaving: bool,
     /// What the host shares of its code, as its last `Code` frame said
@@ -121,6 +124,16 @@ pub(crate) struct GuestMirror {
     /// What the room's refs name: the host commit, its snapshot, and when
     /// this role fetched them (`None`: left by an earlier session).
     pub fetched: Option<(Oid, Option<Oid>, Option<u64>)>,
+}
+
+/// Why a guest role ended: no host-written text in it.
+#[derive(Debug)]
+pub(crate) struct Ended {
+    pub reason: String,
+    /// A fixed sentence, for `failed` only.
+    pub detail: Option<&'static str>,
+    /// For `denied`: the refusal's code ([`DenyCode::classify`]).
+    pub deny: Option<DenyCode>,
 }
 
 /// The host's code grant and, while `commits` is on, its HEAD and cleaned
@@ -176,6 +189,9 @@ impl GuestRepo {
 pub(crate) struct GuestCtl {
     /// The room's endpoint (from the ticket).
     pub room: EndpointId,
+    /// The name of this person's own identity the join runs as (an
+    /// identity label: own-machine, strict charset).
+    pub identity_name: Arc<str>,
     pub mirror: Arc<Mutex<GuestMirror>>,
     pub chat: Arc<Mutex<ChatStore>>,
     pub rows: Arc<Mutex<RowStore>>,
@@ -236,6 +252,7 @@ impl GuestCtl {
         json!({
             "role": "guest",
             "state": m.state.as_str(),
+            "identity_name": &*self.identity_name,
             "room": m.kind.map(|k| json!({ "kind": kind_str(k), "locked": m.locked })),
             "me": m.me.map(|p| hex::encode(p.0)),
             "host": joined.then(|| json!({
@@ -269,15 +286,27 @@ impl GuestCtl {
                 "job": job,
                 "clone": clone,
             },
-            "ended": m.ended.as_ref().map(|(reason, detail)| {
-                let mut v = json!({ "reason": reason });
-                if let Some(d) = detail {
-                    v["detail"] = json!(d);
-                }
-                v
-            }),
+            "ended": m.ended.as_ref().map(ended_json),
         })
     }
+}
+
+/// `ended` in a guest's `/v1/state`: the reason, a fixed detail for
+/// `failed`, and for `denied` the code (with both protocol numbers for a
+/// mismatch: the host's as parsed, and this build's).
+fn ended_json(e: &Ended) -> Value {
+    let mut v = json!({ "reason": e.reason });
+    if let Some(d) = e.detail {
+        v["detail"] = json!(d);
+    }
+    if let Some(code) = e.deny {
+        v["code"] = json!(code.as_str());
+        if let DenyCode::ProtoMismatch { host } = code {
+            v["host_proto"] = json!(host);
+            v["own_proto"] = json!(coroh_proto::PROTO_VERSION);
+        }
+    }
+    v
 }
 
 /// The running guest role.
@@ -287,13 +316,15 @@ pub(crate) struct GuestRole {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Become a guest of the room `ticket` names: state `connecting` now, the
+/// Become a guest of the room `ticket` names, as `me_id` (the join route
+/// picked it: `as`, else the default identity): state `connecting` now, the
 /// dial and everything after in a task of its own. `on_end` is called if
 /// the role ends by itself (refused, kicked, the host closing, a failure).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     feed: Arc<Feed>,
     ticket: CorohTicket,
+    me_id: Identity,
     name: Option<String>,
     no_relay: bool,
     repo: GuestRepo,
@@ -304,6 +335,7 @@ pub(crate) fn start(
     let conn: Arc<Mutex<Option<iroh::endpoint::Connection>>> = Default::default();
     let ctl = GuestCtl {
         room: EndpointId(*ticket.addr.id.as_bytes()),
+        identity_name: Arc::from(me_id.name.as_str()),
         mirror: Default::default(),
         chat: Default::default(),
         rows: Default::default(),
@@ -317,7 +349,7 @@ pub(crate) fn start(
         join_key: join_key.map(Arc::from),
         last_ports: Default::default(),
     };
-    let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, name, no_relay, on_end));
+    let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, me_id, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
 }
 
@@ -328,7 +360,7 @@ impl GuestRole {
     pub async fn end(&mut self, reason: &str) {
         self.ctl.mirror.lock().unwrap().leaving = true;
         let cmd = self.ctl.cmd.lock().unwrap().take();
-        finish(&self.ctl, &self.feed, reason, None);
+        finish(&self.ctl, &self.feed, reason, None, None);
         let wait = match cmd {
             Some(tx) => {
                 let _ = tx.send(GuestCmd::Leave).await;
@@ -351,17 +383,17 @@ impl GuestRole {
     }
 }
 
-/// End the role once: state `ended`, the reason kept, the `ended` event on
-/// the feed, the connection's command sender dropped. `false` if it had
-/// already ended.
-fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<String>) -> bool {
+/// End the role once: state `ended`, the reason kept (with a fixed detail,
+/// or a refusal's code), the `ended` event on the feed, the connection's
+/// command sender dropped. `false` if it had already ended.
+fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<&'static str>, deny: Option<DenyCode>) -> bool {
     {
         let mut m = ctl.mirror.lock().unwrap();
         if m.ended.is_some() {
             return false;
         }
         m.state = GuestState::Ended;
-        m.ended = Some((reason.to_string(), detail));
+        m.ended = Some(Ended { reason: reason.to_string(), detail, deny });
         m.join = None;
         m.members.clear();
         m.code = HostCode::default();
@@ -382,24 +414,17 @@ async fn run(
     ctl: GuestCtl,
     feed: Arc<Feed>,
     ticket: CorohTicket,
+    me_id: Identity,
     name: Option<String>,
     no_relay: bool,
     on_end: impl FnOnce() + Send + 'static,
 ) {
     let mut on_end = Some(on_end);
-    let mut end = |reason: &str, detail: Option<&str>| {
-        if finish(&ctl, &feed, reason, detail.map(str::to_string))
+    let mut end = |e: End| {
+        if finish(&ctl, &feed, e.reason, e.detail, e.deny)
             && let Some(f) = on_end.take()
         {
             f();
-        }
-    };
-    let me_id = match identity::resolve(None, None) {
-        Ok(i) => i,
-        Err(e) => {
-            tracing::warn!("guest: no identity: {e:#}");
-            end("failed", Some("couldn't load this person's coroh identity"));
-            return;
         }
     };
     let name = name.unwrap_or_else(|| me_id.display.clone());
@@ -408,7 +433,7 @@ async fn run(
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("guest: dial failed: {e:#}");
-                end("failed", Some("couldn't reach the host"));
+                end(End::failed("couldn't reach the host"));
                 return;
             }
         };
@@ -424,12 +449,29 @@ async fn run(
     loop {
         let ev = events.recv().await;
         let over = matches!(ev, None | Some(GuestEvent::Closed(_)));
-        if let Some((reason, detail)) = pump.on(ev) {
-            end(reason, detail.as_deref());
+        if let Some(e) = pump.on(ev) {
+            end(e);
         }
         if over {
             break;
         }
+    }
+}
+
+/// How [`Pump::on`] ends the role.
+struct End {
+    reason: &'static str,
+    detail: Option<&'static str>,
+    deny: Option<DenyCode>,
+}
+
+impl End {
+    fn plain(reason: &'static str) -> End {
+        End { reason, detail: None, deny: None }
+    }
+
+    fn failed(detail: &'static str) -> End {
+        End { reason: "failed", detail: Some(detail), deny: None }
     }
 }
 
@@ -439,9 +481,8 @@ struct Pump<'a> {
 }
 
 impl Pump<'_> {
-    /// Apply one event; `Some` when it ends the role (with the reason and
-    /// a detail).
-    fn on(&self, ev: Option<GuestEvent>) -> Option<(&'static str, Option<String>)> {
+    /// Apply one event; `Some` when it ends the role.
+    fn on(&self, ev: Option<GuestEvent>) -> Option<End> {
         let ev = match ev {
             // The connection task is gone without a word: a clean end.
             None => GuestEvent::Closed(None),
@@ -561,22 +602,24 @@ impl Pump<'_> {
                     predict_soon(self.ctl, self.feed);
                 }
             }
-            GuestEvent::Kicked(reason) => {
-                let reason = short(&reason, SHORT_MAX_CHARS);
-                self.feed.push(event("kicked", json!({ "reason": reason })));
-                return Some(("kicked", Some(reason).filter(|r| !r.is_empty())));
+            // The host's words are dropped here: not kept, not on the
+            // feed, not logged.
+            GuestEvent::Kicked(_) => {
+                self.feed.push(event("kicked", json!({})));
+                return Some(End::plain("kicked"));
             }
             GuestEvent::Denied(reason) => {
-                let reason = short(&reason, SHORT_MAX_CHARS);
-                return Some(("denied", Some(reason).filter(|r| !r.is_empty())));
+                let code = DenyCode::classify(&reason, coroh_proto::PROTO_VERSION);
+                tracing::info!(code = code.as_str(), "guest: join refused");
+                return Some(End { reason: "denied", detail: None, deny: Some(code) });
             }
             GuestEvent::Closed(None) => {
                 let left = self.ctl.mirror.lock().unwrap().leaving;
-                return Some((if left { "left" } else { "host_closed" }, None));
+                return Some(End::plain(if left { "left" } else { "host_closed" }));
             }
             GuestEvent::Closed(Some(f)) => {
                 tracing::warn!("guest: connection failed: {}", f.msg);
-                return Some(("failed", Some(f.kind.detail().into())));
+                return Some(End::failed(f.kind.detail()));
             }
         }
         None
