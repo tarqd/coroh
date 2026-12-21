@@ -6,7 +6,9 @@ on Claude Code 2.1.353, with the desktop checklist
 release still to do (results in `DESIGN.md` §9); Phase 3 built and tested
 the same way, with its desktop checklist
 ([phase3-desktop-checklist.md](phase3-desktop-checklist.md)) still to do;
-Phase 4 proposed.
+Phase 4 built and tested the same way (loopback, one Mac), with its hand
+checklist ([phase4-desktop-checklist.md](phase4-desktop-checklist.md)) still
+to do.
 Claims about the Claude Code mod API came from reading the
 generated types for 2.1.353; the ones the design depends on were checked by
 the [Phase 0](#phase-0-probes) probes.
@@ -46,7 +48,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | Guest workspace | A coroh-made git worktree the guest's session moves into. Writable; it is the guest's own. |
 | Where a guest may join from | Anywhere (as built). A session in a different repo, or in none, joins and chats; it cannot fetch commits. |
 | Git implementation | `gix` in the daemon, with our own small "have / want" exchange. No dependency on a git binary. |
-| Port forwarding | Explicit per port, raw TCP over iroh, shown to the guest as `<port>.<room>.coroh.localhost`. |
+| Port forwarding | Explicit per port, raw TCP over iroh, shown to the guest as `<port>.<host8>.coroh.localhost` (display only). |
 | Socket writer | The `ClaudeSocket` delivery adapter is kept, unwired, for a later separate feature (a remote thing writing to a Claude session's socket over iroh). |
 
 ## What stays, changes and goes
@@ -162,26 +164,42 @@ Built; the details are in `DESIGN.md` (§7 wire v9, §9 results, §10 security,
   there will be one history mode. It waits for a probe of what the engine does
   with settings, hooks and `env` in a mod-made clone.
 - **Offering work back.** A guest offering its branch to the host as a ref
-  (it would be protocol v10). It stays under "Later" below.
+  (it would need a later protocol version). It stays under "Later" below.
 
 Not verified: the desktop app, Linux, a relay (see the checklist and
 `DESIGN.md` §14).
 
 ## Phase 4: port forwarding
 
-1. `/coroh forward <port>` on the host; listed in the pane with a stop
-   control. Never automatic.
-2. One QUIC stream per TCP connection. The host's daemon checks the port
-   against its shared list on every stream; a guest can name a shared port
-   and nothing else.
-3. The guest's daemon listens on loopback only, on the same port number
-   when it is free.
-4. The link shown is `http://<port>.<room>.coroh.localhost:<port>`, so each
-   forwarded app has its own cookies and storage. Plain `localhost:<port>`
-   is the fallback.
-5. Everything closes on stop, leave or kick.
+Built; the details are in `DESIGN.md` (§7 wire v10, §9 results and where the
+code departs from this plan, §10 security, §13 tests) and
+`plugin/coroh/README.md`. What it is, with what changed from the first
+plan:
+
+1. `/coroh forward <port>` on the host (two person-only runs, and the share's
+   key); listed in the pane with a stop control. Never automatic. Only in a
+   room where the host admits every guest.
+2. One QUIC stream per TCP connection (stream kind 2, protocol v10). The
+   host's daemon checks the port against its shared list on every stream; a
+   guest can name a shared port and nothing else.
+3. The guest's daemon listens on loopback only, after the guest person's
+   press, on the host's port number when it is free on both `127.0.0.1` and
+   `::1`, else on one other number.
+4. The link shown is `http://<port>.<host8>.coroh.localhost:<local>/` (display
+   only; `<host8>` replaces the first plan's `<room>`), so the host's app has
+   its own origin in browsers that resolve `*.localhost`. It does not get a
+   cookie jar of its own (a page there can set a cookie for `coroh.localhost`).
+   Plain `localhost:<local>` is shown second, for Safari and tools.
+5. Everything closes on stop, leave, kick, room end or the lease.
 6. The share prompt says plainly that the guest becomes "localhost" to that
    server.
+
+**Done when** a guest opens a host's dev server in a browser over loopback
+iroh; stop, kick, leave and the lease each close it on both machines; the
+hostile-peer tests pass; no forwarded byte and no peer text reaches either
+model. Shown so far: all but the browser, on one Mac, on loopback (a test
+HTTP server and a raw TCP client stand in); the hand checklist covers the
+rest.
 
 ## Later
 

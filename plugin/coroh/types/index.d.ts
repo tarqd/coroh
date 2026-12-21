@@ -23,6 +23,62 @@ export type CorohRequest = {
   kind: string
   name: string
   known: boolean
+  /** The ports shared when the daemon last told of this request: what admitting gives (absent: none). */
+  ports?: number[]
+}
+
+/**
+ * Host only: one shared port, as /v1/state's `ports` gives it. Host-owned
+ * values: the number, the loopback address it keeps to (`null` before it has
+ * one), whether the last connect found a server (`null`: not known), the
+ * forwarded connections open, and the bytes from guests (`bytesIn`) and to
+ * them (`bytesOut`).
+ */
+export type CorohPortView = {
+  port: number
+  address: '127.0.0.1' | '::1' | null
+  listening: boolean | null
+  open: number
+  bytesIn: number
+  bytesOut: number
+}
+
+/** Host only: a guest opened a forwarded connection to a shared port (the feed's `port_open` notice). */
+export type CorohPortActivity = {
+  port: number
+  /** The guest's identity (hex), or empty; the pane looks the name up among the members when it draws. */
+  identity: string
+  ts: number
+}
+
+/** Host only: the ports shared (`/coroh forward`) and the newest activity, at most 5, oldest first. */
+export type CorohPortsView = {
+  list: CorohPortView[]
+  activity: CorohPortActivity[]
+}
+
+/**
+ * Guest only: one port the host offers, as the guest daemon's /v1/state
+ * `ports` and the feed's `ports` events give it. Numbers, counts, a fixed
+ * code and `host8` only: the links are rebuilt from them when drawn.
+ */
+export type CorohGuestPortView = {
+  /** The host's port number. */
+  port: number
+  /** The number it takes on this machine: the bound one once open, before that the one it would take now (`null`: another number). */
+  local: number | null
+  opened: boolean
+  /** Once open: `both` families bound, or `127.0.0.1` alone. */
+  loopback: 'both' | '127.0.0.1' | null
+  /** Once open: 8 lowercase hex digits naming the host in the named link, when the daemon's link checked out. */
+  host8: string | null
+  /** Local connections open now. */
+  conns: number
+  /** Bytes sent to the host and received from it. */
+  sent: number
+  received: number
+  /** How the last connection failed: the daemon's fixed code (`unknown` for any other value), or null. */
+  lastError: string | null
 }
 
 /** A standing exposure notice: something lets guests read more. */
@@ -131,6 +187,11 @@ export type CorohRoomView = {
    */
   code?: CorohCodeView
   /**
+   * Host only: the ports shared (`/coroh forward`, the pane's Ports
+   * section). Gone on every end path, so no Stop outlives its room.
+   */
+  ports?: CorohPortsView
+  /**
    * Guest only: why the room ended, from the daemon's /v1/state (`reason`
    * is one of `denied`, `kicked`, `host_closed`, `left`, `failed`, `lease`,
    * `claude_exited`, `signal`; `detail` is the daemon's fixed sentence for
@@ -156,6 +217,17 @@ export type CorohRoomView = {
    * grant while joined), sorted: a name stays until its dispose resolved.
    */
   codeTools?: string[]
+  /**
+   * Guest only: the ports the host offers (the pane's Ports section, each
+   * with an Open the person presses). Gone on every end path.
+   */
+  guestPorts?: CorohGuestPortView[]
+  /**
+   * Guest only: whether this join may open a port (the daemon's
+   * `can_open_ports`: let in by the host person's press); absent until read
+   * in this room. Gone on every end path.
+   */
+  canOpenPorts?: boolean
 }
 
 /** One chat line. */

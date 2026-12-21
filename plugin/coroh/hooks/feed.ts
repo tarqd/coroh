@@ -27,6 +27,8 @@ import { activityOf, addActivity, applyCodeEvent, codeFromState } from './code'
 import { call, helloOk, readState } from './daemon'
 import { guestEnded, guestJoined } from './guest'
 import { applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
+import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
+import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
 import { KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
@@ -312,7 +314,16 @@ function member(v: any): CorohMember {
 }
 
 function request(v: any): CorohRequest {
-  return { peer: str(v?.peer, 64), identity: str(v?.identity, 64), kind: str(v?.kind, 16), name: str(v?.name, 64), known: v?.known === true }
+  // The ports shared when the daemon told of it: what admitting gives.
+  const ports = portList(v?.ports)?.slice(0, 8)
+  return {
+    peer: str(v?.peer, 64),
+    identity: str(v?.identity, 64),
+    kind: str(v?.kind, 16),
+    name: str(v?.name, 64),
+    known: v?.known === true,
+    ...(ports?.length ? { ports } : {}),
+  }
 }
 
 function exposure(v: any): CorohExposure {
@@ -352,8 +363,14 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   const capture = !guest && kept?.role === 'host' ? kept.capture : undefined
   // A host's code sharing (code.ts); the activity seen is carried over.
   const code = guest ? undefined : codeFromState(st?.code, kept?.role === 'host' ? kept.code : undefined)
+  // A host's shared ports (ports.ts); the activity seen is carried over.
+  const ports = guest || st?.state === 'ended' ? undefined : portsFromState(st?.ports, kept?.role === 'host' ? kept.ports : undefined)
   // A guest's view of the host's code sharing (guestcode.ts).
   const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code) : undefined
+  // A guest's offered ports (guestports.ts), and whether this join may open
+  // one (read only once joined: before that the daemon's answer is false).
+  const guestPorts = guest && st?.state !== 'ended' ? guestPortsOf(st?.ports) : undefined
+  const canOpenPorts = guest && st?.state === 'joined' && typeof st?.can_open_ports === 'boolean' ? st.can_open_ports : undefined
   const ended = guest ? endedOf(st?.ended) : undefined
   return {
     role: guest ? 'guest' : 'host',
@@ -373,7 +390,10 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     ...(notice ? { notice } : {}),
     ...(capture ? { capture } : {}),
     ...(code ? { code } : {}),
+    ...(ports ? { ports } : {}),
     ...(guestCode ? { guestCode } : {}),
+    ...(guestPorts ? { guestPorts } : {}),
+    ...(canOpenPorts !== undefined ? { canOpenPorts } : {}),
     ...(ended ? { ended } : {}),
     ...(guest && kept?.role === 'guest' && kept.told ? { told: kept.told } : {}),
     ...(guest && kept?.role === 'guest' && kept.tools !== undefined ? { tools: kept.tools } : {}),
@@ -404,6 +424,10 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let joinSeen = false
   let codeSeen = false
   let jobDone = false
+  // A host's port list as the latest `ports` event gave it.
+  let portsNow: number[] | undefined
+  // A guest's `ports` event came (guestports.ts).
+  let guestPortsSeen = false
   for (const e of fresh) {
     F.cursor = e.n
     switch (e.t) {
@@ -448,6 +472,13 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           edits.push(addActivity(activity))
           break
         }
+        // A guest opening a shared port: an activity line of the Ports
+        // section (a port and an identity), never the notice line.
+        const portActivity = S.mode === 'host' ? portActivityOf(e, Date.now()) : undefined
+        if (portActivity) {
+          edits.push(addPortActivity(portActivity))
+          break
+        }
         if (e.exposure === true && typeof e.code === 'string') {
           const x = { code: str(e.code, 32), text: str(e.text, 300), ts: Date.now() }
           edits.push(v => ({ ...v, exposure: [...v.exposure.filter(y => y.code !== x.code), x] }))
@@ -467,6 +498,23 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           edits.push(applyCodeEvent(e))
         }
         break
+      case 'ports': {
+        // The host's own list now (ports.ts); the addresses and counts are
+        // read from /v1/state after the batch.
+        const list = S.mode === 'host' && e.role === 'host' ? portList(e.ports) : undefined
+        if (list) {
+          portsNow = list
+          edits.push(applyPortsEvent(list))
+        }
+        // The host's offered ports as this guest's daemon shows them: an
+        // Open each, which only the person presses.
+        const offered = S.mode === 'guest' && e.role === 'guest' ? guestPortsOf(e.ports) : undefined
+        if (offered) {
+          guestPortsSeen = true
+          edits.push(applyGuestPortsEvent(offered))
+        }
+        break
+      }
       case 'job':
         // A guest's fetch job: its state, and a finished one's HEAD.
         if (S.mode === 'guest') {
@@ -506,9 +554,15 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   if (gen !== F.gen) return 'ok'
   // A guest's first `code` event with no code view yet (a state read before
   // the daemon had one): the rest of it (`repo`, `fetched`) is read from /v1/state.
-  const firstCode = codeSeen && !(await getRoom($))?.guestCode
+  const before = codeSeen || portsNow ? await getRoom($) : undefined
+  const firstCode = codeSeen && !before?.guestCode
+  // A change to the port list ends a pending first step of `/coroh forward`.
+  if (portsNow && portsChanged(before, portsNow)) S.pendingPort = undefined
   if (edits.length) await setRoom($, v => (v ? edits.reduce((acc, f) => f(acc), v) : v))
   if (firstCode && !endedWith) await refreshGuestCode($).catch(() => undefined)
+  if (portsNow && !endedWith) await refreshPorts($).catch(() => undefined)
+  // Whether this join may open a port: read once per room, with the first ports.
+  if (guestPortsSeen && !endedWith && needsCanOpen(await getRoom($))) await refreshGuestPorts($).catch(() => undefined)
   if (lines.length) await setChat($, list => [...list, ...lines].slice(-KEEP))
   if (got.length) await setRows($, list => mergeRows(list, got))
   if (endedWith) {
@@ -538,6 +592,7 @@ export async function finishEnded($: $T, reason: string): Promise<void> {
   S.conn = undefined
   S.ticket = undefined
   S.grantKey = undefined
+  S.joinKey = undefined
   dropPending()
   await setLink($, () => null)
   const clean = reason.replace(/[^a-z0-9_ -]/gi, '')
@@ -548,7 +603,7 @@ export async function finishEnded($: $T, reason: string): Promise<void> {
     ended = (st?.role === 'guest' ? endedOf(st.ended) : undefined) ?? endedOf({ reason: clean })
   }
   await setRoom($, v =>
-    v ? { ...codeOff(v), state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
+    v ? { ...portsOff(codeOff(v)), state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
   )
 }
 

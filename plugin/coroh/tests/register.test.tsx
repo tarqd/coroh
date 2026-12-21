@@ -37,7 +37,7 @@ function engine(on: On, env: Record<string, string> = {}) {
 const ANSWERS = [
   'not sharing (COROH-ANSWER-7Q)',
   'use the chat box in the coroh pane',
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | worktree [leave | discard] | stop | trust | install',
+  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | stop | trust | install',
   'coroh is not installed: set COROH_BIN to a coroh binary',
   'coroh could not find its data folder; nothing was run',
 ]

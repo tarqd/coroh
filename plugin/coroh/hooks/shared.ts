@@ -168,6 +168,17 @@ export const S: {
    */
   pendingCodePress: { level: 'commits' | 'uncommitted'; text: string; at: number; seen: string } | undefined
   /**
+   * The first step of `/coroh forward <port>` (ports.ts): the room it was
+   * asked in, the port, when (`$.clock`) and what its consent showed of the
+   * preview (listening, the loopback address, the guest count; `guests`
+   * alone too, to say which changed). Only the person's own run
+   * sets it; the next `/coroh forward` of the same port from the person in
+   * the same room, one second to five minutes later, with the preview
+   * unchanged, is the second step. Any other `/coroh` run, any change to the
+   * port list and every room boundary drop it.
+   */
+  pendingPort: { room: string; port: number; at: number; seen: string; guests: number } | undefined
+  /**
    * The key this load's share was made with (`grant_key` in POST
    * /v1/share): the daemon turns a code level on only with it. Random per
    * share, held here only, never in $.state or a file, so the daemon's
@@ -176,6 +187,15 @@ export const S: {
    * code sharing then can't be turned on in that room (off still works).
    */
   grantKey: string | undefined
+  /**
+   * The key this load's join was made with (`join_key` in POST /v1/join,
+   * guestports.ts): the guest daemon opens a port only with it. Random per
+   * join, held here only, never in $.state or a file, so the daemon's token
+   * (readable by the guest's own Claude through Bash) cannot open one. A
+   * reload loses it: open ports can still be closed, and opening one needs a
+   * new join. Every end path drops it.
+   */
+  joinKey: string | undefined
   /**
    * Set only while `/coroh worktree`'s own EnterWorktree call runs, and
    * cleared in its `finally`: the `vcs.isolate` hook answers nothing else.
@@ -207,7 +227,9 @@ export const S: {
   pendingToolResults: false,
   pendingCode: undefined,
   pendingCodePress: undefined,
+  pendingPort: undefined,
   grantKey: undefined,
+  joinKey: undefined,
   pendingMove: undefined,
   pendingDiscard: undefined,
   discarding: undefined,
@@ -249,6 +271,7 @@ export function dropPending(): void {
   S.pendingToolResults = false
   S.pendingCode = undefined
   S.pendingCodePress = undefined
+  S.pendingPort = undefined
 }
 
 /**
@@ -295,6 +318,7 @@ export function statusText(v: CorohRoomView): string {
   if (!v.locked) parts.push('unlocked')
   if (v.session.tool_results) parts.push('tool results shared')
   if (v.code?.grant.commits || v.code?.grant.uncommitted) parts.push('code shared')
+  if (v.ports?.list.length) parts.push('ports shared')
   if (v.capture?.stopped) parts.push('capture stopped')
   return parts.join(' · ')
 }

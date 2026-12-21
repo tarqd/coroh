@@ -98,6 +98,8 @@ type Opts = {
   bare?: boolean
   /** What $.session.repo answers (absent: a stand-in that refuses). */
   repo?: { root: string } | null
+  /** What ui.copy answers. */
+  copy?: { isCopied: boolean; reason?: string }
 }
 
 const MODEL_OUT = 'MARKER-MODEL-OUTPUT-Z9 the host fixed the parser'
@@ -146,6 +148,11 @@ function world(on: On, opts: Opts = {}) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   const status: (string | undefined)[] = []
+  const copies: any[] = []
+  on('ui.copy', (_, e) => {
+    copies.push(e)
+    return { value: (opts.copy ?? { isCopied: true }) as any }
+  })
   on('ui.status', (_, e) => {
     status.push(e.text)
     return { value: undefined }
@@ -242,7 +249,7 @@ function world(on: On, opts: Opts = {}) {
   const toolsTrail = () => writes.filter(w => w.key === 'coroh.room').map(w => (w.value ? w.value.tools : null))
   /** The `codeTools` list of every room write, in order (undefined: a write without it). */
   const codeTrail = (): (string[] | null | undefined)[] => writes.filter(w => w.key === 'coroh.room').map(w => (w.value ? w.value.codeTools : null))
-  return { clock, d, calls, regs, models, runs, answers, writes, session, run, room, rowsHeld, appended, fetches, toolsTrail, codeTrail, detected, status }
+  return { clock, d, calls, regs, models, runs, answers, writes, session, run, room, rowsHeld, appended, fetches, toolsTrail, codeTrail, detected, status, copies }
 }
 
 type W = ReturnType<typeof world>
@@ -303,6 +310,13 @@ async function toolsOff($: Engine, w: W, held = true) {
   const trail = w.toolsTrail().filter(t => t !== undefined && t !== null)
   expect(trail.at(-1)).toBe(false)
   if (held) expect(trail).toContain(true)
+}
+
+/** A POST /v1/join body without its join key, which must be this load's fresh 64-hex key (P4-11). */
+function keyless(b: any): any {
+  const { join_key, ...rest } = b ?? {}
+  expect(/^[0-9a-f]{64}$/.test(join_key)).toBe(true)
+  return rest
 }
 
 // ---- Registration -------------------------------------------------------------------------
@@ -890,7 +904,7 @@ for (const [what, repo, body] of [
   test(`join with ${what}: repo_root from $.session.repo() only, never work_tree, never $.vcs.detect`, async ($, on) => {
     const w = world(on, { repo })
     await joinWith($, w, [], STATE.connecting())
-    expect(w.fetches('/v1/join').map(c => c.body)).toEqual([body])
+    expect(w.fetches('/v1/join').map(c => keyless(c.body))).toEqual([body])
     expect(w.detected).toEqual([])
     // The folder is the daemon's: never in the view, never in an answer.
     expect(JSON.stringify(w.room()).includes('/work/proj')).toBe(false)
@@ -901,7 +915,7 @@ for (const [what, repo, body] of [
 test('join with a session.repo that fails: the ticket alone', async ($, on) => {
   const w = world(on)
   await joinWith($, w, [], STATE.connecting())
-  expect(w.fetches('/v1/join').map(c => c.body)).toEqual([{ ticket: TICKET }])
+  expect(w.fetches('/v1/join').map(c => keyless(c.body))).toEqual([{ ticket: TICKET }])
 })
 
 // ---- Registration by the grant ------------------------------------------------------------------
@@ -1499,4 +1513,402 @@ test('the status row carries the staleness line while commits are on, and only s
   await grantLater(w, 14, UNCOMMITTED, { fetched: { head: FETCHED, wip: null, ts: 1 } })
   expect(status.at(-1)).toBe('coroh: watching · joined')
   for (const s of status) expect(s?.includes(BRANCH) ?? false).toBe(false)
+})
+
+// ---- Ports, guest side (P4-11; hooks/guestports.ts) --------------------------------------------------
+//
+// The host's offered ports are listed with an Open that names the local
+// port it will take; only the person's press opens one, with the join key
+// this load made at `/coroh join`. Nothing reaches a model: no tool, no row,
+// no command answer. The pane draws the port numbers, the local numbers and
+// `<host8>` only: the links are rebuilt from those, never the daemon's text.
+
+/** The host's `<host8>`: the first 8 hex digits of its identity. */
+const H8 = HOST_ID.slice(0, 8)
+const NAMED_LABEL = '(own origin; Chrome, Firefox, Edge)'
+const PLAIN_LABEL = '(Safari and tools)'
+const GUEST_PORTS_NOTE =
+  "The host shares these ports. Nothing listens here until you press Open; once a port is open, your browser, your tools and any other software on this machine can reach the host's server through it."
+const PORTS_REJOIN =
+  'To open a port, leave the room and join again; the host must admit you. If you are let straight back in, wait a minute, then leave and join again.'
+const NO_JOIN_KEY =
+  "A port can't be opened here: coroh was reloaded since you joined, and the key that opens one is kept only in the memory of the load that joined. " +
+  'Open ports can still be closed. To open one, leave the room and join again; the host must admit you. If you are let straight back in, wait a minute, then leave and join again.'
+
+/** A guest daemon's port entry, offered and not open. */
+const offered = (port: number, local: number | null = port, extra: object = {}) => ({
+  port,
+  local,
+  opened: false,
+  loopback: null,
+  links: null,
+  conns: 0,
+  bytes_sent: 0,
+  bytes_received: 0,
+  last_error: null,
+  ...extra,
+})
+/** One the person opened, bound on both families (`v6`) or 127.0.0.1 alone. */
+const opened = (port: number, local: number, v6 = true, extra: object = {}) => ({
+  ...offered(port, local),
+  opened: true,
+  loopback: v6 ? 'both' : '127.0.0.1',
+  links: { named: `http://${port}.${H8}.coroh.localhost:${local}/`, plain: v6 ? `http://localhost:${local}/` : `http://127.0.0.1:${local}/` },
+  ...extra,
+})
+const portsEvent = (n: number, ports: object[]) => ({ n, t: 'ports', role: 'guest', ports })
+
+/** Joined, then the host's ports on the feed (the daemon's state follows them). */
+async function joinedWithPorts($: Engine, w: W, ports: object[], can = true, n = 13) {
+  await joined($, w)
+  w.d.state = STATE.joined({ ports, can_open_ports: can })
+  await codeFeed(w, [portsEvent(n, ports)])
+}
+
+const joinKey = (w: W): string => w.calls.find(c => c.path === '/v1/join')!.body.join_key
+const buttonKeys = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'Button' })).map((b: any) => b.key)
+
+test('the join key: made at /coroh join, sent in POST /v1/join, fresh per join, in no state value, answer or other request', async ($, on) => {
+  const w = world(on)
+  await joined($, w)
+  const key = joinKey(w)
+  expect(typeof key).toBe('string')
+  expect(/^[0-9a-f]{64}$/.test(key)).toBe(true)
+  for (const args of ['', 'forward', 'forward 3000', 'forward off', 'code', 'lock']) await w.run($, args)
+  expect(w.answers.some(a => a.includes(key))).toBe(false)
+  expect(JSON.stringify(w.writes).includes(key)).toBe(false)
+  expect(JSON.stringify(w.calls.filter(c => c.path !== '/v1/join')).includes(key)).toBe(false)
+  expect(JSON.stringify(w.session.appended()).includes(key)).toBe(false)
+  // Leave, then join again: a fresh key.
+  await w.run($, 'stop')
+  w.d.state = { role: 'none', state: 'idle', cursor: 0, members: [], requests: [], exposure: [] }
+  w.d.feeds.push(joinEvents())
+  await w.run($, `join ${TICKET}`)
+  w.d.state = STATE.joined()
+  await w.clock.settle()
+  const keys = w.calls.filter(c => c.path === '/v1/join').map(c => c.body.join_key)
+  expect(keys.length).toBe(2)
+  expect(/^[0-9a-f]{64}$/.test(keys[1])).toBe(true)
+  expect(keys[1]).not.toBe(keys[0])
+})
+
+test('offered ports open nothing and tell no model: no open request, no tool, no row', async ($, on) => {
+  const w = world(on)
+  await joinedWithPorts($, w, [offered(3000), offered(5173, null)])
+  expect(w.room().guestPorts.map((p: any) => p.port)).toEqual([3000, 5173])
+  expect(w.fetches('/v1/forward').length).toBe(0)
+  expect(w.regs.map(r => r.name)).toEqual(NAMES)
+  expect(w.appended()).toEqual([JOIN_ROW])
+  // An open port's counts change: still nothing for a model.
+  const now = [opened(3000, 3000, true, { conns: 2, bytes_sent: 10, bytes_received: 20 }), offered(5173, null)]
+  w.d.state = STATE.joined({ ports: now, can_open_ports: true })
+  await codeFeed(w, [portsEvent(14, now)])
+  expect(w.room().guestPorts[0].conns).toBe(2)
+  expect(w.regs.map(r => r.name)).toEqual(NAMES)
+  expect(w.appended()).toEqual([JOIN_ROW])
+  expect(w.models).toEqual([])
+  expect(w.fetches('/v1/forward').length).toBe(0)
+})
+
+test('can_open_ports is read from /v1/state when the first ports event comes', async ($, on) => {
+  const w = world(on)
+  await joinedWithPorts($, w, [offered(3000)], false)
+  expect(w.room().canOpenPorts).toBe(false)
+})
+
+for (const surface of SURFACES) {
+  test(`pane (${surface}): each offered port has an Open naming the local port it takes; local null names another port`, async ($, on) => {
+    const w = world(on)
+    await joinedWithPorts($, w, [offered(3000), offered(5173, null)])
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    expect(t).toContain('Ports')
+    expect(t).toContain(GUEST_PORTS_NOTE)
+    expect(t).toContain('3000: offered by the host, not open here')
+    expect(t).toContain('5173: offered by the host, not open here')
+    expect((await ui.find({ type: 'Button', key: 'port-open:3000' }))?.text).toBe('Open on port 3000')
+    expect((await ui.find({ type: 'Button', key: 'port-open:5173' }))?.text).toBe('Open on another port')
+    const keys = await buttonKeys(ui)
+    expect(keys.filter(k => k.startsWith('port-'))).toEqual(['port-open:3000', 'port-open:5173'])
+    expect(keys.some(k => k.startsWith('fwd'))).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): Open sends {port, join_key, local}, local as the button named it`, async ($, on) => {
+    const opens: any[] = []
+    const w = world(on, {
+      routes: {
+        'POST /v1/forward/open': c => {
+          opens.push(c.body)
+          return { status: 200, body: { ok: true, port: opened(c.body.port, c.body.local ?? 40123) } }
+        },
+      },
+    })
+    await joinedWithPorts($, w, [offered(3000), offered(5173, null)])
+    let ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'port-open:3000' })
+    ui = await redraw($, ui, surface)
+    await ui.press({ key: 'port-open:5173' })
+    ui = await redraw($, ui, surface)
+    expect(opens).toEqual([
+      { port: 3000, join_key: joinKey(w), local: 3000 },
+      { port: 5173, join_key: joinKey(w), local: null },
+    ])
+    expect(w.room().guestPorts.map((p: any) => [p.port, p.opened, p.local])).toEqual([
+      [3000, true, 3000],
+      [5173, true, 40123],
+    ])
+    expect(await texts(ui)).toContain('port 5173 is open here on port 40123')
+    expect((await buttonKeys(ui)).filter(k => k.startsWith('port-open'))).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): 409 changed redraws the button from error.local and waits for a new press; it never retries`, async ($, on) => {
+    const opens: any[] = []
+    let answer: { status: number; body: unknown } = {
+      status: 409,
+      body: { error: { code: 'changed', message: 'EVIL-DAEMON-MESSAGE', local: null } },
+    }
+    const w = world(on, {
+      routes: {
+        'POST /v1/forward/open': c => {
+          opens.push(c.body)
+          return answer
+        },
+      },
+    })
+    await joinedWithPorts($, w, [offered(3000)])
+    let ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'port-open:3000' })
+    await w.clock.advance(5_000)
+    await w.clock.settle()
+    expect(opens).toEqual([{ port: 3000, join_key: joinKey(w), local: 3000 }])
+    ui = await redraw($, ui, surface)
+    expect((await ui.find({ type: 'Button', key: 'port-open:3000' }))?.text).toBe('Open on another port')
+    const t = await texts(ui)
+    expect(t).toContain('port 3000 was not opened: the port it would take here changed. The button names the new one; press Open again.')
+    expect(t.some(x => x.includes('EVIL'))).toBe(false)
+    // The person's new press, with the number the button names now.
+    answer = { status: 200, body: { ok: true, port: opened(3000, 40999) } }
+    await ui.press({ key: 'port-open:3000' })
+    expect(opens.at(-1)).toEqual({ port: 3000, join_key: joinKey(w), local: null })
+    expect(opens.length).toBe(2)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): 403 rejoin leaves a fixed line and no Open`, async ($, on) => {
+    const opens: any[] = []
+    const w = world(on, {
+      routes: {
+        'POST /v1/forward/open': c => {
+          opens.push(c.body)
+          return { status: 403, body: { error: { code: 'rejoin', message: 'EVIL-DAEMON-MESSAGE' } } }
+        },
+      },
+    })
+    await joinedWithPorts($, w, [offered(3000), offered(5173)])
+    let ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'port-open:3000' })
+    ui = await redraw($, ui, surface)
+    expect(opens.length).toBe(1)
+    const t = await texts(ui)
+    expect(t).toContain(PORTS_REJOIN)
+    expect(t.some(x => x.includes('EVIL'))).toBe(false)
+    expect((await buttonKeys(ui)).filter(k => k.startsWith('port-open'))).toEqual([])
+    expect(w.room().canOpenPorts).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): can_open_ports false shows the fixed line, with no Open to press`, async ($, on) => {
+    const w = world(on)
+    await joinedWithPorts($, w, [offered(3000)], false)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    expect(t).toContain(PORTS_REJOIN)
+    expect(t).toContain('3000: offered by the host, not open here')
+    expect((await buttonKeys(ui)).filter(k => k.startsWith('port-open'))).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): an open port shows both links, named first with its label, plain second, each with Copy; Close narrows`, async ($, on) => {
+    const w = world(on)
+    const ports = [opened(3000, 3000, true, { conns: 2, bytes_sent: 2048, bytes_received: 10 }), opened(5173, 40123, false, { conns: 1 })]
+    await joinedWithPorts($, w, ports)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    const named = `http://3000.${H8}.coroh.localhost:3000/ ${NAMED_LABEL}`
+    const plain = `http://localhost:3000/ ${PLAIN_LABEL}`
+    expect(t).toContain('3000: open here on port 3000 · 2 connections · 2.0 KiB sent · 10 B received')
+    expect(t).toContain('5173: open here on port 40123 · 1 connection · 0 B sent · 0 B received')
+    expect(t.indexOf(named)).toBeGreaterThan(-1)
+    expect(t.indexOf(plain)).toBeGreaterThan(t.indexOf(named))
+    // Only 127.0.0.1 is bound for 5173: its plain link says so.
+    expect(t).toContain(`http://5173.${H8}.coroh.localhost:40123/ ${NAMED_LABEL}`)
+    expect(t).toContain(`http://127.0.0.1:40123/ ${PLAIN_LABEL}`)
+    expect(t.some(x => x.startsWith('http://localhost:40123/'))).toBe(false)
+    const keys = await buttonKeys(ui)
+    expect(keys.filter(k => k.startsWith('port-'))).toEqual([
+      'port-close:3000',
+      'port-copy-named:3000',
+      'port-copy-plain:3000',
+      'port-close:5173',
+      'port-copy-named:5173',
+      'port-copy-plain:5173',
+    ])
+    expect((await ui.find({ type: 'Button', key: 'port-close:3000' }))?.text).toBe('Close')
+    expect((await ui.find({ type: 'Button', key: 'port-copy-named:3000' }))?.text).toBe('Copy')
+    await ui.press({ key: 'port-copy-named:3000' })
+    await ui.press({ key: 'port-copy-plain:5173' })
+    expect(w.copies).toEqual([
+      { text: `http://3000.${H8}.coroh.localhost:3000/`, surface },
+      { text: 'http://127.0.0.1:40123/', surface },
+    ])
+    ui = await redraw($, ui, surface)
+    expect(await texts(ui)).toContain('link copied')
+    await ui.press({ key: 'port-close:3000' })
+    expect(w.calls.filter(c => c.path === '/v1/forward/close').map(c => c.body)).toEqual([{ port: 3000 }])
+    expect(w.fetches('/v1/forward/open').length).toBe(0)
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): <host8> and port numbers are the only host-derived values drawn`, async ($, on) => {
+    const w = world(on)
+    const hostile: object[] = [
+      // A named link with a path, a plain link naming another host, an unknown code and message.
+      {
+        ...opened(3000, 3000),
+        links: { named: `http://3000.${H8}.coroh.localhost:3000/EVIL-PATH`, plain: 'http://EVIL-HOST:3000/' },
+        last_error: { code: 'EVIL-CODE', message: 'EVIL-MESSAGE' },
+        note: 'EVIL-EXTRA',
+      },
+      // host8 not 8 lowercase hex digits; a named link for another port.
+      { ...opened(4000, 4000), links: { named: 'http://4000.EVILxxxx.coroh.localhost:4000/', plain: 'http://localhost:4000/' } },
+      { ...opened(4001, 4001), links: { named: `http://4001.${H8.toUpperCase()}.coroh.localhost:4001/`, plain: 'http://localhost:4001/' } },
+      {
+        ...opened(5000, 5001),
+        links: { named: `http://9999.${H8}.coroh.localhost:5001/`, plain: 'http://localhost:5001/' },
+        last_error: { code: 'host_connect', message: 'EVIL-MESSAGE-2' },
+      },
+      offered(0),
+      offered(70000),
+      offered(6000, 'EVIL-LOCAL' as never),
+      offered(6000),
+      { port: 'EVIL-PORT' },
+      ...[7001, 7002, 7003, 7004, 7005, 7006].map(p => offered(p)),
+    ]
+    await joinedWithPorts($, w, hostile)
+    expect(w.room().guestPorts.map((p: any) => p.port)).toEqual([3000, 4000, 4001, 5000, 6000, 7001, 7002, 7003])
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    expect(t.some(x => x.includes('EVIL'))).toBe(false)
+    // The plain link is rebuilt from the local number; no named link where the daemon's did not check out.
+    expect(t).toContain(`http://localhost:3000/ ${PLAIN_LABEL}`)
+    expect(t.some(x => x.includes('coroh.localhost'))).toBe(false)
+    expect(t).toContain('3000, last connection: the last connection failed')
+    expect(t).toContain("5000, last connection: the host's server on this port isn't answering")
+    // Every link drawn is one of the two forms, built from numbers and <host8>.
+    for (const x of t.filter(s => s.startsWith('http'))) {
+      expect(/^http:\/\/(localhost|127\.0\.0\.1):[0-9]+\/ \(Safari and tools\)$|^http:\/\/[0-9]+\.[0-9a-f]{8}\.coroh\.localhost:[0-9]+\/ \(own origin; Chrome, Firefox, Edge\)$/.test(x)).toBe(true)
+    }
+    await ui.unmount()
+  })
+}
+
+test('no command answer carries a host string while ports are offered and open', async ($, on) => {
+  const w = world(on)
+  await joinedWithPorts($, w, [opened(3000, 3000), offered(5173)])
+  // `forward` answers 'not sharing' in guest mode before reading the view; the
+  // verbs after it read the room view (share, join and worktree while joined,
+  // trust, stop last), with the host's port values in $.state.
+  expect(JSON.stringify(w.room())).toContain(H8)
+  const before = w.answers.length
+  for (const args of ['', 'forward', 'forward 3000', 'forward 5173', 'forward off', 'forward off 3000', 'code', 'code off', 'lock', 'kick Gus', 'say hi', 'share', `join ${TICKET}`, 'worktree', 'trust']) {
+    await w.run($, args)
+  }
+  expect(w.fetches('/v1/forward').length).toBe(0)
+  expect(w.regs.map(r => r.name)).toEqual(NAMES)
+  expect(w.appended()).toEqual([JOIN_ROW])
+  await w.run($, 'stop')
+  expect(w.answers.length).toBe(before + 16)
+  for (const a of w.answers) {
+    for (const bad of [H8, 'coroh.localhost', 'localhost:', HOST, 'offered', 'open here']) expect(a.includes(bad)).toBe(false)
+  }
+})
+
+for (const [code, sentence] of [
+  ['join_key', NO_JOIN_KEY],
+  ['not_offered', 'port 3000 was not opened: the host no longer shares it'],
+  ['wrong_state', 'port 3000 was not opened: you are not in the room'],
+  ['bind_failed', "port 3000 was not opened: no free port on this machine's loopback could be taken for it"],
+  ['bad_request', 'port 3000 was not opened (bad_request)'],
+] as const) {
+  test(`an Open refused with ${code} answers the mod's own sentence, never the daemon's message, and is not retried`, async ($, on) => {
+    const opens: any[] = []
+    const w = world(on, {
+      routes: {
+        'POST /v1/forward/open': c => {
+          opens.push(c.body)
+          return { status: code === 'bind_failed' ? 503 : code === 'join_key' ? 403 : 409, body: { error: { code, message: 'EVIL-DAEMON-MESSAGE' } } }
+        },
+      },
+    })
+    await joinedWithPorts($, w, [offered(3000)])
+    let ui = await $.ui.mount({ ...PANE, surface: SURFACES[0] as (typeof SURFACES)[number] })
+    await ui.press({ key: 'port-open:3000' })
+    await w.clock.advance(5_000)
+    await w.clock.settle()
+    ui = await redraw($, ui, 'terminal')
+    const t = await texts(ui)
+    expect(t).toContain(sentence)
+    expect(t.some(x => x.includes('EVIL'))).toBe(false)
+    expect(opens.length).toBe(1)
+    await ui.unmount()
+  })
+}
+
+test('reload: the join key is gone, so no Open is offered and the fixed line says why; Close still works', async ($, on) => {
+  const ports = [offered(3000), opened(5173, 5173)]
+  const w = world(on, { state: STATE.joined({ cursor: 9, ports, can_open_ports: true }), kept: { 'coroh.link': KEPT_LINK, 'coroh.room': keptRoom() } })
+  await $.session.start(START)
+  await w.clock.settle()
+  let ui = await $.ui.mount({ ...PANE, surface: SURFACES[0] as (typeof SURFACES)[number] })
+  const t = await texts(ui)
+  expect(t).toContain(NO_JOIN_KEY)
+  expect(t).toContain('3000: offered by the host, not open here')
+  expect((await buttonKeys(ui)).filter(k => k.startsWith('port-'))).toEqual(['port-close:5173', 'port-copy-named:5173', 'port-copy-plain:5173'])
+  await ui.press({ key: 'port-close:5173' })
+  ui = await redraw($, ui, 'terminal')
+  expect(w.calls.filter(c => c.path === '/v1/forward/close').map(c => c.body)).toEqual([{ port: 5173 }])
+  expect(w.fetches('/v1/forward/open').length).toBe(0)
+  await ui.unmount()
+})
+
+for (const [what, end] of END_PATHS) {
+  test(`end path: ${what} takes the Ports section and every port button with it`, async ($, on) => {
+    const w = world(on)
+    await joinedWithPorts($, w, [opened(3000, 3000), offered(5173)])
+    await end($, w)
+    await w.clock.settle()
+    const v = w.room()
+    if (v) {
+      expect(v.guestPorts).toBe(undefined)
+      expect(v.canOpenPorts).toBe(undefined)
+    }
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await buttonKeys(ui)).filter(k => k.startsWith('port-'))).toEqual([])
+    expect(await texts(ui)).not.toContain(GUEST_PORTS_NOTE)
+    await ui.unmount()
+  })
+}
+
+test('reload into an ended room: the Ports section goes', async ($, on) => {
+  const w = world(on, {
+    state: STATE.ended('host_closed'),
+    kept: { 'coroh.link': KEPT_LINK, 'coroh.room': keptRoom({ guestPorts: [{ port: 3000, local: 3000, opened: true, loopback: 'both', host8: H8, conns: 0, sent: 0, received: 0, lastError: null }], canOpenPorts: true }) },
+  })
+  await $.session.start(START)
+  await w.clock.settle()
+  expect(w.room().state).toBe('ended')
+  expect(w.room().guestPorts).toBe(undefined)
+  expect(w.room().canOpenPorts).toBe(undefined)
 })

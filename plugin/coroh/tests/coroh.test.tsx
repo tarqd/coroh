@@ -816,11 +816,18 @@ test('ensureDaemon guest live: join re-attaches; share is refused', async ($, on
   expect(w.value('room')?.role).toBe('guest')
 })
 
+/** A POST /v1/join body without its join key, which must be this load's fresh 64-hex key (P4-11). */
+function keyless(b: any): any {
+  const { join_key, ...rest } = b ?? {}
+  expect(/^[0-9a-f]{64}$/.test(join_key)).toBe(true)
+  return rest
+}
+
 test('join posts the ticket and never echoes it', async ($, on) => {
   const w = world(on, TRUSTED)
   await $.session.start(START)
   const text = await w.run($, 'join TICKET-MARKER-J1')
-  expect(w.calls.find(c => c.path === '/v1/join')?.body).toEqual({ ticket: 'TICKET-MARKER-J1' })
+  expect(keyless(w.calls.find(c => c.path === '/v1/join')?.body)).toEqual({ ticket: 'TICKET-MARKER-J1' })
   expect(text.includes('MARKER-J1')).toBe(false)
   expect(w.value('room')?.role).toBe('guest')
 })

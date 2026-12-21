@@ -144,7 +144,9 @@
 //! - Admitted ids are remembered for the session: a reconnect skips
 //!   approval. `/kick` bans the id instead (no code to rotate); a fresh
 //!   identity can only ask again. In a `CoClaude` room a polite leave
-//!   (`Bye`) forgets the id: joining again asks the host, whose press is
+//!   (`Bye`) by the last joined instance of an identity forgets the id
+//!   (another instance still joined keeps it): joining again asks the
+//!   host, whose press is
 //!   what lets a guest daemon open a shared port (a dropped connection
 //!   keeps the admission, and such a rejoin may close ports but not open
 //!   one).
@@ -899,9 +901,11 @@ impl Room {
             }
             GuestMsg::Bye => {
                 // In a co-clauding room a polite leave ends the admission
-                // (see "Approval"): joining again asks the host.
+                // (see "Approval"): joining again asks the host. Only once
+                // no other instance of the identity is still joined.
                 if self.cfg.kind == RoomKind::CoClaude
                     && let Some(identity) = self.guest(peer).map(|g| g.identity)
+                    && !self.guests.iter().any(|g| g.peer != peer && g.identity == identity)
                 {
                     self.admitted.remove(&identity);
                 }

@@ -25,6 +25,13 @@ and a guest offering its work back to the host. Nothing was run on the desktop
 app, on Linux or over a relay; the hand-run steps are in
 [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md).
 
+Phase 4 (port forwarding) is built the same way, over protocol v10: a host
+shares a TCP port of its own loopback with the room's admitted guests, and a
+guest opens it on its own loopback by one press. Tested on one Mac, on
+loopback, against the mock Messages API. Not run: the desktop app, Linux or
+musl, a relayed link, real browsers and dev servers; the hand-run steps are
+in [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
+
 The old design (a read-only terminal mirror of the host's agent plus a group
 chat, with `@claude` summoning) and its mod, TUI, PTY mirror and end-to-end
 terminal harness are in git history at commit **89485ba**.
@@ -92,7 +99,11 @@ host's Claude Code                         guest's Claude Code
   same route, or the spawned `coroh bridge watch`, in that order of
   preference (§8).
 - Git transfer is `gix` in the daemon, through the crate `coroh-git`
-  (Phase 3, built, §10). Port forwarding (Phase 4) is still planned.
+  (Phase 3, built, §10). Port forwarding (Phase 4, built, §7 and §10) adds
+  two local ends to the daemon, a loopback connect on the host
+  (`host/forward.rs`) and a loopback listener on the guest
+  (`daemon/forward_guest.rs`); every byte between machines still goes over
+  iroh.
 
 ## 5. What is built today
 
@@ -119,7 +130,7 @@ mod, JSON on stdout), and the hidden `coroh bridge watch`.
 **The mod's command** (`/coroh`, never registered `immediate`; every
 answer display-only, a fixed sentence plus host-owned values): `share`,
 `join <ticket>`, `lock`, `unlock`, `kick <name>`, `code [off]`,
-`worktree`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
+`forward [<port> | off [<port>]]`, `worktree`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
 invite, moderation (Reject, Kick, Lock) and the tool results switch live
 in the pane. The [README](plugin/coroh/README.md) is the person-facing
 summary.
@@ -165,7 +176,8 @@ The full rules are the module doc of
   approving means "the person I'm talking to". Waiting requests are bounded
   in number, age and rate (`MAX_REQUESTS`, `REQUEST_TTL_MS`,
   `REQUEST_RATE_MAX` in coroh-room). Admitted identities skip approval for
-  the rest of the session.
+  the rest of the session, except in a `CoClaude` room after a polite leave
+  by the identity's last joined instance (see §9 and §10).
 - **Join code (`--join-code`)**, for unattended hosts: an 8-symbol code
   shared with the ticket. `/kick` and `/rotate` replace it at once; the new
   one goes to the host only. Wrong codes are limited room-wide
@@ -185,7 +197,7 @@ The full rules are the module doc of
   and lines per message are capped, chat is rate-limited per identity, and
   the log keeps `LOG_CAP` entries (constants in coroh-room).
 
-## 7. Wire protocol v9 (built)
+## 7. Wire protocol v10 (built)
 
 [coroh-proto](crates/coroh-proto/src/lib.rs): postcard frames, length
 prefixed, on each guest's **control stream**: the first bidirectional QUIC
@@ -228,17 +240,111 @@ bump. A proto unit test pins both.
   into an empty queue is always taken. Broadcast frames are shared between
   guests, not copied.
 - **Streams:** any bidi stream after the control stream starts with one
-  stream-kind byte. v9 defines one, `1` = SYNC (code sync); the host
-  refuses every other byte (reset and stop with `STREAM_REFUSED`). A
-  per-connection dispatcher reads only that byte and hands a SYNC stream,
+  stream-kind byte. v10 defines two: `1` = SYNC (code sync) and `2` =
+  FORWARD (port forwarding, below); the host refuses every other byte
+  (reset and stop with `STREAM_REFUSED`). (Kind bytes and reset codes are
+  different number spaces: `STREAM_REFUSED = 2` is a reset code.) A
+  per-connection dispatcher reads only that byte and hands the stream,
   unread, to a bounded queue; a second SYNC stream on one connection, or a
-  full queue, is reset with `SYNC_BUSY`. The host's endpoint allows
-  `MAX_BIDI_STREAMS` bidi streams per guest and no uni streams; a guest's
-  endpoint accepts none. Later phases keep the control-stream framing and
-  the kind-byte rule, but new stream kinds (Phase 3 sync, Phase 4
-  forwarding) come with a `PROTO_VERSION` bump, because versions must match
-  exactly. `MAX_BIDI_STREAMS = 4` and the guest endpoint's zero stream
-  limits will need raising for port forwarding.
+  full queue, is reset with `SYNC_BUSY`, and the same for a forward stream
+  past its per-connection count or a full queue, with `FWD_BUSY`. The
+  host's endpoint allows `MAX_BIDI_STREAMS` (40) bidi streams per guest and
+  no uni streams (**uni streams are never accepted**); a guest's endpoint
+  accepts none: the host never opens a stream, the guest opens every SYNC
+  and forward stream, so the guest's zero stream limits stay and need no
+  raising (an earlier version of this paragraph said they would). The
+  control-stream framing and the kind-byte rule stay, and new stream kinds
+  come with a `PROTO_VERSION` bump, because versions must match exactly.
+  `MAX_BIDI_STREAMS` is 40: control 1, SYNC 1, `FWD_STREAMS_PER_GUEST` (32)
+  and 6 of slack for streams being refused; the QUIC limit is the backstop
+  and the host's counters are the rule.
+- **Flow control (v10).** Both endpoints set both receive windows
+  explicitly: `STREAM_RECV_WINDOW` (256 KiB) per stream and
+  `CONN_RECV_WINDOW` (16 MiB) per connection, with `CONTROL_HEADROOM`
+  (4 MiB). The invariant, a compile-time assert and a unit test over the
+  constants in coroh-net: `CONN_RECV_WINDOW >= MAX_BIDI_STREAMS *
+  STREAM_RECV_WINDOW + CONTROL_HEADROOM` (40 x 256 KiB is 10 MiB, plus 4
+  MiB, within 16 MiB). So every stream can be stalled at a full window and
+  the control stream still has connection credit: a guest that stops reading
+  its forwards cannot stop `Chat`, `Ports` or `Kicked` reaching it, and a
+  host server that stops reading cannot stop the guest's control frames. The
+  windows apply to the SYNC stream too. The control stream also has a higher
+  send priority (`CONTROL_PRIORITY`) on both ends; that is ordering only,
+  it grants no credit, and the windows are what keep the control stream
+  alive. `send_window` is set too (`SEND_WINDOW`, 10 MiB, the same product
+  of streams and window): it bounds what an endpoint holds written but
+  unacknowledged per connection even if the peer advertises huge windows
+  and reads slowly. It is not in the plan; see "where the code departs".
+  Writes of a frame larger than a stream window go as fast as the peer
+  reads, so a sender's deadline is on progress, not on the whole frame
+  (`FrameSender::send_within`, also not in the plan).
+- **Port forwarding (v10).** `HostMsg::Ports { ports }` (variant 16; `Code`
+  stays 15, `Session` 14; pinned by `ports_frame_is_pinned`) is the host's
+  whole list of shared ports: at most `PORTS_MAX` (8), ascending, no
+  duplicates, no 0, else the guest treats it as empty. It goes to every
+  joined guest on each change and to a guest on admission or reconnect
+  while the list is not empty (never to a waiting or kicked peer); a join
+  code set later empties it. A forward stream is a bidi stream the guest
+  opens with kind byte `2`, then one `FwdReq { port }` (length-prefixed
+  postcard, at most `FWD_REQ_MAX` = 16 bytes, port 0 refused). The host
+  answers with one byte, `FWD_OPEN`, once its loopback connect succeeded;
+  after that both directions are raw bytes and a half-close passes through
+  (TCP shutdown on one side is the stream finishing on the other). Every
+  failure is a stream reset (send reset plus receive stop) with a code, and
+  no error text crosses the wire: `STREAM_REFUSED` (2: not a joined guest,
+  or no port shared), `FWD_NOT_SHARED` 16 (the port is not on the list
+  now), `FWD_BUSY` 17 (the guest's, the room's or the queue's cap),
+  `FWD_RATE` 18 (the host's backstop rate), `FWD_REVOKED` 19 (port stopped,
+  guest kicked or left, room ended), `FWD_BAD_REQUEST` 20, `FWD_TIMEOUT` 21
+  (request late, or idle past the bound), `FWD_CONNECT` 22 (the host could
+  not connect to its own port). `FWD_NOT_SHARED` and `FWD_CONNECT` are
+  distinct on purpose: a guest learns that a shared port is down and
+  nothing about any other port, which is never connected to. There is no
+  guest-to-host control message, and `Hello` and `Denied` did not move.
+- **Forward limits** (`coroh_proto::forward`): 8 ports per room; 32 open
+  forward streams per guest identity across its endpoint instances and 128
+  per room; a queue of 64 new forward streams between the net dispatcher and
+  the room loop; the request within 5 s of the kind byte, the loopback
+  connect within 5 s; a stream with no byte either way for 30 minutes is
+  reset (`FWD_TIMEOUT`; no minimum rate: a quiet websocket is normal); no
+  byte cap per stream or room (the pane counts bytes each way per port). The
+  guest paces its own opens: a token bucket of burst 64 and 32 a second, a
+  new local connection waits up to 2 s for a token and is closed if none
+  comes. The host's rate is a backstop only, a bucket per identity of burst
+  128 and 64 a second answering `FWD_RATE`: a server without keep-alive
+  costs one TCP connection per asset, so a tight host rate would reset a
+  page of a few hundred assets, and the concurrency caps already bound the
+  host's work. A well-behaved guest never meets it. The guest holds at most
+  32 local connections in total; past that its listener accepts and closes
+  at once and never queues behind `open_bi`.
+- **The host decides before it reads a request byte** (the SYNC shape): the
+  net layer checks the kind byte within 5 s, the per-connection forward count
+  and the queue; the room loop checks that the peer is a joined guest, that
+  the list is not empty, the identity's and the room's counts and the
+  backstop rate; `serve_fwd` then reads the request under its timeout and
+  size cap, checks the port against the list as it is now, connects, writes
+  `FWD_OPEN` and copies. A port not on the list is never connected to.
+- **Cuts.** The room loop publishes a third watch value, the set of shared
+  ports, next to the joined set, after every input. Every forward task
+  selects on its port leaving the list, its peer leaving the joined set, and
+  either sender going away, in every phase from spawn on (request read,
+  loopback connect, `FWD_OPEN` write, copy), not only the copy. Any of them
+  resets the stream with `FWD_REVOKED` and drops the TCP socket at once;
+  a kicked guest's forwards are cut at once, not after its connection has
+  finished closing (the tests bound it at 1 s). Stopping the daemon or
+  ending the room closes the endpoint. **The host's cut is the authority; the guest's
+  is a courtesy.** A guest daemon that ignores a `Ports` frame, a stop or a
+  kick gains nothing: every stream is checked against the list when it is
+  opened, and the watch resets the open ones. On a well-behaved guest a
+  `Ports` frame without a port closes that listener and its connections,
+  and a `Kicked`, a leave, the room's end, a lost connection and the
+  daemon's exit close all of them.
+- **The lease.** Forward streams and local TCP connections count as nothing
+  for the lease, on either side. The lease stays "no mod attached for 2
+  minutes ends the room" (§8), and ending the room cuts the forwarded
+  connections, so a guest who quits Claude Code loses the port within 2
+  minutes. If an open stream held the lease, a peer could keep an
+  unattended room alive for as long as it liked.
 - **Signed chat:** each line is signed by its sender over
   `"coroh-msg-v2" ‖ room ‖ sender endpoint ‖ seq ‖ text`, with `seq` going up
   per endpoint. The room relays signatures untouched and refuses text the
@@ -269,7 +375,8 @@ bump. A proto unit test pins both.
   that served the terminal mirror and `@claude` delivery (snapshots, output,
   resize, agent exit, delivery status, summon), and added the room kind to
   `Welcome`. v8 added transcript rows, session state and the stream
-  contract; v9 (Phase 3) adds code sync; Phase 4 adds forwarding.
+  contract; v9 (Phase 3) adds code sync; v10 (Phase 4) adds port
+  forwarding: kind `2`, `HostMsg::Ports` and reset codes 16 to 22.
 - Nothing on the wire changed after v8 in Phase 2: the mod, the guest tools
   and `framed` on `GET /v1/rows` are HTTP between a mod and its own daemon.
 
@@ -293,14 +400,21 @@ copy them):
   becomes for the host's Claude, and code sharing: the share names the
   session's repository (`repo_root`, `work_tree`), `GET /v1/sync/preview`
   gives the consent text's host-owned values, `POST /v1/sync/grant` sets
-  the two levels, and the daemon answers guests' SYNC streams (§10).
+  the two levels, and the daemon answers guests' SYNC streams (§10); and
+  port sharing: `GET /v1/forward/preview` (does something listen on the
+  port on loopback, and on which family), `POST /v1/forward` (share, needs
+  the share's key) and `POST /v1/forward/stop`, with `ports` in
+  `/v1/state`, a `ports` feed event and the daemon answering guests'
+  forward streams (§7, §10).
 - **Guest** of someone else's room (`POST /v1/join` with the ticket,
   `POST /v1/code` for a join-code room, say, stop): it keeps the host's rows
   in memory (capped like the room's own log) and serves them:
   `GET /v1/rows` (after a seq, or the newest `tail`, with an optional
   `framed` block), `GET /v1/rows/search` (with `framed`), and
   `POST /v1/frame`, which wraps given text (the guest's summary) in the
-  same block.
+  same block; and the host's offered ports: `ports` and `can_open_ports` in
+  `/v1/state`, a `ports` feed event, `POST /v1/forward/open` (needs the
+  join's key) and `POST /v1/forward/close`.
 - **Every frame a model sees is built by the daemon**, once per kind: the
   `<coroh-message …>` a forwarded chat line becomes, and the
   `<coroh-session host="…">` block of every guest tool's answer. The mod
@@ -312,7 +426,10 @@ copy them):
   then `daemon start` whenever that state is `ended`.
 - A room no mod is attached to ends after 2 minutes (the lease), for a
   guest as for a host. A route of the other role answers 403 `host_only` or
-  `guest_only`. Every request carries the token.
+  `guest_only`. Every request carries the token. Only the feed, the job wait
+  and authenticated requests hold the lease: forward streams and local TCP
+  connections hold nothing, so a guest who quits Claude Code loses an open
+  port within 2 minutes (§7).
 
 **`coroh bridge watch`** ([bridge.rs](crates/coroh-cli/src/bridge.rs),
 hidden) is a client of that feed and the mod's third transport, after the
@@ -338,8 +455,8 @@ The phases, their steps and their "done when" are in
   desktop checklist and the first release are left.
 - **Phase 3, code sync:** built; results below. The no-folder guest clone
   and offering work back to the host are deferred.
-- **Phase 4, port forwarding:** explicit per port, raw TCP over iroh, shown
-  as `<port>.<room>.coroh.localhost`.
+- **Phase 4, port forwarding:** built; results below. Explicit per port, raw
+  TCP over iroh, shown as `<port>.<host8>.coroh.localhost` (display only).
 
 **Phase 0 results.** Probe sources: [docs/phase0/](docs/phase0/). All runs
 were against Claude Code 2.1.353, the terminal ones driven in a PTY against
@@ -419,7 +536,7 @@ API; §13 lists the tests). Built:
   engine's refusal to remove a mod's copy after a resume. A guest in a
   different repository joins instead of being refused.
 - **Deferred:** the guest with no folder (a clone coroh would make) and
-  offering work back to the host (protocol v10). Neither has a trace on the
+  offering work back to the host (a later protocol version). Neither has a trace on the
   wire or in the UI.
 
 Not verified: the desktop app (the Code section, the switches, the move, the
@@ -428,6 +545,147 @@ the 512 MiB and 1 GiB limits at real size (tests lower them), and the engine's
 `$.session.repo()` for a session in a subfolder of a repository or in a plain
 folder inside an outer one. The checklist for the manual part is
 [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md).
+
+**Phase 4 results** (macOS, terminal, mock Messages API, loopback iroh with
+no relay; §13 lists the tests). Built:
+
+- **Host.** `/coroh forward <port>`, two person-only runs (the first answers
+  a display-only consent, built from `GET /v1/forward/preview`, naming the
+  loopback address that answered and how many guests are in; the second,
+  one second to five minutes later, in the same room, for the same port,
+  with the preview unchanged, posts the share with the share's widening
+  key); `/coroh forward off [<port>]` from any origin; bare
+  `/coroh forward` lists. The pane has a "Ports" section (per port: the
+  address in use, whether something listens, connections, bytes each way, a
+  Stop button with key `port-stop:<port>`), a standing exposure line, and an
+  activity line per guest and port at most once a minute. Ports are added by
+  command only.
+- **Guest.** A "Ports" section lists what the host offers. Nothing listens
+  until the guest person presses Open (key `port-open:<port>`), which names
+  the local port it will take or says "another port". An open port shows
+  two links (the named one first, the plain one second), a Copy button each,
+  connections and bytes, and Close (key `port-close:<port>`). The guest's
+  Claude gets no tool, no appended row and no host text from any of it.
+- **Where the code departs from the plan** (each is in the code and its
+  tests; the plan's text is `docs/co-clauding-plan.md` and the Phase 4
+  review that followed it):
+  - `SEND_WINDOW` (10 MiB, `coroh-net`) and `FrameSender::send_within`
+    (a deadline on progress, not on the whole frame): the plan set the two
+    receive windows only.
+  - `FWD_INSTANCES_PER_GUEST = 4`: at most four endpoint instances of one
+    identity hold forward streams at once; a fifth gets `FWD_BUSY`. It
+    bounds what the host buffers toward one identity, since the send window
+    is per connection.
+  - Address-family pinning: a share keeps to the loopback family that
+    answered the person's consent. A server that later comes up on the other
+    family is never reached, and once the shown one is gone the port shows
+    `listening: false` until it is stopped and shared again.
+  - Forget on `Bye` in `CoClaude` rooms: a polite leave ends the admission,
+    but only once no other instance of the identity is still joined. Joining
+    again asks the host, and the code grant is given again only on that
+    admit. This changes Phase 2 and 3 behaviour (a returning guest used to
+    skip approval), made so that the host person's press can be told from a
+    silent rejoin. A dropped connection still keeps the admission. Accepted
+    effect: after a guest daemon crashes or is killed, the host keeps the
+    dead instance in its joined set until the QUIC idle timeout (about
+    30 s), so a rejoin in that window is let straight in (no press, so
+    `can_open_ports` false), and a polite leave then is not the last
+    instance's and keeps the admission too. The guest's fixed line says to
+    wait a minute before leaving and joining again.
+  - The Pending gate and `can_open_ports`: a guest daemon may open a port
+    only if its join was made with a join key and the host asked it to wait
+    (the host person's press); a join the host let in at once gets 403
+    `rejoin` and may only close ports.
+  - The open contract: `POST /v1/forward/open` carries `local`, the number
+    the button named (null for "another port"). The daemon takes the host's
+    number only when `local` names it and it is still free on both families,
+    else 409 `changed` with the fresh `local` and nothing bound; the mod
+    redraws the button and waits for a new press. A button that said
+    "another port" never gets the host's number.
+  - `DONE_IDLE` (60 s): once a local client has finished sending, a host
+    that stays silent longer than that is cut, so a host that answers and
+    never finishes holds no slot. A client that half-closes and then waits
+    more than 60 s for the first byte is cut too.
+  - Probes of the guest's own servers: to name the number a button will
+    take, the guest daemon connects to `127.0.0.1:P` and `[::1]:P` for each
+    offered port and hangs up. They are bounded: one round at a time, at
+    least `PREDICT_GAP` (2 s) apart, and only a `Ports` frame that changes
+    the list, a close, or a state read when none ran for `REFRESH_EVERY`
+    (10 s) asks for one; at most 8 ports, two connects each, per round. A
+    host can therefore cause a bounded trickle of connection attempts to
+    local servers of its guest's own, with nothing sent.
+  - Retries: a host's `FWD_BUSY` or `FWD_RATE` is tried again three times
+    (after 0.1, 0.25 and 0.5 s) within the open wait, each try taking a
+    pacing token like the first.
+  - Fourteen fixed reason codes for a failed connection (`refused`,
+    `not_shared`, `busy`, `rate`, `revoked`, `bad_request`, `timeout`,
+    `host_connect`, `other`, `connection`, `bad_answer`, `no_answer`,
+    `paced`, `full`); a reset with code 0 after the open is an ordinary
+    close. The pane says each in its own sentence; none carries host text.
+  - Three environment variables are read in release builds, not only in
+    tests: `COROH_FWD_OPEN_WAIT_MS` and `COROH_FWD_IDLE_MS` can only
+    lower the open wait and the host's idle bound, and `COROH_FWD_NO_V6=1`
+    makes the guest daemon bind `127.0.0.1` alone. A process that can set
+    the daemon's environment can already do more.
+  - The local name, `<port>.<host8>.coroh.localhost`: `host8` is the first
+    8 hex digits (32 bits) of the identity the host proved, never
+    host-written text; it differs from the plan's `<room>`. It gives the
+    host's app its own host name, so its own origin, in browsers that map
+    `*.localhost` to loopback. It is **not** a cookie jar of its own: a page
+    there can set a cookie with `Domain=coroh.localhost` that the other
+    hosts' ports on the same machine receive, and 32 bits can collide. The
+    plain link stays for Safari and tools. The guest's pane says "own
+    origin", not "own cookies".
+  - The exposure code is `ports`; the daemon's routes keep `forward`; the
+    mod's pane, state and types say "ports".
+  - The IPv6 family tests count only when `COROH_REQUIRE_IPV6` is set: on a
+    machine without `::1` they skip, with a message, and CI does not set it,
+    so a family case can pass by skipping there.
+- **Done when** a guest opens a host's dev server in a browser over
+  loopback iroh; stop, kick, leave and the lease each close it on both
+  machines; the hostile-peer tests pass; no forwarded byte and no peer text
+  reaches either model. The first is not shown yet (no browser or dev
+  server was run; a Rust test server and a raw TCP client stand in), and
+  the rest is shown on one Mac, on loopback.
+- **Accepted risks** (the owner accepted the decisions that cause them):
+  - **`POST /v1/admit` needs only the token** while ports or code are
+    shared. The admit-time statement is the mitigation: the join-request
+    line and the admitted notice name the ports (and the code) the guest
+    gets, drawn from the latest `requests` event or `/v1/state`.
+  - **A token holder can still open a port, once the host person admits
+    it.** The guest's own Claude can read the daemon's token. With the token
+    alone it can close ports, not open one (403 `join_key`). It can also
+    leave politely, join again with a join key of its own (the daemon is
+    the same binary), and then needs the host person to admit that join
+    again; once the host does, it can press Open itself. The guest person's
+    press is then replaced by the host person's admit. Closing this fully
+    would need a guest-side secret that the guest's Claude cannot reach.
+  - **The guest's feed is not protected from the host.** A host that
+    alternates two port lists puts one `ports` event on the guest's feed per
+    frame (only an identical list is dropped) and makes the daemon close and
+    offer again. Probes stay bounded, as above. A host can flood chat the
+    same way, so this is not a new class.
+  - **Software on the guest's machine** (other processes, other users) can
+    connect to an open port: loopback TCP has no peer credentials. The
+    guest's Claude can reach an open port through Bash or a fetch like any
+    local process; coroh cannot stop that and does not say otherwise.
+  - **What the host's server sees and logs.** Guests' bytes reach the host's
+    server, whose logs the host's Claude may read; what a guest's Claude
+    fetches from a port is ordinary tool output from an untrusted server.
+- **Not verified.** The desktop app (the Ports sections, the presses and
+  whether the app's runs carry a person origin); Linux and musl (binding
+  `[::1]` next to `127.0.0.1`, the port number after a cut, the whole Phase
+  4 test set); a relayed or slow link (32 streams over a relay, the windows
+  and the priority setting, a saturated forward next to chat; every test
+  here runs on loopback); real browsers and dev servers (`*.localhost` in
+  Safari and curl, Chrome, Firefox and Edge, Vite, Next, webpack-dev-server
+  and Rails accepting the `coroh.localhost` Host header, websocket
+  hot-reload across the idle bound, a no-keep-alive server under the
+  guest's pacing); macOS prompts for the loopback listener and a
+  wildcard-bound server on the guest keeping its number; a machine with
+  several users; and the `SO_REUSEADDR` case with a real Node server, and
+  on Linux (a Rust wildcard listener is tested on macOS). The hand steps are in
+  [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
 
 ## 10. Security
 
@@ -842,9 +1100,166 @@ folder inside an outer one. The checklist for the manual part is
     fetch.
   - **Same-uid processes** can turn levels off and admit guests, as with the
     socket token; not turn them on (the grant key).
-- Planned: forwarded ports are explicit and checked on every stream; the
-  share prompt says plainly that a guest becomes "localhost" to a
-  forwarded server.
+- **Port forwarding, what the host consents to** (Phase 4, `host/forward.rs`,
+  `daemon/forward_host.rs`, `daemon/http/forward.rs`, the mod's
+  `hooks/ports.ts`). The consent text says: every guest admitted to this
+  room, now or later, can open TCP connections to `<address>:<port>` on this
+  machine, and the server there sees them as connections from this machine,
+  until the person stops the port or the room ends; software on the guests'
+  machines can use it too; a server that trusts local connections (admin
+  pages, debug consoles, dev tools without a login) gives them whatever it
+  gives the host; and what guests send reaches that server and its logs,
+  which the host's Claude may read. `<address>` is the loopback literal that
+  answered the preview, `127.0.0.1` or `[::1]`, tried in that order, and a
+  share keeps to that family: the host connects to that address for every
+  stream and never to a name or another address. One port a gesture,
+  loopback only, all admitted guests, no expiry other than stop, room end,
+  the lease or a join code being set. The host's pane names the address in
+  use per port, so a change is visible.
+- **Which rooms may share a port.** The rule that guards code sharing:
+  `Room::admits_every_guest()` (a co-clauding room, approval on, no join
+  code, an empty allow-list). In any other room the share is refused with
+  `OpenRoom` and nothing is shared; narrowing is never refused. A join
+  code set later empties the list. Ports below 1024 are refused (system
+  services, not dev servers), at most 8 are shared, and a port nothing
+  listens on is refused at the first step, so the consent describes a real
+  server and a typo is caught.
+- **The widening key, on both roles.** Sharing a port takes the share's
+  key (`grant_key` in `POST /v1/forward`, 403 without it): the same 32
+  random bytes the mod made at `/coroh share` and keeps in memory only, so a
+  same-uid process that reads the daemon's token (the host's own Claude,
+  through Bash) can stop ports, and can admit guests, but cannot share one.
+  A mod reload loses the key: ports can be stopped but not added until
+  `/coroh stop` and `/coroh share` again. The guest's mirror is the join
+  key: `POST /v1/forward/open` needs the key the mod made at `/coroh join`
+  and sent in `POST /v1/join` (constant-time compare, in memory only), plus
+  the host person's press and the number the button named (see the
+  departures in §9). Close needs the token alone. After a guest's mod reload
+  ports can be closed but not opened until the guest leaves and joins again.
+  As with code sharing, a same-uid process that can read the mod's or the
+  daemon's memory (either key), or type into the person's terminal, is
+  beyond this.
+- **Admit-time statement.** Consent is "now or later", so the host is told
+  at each admission what the new guest gets. The join-request line says
+  "admitting also gives them your ports 3000, 5173" while ports are shared;
+  the admitted notice gains "and your local ports 3000, 5173" (the code-only
+  and no-code texts are unchanged); both name the list as of that moment,
+  from the latest `requests` event or `/v1/state`. A guest who left politely
+  and returns shows up as a new join request, since a polite leave ends the
+  admission in these rooms, except within about 30 s of that guest's daemon
+  crashing (the dead instance still counts as joined; §9), when the leave
+  keeps the admission and the return is let straight in, unable to open a
+  port. The standing exposure line (code `ports`) says
+  guests can reach the listed local ports as if they were on this machine,
+  until the last is stopped.
+- **The person's gesture.** `/coroh forward <port>` runs only from the
+  person's own Enter or Remote Control (`composer`, `bridge`), two runs, one
+  second to five minutes apart, same room, same port and a preview that
+  still matches (same listening state, same address, same guest count,
+  since the consent names it); any other `/coroh`
+  verb, any port-list change and every room boundary drop the first step.
+  `/coroh forward off [<port>]`, the bare list and the pane's Stop run from
+  any origin and only narrow. Every answer is a fixed sentence plus
+  host-owned values (port numbers, the loopback address, counts, fixed
+  codes), display only. The port typed after the verb reaches the host's own
+  model as the command's arguments: the host's own number, not peer text and
+  not a secret, accepted.
+- **The host checks every stream, and its cut is the authority.** Before a
+  request byte is read the room loop checks that the peer is a joined guest,
+  that a port is shared and the caps and rate; the request's port is then
+  checked against the list as it is at that moment, and a port not on the
+  list is never connected to (a decoy listener on an unshared port sees no
+  accept: tested). The list, the per-port stop and the joined set are
+  watched in every phase, so a stop, a kick, a leave or the room's end resets
+  the stream at once (§7). A guest daemon that ignores any of it gains
+  nothing. Exhaustion is bounded by the caps, the guest's pacing and the
+  host's backstop rate, the two flow-control windows and the 30-minute idle
+  bound (§7); a stalled stream, on either side, can fill only its window.
+- **The guest's bind rule** (`daemon/forward_guest.rs`). A `Ports` frame
+  opens nothing: a host must not be able to open a listener on the guest's
+  machine, or take a port the guest's own tools expect (5432, 8080, 11434).
+  The guest person's press opens it, naming the local port. tokio's
+  `TcpListener::bind` sets `SO_REUSEADDR` on Unix, and on macOS a bind to
+  `127.0.0.1:P` then succeeds next to the guest's own server on `*:P` or
+  `[::]:P` (Node's default), which would silently take its loopback traffic.
+  So the daemon binds through `TcpSocket` without `reuseaddr`, probes with a
+  connect to `127.0.0.1:P` and `[::1]:P` first (both must be refused), and
+  uses the host's number only when both are free and both binds succeed;
+  otherwise it takes one OS-assigned number and binds it on both families.
+  "Both or another port", never one family of `P`: `localhost` may resolve
+  to `::1` first. Where there is no IPv6 loopback only `127.0.0.1` is bound
+  and the plain link says `127.0.0.1`. Never a port below 1024, never a
+  wildcard address (a unit test pins the bind addresses), and the pane
+  always shows the real number.
+- **What the guest's Claude may do.** It cannot request a port: no wire
+  message and no tool exists. It cannot open an offered port with the token
+  alone (403 `join_key`). What it takes: it leaves politely, joins again
+  with a join key of its own, and the host person admits that join; then it
+  can open a port, since the host person's press has taken the place of the
+  guest person's (accepted risk, §9). Once the guest person has opened a
+  port, the guest's Claude can reach it with Bash or a fetch like any local
+  process, and coroh cannot stop that. coroh tells it nothing: no tool, no
+  appended row, no host string in any command answer; the pane is never sent
+  to a model.
+- **The chat-leak rule for ports.** Forwarded bytes go socket to socket in
+  two files and never through the mod, a row, a feed event, a notice, a state
+  field or a command answer. Feed events and state carry port numbers,
+  counts, fixed reason codes and `host8` (derived from the identity the host
+  proved), never host-written text; the activity notice carries the guest's
+  identity and a port, and the pane looks the name up when it draws. The
+  end-to-end test scans every recorded request of both mocks and every
+  `ports` event and state field of four daemons. Two paths exist outside
+  coroh and are said in the consent and here: guest bytes land in the host's
+  server, whose logs the host's Claude may read (a request path can carry text
+  aimed at a model), and host-served content is read by the guest's Claude if
+  it fetches the port.
+- **Threats and answers.**
+  - *Reach to other loopback services on the host:* the guest names a
+    number only, checked on every stream, and the host connects to loopback
+    literals only. Not covered: a shared server that itself proxies or
+    trusts localhost.
+  - *A different process, or a second server on the other family, takes the
+    port later:* consent is to the number and the address shown; the pane
+    shows whether anything is listening, and the family never changes under
+    the same share.
+  - *DNS rebinding and web pages in the guest's browser:* a page the guest
+    visits can send requests to the guest's `localhost:<port>`, which arrive
+    at the host's server. That server's own Host check is the defence and
+    keeps working because coroh rewrites no header. Servers that reject
+    unknown hosts may reject the `coroh.localhost` name (Vite, Next,
+    webpack-dev-server and Rails are unchecked); the plain link is the
+    fallback. The named link is not a cookie jar of its own (§9).
+  - *Any local process or user on the guest's machine* can connect to an
+    open listener: loopback TCP has no peer credentials. The consent says
+    "software on their machines".
+  - *A hostile host:* `Ports` is bounded and cleaned, nothing opens without
+    the guest's press, an unanswered open is cut at 10 s, probes are bounded
+    (§9), and no host text reaches state or the pane. A host alternating two
+    lists still fills the guest's feed (accepted, §9).
+  - *Collisions on the guest:* never fatal, never silent; two rooms on one
+    machine are two daemons and get two numbers.
+- **Transport statement.** iroh carries every byte between machines. Phase 4
+  adds two local ends, a loopback connect in
+  `crates/coroh-cli/src/host/forward.rs` (the preview's connect goes through
+  the same function) and a loopback listener in
+  `crates/coroh-cli/src/daemon/forward_guest.rs`. The source scan
+  `transport_only` (crates/coroh-net/tests/transport_only.rs) covers coroh's
+  own sources only: the `src` trees of coroh-proto, coroh-net, coroh-room,
+  coroh-git and coroh-cli, not coroh-testkit (its mock API uses
+  `std::net`) and not any `tests/` directory, skipping files named
+  `*_tests.rs` (which must be compiled only under `#[cfg(test)]`, so Phase 4
+  tests that need a test TCP server live in `host/forward_tests.rs` and
+  `daemon/forward_guest_tests.rs`). It fails if a socket type
+  (`TcpListener`, `TcpStream`, `TcpSocket`, `UdpSocket`, `ToSocketAddrs`)
+  or a raw-socket route (socket2, libc, nix) appears in any scanned file but
+  the two local ends, or if a local end names an address other than a
+  loopback literal or opens a socket other than through `loopback(family,
+  port)`. It is a text heuristic, not a proof. Dependencies are covered by a
+  separate checks beside it, `lockfile_has_no_http_client_besides_irohs`
+  (every HTTP client crate in `Cargo.lock` is there for iroh, and coroh's
+  own HTTP library has no TCP connector enabled) and
+  `no_shipping_crate_depends_on_a_raw_socket_crate` (no shipping crate
+  depends directly on a raw-socket crate).
 
 ## 11. Parked: the Claude inbox-socket adapter
 
@@ -1061,6 +1476,45 @@ The plan's testing approach is under
   cover the consent steps, the guest tools' end paths and the worktree
   hooks (`code`, `guestcode` and `workspace` in `host.test.tsx`,
   `guest.test.tsx` and `workspace.test.tsx`).
+- Phase 4 adds, in coroh-proto, `ports_frame_is_pinned`, the request's
+  pinned bytes and bounds; in coroh-net, the window invariant over the
+  constants, a forward stream handed over unread, the per-connection cap,
+  stalled forward streams in both directions with a control frame and a SYNC
+  stream still passing within a second, and `transport_only` with its
+  lockfile check (it passes only while no other scanned file names a socket
+  type); in coroh-room, sans-IO tests for `SharePort` and `StopPort`, each
+  way `admits_every_guest()` can be false, and the list following admission;
+  in the host's `host/forward_tests.rs`, written failing first for the cuts
+  (stop mid-stream, during a slow connect, during the request read and
+  before `FWD_OPEN`, a kick, the room's end, a guest that ignores `Ports`, a
+  decoy listener seeing no accept, caps, the backstop rate, `::1`-only
+  servers, address pinning, half-close, a non-reading server, chat while a
+  forward is saturated); in `daemon/forward_guest_tests.rs`, the bind rule
+  (the same number when both families are free, a wildcard or one-family
+  listener keeping its port, never below 1024, `127.0.0.1` alone without
+  IPv6, the cap, the pacing, a host that never answers, each reset code, a
+  `Ports` frame with a bad list); in
+  [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), two real daemons
+  (bytes round trip, the share's key, the join key, the host's admit-time
+  statement, stop, kick, leave, room end, the lease on each side and
+  `SIGTERM` each cutting both ends, the idle bound, hostile port lists and
+  streams, stalled clients). The family tests skip, with a message, on a
+  machine without `::1` unless `COROH_REQUIRE_IPV6` is set; CI does not set
+  it. The mod's tests (`host.test.tsx`, `guest.test.tsx`) cover the two
+  consent steps, origins, the pane's Ports sections and keys, and that
+  nothing is registered as a tool and no row is appended for ports.
+- [e2e_forward.rs](crates/coroh-cli/tests/e2e_forward.rs), with a `claude` on
+  PATH and the mock API: a host and a guest in real Claude Codes and a test
+  HTTP server on the host's side. `/coroh share`, `/coroh forward <port>`
+  twice, the guest's join and admit (the join-request line names the port),
+  the guest's Open, a fetch of the guest's local port returning the body,
+  `/coroh forward off` cutting a held connection on both machines, and the
+  rejoin case (the guest daemon killed and joined again: no Open, `can_open_ports`
+  false, the token alone refused with `join_key`, a daemon with a key of its
+  own refused with `rejoin`). Every `ports` event and state field of the four
+  daemons carries only numbers, counts, fixed codes and `host8`, and every
+  recorded request of both mocks is scanned: neither marker appears, and the
+  host's port number only in the host's own command arguments.
 - [e2e_code.rs](crates/coroh-cli/tests/e2e_code.rs), with a `claude` on
   PATH and the mock API: a host and a guest in real Claude Codes. Code on by
   the two steps, the guest's tools, a fetch, the settings warning, `/coroh
@@ -1117,8 +1571,9 @@ The plan's testing approach is under
   alongside the "Allow GitHub Actions to create and approve pull requests"
   setting the `pin` job needs.
 - What only a person at the desktop app can check:
-  [docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md) and
-  [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md).
+  [docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md),
+  [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md) and
+  [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
 
 ## 14. Open questions
 
@@ -1162,6 +1617,24 @@ Phase 3 left these open (none is answered by a test):
   says removed although coroh kept the copy; coroh cannot change it.
 - Before the first release, a person adds the `v*` tag ruleset (§13,
   Release): nothing in the repository can do it.
+
+Phase 4 left these open (none is answered by a test; the hand steps are in
+[docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md)):
+
+- The desktop app's Ports sections, and whether the person's presses there
+  carry a person origin.
+- Linux and musl: binding `[::1]` next to `127.0.0.1`, the number after a cut
+  (TIME_WAIT without `SO_REUSEADDR`), and the whole Phase 4 test set.
+- A relayed or slow link with 32 streams: the windows, the priority setting,
+  and whether a saturated or stalled forward delays chat in practice.
+- Real browsers and dev servers against the `coroh.localhost` link, and
+  whether `host8` should be longer than 32 bits.
+- macOS prompts for the loopback listener, and a wildcard-bound dev server on
+  the guest keeping its port.
+- Whether the accepted risks in §9 (the token holder's rejoin, `/v1/admit`
+  needing only the token, a host alternating port lists) are acceptable, and
+  whether a polite leave ending the admission in these rooms is the wanted
+  change to Phase 2 and 3 behaviour.
 
 ## 15. References
 

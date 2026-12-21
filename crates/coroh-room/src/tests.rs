@@ -2418,6 +2418,45 @@ fn a_polite_leave_forgets_the_admission() {
     assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
 }
 
+/// A polite leave by one instance of an identity keeps the admission while
+/// another instance of that identity is still joined; the last one's leave
+/// ends it.
+#[test]
+fn a_polite_leave_keeps_the_admission_while_another_instance_is_joined() {
+    let mut r = shared_room();
+    let k = SigningKey::from_bytes(&[0x33; 32]);
+    let (a, b, c) = (pid(1), pid(2), pid(3));
+    let welcomed = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Welcome { .. })));
+    r.handle(RoomInput::Connected { peer: a }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_as(&k, Kind::Person, a, "dana", None) }, 0);
+    let pair = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendTo(_, HostMsg::Pending { code, .. }) => Some(code.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(r.host_action(HostAction::Admit { code: pair }, 1).0, Ok(()));
+    r.handle(RoomInput::Connected { peer: b }, 2);
+    let fx = r.handle(RoomInput::Guest { peer: b, msg: hello_as(&k, Kind::Person, b, "dana", None) }, 2);
+    assert!(welcomed(&fx), "{fx:?}");
+
+    r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Bye }, 3);
+    assert_eq!(r.admitted_identities(), 1, "b is still joined");
+    r.handle(RoomInput::Connected { peer: c }, 4);
+    let fx = r.handle(RoomInput::Guest { peer: c, msg: hello_as(&k, Kind::Person, c, "dana", None) }, 4);
+    assert!(welcomed(&fx), "a third instance is still admitted: {fx:?}");
+
+    r.handle(RoomInput::Guest { peer: c, msg: GuestMsg::Bye }, 5);
+    assert_eq!(r.admitted_identities(), 1, "b is still joined");
+    r.handle(RoomInput::Guest { peer: b, msg: GuestMsg::Bye }, 6);
+    assert_eq!(r.admitted_identities(), 0, "the last instance left politely");
+    r.handle(RoomInput::Connected { peer: a }, 7);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_as(&k, Kind::Person, a, "dana", None) }, 7);
+    assert!(!welcomed(&fx), "{fx:?}");
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Pending { .. }))), "{fx:?}");
+}
+
 #[test]
 fn waiting_and_kicked_peers_never_get_ports() {
     let mut r = shared_room();

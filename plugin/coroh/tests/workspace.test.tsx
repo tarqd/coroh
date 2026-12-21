@@ -419,11 +419,18 @@ test('while /coroh worktree is armed, a subagent\'s ask and another name still g
 
 // ---- The move -------------------------------------------------------------------------------------
 
+/** A POST /v1/join body without its join key, which must be this load's fresh 64-hex key (P4-11). */
+function keyless(b: any): any {
+  const { join_key, ...rest } = b ?? {}
+  expect(/^[0-9a-f]{64}$/.test(join_key)).toBe(true)
+  return rest
+}
+
 test('/coroh worktree: the one-shot with derived arguments only, the copy answered as coroh\'s, the record, then disarmed', async ($, on) => {
   const t = world($, on)
   await joined($, t)
   // The join recorded the repository it named (the folder the daemon got).
-  expect(t.calls.find(c => c.path === '/v1/join')?.body).toEqual({ ticket: TICKET, repo_root: ROOT })
+  expect(keyless(t.calls.find(c => c.path === '/v1/join')?.body)).toEqual({ ticket: TICKET, repo_root: ROOT })
   expect(t.workspace()).toEqual({ session: 'sess-1', repoRoot: ROOT })
   expect(await t.run('worktree')).toBe(movedAnswer(ROOT))
   expect(t.enters.map(e => [e.tool, e.name, e.path])).toEqual([['EnterWorktree', NAME, undefined]])

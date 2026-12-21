@@ -10,6 +10,7 @@ import { guestJoined, runTool } from './guest'
 import { runCodeTool } from './guestcode'
 import { clearLink, kickByName, stop } from './host'
 import { install } from './install'
+import { forwardCommand } from './ports'
 import { PANE, S, dropPending, getLink, getRoom, isLive, newGrantKey, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import { drawPane } from './view'
@@ -25,6 +26,9 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh kick <name>      host: remove the one guest of that name
 //   /coroh code             host: share code with guests (asks first, then a second run turns it on)
 //   /coroh code off         host: stop sharing code
+//   /coroh forward <port>   host: share a port on this machine's loopback (asks first, then a second run shares it)
+//   /coroh forward off [<port>]  host: stop sharing one port, or every port
+//   /coroh forward          host: list the ports shared
 //   /coroh worktree         guest: move this session into a worktree of its own repository
 //   /coroh worktree leave   go back from coroh's worktree (it stays, with its work)
 //   /coroh worktree discard remove coroh's worktree and its branch (asks first, then a second run removes)
@@ -39,14 +43,20 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
-// install, unlock and code (except `code off`) run only from the person's
-// own Enter or Remote Control (`e.origin`), never from a channel, a peer, a
-// schedule or a plugin.
+// install, unlock, code (except `code off`) and forward (except `forward`
+// and `forward off [<port>]`) run only from the person's own Enter or Remote
+// Control (`e.origin`), never from a channel, a peer, a schedule or a plugin.
 //
 // Code sharing (code.ts): `/coroh code` turns it on in two runs, both the
 // person's own, in one room; what is typed after it never turns anything
 // on (the only forms are bare and `off`). `/coroh code off` and the pane's
 // switches going off only narrow.
+//
+// Shared ports (ports.ts): `/coroh forward <port>` shares one in two runs,
+// both the person's own, in one room, with the share's key; the pane's
+// Ports section lists them, each with a one-press Stop (`port-stop:<port>`),
+// and `/coroh forward off [<port>]` stops them from any origin. Unrelated to
+// the pane's `to Claude` button for a chat line (`fwd:<seq>`, host.ts).
 //
 // Capture (capture.ts) hears doors `prompt` and `response` only, after the
 // rest of the hook chain has stored the row; the door `tool-result` is never
@@ -61,6 +71,12 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // uncommitted changes and fetch its commits, by the host's grant, with one
 // fixed row once per room; the join names the session's own repository
 // (`$.session.repo()`) for the fetch.
+//
+// The host's shared ports, guest side (guestports.ts): the guest pane lists
+// the ports the host offers, each with an Open that names the local port it
+// will take; only the person's press opens one, with the key this load made
+// at `/coroh join` (`join_key`, held in memory only). Close is one press.
+// No tool, no row and no command answer tells the guest's Claude of them.
 //
 // The guest's worktree (workspace.ts): `/coroh worktree`, person-only, moves
 // the session into a worktree of the guest's own repository through
@@ -95,7 +111,8 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 // find that answer in a request, should one ever carry it.
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
-export const USAGE = 'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | worktree [leave | discard] | stop | trust | install'
+export const USAGE =
+  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | stop | trust | install'
 
 /**
  * Where a run may come from to trust a binary, approve a download, open or
@@ -109,9 +126,11 @@ const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
  * The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a
  * room. `code` is one, save its exact form `code off`, which only narrows;
  * `worktree` moves the session or discards its worktree, save its exact form
- * `worktree leave`, which only goes back and keeps everything.
+ * `worktree leave`, which only goes back and keeps everything; `forward`
+ * shares a port, save its forms bare (the list, which only reads) and `off`
+ * with at most one word after it (which only narrows).
  */
-const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'worktree']
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 
 const DESCRIPTION = 'Share this session with people over iroh'
@@ -339,9 +358,11 @@ async function join($: $T, ticket: string): Promise<string> {
   const conn = got.ready
   // The guest's own repository, for code_fetch (read now; the daemon opens it).
   const repo = await guestRepo($)
+  // Only this load holds it (S.joinKey): opening a shared port needs it.
+  const joinKey = newGrantKey()
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/join', { ticket, ...repo })
+    r = await call($, conn, 'POST', '/v1/join', { ticket, ...repo, join_key: joinKey })
   } catch {
     return 'the coroh daemon did not answer the join'
   }
@@ -350,6 +371,7 @@ async function join($: $T, ticket: string): Promise<string> {
   }
   // The same folder, kept for `/coroh worktree`'s guard (workspace.ts).
   await recordRepo($, repo.repo_root)
+  S.joinKey = joinKey
   const st = (await readState($, conn)) ?? { role: 'guest', state: 'connecting' }
   await begin($, 'guest', conn, bin, st)
   return 'asking to join: the coroh pane shows a pairing code to read to the host'
@@ -389,12 +411,14 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   // `kick` takes the rest of the line as the name (a name may hold spaces).
   const tail = args.trim().slice(verb.length).trim()
   const narrowing =
-    rest.length === 1 && ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave'))
+    (rest.length === 1 && ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave'))) ||
+    (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2)))
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
   // The pending first step of `/coroh code` (and of `/coroh worktree
-  // discard`) is for the very next run.
+  // discard`, and of `/coroh forward <port>`) is for the very next run.
   if (verb !== 'code') S.pendingCode = undefined
   if (verb !== 'worktree') S.pendingDiscard = undefined
+  if (verb !== 'forward') S.pendingPort = undefined
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -410,6 +434,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
       return kickByName($, tail)
     case 'code':
       return code($, rest)
+    case 'forward':
+      return forwardCommand($, rest)
     case 'worktree':
       return worktreeCommand($, rest)
     case 'stop':

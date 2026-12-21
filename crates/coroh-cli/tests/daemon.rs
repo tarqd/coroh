@@ -8154,6 +8154,23 @@ async fn a_join_the_host_did_not_press_for_never_opens() {
     // Closing needs the token only and is never refused.
     assert_eq!(g2.post("/v1/forward/close", json!({})).status, 200);
 
+    // The dead daemon's instance counts as joined until the host notices
+    // its connection is gone, and a polite leave keeps the admission while
+    // another instance of the identity is joined: wait for the host to drop
+    // it first (host and g2 left). That takes the QUIC idle timeout, about
+    // 30 s from the kill, longer than `T`.
+    tokio::task::block_in_place(|| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let v = h.get("/v1/state").json();
+            if v["members"].as_array().is_some_and(|m| m.len() == 2) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the dead instance is still a member after 90 s: {v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
     // A polite leave: the host forgets the admission, so the next join
     // waits for the host person's press, and opens.
     assert_eq!(g2.post("/v1/stop", json!({})).status, 200);

@@ -10,9 +10,15 @@
 // people, each guest with `Kick`, and `Lock`/`Unlock`; the tool results
 // switch; the Code section (`drawCode`: the folder shared, branch and head,
 // a two-press switch per level, a refused level's reason with `Check
-// again`, the lock sentence, the newest activity lines); the chat lines, each guest's line with `to Claude`; the chat
-// Input and `Stop sharing`. Every Button's key carries the id it acts on
-// (`kick:<peer>`, `reject:<peer>`, `fwd:<seq>`), never a name.
+// again`, the lock sentence, the newest activity lines); the Ports section
+// (`drawPorts`: each shared port with the loopback address it keeps to,
+// whether something listens, connections and bytes, and a one-press Stop;
+// the newest activity lines); the chat lines, each guest's line with `to
+// Claude`; the chat Input and `Stop sharing`. While ports are shared, each
+// waiting request says what admitting also gives, from that request's own
+// list (the daemon's latest). Every Button's key carries the id it acts on
+// (`kick:<peer>`, `reject:<peer>`, `fwd:<seq>`, `port-stop:<port>`), never
+// a name; `fwd:` is only ever a chat line's `to Claude`.
 //
 // Guest (`drawGuest`), top to bottom: the state and binary lines; the fixed
 // notice of whose session this is, once the host's name is known; by state:
@@ -20,7 +26,11 @@
 // Input, the host session's status and whether tool results are shared
 // (then, while the host shares code, the Code section, `drawGuestCode`: the
 // host's checkout, what is shared, the staleness line or how the last fetch
-// stands, and the project-settings warning of the last fetch), or
+// stands, and the project-settings warning of the last fetch; then, while
+// the host offers ports, the Ports section, `drawGuestPorts`: each port with
+// an Open naming the local port it will take, `port-open:<port>`, or once
+// open its counts, both links (named first, plain second) each with Copy,
+// and Close, `port-close:<port>`), or
 // the sentence for why the room ended (the daemon's detail beside it);
 // once `/coroh worktree` moved the session, where it works now (after the
 // room ended too: the session stays there), that the person's own shell and
@@ -38,11 +48,38 @@ import type { RenderInput } from 'claude-code'
 
 import { LOCK_NOTE, activityText, codePress, codeRecheck, headPhrase, reasonText } from './code'
 import { sendCode } from './guest'
+import {
+  GUEST_PORTS_NOTE,
+  NAMED_LABEL,
+  NO_JOIN_KEY,
+  PLAIN_LABEL,
+  PORTS_REJOIN,
+  lastErrorLine,
+  namedLink,
+  offeredLine,
+  openLabel,
+  openedLine,
+  plainLink,
+  portClosePress,
+  portCopyPress,
+  portOpenPress,
+} from './guestports'
 import { admit, copyInvite, forward, kick, reject, say, setLock, stop, toolResultsPress } from './host'
+import { PORTS_EMPTY, PORTS_TITLE, admitLine, portActivityText, portLine, portStopPress } from './ports'
 import { ROW_DRAW_CHARS, S, getChat, getRoom, getRows, getWorkspace, staleText } from './shared'
 import type { $T } from './shared'
 import { cdCommand, copyCd } from './workspace'
-import type { CorohChatLine, CorohCodeView, CorohGuestCodeView, CorohMember, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
+import type {
+  CorohChatLine,
+  CorohCodeView,
+  CorohGuestCodeView,
+  CorohGuestPortView,
+  CorohMember,
+  CorohPortsView,
+  CorohRoomView,
+  CorohRowView,
+  CorohWorkspace,
+} from '../types'
 
 export { admit, say }
 
@@ -139,15 +176,21 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
           {view.requests.length === 0 ? (
             <Text dimColor>No one is waiting.</Text>
           ) : (
-            view.requests.map(r => (
-              <Box flexDirection="row">
-                <Text>
-                  waiting: {r.name} ({r.kind}, {r.known ? 'known' : 'unknown'})
-                </Text>
-                <Text> </Text>
-                <Button key={`reject:${r.peer}`} label="Reject" onPress={() => reject($, r.peer)} />
-              </Box>
-            ))
+            view.requests.map(r => {
+              const gives = admitLine(r.ports)
+              return (
+                <Box flexDirection="column">
+                  <Box flexDirection="row">
+                    <Text>
+                      waiting: {r.name} ({r.kind}, {r.known ? 'known' : 'unknown'})
+                    </Text>
+                    <Text> </Text>
+                    <Button key={`reject:${r.peer}`} label="Reject" onPress={() => reject($, r.peer)} />
+                  </Box>
+                  {gives ? <Text color="warning">{gives}</Text> : null}
+                </Box>
+              )
+            })
           )}
           <Input
             key="admit"
@@ -181,6 +224,7 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
             />
           </Box>
           {view.code ? drawCode($, e, view.code, view.members) : null}
+          {view.ports ? drawPorts($, e, view.ports, view.members) : null}
         </Box>
       ) : null}
       <Box flexDirection="column" overflowY="scroll">
@@ -272,6 +316,33 @@ function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: r
   )
 }
 
+/**
+ * The host's Ports section: host-owned values only (ports.ts `portLine`).
+ * Ports are added by command only (`/coroh forward <port>`); each has a
+ * one-press Stop. A guest's name in an activity line is looked up by
+ * identity among the members now; one no longer in the room is "a guest".
+ */
+function drawPorts($: $T, e: RenderInput<'Pane'>, ports: CorohPortsView, members: readonly CorohMember[]) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const who = (identity: string) => members.find(m => m.role === 'guest' && identity && m.identity === identity)?.name || 'a guest'
+  return (
+    <Box flexDirection="column">
+      <Text bold>{PORTS_TITLE}</Text>
+      {ports.list.length === 0 ? <Text dimColor>{PORTS_EMPTY}</Text> : null}
+      {ports.list.map(p => (
+        <Box flexDirection="row">
+          <Text>{portLine(p)}</Text>
+          <Text> </Text>
+          <Button key={`port-stop:${p.port}`} label="Stop" onPress={() => portStopPress($, p.port)} />
+        </Box>
+      ))}
+      {ports.activity.map(a => (
+        <Text dimColor>· {portActivityText(a, who(a.identity))}</Text>
+      ))}
+    </Box>
+  )
+}
+
 /** The guest's Code section lines, for tests and the pane alike. */
 export const GUEST_COMMITS_ON = 'Commits: shared by the host'
 export const GUEST_UNCOMMITTED_ON = 'Uncommitted changes: shared by the host'
@@ -336,6 +407,69 @@ function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
         </Box>
       ) : null}
       {gc.settings?.incomplete ? <Text color="warning">{SETTINGS_UNCHECKED}</Text> : null}
+    </Box>
+  )
+}
+
+/**
+ * A guest's Ports section: fixed sentences, port numbers, local numbers,
+ * counts and `<host8>` only (guestports.ts); the links are rebuilt from them.
+ * Open is offered only while this load holds the join key and the daemon has
+ * not said this join can't open one; otherwise one fixed line says why.
+ */
+function drawGuestPorts($: $T, e: RenderInput<'Pane'>, ports: readonly CorohGuestPortView[], canOpen: boolean | undefined) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const blocked = canOpen === false ? PORTS_REJOIN : !S.joinKey ? NO_JOIN_KEY : undefined
+  const offered = ports.some(p => !p.opened)
+  return (
+    <Box flexDirection="column">
+      <Text bold>{PORTS_TITLE}</Text>
+      <Text dimColor>{GUEST_PORTS_NOTE}</Text>
+      {blocked && offered ? <Text color="warning">{blocked}</Text> : null}
+      {ports.map(p => {
+        const named = namedLink(p)
+        const plain = plainLink(p)
+        const failed = lastErrorLine(p)
+        return p.opened ? (
+          <Box flexDirection="column">
+            <Box flexDirection="row">
+              <Text>{openedLine(p)}</Text>
+              <Text> </Text>
+              <Button key={`port-close:${p.port}`} label="Close" onPress={() => portClosePress($, p.port)} />
+            </Box>
+            {named ? (
+              <Box flexDirection="row">
+                <Text>
+                  {named} {NAMED_LABEL}
+                </Text>
+                <Text> </Text>
+                <Button key={`port-copy-named:${p.port}`} label="Copy" onPress={press => portCopyPress($, p.port, 'named', press.surface)} />
+              </Box>
+            ) : null}
+            {plain ? (
+              <Box flexDirection="row">
+                <Text>
+                  {plain} {PLAIN_LABEL}
+                </Text>
+                <Text> </Text>
+                <Button key={`port-copy-plain:${p.port}`} label="Copy" onPress={press => portCopyPress($, p.port, 'plain', press.surface)} />
+              </Box>
+            ) : null}
+            {failed ? <Text dimColor>{failed}</Text> : null}
+          </Box>
+        ) : (
+          <Box flexDirection="column">
+            <Box flexDirection="row">
+              <Text>{offeredLine(p)}</Text>
+              {blocked ? null : <Text> </Text>}
+              {blocked ? null : (
+                <Button key={`port-open:${p.port}`} label={openLabel(p.local)} onPress={() => portOpenPress($, p.port, p.local)} />
+              )}
+            </Box>
+            {failed ? <Text dimColor>{failed}</Text> : null}
+          </Box>
+        )
+      })}
     </Box>
   )
 }
@@ -453,6 +587,7 @@ function drawGuest(
       {joined && view.guestCode && (view.guestCode.grant.commits || view.guestCode.grant.uncommitted)
         ? drawGuestCode($, e, view.guestCode)
         : null}
+      {joined && view.guestPorts?.length ? drawGuestPorts($, e, view.guestPorts, view.canOpenPorts) : null}
       {ws?.moved ? drawWorktree($, e, ws.moved, view.state === 'ended') : null}
       {view.state === 'ended' ? (
         <Box flexDirection="column">

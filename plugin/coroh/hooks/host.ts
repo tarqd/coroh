@@ -23,6 +23,7 @@ import { setToolResults, stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
 import { guestEnded } from './guest'
+import { portsOff } from './ports'
 import { CONFIRM_TOOL_RESULTS, PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
@@ -235,11 +236,16 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   S.conn = undefined
   S.ticket = undefined
   S.grantKey = undefined
+  S.joinKey = undefined
   clearStatus($)
   if (wasGuest) await guestEnded($, opts).catch(() => undefined)
   await setLink($, () => null)
-  // No Code section outlives the room.
-  await setRoom($, v => (v?.code || v?.guestCode ? codeOff(v) : v)).catch(() => undefined)
+  // No Code section and no Ports section outlives the room.
+  await setRoom($, v => {
+    if (!v) return v
+    const n = v.code || v.guestCode ? codeOff(v) : v
+    return n.ports || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
+  }).catch(() => undefined)
 }
 
 /** `/coroh stop`, the host's `Stop sharing` and the guest's `Leave` button. */

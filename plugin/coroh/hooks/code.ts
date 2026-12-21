@@ -297,8 +297,8 @@ function hostConn() {
   return S.mode === 'host' ? S.conn : undefined
 }
 
-/** This room's key for `S.pendingCode`: its ticket, else the daemon it runs in. */
-function roomKey(): string {
+/** This room's key for `S.pendingCode` (and ports.ts's `S.pendingPort`): its ticket, else the daemon it runs in. */
+export function roomKey(): string {
   return S.ticket ?? (S.conn ? `${S.conn.socket}#${S.conn.pid}` : '')
 }
 

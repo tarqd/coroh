@@ -22,6 +22,9 @@ Linux only.
 | `/coroh kick <name>` | Host: remove the one guest with that name (the pane's Kick buttons do the same by row). |
 | `/coroh code` | Host: share code with the people you let in. The first run shows what would be shared; a second `/coroh code` turns it on. |
 | `/coroh code off` | Host: stop sharing code. |
+| `/coroh forward <port>` | Host: share one of your local TCP ports (a dev server) with the people you let in. The first run shows what would be shared; a second `/coroh forward <port>` shares it. |
+| `/coroh forward off [<port>]` | Host: stop sharing one port, or all of them. |
+| `/coroh forward` | Host: list the shared ports. |
 | `/coroh worktree` | Guest: move this session into a worktree of your own repository, on a new branch `coroh/<room8>` at your HEAD (`<room8>`: the first 8 characters of the room's id). Only you, typing it, can run it. |
 | `/coroh worktree leave` | Go back from coroh's worktree to where the session was; the worktree stays, with everything in it. |
 | `/coroh worktree discard` | Remove coroh's worktree and its branch. The first run shows what would be lost; a second `/coroh worktree discard` removes it. Only you, typing it, can run it. |
@@ -29,11 +32,12 @@ Linux only.
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
-`share`, `join`, `trust`, `install`, `unlock`, `code`, `worktree` and
-`worktree discard` run only when you type them (or from your Remote
-Control), never from another plugin, a channel or a schedule. `lock`,
-`kick`, `stop`, `code off` and `worktree leave` only narrow, end or go
-back, so they run from anywhere.
+`share`, `join`, `trust`, `install`, `unlock`, `code`, `forward <port>`,
+`worktree` and `worktree discard` run only when you type them (or from your
+Remote Control), never from another plugin, a channel or a schedule. `lock`,
+`kick`, `stop`, `code off`, `forward off`, the bare `forward` list and
+`worktree leave` only narrow, end, read or go back, so they run from
+anywhere.
 
 ## Chat and codes go through the pane
 
@@ -232,13 +236,109 @@ its own git, unframed, like a colleague's branch. If the guest merges or
 checks them out, the host's `.claude/` settings and hooks, `.mcp.json`,
 `CLAUDE.md` and `CLAUDE.local.md` become live in the guest's session.
 
+## Sharing a port
+
+Off until you share one, for one room. A dev server on your machine can be
+opened by the people you let in, over the same iroh connection. It works
+only in a room where you admit every guest (no join code, no allow-list,
+approval on); in any other room `/coroh forward` is refused.
+
+`/coroh forward 3000` first answers what would be shared: whether something
+is listening on that port on your loopback now, the address that answered
+(`127.0.0.1` or `[::1]`), and how many people you have let in so far. Nothing
+is shared until you type `/coroh forward 3000` again in the same room, at
+least a second and at most five minutes later, and neither the port nor the
+number of people let in has changed (if either has, you are asked again). A port nothing listens on, a
+port below 1024 and a ninth port are refused. The coroh pane's Ports section
+lists each shared port with the address in use, whether something is
+listening, the open connections, the bytes each way and a Stop button;
+`/coroh forward off <port>` does the same from anywhere.
+
+What you agree to: **everyone you admit to this room, now or later, can open
+connections to that port on your machine, and the server there sees them as
+connections from your own machine**, until you stop the port or the room ends.
+Software on their machines can use it too. A server that trusts local
+connections (admin pages, debug consoles, dev tools without a login) gives
+them whatever it gives you. Their requests reach your server and its logs,
+which your Claude may read. Each time you let someone in while ports are
+shared, the join request says "admitting also gives them your ports ..." and
+the notice after it names them. A polite leave ends a guest's admission in
+these rooms, so a guest who left shows up again as a new request (except
+just after their coroh crashed; see "When a connection drops").
+
+Sharing a port needs a key only the session that shared holds, in memory, as
+code sharing does: the daemon's token alone (which your own Claude can read)
+can stop ports but not share one. A reload of the mod loses the key, so then
+ports can be stopped but not added until `/coroh stop` and `/coroh share`
+again. A kicked guest's connections are cut at once; stop, leave, the room's
+end and the room's lease (a room no mod is attached to for 2 minutes ends)
+cut every forwarded connection on both machines. Open connections do not keep
+a room alive.
+
+As a guest, the pane's Ports section lists the ports the host offers. Nothing
+listens on your machine until you press Open, which names the local port it
+will take: the host's number when that is free on both `127.0.0.1` and `::1`,
+otherwise another one (the button says "another port"). Your own Claude gets no
+tool and no message for any of this. An open port shows two links with Copy
+buttons: `http://<port>.<host8>.coroh.localhost:<local>/` first, which gives
+the host's app its own browser origin where the browser maps `*.localhost` to
+your machine (Chrome, Firefox, Edge; **not** a cookie jar of its own: a page
+there can set a cookie for `coroh.localhost` that the other hosts' ports on
+your machine also receive), and `http://localhost:<local>/` second, for
+Safari and tools. Servers that check the Host header may reject the first
+name; use the second. Opening a port also needs a key that only the session
+that joined holds, in memory, and a join the host person admitted: after a
+reload of the mod, or a join the host let in again without asking (a dropped
+connection, a rejoin), the pane says to leave and join again, and the host
+must admit you. If coroh on your machine crashed or was killed, the host
+counts that dead connection as still in the room for about 30 seconds, and
+leaving during that time does not end your admission: you are let straight
+back in and still can't open a port. Wait a minute, then leave and join
+again; the pane says so. Closing a port needs nothing more.
+
+While a port is open, anything on your machine can connect to it (loopback
+TCP has no peer credentials), your own Claude can reach it with a shell or a
+fetch like any local server, and what it returns is ordinary tool output from
+someone else's server. A guest's Claude cannot open a port by itself with
+the daemon's token alone; what it takes to open one is in `DESIGN.md` §10.
+
+### Limits of port sharing
+
+- At most 8 ports per room; 32 forwarded connections per guest at once and
+  128 per room; a guest's machine opens connections at a paced rate (a burst
+  of 64, then 32 a second; a connection waits up to 2 seconds for its turn),
+  and the host answers "too fast" only well past that.
+- A forwarded connection with no byte either way for 30 minutes is cut. A
+  quiet websocket (a dev server's hot reload) is cut and reconnects. Once a
+  local client has finished sending, a host that stays silent for 60 seconds
+  is cut.
+- No byte limit: the pane counts bytes, and Stop ends it.
+- TCP only, to one loopback port, as raw bytes. No UDP, no proxying, no Host
+  header rewriting, no TLS, no way for a guest to ask for a port or for the
+  host to reach a guest's port.
+- A port is shared with the room, not per guest. Nothing is kept: shared ports
+  end with the room, and a restarted daemon shares none.
+- The host connects to `127.0.0.1` first, then `::1`, and a share keeps to
+  the one that answered the first step.
+- **What has not been tried.** Linux and musl, a relayed or slow link,
+  real browsers and dev servers, and the desktop app: every test ran on one
+  Mac over loopback. See `docs/phase4-desktop-checklist.md`.
+
 ## When a connection drops
 
 There is no reconnect. A guest whose connection drops (a laptop going to
 sleep, a network change) is out of the room: they type `/coroh join <ticket>`
 again. A room remembers everyone it let in until the share ends, so they are
 back in without a pairing code, unless the room is locked (the host unlocks
-it first) or the host kicked them.
+it first) or the host kicked them. A guest who leaves on purpose (`/coroh
+stop`) is the exception in a shared Claude session: the host's admission
+ends, and joining again needs the host to admit them again. One window
+keeps the admission anyway: if the guest's coroh crashed or was killed, the
+host counts the dead connection as still joined until it times out (about
+30 seconds), and a polite leave while another connection of the same
+identity is still counted keeps the admission, so the next join is let
+straight in. A rejoin the host let in at once cannot open a port (see
+"Sharing a port").
 
 ## The coroh binary
 
