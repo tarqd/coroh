@@ -11,7 +11,10 @@
 //! grant against its bounds (`coroh_proto::sync::check_code`, `CoClaude`
 //! rooms only; else [`FailKind::BadCode`]), and every port list
 //! ([`ports_from_frame`]: a list breaking its bounds, or one in a chat
-//! room, is taken as empty and logged; it never ends the connection), and talks to its
+//! room, is taken as empty and logged; it never ends the connection), and
+//! every offer frame (`Offers`, `OfferState`: only in a `CoClaude` room;
+//! `OfferList`, which a host sends only to its own client, never; else
+//! [`FailKind::UnexpectedFrame`]), and talks to its
 //! client through [`GuestCmd`]s in and [`GuestEvent`]s out. A failure
 //! carries a fixed [`FailKind`] next to its message, so a client can say
 //! why without repeating host text.
@@ -61,6 +64,10 @@ pub(crate) enum GuestCmd {
     /// Leave politely (`Bye`), also while waiting to be let in. Dropping the
     /// sender instead hangs up without a `Bye`.
     Leave,
+    /// Offer the host a commit (`GuestMsg::Offer`); dropped until let in.
+    Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
+    /// Withdraw an offer (`GuestMsg::OfferWithdraw`); dropped until let in.
+    OfferWithdraw { n: u32 },
 }
 
 /// What happened on the connection, for the guest's own client. The last
@@ -103,6 +110,10 @@ pub(crate) enum GuestEvent {
     /// The ports the host offers now ([`ports_from_frame`]: sorted, at
     /// most `PORTS_MAX`, no 0; empty for a list that broke a bound).
     Ports(Vec<u16>),
+    /// Whether the host takes offers now (`CoClaude` rooms only).
+    Offers { open: bool },
+    /// What became of this connection's offer `n` (`CoClaude` rooms only).
+    OfferState { n: u32, state: coroh_proto::OfferState },
     /// Removed (kicked, or refused after being let in).
     Kicked(String),
     /// The connection is closed: `None` when it ended cleanly (either side),
@@ -186,7 +197,7 @@ where
             }
             c = cmd_rx.recv() => match c {
                 Some(GuestCmd::Leave) => return Wait::Leave,
-                Some(GuestCmd::Say(_) | GuestCmd::Code(_)) => {}
+                Some(GuestCmd::Say(_) | GuestCmd::Code(_) | GuestCmd::Offer { .. } | GuestCmd::OfferWithdraw { .. }) => {}
                 None => return Wait::HangUp,
             },
         }
@@ -294,7 +305,7 @@ impl Session {
                                 code = Some(c);
                                 break;
                             }
-                            Some(GuestCmd::Say(_)) => {}
+                            Some(GuestCmd::Say(_) | GuestCmd::Offer { .. } | GuestCmd::OfferWithdraw { .. }) => {}
                             Some(GuestCmd::Leave) | None => return None,
                         }
                     }
@@ -356,6 +367,16 @@ impl Session {
                         }
                     }
                     Some(GuestCmd::Code(_)) => {}
+                    Some(GuestCmd::Offer { n, tip, base, commits }) => {
+                        if let Err(e) = tx.send(&GuestMsg::Offer { n, tip, base, commits }).await {
+                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
+                        }
+                    }
+                    Some(GuestCmd::OfferWithdraw { n }) => {
+                        if let Err(e) = tx.send(&GuestMsg::OfferWithdraw { n }).await {
+                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
+                        }
+                    }
                     Some(GuestCmd::Leave) => {
                         polite = true;
                         break None;
@@ -397,6 +418,21 @@ impl Session {
                             Err(e) => break Some(Failure::new(FailKind::BadCode, format!("the host sent a bad code grant: {e}"))),
                         },
                         HostMsg::Ports { ports } => self.emit(GuestEvent::Ports(ports_from_frame(kind, ports))).await,
+                        // Offer frames: only in a room that shares a
+                        // session. The list is the host's own; a host that
+                        // sends it to a guest is broken.
+                        HostMsg::Offers { open } if kind == RoomKind::CoClaude => {
+                            self.emit(GuestEvent::Offers { open }).await
+                        }
+                        HostMsg::OfferState { n, state } if kind == RoomKind::CoClaude => {
+                            self.emit(GuestEvent::OfferState { n, state }).await
+                        }
+                        m @ (HostMsg::Offers { .. } | HostMsg::OfferState { .. } | HostMsg::OfferList(_)) => {
+                            break Some(Failure::new(
+                                FailKind::UnexpectedFrame,
+                                format!("unexpected frame from host: {}", frame_name(&m)),
+                            ));
+                        }
                         _ => {}
                     },
                 },
@@ -480,6 +516,9 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::Session(_) => "Session",
         HostMsg::Code { .. } => "Code",
         HostMsg::Ports { .. } => "Ports",
+        HostMsg::Offers { .. } => "Offers",
+        HostMsg::OfferState { .. } => "OfferState",
+        HostMsg::OfferList(_) => "OfferList",
     }
 }
 

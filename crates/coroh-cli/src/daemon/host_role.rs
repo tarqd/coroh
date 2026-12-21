@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::feed::{Feed, event};
 use super::forward_host;
+use super::offer_host::{OfferHost, TakeConfig};
 use super::store::ChatStore;
 use super::sync_host::{Code, Head};
 use crate::host::{self, FwdShared, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
@@ -69,6 +70,9 @@ pub(crate) const HEAD_POLL: Duration = Duration::from_secs(5);
 pub(crate) const UNLOCKED: &str =
     "the room is unlocked: anyone with the ticket can ask to join again";
 pub(crate) const TOOL_RESULTS: &str = "tool results are now shared with guests";
+pub(crate) const OFFERS: &str = "guests can offer commits; taking an offer copies them into this repository under refs/coroh/, nothing more";
+/// What [`ADMITTED`] gains while the host takes offers.
+pub(crate) const ADMITTED_OFFERS: &str = ", and may offer you commits";
 
 /// A change that widens what guests can read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,9 +80,9 @@ pub(crate) enum Exposure {
     /// `POST /v1/share` succeeded; stands until the room ends.
     Shared,
     /// `POST /v1/admit` succeeded; stands until the room ends. `code`:
-    /// while code was shared; `ports`: the ports shared then (the text says
-    /// so).
-    Admitted { code: bool, ports: Vec<u16> },
+    /// while code was shared; `ports`: the ports shared then; `offers`:
+    /// while the host took offers (the text says so).
+    Admitted { code: bool, ports: Vec<u16>, offers: bool },
     /// The room went from locked to unlocked; stands until it is locked.
     Unlocked,
     /// Tool results went from off to on; stands until they are turned off.
@@ -91,6 +95,9 @@ pub(crate) enum Exposure {
     /// announces it again, stopping one corrects the standing text, and it
     /// stands until the last is stopped.
     Ports(Vec<u16>),
+    /// Taking offers went on (`POST /v1/offers/accept`); stands until it
+    /// goes off.
+    Offers,
 }
 
 impl Exposure {
@@ -103,25 +110,30 @@ impl Exposure {
             Exposure::CodeCommits => "code_commits",
             Exposure::CodeUncommitted => "code_uncommitted",
             Exposure::Ports(_) => "ports",
+            Exposure::Offers => "offers",
         }
     }
 
     pub fn text(&self) -> String {
         match self {
             Exposure::Shared => SHARED.into(),
-            Exposure::Admitted { code: false, ports } if ports.is_empty() => ADMITTED.into(),
-            Exposure::Admitted { code: true, ports } if ports.is_empty() => ADMITTED_CODE.into(),
-            Exposure::Admitted { code: false, ports } => {
-                format!("{ADMITTED}, and your local {}", forward_host::list_text(ports))
-            }
-            Exposure::Admitted { code: true, ports } => {
-                format!("{ADMITTED}, the code you share, and your local {}", forward_host::list_text(ports))
+            Exposure::Admitted { code, ports, offers } => {
+                let base = match (code, ports.is_empty()) {
+                    (false, true) => ADMITTED.to_string(),
+                    (true, true) => ADMITTED_CODE.to_string(),
+                    (false, false) => format!("{ADMITTED}, and your local {}", forward_host::list_text(ports)),
+                    (true, false) => {
+                        format!("{ADMITTED}, the code you share, and your local {}", forward_host::list_text(ports))
+                    }
+                };
+                if *offers { format!("{base}{ADMITTED_OFFERS}") } else { base }
             }
             Exposure::Unlocked => UNLOCKED.into(),
             Exposure::ToolResults => TOOL_RESULTS.into(),
             Exposure::CodeCommits => CODE_COMMITS.into(),
             Exposure::CodeUncommitted => CODE_UNCOMMITTED.into(),
             Exposure::Ports(ports) => forward_host::exposure_text(ports),
+            Exposure::Offers => OFFERS.into(),
         }
     }
 }
@@ -196,6 +208,8 @@ pub(crate) struct HostCtl {
     /// and no log, so the token the info file gives every process of this
     /// user is not enough to widen the grant. `None`: no level can go on.
     pub grant_key: Option<Arc<str>>,
+    /// Guests' offers back, and taking them (`offer_host`).
+    pub offers: Arc<OfferHost>,
 }
 
 impl HostCtl {
@@ -211,6 +225,11 @@ impl HostCtl {
     pub fn expose(&self, x: Exposure) {
         expose(&self.feed, &self.mirror, x);
     }
+
+    /// Take down the standing notice `code`.
+    pub fn unexpose(&self, code: &str) {
+        self.mirror.lock().unwrap().exposure.retain(|(x, _)| x.code() != code);
+    }
 }
 
 /// The running host role.
@@ -224,8 +243,8 @@ pub(crate) struct HostRole {
 /// Open the room as `me_id` (the share route picked it: `as`, else the
 /// default identity): approval, `CoClaude`, with the repository the share
 /// named and its grant key ([`HostCtl::grant_key`]), each guest's outbound
-/// byte budget and the forward streams' time bounds. `on_end` is called if
-/// the room loop ends by itself.
+/// byte budget, the forward and PUSH streams' time bounds and a take's
+/// bounds. `on_end` is called if the room loop ends by itself.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start(
     feed: Arc<Feed>,
@@ -233,11 +252,12 @@ pub(crate) async fn start(
     name: Option<String>,
     anchor: Option<String>,
     no_relay: bool,
-    (guest_queue_bytes, fwd_limits): (usize, host::FwdLimits),
+    (guest_queue_bytes, fwd_limits, push_limits, take_cfg): (usize, host::FwdLimits, host::PushLimits, TakeConfig),
     (code, grant_key): (Code, Option<String>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
     let identity = me_id.id();
+    let offers = OfferHost::new(take_cfg, feed.clone(), code.clone());
     let identity_name = me_id.name.clone();
     let host_name = name.unwrap_or_else(|| me_id.display.clone());
     let known: HashMap<IdentityId, KnownPeer> = identity::peers()?
@@ -273,25 +293,28 @@ pub(crate) async fn start(
         sync_min_rate: host::SYNC_MIN_RATE,
         fwd_limits,
         fwd_notify: Some(forward_host::notifier(feed.clone())),
+        push_server: code.host().map(|_| offers.clone() as Arc<dyn host::PushServer>),
+        push_limits,
     })
     .await?;
-    attach(feed, handle, (identity, identity_name), anchor, (code, grant_key), on_end).await
+    attach(feed, handle, (identity, identity_name), anchor, (code, grant_key, offers), on_end).await
 }
 
 /// The rest of [`start`] once the room is open: the mirror, the pump and
 /// the HEAD poll around `handle`, a room hosted by `identity` (saved here
-/// as `identity_name`).
+/// as `identity_name`), whose PUSH server is `offers`.
 pub(crate) async fn attach(
     feed: Arc<Feed>,
     mut handle: HostHandle,
     (identity, identity_name): (IdentityId, String),
     anchor: Option<String>,
-    (code, grant_key): (Code, Option<String>),
+    (code, grant_key, offers): (Code, Option<String>, Arc<OfferHost>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
     if let Some(h) = code.host() {
         h.set_room(handle.me);
     }
+    offers.set_room(handle.me);
     let head = match code.host() {
         Some(h) => read_head(h).await,
         None => Head::default(),
@@ -332,9 +355,10 @@ pub(crate) async fn attach(
         fwd: handle.fwd.clone(),
         code: code.clone(),
         grant_key: grant_key.map(Arc::from),
+        offers: offers.clone(),
     };
     let host_rx = handle.take_host_rx();
-    let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, handle.fwd.clone(), handle.me, on_end));
+    let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, (handle.fwd.clone(), offers), handle.me, on_end));
     let head_poll = code.host().is_some().then(|| tokio::spawn(poll_head(ctl.clone())));
     Ok(HostRole {
         ctl,
@@ -471,6 +495,8 @@ impl HostRole {
         if let Some(p) = self.head_poll.take() {
             p.abort();
         }
+        // A running take stops and sets no ref; taken refs stay.
+        self.ctl.offers.end_room();
         if let Some(h) = self.handle.take() {
             h.shutdown().await;
         }
@@ -585,7 +611,7 @@ async fn pump(
     feed: Arc<Feed>,
     mirror: Arc<Mutex<Mirror>>,
     chat: Arc<Mutex<ChatStore>>,
-    fwd: Arc<FwdShared>,
+    (fwd, offers): (Arc<FwdShared>, Arc<OfferHost>),
     me: EndpointId,
     on_end: impl FnOnce(),
 ) {
@@ -650,11 +676,19 @@ async fn pump(
                     feed.push(event("requests", json!({ "requests": waiting })));
                 }
             }
+            HostMsg::Offers { open } => {
+                if !open {
+                    mirror.lock().unwrap().exposure.retain(|(x, _)| *x != Exposure::Offers);
+                }
+                offers.on_open(open);
+            }
+            HostMsg::OfferList(list) => offers.on_list(list).await,
             // No row or session events on the host feed (the module doc);
             // typing isn't fed.
             _ => {}
         }
     }
+    offers.end_room();
     // The room loop ended by itself.
     let first = {
         let mut m = mirror.lock().unwrap();

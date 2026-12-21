@@ -7,6 +7,17 @@ use gix::sec::Permission;
 
 use crate::{Error, Result};
 
+/// What [`Repo::checkout_of`] found for a folder.
+#[derive(Debug)]
+pub enum Checkout {
+    /// The checkout this repository is opened at.
+    This,
+    /// Another checkout of the same repository, opened there.
+    Other(Box<Repo>),
+    /// No checkout of this repository holds the folder.
+    Elsewhere,
+}
+
 /// Why code sharing is off for a whole repository (every level).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
@@ -437,6 +448,41 @@ impl Repo {
     /// linked worktree it selected.
     pub fn work_tree(&self) -> &Path {
         &self.work_tree
+    }
+
+    /// Which checkout of this repository holds `folder`: the main checkout
+    /// or one of its own linked worktrees, the deepest when one is inside
+    /// another. [`Checkout::This`] when that is the one in use here, else the
+    /// repository opened again at it the way this one was (the same checks);
+    /// [`Checkout::Elsewhere`] for a folder of no checkout of this
+    /// repository (or one that can't be read). Only a repository opened at
+    /// a root ([`open`]) knows its worktrees; any other answers `This` for
+    /// its own folder only.
+    pub fn checkout_of(&self, folder: &Path) -> Result<Checkout, Unavailable> {
+        let Ok(folder) = std::fs::canonicalize(folder) else {
+            return Ok(Checkout::Elsewhere);
+        };
+        let Opened::Root { root, scope, .. } = &self.opened else {
+            return Ok(if folder.starts_with(&self.work_tree) { Checkout::This } else { Checkout::Elsewhere });
+        };
+        let Ok(main) = std::fs::canonicalize(root) else {
+            return Ok(Checkout::Elsewhere);
+        };
+        let mut best: Option<PathBuf> = folder.starts_with(&main).then(|| main.clone());
+        if let Ok(worktrees) = self.local().worktrees() {
+            for proxy in worktrees {
+                let Some(base) = proxy.base().ok().and_then(|b| std::fs::canonicalize(b).ok()) else { continue };
+                if folder.starts_with(&base) && best.as_ref().is_none_or(|b| base.starts_with(b)) {
+                    best = Some(base);
+                }
+            }
+        }
+        let Some(best) = best else { return Ok(Checkout::Elsewhere) };
+        if best == self.work_tree {
+            return Ok(Checkout::This);
+        }
+        let other = open_scoped(root, Some(&best), *scope)?;
+        Ok(if other.work_tree == best { Checkout::Other(Box::new(other)) } else { Checkout::Elsewhere })
     }
 
     /// The git common dir (canonical), shared by every worktree.

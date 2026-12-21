@@ -398,6 +398,16 @@ pub(crate) fn code_block(host: &str, kind: &'static str, body: &str) -> String {
     format!("<coroh-code host=\"{}\" kind=\"{kind}\">\n{}</coroh-code>", attr_escape(host), escape_body(body))
 }
 
+/// The model-facing block of guests' offers (the host's offer tools, built
+/// by `offer_host`): `<coroh-offer kind="KIND">` or `<coroh-offer
+/// kind="KIND" from="NAME">`, a line break, `body`, `</coroh-offer>`,
+/// escaped exactly as [`session_block`] escapes its block. `kind` is one of
+/// the daemon's own fixed words; `from` is a guest's name (attribute-escaped).
+pub(crate) fn offer_block(kind: &'static str, from: Option<&str>, body: &str) -> String {
+    let from = from.map(|f| format!(" from=\"{}\"", attr_escape(f))).unwrap_or_default();
+    format!("<coroh-offer kind=\"{kind}\"{from}>\n{}</coroh-offer>", escape_body(body))
+}
+
 /// `body` with every coroh tag look-alike escaped
 /// ([`coroh_room::delivery::escape_tags`]), as one text with a sentinel
 /// after it, so even a tag-opening character at its very end can't pair

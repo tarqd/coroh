@@ -485,7 +485,7 @@ test('a reload between the join and the move: the repository kept in $.state gua
   const kept = {
     'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 3, transport: 'stream' } },
     'coroh.room': {
-      shape: 'room-5',
+      shape: 'room-6',
       value: { role: 'guest', state: 'joined', hostName: HOST, locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: BIN, told: { join: true, end: false }, tools: true },
     },
     'coroh.workspace': { shape: 'workspace-1', value: { session: 'sess-1', repoRoot: ROOT } },

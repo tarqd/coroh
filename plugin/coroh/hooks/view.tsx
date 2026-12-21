@@ -3,13 +3,13 @@
 // never sent to a model, so names and chat text may be shown here (never in
 // a command answer). The actions behind its buttons are in host.ts.
 //
-// Regions, top to bottom on the terminal: the header (state, the primary
-// buttons, a summary of fixed words and numbers: `hostSummary`,
+// Regions, top to bottom on every surface (`layout`): the header (state,
+// the primary buttons, a summary of fixed words and numbers: `hostSummary`,
 // `guestSummary`), the attention block (only when it holds something), the
-// tabs, the body (the pane's one `overflowY="scroll"` Box) and the chat
-// Input. On the terminal everything but the body stays put. Every other
-// surface scrolls the whole tree, so there the chat Input comes before the
-// tabs and the transcript is drawn newest first (`layout`). A short
+// tabs, the body (the pane's one `overflowY="scroll"` Box: the transcript
+// oldest first, the newest at the bottom, as the engine's own) and the chat
+// Input right below it. On the terminal everything but the body stays put;
+// every other surface scrolls the whole tree. A short
 // terminal pane (`isShort`: under SHORT_ROWS body rows, as an inline pane
 // on an 80-column terminal is) cuts the pinned regions down and leads with
 // the join requests, so what waits for the person is not what is cut off.
@@ -18,10 +18,11 @@
 // atom, written by their press only, no daemon route, no answer. Both tabs
 // are always Buttons, the shown one's label marked, so a press never takes
 // away the control that holds the focus. A new
-// room starts on Chat. `scrollPane` moves the body to its end on the
-// terminal only (on open, the guest's first rows, the person's own sent
-// line, the Chat press) or to its start (the Room press), never from a
-// render hook; a scroll that fails changes nothing.
+// room starts on Chat. `scrollPane` moves the pane to its end (on open, the
+// guest's first rows, the person's own sent line, the Chat press: the
+// terminal's body Box, elsewhere the whole tree, so the newest rows and the
+// chat Input show) or to its start (the Room press), never from a render
+// hook; a scroll that fails changes nothing.
 //
 // Host attention: capture stopped, rows not sent, the standing exposure
 // notices, the last notice (not dim: it says what a press did, and a
@@ -29,7 +30,12 @@
 // pairing-code Input, inside a bordered `Join requests: N waiting` box
 // while anyone waits (the first REQUESTS_SHOWN with `Reject` and what
 // admitting also gives, the rest counted). The Input stays drawn while
-// hosting so the focus never falls through to the chat Input. Host Chat:
+// hosting so the focus never falls through to the chat Input. Off the
+// terminal the standing lines (capture stopped, rows not sent, exposure),
+// the last notice and, while anyone waits, `requestsAbove` are drawn again
+// right above the chat Input, since there the whole tree scrolls and the
+// pane is moved to its end (a guest's pane repeats its last notice there
+// the same way). Host Chat:
 // the chat lines, each guest's with `to Claude` (timeline.tsx
 // `drawChatLine`). Host Room, each a titled section: People (each guest
 // with `Kick`, `Lock`/`Unlock`), Sharing (the tool results switch), Code
@@ -83,9 +89,33 @@ import {
   portCopyPress,
   portOpenPress,
 } from './guestports'
+import {
+  NO_BASE_LINE,
+  OFFER_NO_KEY,
+  OFFER_REJOIN,
+  OFFER_TITLE,
+  isOpen,
+  mineSettingsLine,
+  offerAllowPress,
+  offerWithdrawPress,
+  paneMineLine,
+} from './guestoffer'
 import { admit, copyInvite, forward, kick, reject, say, setLock, stop, toolResultsPress } from './host'
+import {
+  OFFERS_EMPTY,
+  OFFERS_STAY,
+  OFFERS_TITLE,
+  offerCancelPress,
+  offerCopyPress,
+  offerDropPress,
+  offerTakePress,
+  offersAcceptPress,
+  paneOfferLine,
+  settingsLine,
+  takeReason,
+} from './offers'
 import { PORTS_EMPTY, PORTS_TITLE, admitLine, portActivityText, portLine, portStopPress } from './ports'
-import { PANE_UI, S, getChat, getPaneUi, getRoom, getRows, getWorkspace, scrollPane, setPaneUi, staleText } from './shared'
+import { PANE_UI, S, getChat, getPaneUi, getRoom, getRows, getWorkspace, openOffers, scrollPane, setPaneUi, staleText } from './shared'
 import type { $T } from './shared'
 import { drawResultsToggle, drawTimeline } from './timeline'
 import { cdCommand, copyCd } from './workspace'
@@ -94,8 +124,10 @@ import type {
   CorohCloneView,
   CorohCodeView,
   CorohGuestCodeView,
+  CorohGuestOfferView,
   CorohGuestPortView,
   CorohMember,
+  CorohOffersView,
   CorohPaneUi,
   CorohPortsView,
   CorohRoomView,
@@ -178,6 +210,11 @@ export const TAB_CHAT = 'tab:chat'
 export const TAB_ROOM = 'tab:room'
 /** What leads the shown tab's label. */
 export const TAB_SHOWN = '• '
+/** The foot's pointer to the requests box (off the terminal, where the tree scrolls). */
+export function requestsAbove(n: number): string {
+  return `Join requests: ${n} waiting, at the top of the pane`
+}
+
 /** Join requests drawn in full in the requests box; the rest are counted. */
 export const REQUESTS_SHOWN = 3
 /**
@@ -206,15 +243,13 @@ export const HOST_EMPTY = 'No chat yet.'
 /** What a guest's summary line ends with while the Room tab holds a warning. */
 export const SEE_ROOM = '! see Room'
 
-type Surface = RenderInput<'Pane'>['surface']
-
-/** A tab press: the person's choice, then (terminal) the body's edge it opens at. */
-async function pickTab($: $T, tab: CorohPaneUi['tab'], surface: Surface): Promise<void> {
+/** A tab press: the person's choice, then the edge the pane opens at. */
+async function pickTab($: $T, tab: CorohPaneUi['tab']): Promise<void> {
   await setPaneUi($, v => ({ ...v, tab }))
-  await scrollPane($, tab === 'chat' ? 'end' : 'start', surface)
+  await scrollPane($, tab === 'chat' ? 'end' : 'start')
 }
 
-/** The chat Input (unchanged props); after the person's own line is taken, the terminal's body follows the end. */
+/** The chat Input (unchanged props); after the person's own line is taken, the pane follows the end. */
 function drawComposer($: $T, e: RenderInput<'Pane'>) {
   const { Input } = $.ui.resolve(e)
   return (
@@ -223,9 +258,9 @@ function drawComposer($: $T, e: RenderInput<'Pane'>) {
       label="chat"
       placeholder="to people, not to Claude"
       submitLabel="send"
-      onSubmit={(value, ie) =>
+      onSubmit={value =>
         say($, value).then(async sent => {
-          if (sent) await scrollPane($, 'end', ie?.surface)
+          if (sent) await scrollPane($, 'end')
         })
       }
     />
@@ -244,7 +279,7 @@ function drawTabs($: $T, e: RenderInput<'Pane'>, ui: CorohPaneUi, extra?: Render
     <Button
       key={which === 'chat' ? TAB_CHAT : TAB_ROOM}
       label={ui.tab === which ? `${TAB_SHOWN}${label}` : label}
-      onPress={press => pickTab($, which, press.surface)}
+      onPress={() => pickTab($, which)}
     />
   )
   return (
@@ -284,43 +319,46 @@ function drawDetails($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lead?: 
 }
 
 /**
- * The pane's regions in each surface's order. The terminal pins what is
- * stacked around its one scroll Box: header, attention, tabs, the body, the
- * chat Input. Elsewhere the whole tree scrolls, so the chat Input comes
- * before the tabs (and the transcript is drawn newest first).
+ * The pane's regions, the same order on every surface: header, attention,
+ * tabs, the body, the chat Input. The terminal pins what is stacked around
+ * its one scroll Box; elsewhere the whole tree scrolls, with a row between
+ * regions, and the pane is moved to its end (`scrollPane`), so `standing`
+ * (the host's standing lines, also in the attention block) is drawn again
+ * right above the chat Input there: it stays in view at either end
+ * (DESIGN.md §10, exposure changes stay in view).
  */
 function layout(
   $: $T,
   e: RenderInput<'Pane'>,
-  parts: { header: RenderChildren; attention: RenderChildren[]; tabs?: RenderChildren; body?: RenderChildren; composer?: RenderChildren },
+  parts: {
+    header: RenderChildren
+    attention: RenderChildren[]
+    standing?: RenderChildren[]
+    tabs?: RenderChildren
+    body?: RenderChildren
+    composer?: RenderChildren
+  },
 ) {
   const { Box } = $.ui.resolve(e)
-  const attention = parts.attention.filter(x => x !== null && x !== undefined && x !== false)
+  const shown = (xs: RenderChildren[] | undefined) => (xs ?? []).filter(x => x !== null && x !== undefined && x !== false)
+  const attention = shown(parts.attention)
   const att = attention.length ? <Box flexDirection="column">{attention}</Box> : null
+  const standing = e.surface === 'terminal' || parts.body === undefined ? [] : shown(parts.standing)
+  const foot = standing.length ? <Box flexDirection="column">{standing}</Box> : null
   const body =
     parts.body !== undefined ? (
       <Box flexDirection="column" overflowY="scroll">
         {parts.body}
       </Box>
     ) : null
-  if (e.surface === 'terminal') {
-    return (
-      <Box flexDirection="column">
-        {parts.header}
-        {att}
-        {parts.tabs ?? null}
-        {body}
-        {parts.composer ?? null}
-      </Box>
-    )
-  }
   return (
-    <Box flexDirection="column" gap={1}>
+    <Box flexDirection="column" {...(e.surface === 'terminal' ? {} : { gap: 1 })}>
       {parts.header}
       {att}
-      {parts.composer ?? null}
       {parts.tabs ?? null}
       {body}
+      {foot}
+      {parts.composer ?? null}
     </Box>
   )
 }
@@ -353,6 +391,8 @@ export function hostSummary(view: CorohRoomView): string {
   const grant = view.code?.available ? view.code.grant : undefined
   if (grant?.commits || grant?.uncommitted) parts.push(`Code: ${[grant.commits ? 'commits' : '', grant.uncommitted ? 'uncommitted' : ''].filter(Boolean).join(', ')}`)
   if (view.ports?.list.length) parts.push(`Ports: ${view.ports.list.length}`)
+  const offers = openOffers(view)
+  if (offers > 0) parts.push(`Offers: ${offers} open`)
   return parts.join(' · ')
 }
 
@@ -366,7 +406,6 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
   const lost = host ? lostLine(view.capture) : undefined
   const ticket = hosting ? S.ticket : undefined
   const guests = view.members.filter(m => m.role === 'guest')
-  const terminal = e.surface === 'terminal'
   const short = isShort(e)
   const shown = short ? REQUESTS_SHOWN_SHORT : REQUESTS_SHOWN
   const n = view.requests.length
@@ -411,6 +450,7 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
               {gives ? (
                 <Text color="warning">{gives}</Text>
               ) : null}
+              {view.offers?.accept ? <Text color="warning">{ADMIT_OFFERS}</Text> : null}
             </Box>
           )
         })}
@@ -422,7 +462,8 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
     ) : null
   const cut = short ? { wrap: 'truncate-end' as const } : {}
   const notice = view.notice ? <Text {...(short ? { maxLines: 2 } : {})}>{view.notice}</Text> : null
-  const standing = [
+  // Made twice (`layout` draws its `standing` again off the terminal), each time new elements.
+  const standingLines = () => [
     hosting && view.capture?.stopped ? <Text color="error">{CAPTURE_STOPPED}</Text> : null,
     lost ? <Text color="warning">{lost}</Text> : null,
     ...view.exposure.map(x => (
@@ -431,16 +472,32 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
       </Text>
     )),
   ]
+  const standing = standingLines()
+  // Off the terminal the whole tree scrolls and the pane sits at its end, so
+  // the foot repeats the last notice (a second press's question) and says
+  // that join requests wait at the top (the box itself, with its Input, is
+  // drawn once).
+  const footLines = () => [
+    ...standingLines(),
+    view.notice ? <Text>{view.notice}</Text> : null,
+    hosting && n > 0 ? (
+      <Text bold color="warning">
+        {requestsAbove(n)}
+      </Text>
+    ) : null,
+  ]
+  // After the room ended: the refs its taken offers left stay (offers.ts).
+  const kept = !live && host && view.offersKept ? <Text color="warning">{keptLine(view.offersKept)}</Text> : null
   // A short pane leads with what waits for the person, so it is not the part cut off.
-  const attention = short ? [requests, notice, ...standing] : [...standing, notice, requests]
+  const attention = short ? [requests, notice, kept, ...standing] : [...standing, notice, kept, requests]
   // The chat through the timeline, for its bounds: the newest lines that fit, the older ones counted.
   const chatBody = lines.length ? (
-    drawTimeline($, e, [], lines, { results: ui.results, newestFirst: !terminal, ...(hosting ? { forward: (seq: number) => forward($, seq), me: view.me } : {}) })
+    drawTimeline($, e, [], lines, { results: ui.results, ...(hosting ? { forward: (seq: number) => forward($, seq), me: view.me } : {}) })
   ) : (
     <Text dimColor>{HOST_EMPTY}</Text>
   )
   if (!hosting) {
-    return layout($, e, { header, attention, body: chatBody, composer: live ? drawComposer($, e) : undefined })
+    return layout($, e, { header, attention, standing: footLines(), body: chatBody, composer: live ? drawComposer($, e) : undefined })
   }
   const room = (
     <Box flexDirection="column" gap={1}>
@@ -477,6 +534,7 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
         </Box>,
       )}
       {view.code ? section($, e, CODE_TITLE, drawCode($, e, view.code, view.members)) : null}
+      {view.offers ? section($, e, OFFERS_TITLE, drawOffers($, e, view.offers, view.members)) : null}
       {view.ports ? section($, e, PORTS_TITLE, drawPorts($, e, view.ports, view.members)) : null}
       {ticket
         ? section($, e, 'Invite', [<Text>Invite (people ask with this ticket; you let each one in)</Text>, <Text>{ticket}</Text>])
@@ -487,6 +545,7 @@ function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: rea
   return layout($, e, {
     header,
     attention,
+    standing: footLines(),
     tabs: drawTabs($, e, ui),
     body: ui.tab === 'room' ? room : chatBody,
     composer: drawComposer($, e),
@@ -574,6 +633,111 @@ function drawPorts($: $T, e: RenderInput<'Pane'>, ports: CorohPortsView, members
       ))}
       {ports.activity.map(a => (
         <Text dimColor>· {portActivityText(a, who(a.identity))}</Text>
+      ))}
+    </Box>
+  )
+}
+
+/** The join-request line while taking work from guests is on. */
+export const ADMIT_OFFERS = 'admitting also lets them offer you commits'
+export const TAKING_ON = 'Taking work from guests: on'
+export const TAKING_OFF = 'Taking work from guests: off'
+
+/** After a room ended: how many refs its taken offers left. */
+export function keptLine(n: number): string {
+  return n === 1 ? '1 taken offer stays as a ref under refs/coroh/' : `${n} taken offers stay as refs under refs/coroh/`
+}
+
+/**
+ * The host's Offers section (offers.ts): the switch (two presses on, one
+ * off), then each offer with ids, counts, short hex ids and the ref coroh
+ * built; a guest's name is looked up by identity among the members now, else
+ * "a guest". Button keys carry ids only.
+ */
+function drawOffers($: $T, e: RenderInput<'Pane'>, offers: CorohOffersView, members: readonly CorohMember[]) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  if (!offers.available) {
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>Offers are not available: {takeReason(offers.reason)}.</Text>
+      </Box>
+    )
+  }
+  const who = (identity: string) => members.find(m => m.role === 'guest' && identity && m.identity === identity)?.name || 'a guest'
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row">
+        <Text>{offers.accept ? TAKING_ON : TAKING_OFF}</Text>
+        <Text> </Text>
+        <Button key="offers-accept" label={offers.accept ? 'Stop taking work' : 'Take work from guests'} onPress={() => offersAcceptPress($)} />
+      </Box>
+      {offers.list.map(o => (
+        <Box flexDirection="column">
+          <Box flexDirection="row">
+            <Text>{paneOfferLine(o, who(o.identity), offers.take)}</Text>
+            <Text> </Text>
+            {o.state === 'taking' ? (
+              <Button key="offer-take-cancel" label="Cancel" onPress={() => offerCancelPress($)} />
+            ) : o.state === 'taken' ? (
+              <Box flexDirection="row" gap={1}>
+                <Button key={`offer-copy:${o.id}`} label="Copy ref" onPress={press => offerCopyPress($, o.id, press.surface)} />
+                <Button key={`offer-drop:${o.id}`} label="Drop" onPress={() => offerDropPress($, o.id)} />
+              </Box>
+            ) : (
+              <Box flexDirection="row" gap={1}>
+                {offers.accept ? <Button key={`offer-take:${o.id}`} label="Take" onPress={() => offerTakePress($, o.id)} /> : null}
+                <Button key={`offer-drop:${o.id}`} label="Drop" onPress={() => offerDropPress($, o.id)} />
+              </Box>
+            )}
+          </Box>
+          {o.settings ? <Text color="warning">    {settingsLine(o.settings)}</Text> : null}
+        </Box>
+      ))}
+      {offers.accept && offers.list.length === 0 ? <Text dimColor>{OFFERS_EMPTY}</Text> : null}
+      <Text dimColor>{OFFERS_STAY}</Text>
+    </Box>
+  )
+}
+
+export const OFFERING_ON = 'Offering work to the host: on'
+export const OFFERING_OFF = 'Offering work to the host: off'
+export const HOST_TAKING = 'The host is taking offers.'
+export const HOST_NOT_TAKING = 'The host is not taking offers.'
+
+/** Why the switch can't go on from this load, or undefined (guestoffer.ts's rule). */
+function offerBlocked(go: CorohGuestOfferView): string | undefined {
+  if (!S.joinKey) return OFFER_NO_KEY
+  return go.canAllow ? undefined : OFFER_REJOIN
+}
+
+/**
+ * A guest's Offer section (guestoffer.ts): the switch, whether the host takes
+ * offers, and this guest's own offers (own values and fixed words only).
+ */
+function drawGuestOffer($: $T, e: RenderInput<'Pane'>, go: CorohGuestOfferView) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const blocked = go.allow ? undefined : offerBlocked(go)
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row">
+        <Text>{go.allow ? OFFERING_ON : OFFERING_OFF}</Text>
+        {blocked ? null : <Text> </Text>}
+        {blocked ? null : (
+          <Button key="offer-allow" label={go.allow ? 'Stop offering work' : 'Offer work to the host'} onPress={() => offerAllowPress($)} />
+        )}
+      </Box>
+      <Text dimColor>{go.hostOpen ? HOST_TAKING : HOST_NOT_TAKING}</Text>
+      {blocked ? <Text color="warning">{blocked}</Text> : null}
+      {go.noBase ? <Text dimColor>{NO_BASE_LINE}</Text> : null}
+      {go.list.map(m => (
+        <Box flexDirection="column">
+          <Box flexDirection="row">
+            <Text>{paneMineLine(m)}</Text>
+            {isOpen(m) ? <Text> </Text> : null}
+            {isOpen(m) ? <Button key={`offer-withdraw:${m.n}`} label="Withdraw" onPress={() => offerWithdrawPress($, m.n)} /> : null}
+          </Box>
+          {m.settings > 0 ? <Text color="warning">    {mineSettingsLine(m.settings)}</Text> : null}
+        </Box>
       ))}
     </Box>
   )
@@ -773,6 +937,8 @@ export function guestSummary(view: CorohRoomView, clone: { clone: CorohCloneView
   const ports = view.guestPorts ?? []
   const open = ports.filter(p => p.opened).length
   if (ports.length) parts.push(`Ports: ${ports.length} offered${open ? `, ${open} open` : ''}`)
+  const mine = view.guestOffer?.list.filter(isOpen).length ?? 0
+  if (mine > 0) parts.push(`Offers: ${mine}`)
   const shown = !!(grant?.commits || grant?.uncommitted)
   const warn =
     (shown && !!gc?.settings && (gc.settings.total > 0 || gc.settings.incomplete === true)) ||
@@ -799,7 +965,6 @@ function drawGuest(
   const joined = view.state === 'joined'
   const live = view.state !== 'ended'
   const ended = view.state === 'ended' ? view.ended : undefined
-  const terminal = e.surface === 'terminal'
   const short = isShort(e)
   const summary = joined ? guestSummary(view, clone) : undefined
   // Tabs and a body only once the person was let in (told of the join, or
@@ -841,7 +1006,7 @@ function drawGuest(
   ]
   if (!inRoom) return layout($, e, { header, attention })
   const items = rows.length + lines.length
-  const chat = items ? drawTimeline($, e, rows, lines, { host, results: ui.results, newestFirst: !terminal }) : <Text dimColor>{GUEST_EMPTY}</Text>
+  const chat = items ? drawTimeline($, e, rows, lines, { host, results: ui.results }) : <Text dimColor>{GUEST_EMPTY}</Text>
   const people = view.members.length
     ? view.members.map(m => (
         <Text dimColor>
@@ -859,6 +1024,7 @@ function drawGuest(
         ? section($, e, CODE_TITLE, drawGuestCode($, e, view.guestCode))
         : null}
       {joined && clone ? section($, e, 'Copy', drawClone($, e, clone)) : null}
+      {joined && view.guestOffer ? section($, e, OFFER_TITLE, drawGuestOffer($, e, view.guestOffer)) : null}
       {joined && view.guestPorts?.length ? section($, e, PORTS_TITLE, drawGuestPorts($, e, view.guestPorts, view.canOpenPorts)) : null}
       {ws?.moved ? section($, e, 'Worktree', drawWorktree($, e, ws.moved)) : null}
       {drawDetails($, e, view, host ? watching(host) : undefined)}
@@ -868,6 +1034,8 @@ function drawGuest(
   return layout($, e, {
     header,
     attention,
+    // Off the terminal: the last notice again above the chat Input.
+    standing: [view.notice ? <Text>{view.notice}</Text> : null],
     tabs: drawTabs($, e, ui, toggle),
     body: ui.tab === 'room' ? room : chat,
     composer: joined ? drawComposer($, e) : undefined,

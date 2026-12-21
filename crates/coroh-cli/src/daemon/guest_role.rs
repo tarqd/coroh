@@ -56,6 +56,7 @@ use super::feed::{Feed, event};
 use super::fetch_guest::{self, Fetcher};
 use super::forward_guest::{GuestPorts, PortView, PortsConfig};
 use super::host_role::{grant_json, member_json};
+use super::offer_guest::{self, GuestOffers, PushConfig};
 use super::http::session_json;
 use super::store::{ChatStore, RowStore, row_json};
 use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
@@ -217,6 +218,10 @@ pub(crate) struct GuestCtl {
     /// The last `ports` event's body: an event that would show the same
     /// is not pushed again.
     last_ports: Arc<Mutex<Option<Value>>>,
+    /// This guest's offers back to the host ([`super::offer_guest`]).
+    pub offers: Arc<GuestOffers>,
+    /// The bounds on pushing an offer.
+    pub push_cfg: PushConfig,
 }
 
 impl GuestCtl {
@@ -271,6 +276,7 @@ impl GuestCtl {
             "row_seq": row_seq,
             "last_row": null,
             "ports": ports_json(&self.ports.view(), m.host_identity),
+            "offer": self.offers.json(self.join_key.is_some() && m.pressed),
             "can_open_ports": self.join_key.is_some() && m.pressed,
             "code": {
                 "grant": grant_json(m.code.grant),
@@ -329,7 +335,7 @@ pub(crate) fn start(
     no_relay: bool,
     repo: GuestRepo,
     fetch: Fetcher,
-    (join_key, ports): (Option<String>, PortsConfig),
+    (join_key, ports, push_cfg): (Option<String>, PortsConfig, PushConfig),
     on_end: impl FnOnce() + Send + 'static,
 ) -> GuestRole {
     let conn: Arc<Mutex<Option<iroh::endpoint::Connection>>> = Default::default();
@@ -348,6 +354,8 @@ pub(crate) fn start(
         fetch: Arc::new(fetch),
         join_key: join_key.map(Arc::from),
         last_ports: Default::default(),
+        offers: Default::default(),
+        push_cfg,
     };
     let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, me_id, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
@@ -406,6 +414,7 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<&'static str
     ctl.cmd.lock().unwrap().take();
     ctl.conn.lock().unwrap().take();
     fetch_guest::end_room(ctl);
+    offer_guest::end_room(ctl);
     feed.push(event("ended", json!({ "reason": reason })));
     true
 }
@@ -596,6 +605,9 @@ impl Pump<'_> {
             // longer listed is closed here. The same list again changes
             // nothing. The numbers each would take are probed off the
             // pump, one bounded round at a time.
+            // Already checked by the connection (a `CoClaude` room only).
+            GuestEvent::Offers { open } => offer_guest::on_open(self.ctl, self.feed, open),
+            GuestEvent::OfferState { n, state } => offer_guest::on_state(self.ctl, self.feed, n, state),
             GuestEvent::Ports(list) => {
                 if self.ctl.ports.offer(list) {
                     push_ports(self.ctl, self.feed);

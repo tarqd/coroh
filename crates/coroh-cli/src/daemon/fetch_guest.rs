@@ -401,17 +401,19 @@ struct Done {
     carried: bool,
 }
 
+/// What a summary of new commits shows, with peer text cleaned and capped
+/// (also a taken offer's, [`super::offer_host`]).
 #[derive(Clone, Debug, Default)]
-struct Summary {
-    commits: usize,
-    commits_complete: bool,
+pub(super) struct Summary {
+    pub(super) commits: usize,
+    pub(super) commits_complete: bool,
     /// Short id and cleaned subject.
-    subjects: Vec<(String, String)>,
-    paths: Vec<String>,
-    paths_total: usize,
-    paths_complete: bool,
-    settings: Vec<String>,
-    settings_total: usize,
+    pub(super) subjects: Vec<(String, String)>,
+    pub(super) paths: Vec<String>,
+    pub(super) paths_total: usize,
+    pub(super) paths_complete: bool,
+    pub(super) settings: Vec<String>,
+    pub(super) settings_total: usize,
 }
 
 impl Job {
@@ -1100,7 +1102,7 @@ async fn pump(
     let _ = tx.send(Chunk::Fail).await;
 }
 
-fn clean_summary(s: &coroh_git::FetchSummary) -> Summary {
+pub(super) fn clean_summary(s: &coroh_git::FetchSummary) -> Summary {
     let path = |p: &coroh_git::BString| show_path(p.as_slice()).text;
     Summary {
         commits: s.commits,
@@ -1129,6 +1131,20 @@ fn wip_ref(room: &str) -> String {
     format!("refs/coroh/{room}/host-wip")
 }
 
+/// A summary as the routes show it.
+pub(super) fn summary_json(s: &Summary) -> Value {
+    json!({
+        "commits": s.commits,
+        "commits_complete": s.commits_complete,
+        "subjects": s.subjects.iter().map(|(id, subj)| json!({ "id": id, "subject": subj })).collect::<Vec<_>>(),
+        "paths": s.paths,
+        "paths_total": s.paths_total,
+        "paths_complete": s.paths_complete,
+        "settings": s.settings,
+        "settings_total": s.settings_total,
+    })
+}
+
 fn done_json(d: &Done) -> Value {
     let mut v = json!({
         "host_ref": host_ref(&d.room),
@@ -1139,16 +1155,7 @@ fn done_json(d: &Done) -> Value {
         "summary": null,
     });
     if let Some(s) = &d.summary {
-        v["summary"] = json!({
-            "commits": s.commits,
-            "commits_complete": s.commits_complete,
-            "subjects": s.subjects.iter().map(|(id, subj)| json!({ "id": id, "subject": subj })).collect::<Vec<_>>(),
-            "paths": s.paths,
-            "paths_total": s.paths_total,
-            "paths_complete": s.paths_complete,
-            "settings": s.settings,
-            "settings_total": s.settings_total,
-        });
+        v["summary"] = summary_json(s);
     }
     v
 }

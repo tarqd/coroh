@@ -273,8 +273,12 @@ fn ref_names_are_ours_only() {
         "refs/coroh/0123456789abcdef/host-wip"
     );
     assert_eq!(
-        refs::from_peer(&r, &p).as_bstr(),
-        "refs/coroh/0123456789abcdef/from/fedcba9876543210"
+        refs::offer(&r, &p, 3).as_bstr(),
+        "refs/coroh/0123456789abcdef/from/fedcba9876543210/3"
+    );
+    assert_eq!(
+        refs::offer(&r, &p, u32::MAX).as_bstr(),
+        "refs/coroh/0123456789abcdef/from/fedcba9876543210/4294967295"
     );
     assert_eq!(
         refs::guest_branch(&r, 1).as_bstr(),
@@ -288,7 +292,7 @@ fn ref_names_are_ours_only() {
         refs::wip(&r),
         refs::host(&r),
         refs::host_wip(&r),
-        refs::from_peer(&r, &p),
+        refs::offer(&r, &p, 1),
     ] {
         assert!(name.as_bstr().starts_with(refs::PREFIX.as_bytes()));
     }

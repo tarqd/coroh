@@ -30,16 +30,25 @@ Linux only.
 | `/coroh worktree discard` | Remove coroh's worktree and its branch. The first run shows what would be lost; a second `/coroh worktree discard` removes it. Only you, typing it, can run it. |
 | `/coroh clone` | Guest whose session has no folder of the host's history: copy the host's committed code into a new folder of coroh's own. The first run shows what will happen; a second `/coroh clone` makes the copy. This session does not move. Only you, typing it, can run it. |
 | `/coroh clone cancel` | Stop a copy that is being made; nothing is kept. |
+| `/coroh take` | Host: take work from the people you let in. The first run shows what that means; a second `/coroh take` turns it on. Once on, it lists the offers. Only you, typing it, can run it. |
+| `/coroh take <n>` | Host: copy offer `n` into your repository as a ref under `refs/coroh/` (nothing is merged or checked out). Only you, typing it, can run it. |
+| `/coroh take drop <n>`, `/coroh take drop all` | Host: drop an offer; a taken one's ref is deleted. Only you, typing it, can run it. |
+| `/coroh take off` | Host: stop taking work; open offers are dropped, taken ones stay as refs. |
+| `/coroh offer` | Guest: let your Claude offer your commits to the host. The first run shows what that means; a second `/coroh offer` turns it on. Once on, it lists your offers. Only you, typing it, can run it. |
+| `/coroh offer send [<commit>]` | Guest: offer a commit (the full 40-character id, or the one this session is on). Only you, typing it, can run it. |
+| `/coroh offer withdraw <n>`, `/coroh offer withdraw all` | Guest: take an offer back before the host takes it. |
+| `/coroh offer off` | Guest: stop offering; your open offers are withdrawn. |
 | `/coroh stop` | Ends this session's room, or leaves one. |
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
 `share`, `join`, `trust`, `install`, `unlock`, `code`, `forward <port>`,
-`worktree`, `worktree discard` and `clone` run only when you type them (or
-from your Remote Control), never from another plugin, a channel or a
-schedule. `lock`, `kick`, `stop`, `code off`, `forward off`, the bare
-`forward` list, `worktree leave` and `clone cancel` only narrow, end, read
-or go back, so they run from anywhere.
+`worktree`, `worktree discard`, `clone`, `take` (and `take <n>`, `take
+drop`) and `offer` (and `offer send`) run only when you type them (or from
+your Remote Control), never from another plugin, a channel or a schedule.
+`lock`, `kick`, `stop`, `code off`, `forward off`, the bare `forward` list,
+`worktree leave`, `clone cancel`, `take off`, `offer off` and `offer
+withdraw` only narrow, end, read or go back, so they run from anywhere.
 
 ## Which identity
 
@@ -99,12 +108,19 @@ again if you had closed it; their name is shown in the pane only.
 Then two tabs, which change only when you press them (the one shown is
 marked `•`): `Chat` (the host's
 prompts, Claude's replies and the chat) and `Room` (people and the lock,
-the tool results switch, Code, Ports, the worktree or copy, the invite, and
-Details: the binary and the identity). The chat input is on both tabs. In a
-terminal the header, the warnings, the tabs and the chat input stay put
-while the transcript scrolls under them, and it follows its newest rows. In
-the desktop app the whole pane scrolls, so the chat input comes before the
-tabs and the transcript is shown newest first.
+the tool results switch, Code, Offers (the host's) or Offer (a guest's),
+Ports, the worktree or copy, the invite, and Details: the binary and the
+identity). The chat input is on both tabs,
+right below the transcript, which is shown oldest first with the newest at
+the bottom, as Claude Code's own is. In a terminal the header, the
+warnings, the tabs and the chat input stay put while the transcript
+scrolls between them. In the desktop app the whole pane scrolls. Either
+way the pane moves to its end when it opens, when a guest's first rows
+arrive, when you send a chat line and when you press `Chat`, so the newest
+rows and the chat input show; in a terminal it then follows new rows until
+you scroll. Because that end is not where the warnings are in the desktop
+app, the host's standing warnings are shown again right above the chat
+input there.
 
 A short terminal pane (an 80-column terminal puts it under the chat, a few
 rows tall) puts the join requests first, one in full and the rest counted,
@@ -369,8 +385,7 @@ to the copies) is removed at the next copy or start.
 - **Not supported.** Shallow and partial clones and SHA-256 repositories
   (neither side), a session in a folder that is not the top of a repository
   (the host's, at share), submodule contents, LFS objects (a pointer file is
-  committed text; the objects are not sent), and a guest offering work back
-  to the host. A guest whose session has no folder in the host's history
+  committed text; the objects are not sent). A guest whose session has no folder in the host's history
   joins, chats and reads the host's changes, but cannot fetch commits and
   `/coroh worktree` has nothing to copy: `/coroh clone` makes a copy instead
   (above). A copy holds one history (the host's HEAD; no other branch, no
@@ -397,6 +412,108 @@ its own git, unframed, like a colleague's branch. If the guest merges or
 checks them out, the host's `.claude/` settings and hooks, `.mcp.json`,
 `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` become live in the guest's
 session. A `/coroh clone` copy keeps those files off disk (above).
+
+## Offering work back
+
+A guest's commits can reach the host's repository, when both people want
+that and only as a ref under `refs/coroh/`. Two switches, both off until
+their person turns them on, for one room:
+
+- **Host: Take work from guests.** `/coroh take` (or the switch in the
+  Offers section of the Room tab) first answers what it means: anyone you
+  let in, now or later, can offer you commits; nothing is copied until you
+  or your Claude take one. A second `/coroh take`, at least a second and at
+  most five minutes later, in the same room, turns it on (the switch takes
+  two presses). It needs the key only the session that shared holds, in
+  memory, and a room where you admit every guest (no join code). While it
+  is on, a standing warning line says so, the join-request line says that
+  admitting also lets them offer you commits, and your Claude gets three
+  tools: `offers_list`, `offer_take` and `offer_drop`, with one note
+  telling it to use them only when you ask.
+- **Guest: Offer work to the host.** `/coroh offer` (or the switch in the
+  Offer section) first answers what it means: your Claude can offer commits
+  of this repository (or of coroh's copy, after `/coroh clone`) when you
+  ask it to. A second `/coroh offer` turns it on. It needs the key the join
+  was made with and a join the host let in by their own press (after a
+  silent rejoin, leave and join again). While it is on and the host takes
+  offers, your Claude gets `code_offer` and `code_offer_status`.
+
+**An offer** names one commit (`/coroh offer send [<commit>]`, or your
+Claude's `code_offer`): that commit and the ones under it that the host
+does not have, counted from the host's commit your last fetch (or copy)
+brought. With no commit named, it is the commit the checkout your session
+works in is on: the repository's main checkout or one of its own linked
+worktrees (a session folder in neither must name the commit). **Only
+committed work is offered: commit first.** A stash, or a commit no branch
+holds, is refused. Fetch first (`code_fetch`): an offer needs that base. It is
+refused if it sends nothing new, more than 1000 commits, a commit with no
+parent (history that does not build on the host's), a pack over 200,000
+objects, or a commit the host already took. An offer the host never
+answers is withdrawn after a minute. An offer sends ids and a count, nothing else; your commits move
+only if the host takes it. **Commits go as they are:** `.env` files,
+`CLAUDE.md`, `.claude/` and anything else committed go with them, and
+nothing is checked for secrets; the answer and the Offer section count the
+project-setting paths. Each offer is listed with a Withdraw button until
+the host takes it; turning the switch off withdraws every open one. A
+guest has at most four open offers.
+
+**Taking one** (`/coroh take <n>`, the Take button, or your Claude's
+`offer_take`) copies that offer's commits into your repository as
+`refs/coroh/<room16>/from/<guest16>/<n>` (`<room16>`: the room's id,
+`<guest16>`: the first 16 hex digits of the guest's identity, `<n>` the
+room's offer number). The pack is held aside and checked first: what the
+guest offered (counted again here: exactly the commits the guest named,
+building on your history), at most 256 MiB and 200,000 objects, at most
+1 GiB a room, the full walk of every tree. Then the pack is kept and one
+ref is written; if the offer was withdrawn, dropped or turned off while
+it was copied, that ref is deleted again. **Nothing else in
+your repository changes:** no branch, HEAD, index, file, config or hook,
+and no hook runs. A failed or refused take keeps nothing. Your Claude reads
+what a take holds (the guest's commit subjects, changed paths and a warning
+for changed project settings) only inside a `<coroh-offer>` block, as data;
+your own command answers name no guest and hold no subject.
+
+**Looking and merging is ordinary git, and yours.** coroh merges nothing
+and checks out nothing:
+
+```
+git log <your commit>..refs/coroh/<room16>/from/<guest16>/<n>
+git diff <your commit>...refs/coroh/<room16>/from/<guest16>/<n>
+git merge refs/coroh/<room16>/from/<guest16>/<n>    # when you choose to
+```
+
+A guest's commits are someone else's work: merged or checked out, their
+`.claude/` settings and hooks, `.mcp.json`, `CLAUDE.md` and `.env` files
+become live in your session, and their code runs when you build it. Look at
+the warning first.
+
+**Taken refs stay** after the room ends, until you drop them (`/coroh take
+drop <n>|all`, the Drop button, or `offer_drop`, while the room is open).
+After the room, list and delete them with git:
+
+```
+git for-each-ref refs/coroh/
+git update-ref -d refs/coroh/<room16>/from/<guest16>/<n>
+```
+
+The objects stay until `git gc`. Like every ref under `refs/coroh/`, `git
+push --mirror` would send them.
+
+**What stays a risk:**
+
+- Once you merge or check out a taken ref, its content is ordinary
+  repository content to your Claude, unframed, like a colleague's branch.
+- Commit subjects are the guest's own words; your Claude reads them inside
+  the frame, as data, but they are still text someone else wrote.
+- A tool row of your Claude's offer tools still goes to guests (its name,
+  no result); the results never do, even with tool results shared.
+- Any program running as you can read the daemon's token. With it alone,
+  it can take offers while your switch is on (and a guest's, offer while
+  theirs is on), but neither switch can be turned on without the key.
+- Turning the host's switch off drops open offers but keeps taken refs.
+
+Not tried: the desktop app (see `docs/phase3-desktop-checklist.md`), Linux,
+a relay, and packs at the real size limits.
 
 ## Sharing a port
 

@@ -35,8 +35,9 @@
 //!   5. `CoClaude` rooms only: `SendTo(joiner, Session)`, then
 //!      `SendTo(joiner, Code)` while code sharing is on (see "Code
 //!      sharing"), then `SendTo(joiner, Ports)` while a port is shared
-//!      (see "Ports"), then `SendTo(joiner, RowHistory)` chunks (see
-//!      "Transcript rows")
+//!      (see "Ports"), then `SendTo(joiner, Offers { open: true })` while
+//!      the host takes offers (see "Offers"), then `SendTo(joiner,
+//!      RowHistory)` chunks (see "Transcript rows")
 //!   6. `Broadcast(Chat)`: the System "x joined" line
 //! - `/lock`, `/unlock` changing the value → System line +
 //!   `Broadcast(RoomState)`.
@@ -132,6 +133,44 @@
 //!   `Code` while the list isn't empty. A waiting guest gets none until the
 //!   host admits it; a kicked identity never does. Like the code grant, the
 //!   list follows admission, not the lock, and a kick doesn't change it.
+//!
+//! ## Offers (`RoomKind::CoClaude`, protocol v11)
+//! A guest can offer the host one commit back ([`coroh_proto::offer`]).
+//! The room keeps the list; it moves no object itself: the integration
+//! answers PUSH streams, and asks [`Room::accept_offers`],
+//! [`Room::guest_identity`] and [`Room::taking_for`] before it reads one.
+//! - [`HostAction::AcceptOffers`] turns taking offers on or off. On is
+//!   refused ([`HostActionError::OpenRoom`]) by the same rule as code and
+//!   port sharing. A change is broadcast as `HostMsg::Offers { open }`.
+//!   Off removes every `Open` and `Taking` entry (each owner gets
+//!   `OfferState { n, Dropped }`) and keeps `Taken` ones. A join code set
+//!   later ([`RoomInput::SetJoinCode`]) turns it off the same way.
+//! - `GuestMsg::Offer` counts only from a joined guest. Over the
+//!   identity's offer rate ([`coroh_proto::offer::OFFER_RATE_BURST`], one
+//!   more every [`coroh_proto::offer::OFFER_RATE_EVERY_MS`]) it is dropped
+//!   with no answer, whether or not the host takes offers. While off it is
+//!   answered `Refused(Closed)` and nothing is stored. A commit count outside the bounds, or an `n` not above this
+//!   instance's last one, is `Refused(Bad)`; past
+//!   [`coroh_proto::offer::OFFERS_PER_GUEST`] open for the identity,
+//!   [`coroh_proto::offer::OFFERS_PER_ROOM`] open in the room or
+//!   [`coroh_proto::offer::OFFERS_TAKEN_MAX`] taken, `Refused(TooMany)`.
+//!   Else it is stored `Open` with the next id (from 1, never reused) and
+//!   answered `Listed`.
+//! - `GuestMsg::OfferWithdraw { n }` removes that instance's `Open` or
+//!   `Taking` entry (`Dropped`); an unknown `n` is ignored. A guest instance
+//!   leaving (Bye, disconnect, kick) loses its `Open` and `Taking` entries;
+//!   `Taken` entries stay.
+//! - [`HostAction::TakeOffer`] asks the offering instance for an `Open`
+//!   entry (`OfferState { n, Take }`), one entry `Taking` at a time in the
+//!   room ([`HostActionError::OfferBusy`]). [`HostAction::SettleOffer`] says
+//!   how it went: taken (`Taken`), or failed (`Failed` and `Open` again,
+//!   or `Dropped` and removed at the
+//!   [`coroh_proto::offer::OFFER_TAKES_MAX`]th failure).
+//!   [`HostAction::DropOffer`] removes an entry in any phase (`Dropped`
+//!   to its owner unless it was taken).
+//! - Every change of the list goes to the host's own client as
+//!   `HostMsg::OfferList`, never to a guest. A joiner gets `Offers { open:
+//!   true }` right after `Ports` while the host takes offers.
 //!
 //! ## Approval (`RoomConfig::approve`)
 //! The ticket is only the room's address, and it's fine to share openly:
@@ -236,6 +275,10 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use coroh_proto::{
     forward::PORTS_MAX,
+    offer::{
+        OFFER_RATE_BURST, OFFER_RATE_EVERY_MS, OFFER_TAKES_MAX, OFFERS_PER_GUEST, OFFERS_PER_ROOM, OFFERS_TAKEN_MAX,
+        OfferEntry, OfferPhase, OfferRefusal, OfferState, check_offer,
+    },
     ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
     Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
     Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, sync::BRANCH_MAX,
@@ -454,6 +497,14 @@ pub enum HostAction {
     SharePort(u16),
     /// Stop sharing this port (`Some`) or every port (`None`).
     StopPort(Option<u16>),
+    /// Take offers from guests (`true`) or stop (see "Offers").
+    AcceptOffers(bool),
+    /// Ask the guest that made offer `id` to send it.
+    TakeOffer(u32),
+    /// How the take of offer `id` ended.
+    SettleOffer { id: u32, taken: bool },
+    /// Remove offer `id`, in any phase.
+    DropOffer(u32),
 }
 
 /// Why a [`HostAction`] found nothing to act on. The effects still carry
@@ -474,6 +525,15 @@ pub enum HostActionError {
     /// [`PORTS_MAX`] ports are shared already.
     #[error("at most {PORTS_MAX} ports can be shared at once")]
     TooManyPorts,
+    /// No offer has that id.
+    #[error("there is no offer with that number")]
+    NoSuchOffer,
+    /// The offer is not `Open` (taking, or taken).
+    #[error("that offer is not open")]
+    OfferNotOpen,
+    /// Another offer is being taken.
+    #[error("another offer is being taken")]
+    OfferBusy,
 }
 
 /// Who a frame goes to. The host's own client is a recipient too, so the
@@ -637,6 +697,17 @@ pub struct Room {
     /// The TCP ports the host shares (see "Ports"); at most [`PORTS_MAX`],
     /// never 0.
     ports: BTreeSet<u16>,
+    /// The host takes offers (see "Offers").
+    accept_offers: bool,
+    /// The room's offers, ascending by id.
+    offers: Vec<OfferEntry>,
+    /// The next offer id (from 1, never reused).
+    next_offer: u32,
+    /// Each joined instance's last offer number.
+    offer_last_n: HashMap<EndpointId, u32>,
+    /// Offer rate per identity: tokens in milliseconds of refill (one
+    /// offer costs [`OFFER_RATE_EVERY_MS`]), and when last refilled.
+    offer_rate: HashMap<IdentityId, (u64, TimestampMs)>,
 }
 
 impl Room {
@@ -673,6 +744,11 @@ impl Room {
             head: None,
             branch: String::new(),
             ports: BTreeSet::new(),
+            accept_offers: false,
+            offers: Vec::new(),
+            next_offer: 1,
+            offer_last_n: HashMap::new(),
+            offer_rate: HashMap::new(),
         }
     }
 
@@ -727,6 +803,10 @@ impl Room {
                 self.stop_port(port, &mut fx);
                 Ok(())
             }
+            HostAction::AcceptOffers(on) => self.set_accept_offers(on, &mut fx),
+            HostAction::TakeOffer(id) => self.take_offer(id, &mut fx),
+            HostAction::SettleOffer { id, taken } => self.settle_offer(id, taken, &mut fx),
+            HostAction::DropOffer(id) => self.drop_offer(id, &mut fx),
         };
         (result, fx)
     }
@@ -826,6 +906,21 @@ impl Room {
         &self.ports
     }
 
+    /// Whether the host takes offers now (see "Offers").
+    pub fn accept_offers(&self) -> bool {
+        self.accept_offers
+    }
+
+    /// The room's offers, ascending by id.
+    pub fn offers(&self) -> &[OfferEntry] {
+        &self.offers
+    }
+
+    /// The entry being taken from this guest instance, if any.
+    pub fn taking_for(&self, peer: EndpointId) -> Option<&OfferEntry> {
+        self.offers.iter().find(|e| e.peer == peer && e.phase == OfferPhase::Taking)
+    }
+
     /// Identities let in and not kicked, online or not (the admitted and
     /// the allow-list): who gets what the host shares, now or when they
     /// next connect. Instances of one identity count once.
@@ -910,6 +1005,8 @@ impl Room {
                 fx.push(Effect::Disconnect(peer));
             }
             GuestMsg::Typing(t) => self.on_typing(Sender::Guest(peer), t, now_ms, fx),
+            GuestMsg::Offer { n, tip, base, commits } => self.on_offer(peer, n, tip, base, commits, now_ms, fx),
+            GuestMsg::OfferWithdraw { n } => self.on_offer_withdraw(peer, n, fx),
         }
     }
 
@@ -1088,6 +1185,9 @@ impl Room {
             if !self.ports.is_empty() {
                 fx.push(Effect::SendTo(to, self.ports_msg()));
             }
+            if self.accept_offers {
+                fx.push(Effect::SendTo(to, HostMsg::Offers { open: true }));
+            }
             for chunk in self.row_backlog() {
                 fx.push(Effect::SendTo(to, chunk));
             }
@@ -1232,6 +1332,180 @@ impl Room {
         if changed {
             fx.push(Effect::Broadcast(self.ports_msg()));
         }
+    }
+
+    // ---- offers ---------------------------------------------------------
+
+    /// The list to the host's own client (never to a guest).
+    fn offer_list(&self, fx: &mut Vec<Effect>) {
+        fx.push(Effect::SendTo(Target::Host, HostMsg::OfferList(self.offers.clone())));
+    }
+
+    fn offer_state(fx: &mut Vec<Effect>, peer: EndpointId, n: u32, state: OfferState) {
+        fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::OfferState { n, state }));
+    }
+
+    /// [`HostAction::AcceptOffers`]: on widens, so only in a room where the
+    /// host admits every guest; off is never refused.
+    fn set_accept_offers(&mut self, on: bool, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        if on == self.accept_offers {
+            return Ok(());
+        }
+        if on && !self.admits_every_guest() {
+            return Err(HostActionError::OpenRoom);
+        }
+        self.accept_offers = on;
+        fx.push(Effect::Broadcast(HostMsg::Offers { open: on }));
+        if !on {
+            self.drop_unsettled(|_| true, true, fx);
+        }
+        Ok(())
+    }
+
+    /// Remove the `Open` and `Taking` entries `which` picks (telling each
+    /// owner `Dropped` when `tell`), and send the list if any went.
+    fn drop_unsettled(&mut self, which: impl Fn(&OfferEntry) -> bool, tell: bool, fx: &mut Vec<Effect>) {
+        let before = self.offers.len();
+        let mut gone = Vec::new();
+        self.offers.retain(|e| {
+            let go = e.phase != OfferPhase::Taken && which(e);
+            if go {
+                gone.push((e.peer, e.n));
+            }
+            !go
+        });
+        if tell {
+            for (peer, n) in gone {
+                Self::offer_state(fx, peer, n, OfferState::Dropped);
+            }
+        }
+        if self.offers.len() != before {
+            self.offer_list(fx);
+        }
+    }
+
+    /// Take one offer's worth of `identity`'s rate, if there is one.
+    fn offer_token(&mut self, identity: IdentityId, now_ms: TimestampMs) -> bool {
+        const CAP: u64 = OFFER_RATE_BURST * OFFER_RATE_EVERY_MS;
+        if self.offer_rate.len() >= BUCKET_PRUNE_AT && !self.offer_rate.contains_key(&identity) {
+            self.offer_rate.retain(|_, (t, last)| t.saturating_add(now_ms.saturating_sub(*last)) < CAP);
+        }
+        let (tokens, last) = self.offer_rate.entry(identity).or_insert((CAP, now_ms));
+        *tokens = tokens.saturating_add(now_ms.saturating_sub(*last)).min(CAP);
+        *last = (*last).max(now_ms);
+        if *tokens >= OFFER_RATE_EVERY_MS {
+            *tokens -= OFFER_RATE_EVERY_MS;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_offer(
+        &mut self,
+        peer: EndpointId,
+        n: u32,
+        tip: Oid,
+        base: Oid,
+        commits: u32,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(identity) = self.guest(peer).map(|g| g.identity) else {
+            return;
+        };
+        // The rate first, so even the `Closed` answer costs a token: a
+        // guest can't make the room answer frame for frame.
+        if !self.offer_token(identity, now_ms) {
+            return;
+        }
+        if !self.accept_offers {
+            return Self::offer_state(fx, peer, n, OfferState::Refused(OfferRefusal::Closed));
+        }
+        if check_offer(commits).is_err() || self.offer_last_n.get(&peer).is_some_and(|last| n <= *last) {
+            return Self::offer_state(fx, peer, n, OfferState::Refused(OfferRefusal::Bad));
+        }
+        let open = |e: &&OfferEntry| e.phase != OfferPhase::Taken;
+        let mine = self.offers.iter().filter(open).filter(|e| e.identity == identity).count();
+        let room = self.offers.iter().filter(open).count();
+        let taken = self.offers.len() - room;
+        if mine >= OFFERS_PER_GUEST || room >= OFFERS_PER_ROOM || taken >= OFFERS_TAKEN_MAX || self.next_offer == u32::MAX {
+            return Self::offer_state(fx, peer, n, OfferState::Refused(OfferRefusal::TooMany));
+        }
+        self.offer_last_n.insert(peer, n);
+        let id = self.next_offer;
+        self.next_offer += 1;
+        self.offers.push(OfferEntry { id, peer, identity, n, tip, base, commits, phase: OfferPhase::Open, fails: 0 });
+        Self::offer_state(fx, peer, n, OfferState::Listed);
+        self.offer_list(fx);
+    }
+
+    fn on_offer_withdraw(&mut self, peer: EndpointId, n: u32, fx: &mut Vec<Effect>) {
+        if self.offers.iter().any(|e| e.peer == peer && e.n == n && e.phase != OfferPhase::Taken) {
+            self.drop_unsettled(|e| e.peer == peer && e.n == n, true, fx);
+        }
+    }
+
+    /// [`HostAction::TakeOffer`].
+    fn take_offer(&mut self, id: u32, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        let Some(i) = self.offers.iter().position(|e| e.id == id) else {
+            return Err(HostActionError::NoSuchOffer);
+        };
+        if self.offers[i].phase != OfferPhase::Open {
+            return Err(HostActionError::OfferNotOpen);
+        }
+        if self.offers.iter().any(|e| e.phase == OfferPhase::Taking) {
+            return Err(HostActionError::OfferBusy);
+        }
+        let (peer, n) = (self.offers[i].peer, self.offers[i].n);
+        if !self.is_joined(&peer) {
+            return Err(HostActionError::NoSuchPeer);
+        }
+        self.offers[i].phase = OfferPhase::Taking;
+        Self::offer_state(fx, peer, n, OfferState::Take);
+        self.offer_list(fx);
+        Ok(())
+    }
+
+    /// [`HostAction::SettleOffer`]: only for an entry being taken.
+    fn settle_offer(&mut self, id: u32, taken: bool, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        let Some(i) = self.offers.iter().position(|e| e.id == id) else {
+            return Err(HostActionError::NoSuchOffer);
+        };
+        if self.offers[i].phase != OfferPhase::Taking {
+            return Err(HostActionError::OfferNotOpen);
+        }
+        let e = &mut self.offers[i];
+        let (peer, n) = (e.peer, e.n);
+        if taken {
+            e.phase = OfferPhase::Taken;
+            Self::offer_state(fx, peer, n, OfferState::Taken);
+        } else {
+            e.fails = e.fails.saturating_add(1);
+            if e.fails >= OFFER_TAKES_MAX {
+                self.offers.remove(i);
+                Self::offer_state(fx, peer, n, OfferState::Dropped);
+            } else {
+                e.phase = OfferPhase::Open;
+                Self::offer_state(fx, peer, n, OfferState::Failed);
+            }
+        }
+        self.offer_list(fx);
+        Ok(())
+    }
+
+    /// [`HostAction::DropOffer`].
+    fn drop_offer(&mut self, id: u32, fx: &mut Vec<Effect>) -> Result<(), HostActionError> {
+        let Some(i) = self.offers.iter().position(|e| e.id == id) else {
+            return Err(HostActionError::NoSuchOffer);
+        };
+        let e = self.offers.remove(i);
+        if e.phase != OfferPhase::Taken {
+            Self::offer_state(fx, e.peer, e.n, OfferState::Dropped);
+        }
+        self.offer_list(fx);
+        Ok(())
     }
 
     fn on_host_head(&mut self, head: Option<Oid>, branch: &str, fx: &mut Vec<Effect>) {
@@ -1547,6 +1821,7 @@ impl Room {
             fx.push(Effect::Broadcast(self.code_msg()));
         }
         self.stop_port(None, fx);
+        let _ = self.set_accept_offers(false, fx);
         self.code_fails.clear();
         if was_set {
             self.system("the join code was changed".into(), now_ms, fx);
@@ -1560,6 +1835,10 @@ impl Room {
         };
         let name = self.guests.remove(pos).name;
         self.typing.remove(&peer);
+        // Its open offers go with it (nobody is there to send them);
+        // taken ones stay.
+        self.offer_last_n.remove(&peer);
+        self.drop_unsettled(|e| e.peer == peer, false, fx);
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
         self.system(format!("{name} ({}) {verb}", peer.short()), now_ms, fx);
     }

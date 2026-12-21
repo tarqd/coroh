@@ -75,11 +75,11 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   composer and at the pane. Click `Unlock`/`Lock`, and press
   `Share tool results` twice.
 - Expect: a status row reading like "coroh: sharing · 1 guest · 0
-  waiting" (with "unlocked" while unlocked) is visible. At the top of the
-  pane the standing lines ("! sharing this session: …", "! a guest was
-  let in: …", and "the room is unlocked: …" or "tool results are now
-  shared with guests" while those apply) stay in view as chat lines
-  arrive, and never scroll away.
+  waiting" (with "unlocked" while unlocked) is visible. The standing
+  lines ("! sharing this session: …", "! a guest was let in: …", and "the
+  room is unlocked: …" or "tool results are now shared with guests" while
+  those apply) are at the top of the pane and again right above the chat
+  input, so they are in view at either end as chat lines arrive.
 - **Result:**
 
 ### 5. Processes from the desktop app
@@ -198,8 +198,11 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   guest. After each, ask the guest's Claude the same question.
 - Expect: the coroh pane opens on the guest as a docked tab, shows
   "asking to join", then the pairing code, then the host's session status
-  and the timeline of rows and chat; its chat field takes keys (note
-  whether a click was needed first). The transcript gets the fixed join
+  and the timeline of rows and chat, oldest first with the newest at the
+  bottom right above the chat field, the pane scrolled to its end (note
+  whether it was, and whether it still was after sending a chat line and
+  after pressing `Chat`); its chat field takes keys (note whether a click
+  was needed first). The transcript gets the fixed join
   row ("[coroh] This user joined a shared Claude Code session as a
   guest. …") once, and no host name or chat line. The guest's Claude
   answers through `mcp__coroh__session_search`, `session_recent` or

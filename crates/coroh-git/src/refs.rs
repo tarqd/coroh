@@ -45,7 +45,8 @@ impl std::fmt::Display for RoomId {
     }
 }
 
-/// A guest: the first 16 hex characters of its endpoint id.
+/// A guest: 16 lowercase hex characters, the first 16 of an endpoint id or
+/// of an identity id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(String);
 
@@ -89,9 +90,11 @@ pub fn host_wip(room: &RoomId) -> FullName {
     build(PREFIX, format!("{PREFIX}{room}/host-wip"))
 }
 
-/// Host: a guest's accepted offer, `refs/coroh/<room>/from/<peer>`.
-pub fn from_peer(room: &RoomId, peer: &PeerId) -> FullName {
-    build(PREFIX, format!("{PREFIX}{room}/from/{peer}"))
+/// Host: a guest's taken offer, `refs/coroh/<room>/from/<guest>/<id>`:
+/// `guest` the first 16 hex of its proven identity, `id` the room's own
+/// number for the offer.
+pub fn offer(room: &RoomId, guest: &PeerId, id: u32) -> FullName {
+    build(PREFIX, format!("{PREFIX}{room}/from/{guest}/{id}"))
 }
 
 /// Guest: the workspace branch, `refs/heads/coroh/<room8>`, and for `n` of

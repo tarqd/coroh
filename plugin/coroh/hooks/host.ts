@@ -23,8 +23,9 @@ import { setToolResults, stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
 import { guestEnded } from './guest'
+import { syncHostOfferTools } from './offers'
 import { portsOff } from './ports'
-import { CONFIRM_TOOL_RESULTS, PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, setLink, setRoom } from './shared'
+import { CONFIRM_TOOL_RESULTS, PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
 export { CONFIRM_TOOL_RESULTS }
@@ -241,12 +242,16 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   S.joinKey = undefined
   clearStatus($)
   if (wasGuest) await guestEnded($, opts).catch(() => undefined)
+  // A host's offer tools come off (a reload's earlier load may have held them).
+  const hosted = (await getRoom($).catch(() => null))?.role === 'host'
+  if (!wasGuest) await syncHostOfferTools($, { end: true, reload: opts.reload === true && hosted })
   await setLink($, () => null)
-  // No Code section and no Ports section outlives the room.
+  // No Code section, no Ports section and no Offers section outlives the room.
   await setRoom($, v => {
     if (!v) return v
     const n = v.code || v.guestCode ? codeOff(v) : v
-    return n.ports || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
+    const p = n.ports || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
+    return p.offers || p.guestOffer || p.exposure.some(x => x.code === 'offers') ? offersOff(p) : p
   }).catch(() => undefined)
 }
 

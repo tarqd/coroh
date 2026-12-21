@@ -682,11 +682,19 @@ async function finishAll($: $T, drafts: RowDraft[]): Promise<WireRow[]> {
 
 // ---- Tool results, read from the transcript ------------------------------------------
 
+/**
+ * The tools whose results are never sent to guests, tool results on or
+ * not: the host's offer tools (offers.ts) answer with one guest's offer (its
+ * subjects and paths), which no other guest is to read.
+ */
+export const NEVER_RESULTS: readonly string[] = ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop']
+
 /** Remember the tool_use ids of a captured main-loop response row (tool results on). */
 function remember(entry: CaptureEntry, id: string): void {
   for (const b of blocks(entry.message?.content)) {
     if (b.type !== 'tool_use' || typeof b.id !== 'string' || !b.id) continue
     const name = typeof b.name === 'string' && b.name ? b.name : 'tool'
+    if (NEVER_RESULTS.includes(name)) continue
     C.wanted.delete(b.id)
     C.wanted.set(b.id, { name, after: id })
     while (C.wanted.size > WANTED_MAX) {

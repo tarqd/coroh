@@ -9,8 +9,9 @@
 //! verifying the trailer and resolving deltas with an allocation cap. The
 //! walk in [`crate::walk`] then checks every object reachable from the tips.
 //! A refusal at any step removes the quarantine folder, so nothing is left:
-//! no object, no ref, no file. Only [`Repo::set_fetched_refs`] moves a
-//! checked pack into `objects/pack`, then sets the refs.
+//! no object, no ref, no file. Only [`Repo::set_fetched_refs`] (a fetch)
+//! and [`Repo::set_offer_ref`] (a guest's taken offer, on the host) move a
+//! checked pack into `objects/pack`, then set the refs.
 
 use std::cell::Cell;
 use std::io::{self, BufRead, Read};
@@ -21,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use crate::open::Repo;
 use crate::pack::threads;
-use crate::walk::Walker;
-use crate::{Error, ObjectId, Result, Role, RoomId, limits, refs};
+use crate::walk::{Walked, Walker};
+use crate::{Error, ObjectId, PeerId, Result, Role, RoomId, limits, refs};
 
 /// Why a received pack was refused. Each has a fixed code; none carries
 /// peer bytes.
@@ -284,6 +285,7 @@ pub struct Quarantined {
     wip: Option<ObjectId>,
     objects: u32,
     bytes: u64,
+    walked: Walked,
     files: Option<PackFiles>,
     // Last: dropped after everything else.
     quarantine: Quarantine,
@@ -308,6 +310,29 @@ impl Quarantined {
     /// Bytes read.
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Commits the pack carries that the repository did not have (the
+    /// snapshot, when one came, included; a base commit the pack also
+    /// carries is not counted).
+    pub fn commits(&self) -> u32 {
+        self.walked.commits
+    }
+
+    /// Whether the pack carries the tip and the repository did not have it.
+    pub fn carries_tip(&self) -> bool {
+        self.walked.carries_tip
+    }
+
+    /// An object database of the pack's objects and, behind them, those of
+    /// the repository whose common dir is `common_dir` (read through the
+    /// quarantine's own `info/alternates`): for walks over the pack in place.
+    pub(crate) fn objects_with(&self, common_dir: &Path) -> io::Result<gix::OdbHandle> {
+        let info = self.quarantine.objects_dir().join("info");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&info)?;
+        let real = common_dir.join("objects");
+        std::fs::write(info.join("alternates"), format!("{}\n", real.display()))?;
+        Ok(gix::odb::at(self.quarantine.objects_dir(), gix::hash::Kind::Sha1)?.into_arc()?.into())
     }
 
     /// Every object id the pack carries (tests).
@@ -504,11 +529,12 @@ impl Repo {
             e
         };
         match outcome {
-            Ok(Ok((files, objects, bytes))) => Ok(Quarantined {
+            Ok(Ok((files, objects, bytes, walked))) => Ok(Quarantined {
                 tip,
                 wip,
                 objects,
                 bytes,
+                walked,
                 files,
                 quarantine,
             }),
@@ -527,7 +553,7 @@ impl Repo {
         wip: Option<ObjectId>,
         limits: &IngestLimits,
         stop: &AtomicBool,
-    ) -> Result<(Option<PackFiles>, u32, u64), IngestError> {
+    ) -> Result<(Option<PackFiles>, u32, u64, Walked), IngestError> {
         let mut buffered = io::BufReader::with_capacity(64 * 1024, guarded);
         let options = gix_pack::bundle::write::Options {
             thread_limit: Some(threads()),
@@ -594,7 +620,7 @@ impl Repo {
         quarantine_repo.objects = gix::odb::at(quarantine.objects_dir(), gix::hash::Kind::Sha1)?
             .into_arc()?
             .into();
-        Walker {
+        let walked = Walker {
             real: &real,
             quarantine: &quarantine_repo,
             index: index.as_ref(),
@@ -602,20 +628,14 @@ impl Repo {
             stop,
         }
         .run(tip, wip)?;
-        Ok((files, objects, total))
+        Ok((files, objects, total, walked))
     }
 
-    /// Move a checked pack into `objects/pack` and set
-    /// `refs/coroh/<room>/host` to its tip. A snapshot that came with it is
-    /// recorded in the ledger (as the guest holding `lock`) and set as
-    /// `refs/coroh/<room>/host-wip`; a fetch without one deletes that ref
-    /// and its ledger entry. The pack's `.keep` file is removed last.
-    pub fn set_fetched_refs(
-        &self,
-        room: &RoomId,
-        lock: &Path,
-        mut fetched: Quarantined,
-    ) -> Result<FetchedRefs> {
+    /// Move a checked pack's files into `objects/pack`: the `.keep` first,
+    /// the index last (git and gix only use a pack whose index exists). On a
+    /// failure part way, what was moved is removed again. Answers the moved
+    /// files and the `.keep` to remove once the refs are set.
+    fn move_pack_in(&self, fetched: &mut Quarantined) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
         let mut moved = Vec::new();
         let mut keep_in_place = None;
         if let Some(files) = fetched.files.take() {
@@ -625,8 +645,6 @@ impl Repo {
             let dest = |p: &Path| dest_dir.join(p.file_name().expect("gix names its pack files"));
             let already = dest(&files.pack).exists() && dest(&files.index).exists();
             if !already {
-                // The `.keep` first, the index last: git and gix only use a
-                // pack whose index exists.
                 for src in [&files.pack, &files.index] {
                     std::fs::set_permissions(src, std::fs::Permissions::from_mode(0o444))?;
                 }
@@ -644,7 +662,67 @@ impl Repo {
                 keep_in_place = files.keep.as_deref().map(dest);
             }
         }
+        Ok((moved, keep_in_place))
+    }
 
+    /// Host: move a guest's checked offer pack into `objects/pack` and name
+    /// its tip `refs/coroh/<room>/from/<guest>/<id>` (which must not exist
+    /// yet, or already name the same tip). Nothing else changes: no other ref, not HEAD, the index, a
+    /// file, the config or a hook. On a ref failure the moved pack stays
+    /// (unreachable, left to `git gc`) and the error is returned.
+    pub fn set_offer_ref(
+        &self,
+        room: &RoomId,
+        guest: &PeerId,
+        id: u32,
+        mut taken: Quarantined,
+    ) -> Result<gix::refs::FullName> {
+        let (moved, keep_in_place) = self.move_pack_in(&mut taken)?;
+        let repo = self.local();
+        if !repo.has_object(taken.tip) {
+            for m in moved.iter().rev() {
+                let _ = std::fs::remove_file(m);
+            }
+            return Err(Error::Io(io::Error::other("the offered tip is not readable after the move")));
+        }
+        let name = refs::offer(room, guest, id);
+        let result = repo.reference(
+            name.clone(),
+            taken.tip,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "coroh: take offer",
+        );
+        if let Some(keep) = keep_in_place {
+            let _ = std::fs::remove_file(keep);
+        }
+        drop(taken);
+        result?;
+        Ok(name)
+    }
+
+    /// Host: the commit a taken offer's ref names, if it exists.
+    pub fn offer_ref(&self, room: &RoomId, guest: &PeerId, id: u32) -> Result<Option<ObjectId>> {
+        self.read_ref(refs::offer(room, guest, id))
+    }
+
+    /// Host: delete a taken offer's ref (only that ref); whether it was
+    /// there. Its objects stay until `git gc`.
+    pub fn delete_offer_ref(&self, room: &RoomId, guest: &PeerId, id: u32) -> Result<bool> {
+        crate::ledger::delete_ref(&self.local(), refs::offer(room, guest, id))
+    }
+
+    /// Move a checked pack into `objects/pack` and set
+    /// `refs/coroh/<room>/host` to its tip. A snapshot that came with it is
+    /// recorded in the ledger (as the guest holding `lock`) and set as
+    /// `refs/coroh/<room>/host-wip`; a fetch without one deletes that ref
+    /// and its ledger entry. The pack's `.keep` file is removed last.
+    pub fn set_fetched_refs(
+        &self,
+        room: &RoomId,
+        lock: &Path,
+        mut fetched: Quarantined,
+    ) -> Result<FetchedRefs> {
+        let (moved, keep_in_place) = self.move_pack_in(&mut fetched)?;
         let repo = self.local();
         if !repo.has_object(fetched.tip) {
             for m in moved.iter().rev() {

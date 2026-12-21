@@ -22,6 +22,14 @@
 //!   anything, is created and checked out with the copy's own fixed
 //!   configuration only, and leaves the files Claude Code loads by itself
 //!   ([`is_engine_setting`]) in git, not on disk.
+//! - Offering work back (protocol v11): on the guest, [`Repo::offer_plan`]
+//!   only reads (what an offer would send, counted and refused past its
+//!   bounds); on the host, a taken offer's pack goes through the same
+//!   quarantined [`Repo::ingest`], and [`Repo::set_offer_ref`] then writes
+//!   one ref, `refs/coroh/<room>/from/<guest16>/<id>` ([`refs::offer`]), only
+//!   if it does not exist yet (with its reflog entry, where the repository
+//!   keeps reflogs), and nothing else; [`Repo::delete_offer_ref`]
+//!   removes only that ref.
 //!
 //! Each of these is blocking work; the daemon runs it in `spawn_blocking`.
 
@@ -47,6 +55,8 @@ mod clone_tests;
 #[cfg(test)]
 mod diff_tests;
 #[cfg(test)]
+mod offer_tests;
+#[cfg(test)]
 mod pack_tests;
 #[cfg(test)]
 mod tests;
@@ -59,12 +69,12 @@ pub use gix::bstr::{BStr, BString};
 pub use info::Info;
 pub use ingest::{FetchedRefs, IngestError, IngestLimits, Quarantined, Rejection};
 pub use ledger::{Role, Sweep, sweep_root};
-pub use open::{Refusal, Repo, Unavailable, open};
+pub use open::{Checkout, Refusal, Repo, Unavailable, open};
 pub use pack::PackBuild;
 pub use refs::{PeerId, RoomId};
 pub use snapshot::{LeftOut, LeftOutReason, Snapshot};
 pub use status::{Entry, State, Status};
-pub use summary::{FetchSummary, is_engine_setting, is_project_setting};
+pub use summary::{FetchSummary, OfferPlan, OfferRefusal, is_engine_setting, is_project_setting};
 
 /// Bounds this crate applies on its own. Those the protocol also has (in
 /// `coroh_proto::sync`) must equal it; coroh-cli's `tests/bounds.rs` pins
@@ -118,6 +128,12 @@ pub mod limits {
     pub const PACK_OBJECTS: u32 = 2_000_000;
     /// Default byte cap of a received pack (fetch direction).
     pub const PACK_BYTES: u64 = 512 * 1024 * 1024;
+    /// Byte cap of a guest's offered pack, on the host.
+    pub const OFFER_PACK_BYTES: u64 = 256 * 1024 * 1024;
+    /// Most objects one offered pack may hold.
+    pub const OFFER_PACK_OBJECTS: u32 = 200_000;
+    /// Most commits one offer may carry.
+    pub const OFFER_COMMITS: u32 = 1000;
     /// Largest single allocation gix may make while indexing a pack.
     pub const ALLOC_BYTES: usize = 256 * 1024 * 1024;
     /// Ingest plus walk, wall clock.

@@ -170,6 +170,78 @@ export type CorohCloneView = {
   code?: string
 }
 
+/**
+ * Host only: one offer a guest made (protocol v11), as the daemon's
+ * /v1/state `offers.list` and the feed's `offers` events give it. Ids,
+ * counts, hex ids, a ref coroh built and fixed codes only: no name, no
+ * subject, no path (the pane looks a name up by identity when it draws).
+ */
+export type CorohOfferView = {
+  /** The room's number for it, from 1. */
+  id: number
+  /** The offering guest's identity, 64 hex. */
+  identity: string
+  /** The offered commit and the host commit it builds on, 40 hex each. */
+  tip: string
+  base: string
+  commits: number
+  state: 'open' | 'taking' | 'taken'
+  /** Failed takes so far. */
+  fails: number
+  /** Whether this repository has `base`. */
+  hasBase: boolean
+  /** Once taken: `refs/coroh/<room16>/from/<guest16>/<id>`. */
+  ref?: string
+  /** Once taken: how many changed paths are project settings. */
+  settings?: number
+  /** The last failed take's fixed code. */
+  error?: string
+}
+
+/** Host only: taking work from guests (`/coroh take`, the pane's Offers section). Gone on every end path. */
+export type CorohOffersView = {
+  /** Whether this repository can take commits. */
+  available: boolean
+  /** Why not (`no_repo`, `bare`, `sha256`, `shallow`, `partial`). */
+  reason?: string
+  /** The switch: whether guests may offer. */
+  accept: boolean
+  list: CorohOfferView[]
+  /** Pack bytes this room's taken offers kept. */
+  keptBytes: number
+  /** The take running now: its offer and the bytes received when last read. */
+  take?: { offer: number; received?: number }
+}
+
+/** Guest only: one of this guest's offers, as the guest daemon's `offer.list` gives it. */
+export type CorohMineView = {
+  n: number
+  tip: string
+  base: string
+  commits: number
+  /** How many changed paths are project settings or `.env` files. */
+  settings: number
+  state: 'sent' | 'listed' | 'pushing' | 'taken' | 'failed' | 'dropped' | 'refused' | 'withdrawn'
+  /** A refusal's or failure's fixed code. */
+  code?: string
+}
+
+/** Guest only: offering work to the host (`/coroh offer`, the pane's Offer section). Gone on every end path. */
+export type CorohGuestOfferView = {
+  /** The switch: whether this session may offer. */
+  allow: boolean
+  /** Whether the host takes offers now. */
+  hostOpen: boolean
+  /** Whether this join may turn the switch on (let in by the host person's press). */
+  canAllow: boolean
+  /** Where offers come from: the join's repository or coroh's copy. */
+  source?: 'repo' | 'copy'
+  /** Newest first. */
+  list: CorohMineView[]
+  /** The last preview said coroh does not know the host's commits yet (fetch first). */
+  noBase?: boolean
+}
+
 /** The room as the pane draws it. */
 export type CorohRoomView = {
   role: 'host' | 'guest'
@@ -226,7 +298,7 @@ export type CorohRoomView = {
    * and that the code tools exist (one appended row each, once per room;
    * kept across a reload).
    */
-  told?: { join: boolean; end: boolean; code?: boolean }
+  told?: { join: boolean; end: boolean; code?: boolean; offer?: boolean }
   /**
    * Guest only: whether this load holds the guest tools (registered while
    * joined): true while any registered tool's dispose has not resolved.
@@ -250,6 +322,16 @@ export type CorohRoomView = {
    * in this room. Gone on every end path.
    */
   canOpenPorts?: boolean
+  /** Host only: taking work from guests. Gone on every end path. */
+  offers?: CorohOffersView
+  /** Host only: whether the host's Claude was told of the offer tools (one appended row, once per room; kept across a reload). */
+  offersTold?: boolean
+  /** Host only, once the room ended: how many taken offers stay as refs under refs/coroh/. */
+  offersKept?: number
+  /** Guest only: offering work to the host. Gone on every end path. */
+  guestOffer?: CorohGuestOfferView
+  /** The offer tools this load holds (host's or guest's), sorted: a name stays until its dispose resolved. */
+  offerTools?: string[]
 }
 
 /** One chat line. */

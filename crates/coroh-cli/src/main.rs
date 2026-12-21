@@ -23,6 +23,7 @@
 //! lines go to stderr; tracing logs go to a file (`--log <path>` or
 //! `$COROH_LOG`).
 
+mod body;
 mod bridge;
 mod daemon;
 mod guest;

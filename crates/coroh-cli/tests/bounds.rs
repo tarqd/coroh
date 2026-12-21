@@ -30,6 +30,15 @@ fn coroh_git_limits_equal_the_protocol_bounds() {
     assert_eq!(git::DISK_CHECK_EVERY, proto::DISK_CHECK_EVERY);
 }
 
+/// The bounds of one offered pack (protocol v11).
+#[test]
+fn coroh_git_offer_limits_equal_the_protocol_bounds() {
+    use coroh_proto::offer;
+    assert_eq!(git::OFFER_PACK_BYTES, offer::OFFER_PACK_BYTES);
+    assert_eq!(git::OFFER_PACK_OBJECTS, offer::OFFER_PACK_OBJECTS);
+    assert_eq!(git::OFFER_COMMITS, offer::OFFER_COMMITS_MAX);
+}
+
 /// coroh-git's own extra bounds sit inside the protocol's.
 #[test]
 fn coroh_git_extra_limits_fit_inside_the_protocol() {

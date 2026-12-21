@@ -22,7 +22,10 @@
 //! (coroh-net's stream contract). It can share TCP ports on the host's
 //! loopback too ([`forward`], protocol v10): the list travels on the
 //! control stream ([`HostMsg::Ports`]), each forwarded connection on a
-//! forward stream of its own.
+//! forward stream of its own. A guest can offer the host commits back
+//! ([`offer`], protocol v11): the offers and their states travel on the
+//! control stream ([`GuestMsg::Offer`], [`HostMsg::OfferState`]), a taken
+//! offer's pack on a PUSH stream the guest opens when the host asks.
 //!
 //! Compatibility: bump [`PROTO_VERSION`] on any breaking change to these enums
 //! (postcard is not self-describing; variant order matters). Both sides
@@ -37,15 +40,17 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 pub mod crypto;
 pub mod forward;
+pub mod offer;
 pub mod sync;
 pub mod text;
 
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
 pub use forward::FwdReq;
+pub use offer::{OfferEntry, OfferPhase, OfferRefusal, OfferState, PushHead};
 pub use sync::{CodeGrant, Oid, SyncReq, SyncResp};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 10;
+pub const PROTO_VERSION: u16 = 11;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -234,6 +239,14 @@ pub enum GuestMsg {
     Bye,
     /// What this guest is drafting (never the text).
     Typing(Typing),
+    /// `CoClaude` rooms (protocol v11): offer the host one commit. `n` is
+    /// this guest's own number for it (each above the last), `tip` the
+    /// commit, `base` the host commit it builds on, `commits` how many the
+    /// pack would carry ([`offer::check_offer`]). Ids and a count only: no
+    /// text.
+    Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
+    /// Take back offer `n`.
+    OfferWithdraw { n: u32 },
 }
 
 /// host → guest.
@@ -306,6 +319,16 @@ pub enum HostMsg {
     /// list means nothing is shared. At most [`forward::PORTS_MAX`],
     /// strictly ascending, no 0 ([`forward::check_ports`]).
     Ports { ports: Vec<u16> },
+    /// `CoClaude` rooms (protocol v11): whether the host takes offers now.
+    /// Sent to a joiner directly after `Ports` while it does, and broadcast
+    /// whenever it changes.
+    Offers { open: bool },
+    /// `CoClaude` rooms: what became of this guest's offer `n`, or (with
+    /// [`OfferState::Take`]) the host's ask to send it on a PUSH stream.
+    OfferState { n: u32, state: OfferState },
+    /// Host only (never sent to guests): the room's offers, as
+    /// `JoinRequests` is for join requests.
+    OfferList(Vec<OfferEntry>),
 }
 
 /// One row of the host's Claude Code transcript, as a `CoClaude` room
@@ -578,7 +601,81 @@ mod tests {
         assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
         let code = HostMsg::Code { grant: CodeGrant::NONE, head: None, branch: String::new() };
         assert_eq!(codec::encode(&code).unwrap()[4], 15);
-        assert_eq!(PROTO_VERSION, 10);
+        assert_eq!(PROTO_VERSION, 11);
+    }
+
+    /// v11 appended `Offer` (4) and `OfferWithdraw` (5) after `Typing`,
+    /// and `Offers` (17), `OfferState` (18) and `OfferList` (19) after
+    /// `Ports`.
+    #[test]
+    fn offer_frames_are_pinned() {
+        let g = |m: &GuestMsg| codec::encode(m).unwrap()[4..].to_vec();
+        let h = |m: &HostMsg| codec::encode(m).unwrap()[4..].to_vec();
+        let mut want = vec![4, 7];
+        want.extend_from_slice(&[0xaa; 20]);
+        want.extend_from_slice(&[0xbb; 20]);
+        want.push(2);
+        assert_eq!(g(&GuestMsg::Offer { n: 7, tip: [0xaa; 20], base: [0xbb; 20], commits: 2 }), want);
+        assert_eq!(g(&GuestMsg::OfferWithdraw { n: 300 }), [5, 0xac, 0x02]);
+        assert_eq!(g(&GuestMsg::Typing(Typing::Room)), [3, 1], "Typing keeps 3");
+        assert_eq!(g(&GuestMsg::Bye), [2]);
+        assert_eq!(h(&HostMsg::Offers { open: true }), [17, 1]);
+        assert_eq!(h(&HostMsg::Offers { open: false }), [17, 0]);
+        let states = [
+            (OfferState::Listed, vec![0]),
+            (OfferState::Refused(OfferRefusal::Closed), vec![1, 0]),
+            (OfferState::Refused(OfferRefusal::TooMany), vec![1, 1]),
+            (OfferState::Refused(OfferRefusal::Rate), vec![1, 2]),
+            (OfferState::Refused(OfferRefusal::Bad), vec![1, 3]),
+            (OfferState::Take, vec![2]),
+            (OfferState::Taken, vec![3]),
+            (OfferState::Failed, vec![4]),
+            (OfferState::Dropped, vec![5]),
+        ];
+        for (state, tail) in states {
+            let mut want = vec![18, 3];
+            want.extend(tail);
+            assert_eq!(h(&HostMsg::OfferState { n: 3, state }), want, "{state:?}");
+        }
+        let entry = OfferEntry {
+            id: 1,
+            peer: EndpointId([1; 32]),
+            identity: IdentityId([2; 32]),
+            n: 3,
+            tip: [4; 20],
+            base: [5; 20],
+            commits: 6,
+            phase: OfferPhase::Taking,
+            fails: 2,
+        };
+        let mut want = vec![19, 1, 1];
+        want.extend_from_slice(&[1; 32]);
+        want.extend_from_slice(&[2; 32]);
+        want.push(3);
+        want.extend_from_slice(&[4; 20]);
+        want.extend_from_slice(&[5; 20]);
+        want.extend_from_slice(&[6, 1, 2]);
+        assert_eq!(h(&HostMsg::OfferList(vec![entry])), want);
+        assert_eq!(h(&HostMsg::OfferList(vec![])), [19, 0]);
+        // Everything before them keeps its v10 number.
+        assert_eq!(h(&HostMsg::Session(SessionInfo::default()))[0], 14);
+        assert_eq!(h(&HostMsg::Code { grant: CodeGrant::NONE, head: None, branch: String::new() })[0], 15);
+        assert_eq!(h(&HostMsg::Ports { ports: vec![] })[0], 16);
+        assert_eq!(PROTO_VERSION, 11);
+        // And every new frame round-trips.
+        let all_h = [
+            HostMsg::Offers { open: true },
+            HostMsg::OfferState { n: u32::MAX, state: OfferState::Refused(OfferRefusal::Bad) },
+            HostMsg::OfferList(vec![entry, OfferEntry { phase: OfferPhase::Open, ..entry }]),
+        ];
+        for m in all_h {
+            let b = codec::encode(&m).unwrap();
+            assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+        }
+        for m in [GuestMsg::Offer { n: 1, tip: [9; 20], base: [8; 20], commits: 1000 }, GuestMsg::OfferWithdraw { n: 0 }] {
+            let b = codec::encode(&m).unwrap();
+            assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
+        }
     }
 
     #[test]

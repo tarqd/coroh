@@ -1357,7 +1357,7 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-5',
+  shape: 'room-6',
   value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: '/opt/coroh' },
 })
 

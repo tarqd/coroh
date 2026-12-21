@@ -33,6 +33,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 mod forward;
+mod offer;
 mod sync;
 
 use super::feed::{self, POLL_MAX_WAIT_S, event};
@@ -146,6 +147,8 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/sync/job") => sync::sync_job(d, &query).await,
         (Method::GET, "/v1/sync/clone") => sync::sync_clone_job(d, &query).await,
         (Method::GET, "/v1/forward/preview") => forward::forward_preview(d, &query).await,
+        (Method::GET, "/v1/offers") => offer::offers_list(d, &query).await,
+        (Method::GET, "/v1/offers/take") => offer::offers_take_job(d, &query).await,
         (Method::POST, p) => {
             let limit = if p == "/v1/rows" { ROWS_MAX_BODY } else { MAX_BODY };
             let body = read_json(req, limit).await?;
@@ -171,6 +174,14 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/forward/stop" => forward::forward_stop(d, body).await,
                 "/v1/forward/open" => forward::forward_open(d, body).await,
                 "/v1/forward/close" => forward::forward_close(d, body).await,
+                "/v1/offers/accept" => offer::offers_accept(d, body).await,
+                "/v1/offers/take" => offer::offers_take(d, body).await,
+                "/v1/offers/take/cancel" => offer::offers_take_cancel(d).await,
+                "/v1/offers/drop" => offer::offers_drop(d, body).await,
+                "/v1/offer/allow" => offer::offer_allow(d, body).await,
+                "/v1/offer/preview" => offer::offer_preview(d, body).await,
+                "/v1/offer" => offer::offer_make(d, body).await,
+                "/v1/offer/withdraw" => offer::offer_withdraw(d, body).await,
                 _ => Err(not_found()),
             }
         }
@@ -226,6 +237,7 @@ async fn state(d: &Daemon) -> Resp {
     host_role::refresh(&ctl).await;
     let ports = forward_host::ports_json(&ctl);
     let shared = ctl.ports();
+    let offers = ctl.offers.state_json();
     let m = ctl.mirror.lock().unwrap();
     let host = m.members.iter().find(|x| x.role == coroh_proto::Role::Host);
     ok_json(json!({
@@ -250,6 +262,7 @@ async fn state(d: &Daemon) -> Resp {
         "anchor": ctl.anchor,
         "code": code_json(&ctl.code, &m),
         "ports": ports,
+        "offers": offers,
     }))
 }
 
@@ -600,7 +613,7 @@ async fn open_room(
         name,
         anchor,
         no_relay,
-        (d.guest_queue_bytes, d.fwd_host),
+        (d.guest_queue_bytes, d.fwd_host, d.push_host, d.take.clone()),
         (code, grant_key),
         move || {
             let _ = exit.send(Exit::RoomEnded);
@@ -698,7 +711,7 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
     let exit = d.exit.clone();
     let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone());
     let identity_name = me_id.name.clone();
-    let g = guest_role::start(d.feed.clone(), ticket, me_id, name, no_relay, repo, fetch, (join_key, d.fwd_guest), move || {
+    let g = guest_role::start(d.feed.clone(), ticket, me_id, name, no_relay, repo, fetch, (join_key, d.fwd_guest, d.push_guest), move || {
         let _ = exit.send(Exit::RoomEnded);
     });
     *role = RoleState::Guest(Box::new(g));
@@ -909,7 +922,7 @@ async fn admit(d: &Daemon, body: Value) -> Reply {
     match act(&ctl, HostAction::Admit { code }).await? {
         Ok(()) => {
             let code = !ctl.mirror.lock().unwrap().grant.is_empty();
-            ctl.expose(Exposure::Admitted { code, ports: ctl.ports() });
+            ctl.expose(Exposure::Admitted { code, ports: ctl.ports(), offers: ctl.offers.accepting() });
             Ok(ok_true())
         }
         Err(e) => Err(action_error(e)),
@@ -1325,7 +1338,19 @@ fn action_error(e: HostActionError) -> Resp {
         // the same answers here, so no code differs.
         HostActionError::BadPort => bad_request("bad_port", "port 0 is never shared"),
         HostActionError::TooManyPorts => forward::port_unavailable(crate::daemon::forward_host::Refused::TooMany),
+        // The offer routes answer these themselves (`offer.rs`); the same
+        // codes here.
+        HostActionError::NoSuchOffer => error(StatusCode::NOT_FOUND, "no_such_offer", "there is no offer with that number"),
+        HostActionError::OfferNotOpen => wrong_offer("not_open", "that offer was already taken"),
+        HostActionError::OfferBusy => {
+            wrong_offer("busy", "another offer is being copied; try again when it has finished")
+        }
     }
+}
+
+/// 409 with an offer code.
+fn wrong_offer(code: &str, message: &str) -> Resp {
+    error(StatusCode::CONFLICT, code, message)
 }
 
 fn parse_peer(s: &str) -> std::result::Result<EndpointId, Resp> {

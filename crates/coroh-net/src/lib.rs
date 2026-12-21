@@ -39,13 +39,24 @@
 //!     reads the request. The guest opens one with [`open_fwd`], which
 //!     writes the kind byte and the request and waits for the host's
 //!     answer, and reads how the host ended it as a [`FwdReset`].
+//!   - [`STREAM_PUSH`] (protocol v11, offering work back): the stream is
+//!     handed, unread past the kind byte, with the peer's id, to a bounded
+//!     queue ([`PUSH_QUEUE`]) the host reads with
+//!     [`HostEndpoint::accept_push`]. One PUSH stream per connection at a
+//!     time (held until its [`PushStream`] is dropped); another, or one that
+//!     finds the queue full, is reset with
+//!     [`coroh_proto::offer::PUSH_BUSY`]. Whether the peer may push at all
+//!     (joined, a take outstanding for it) is the host's decision, made
+//!     before it reads the head. The guest opens one with [`open_push`],
+//!     which writes the kind byte and the head, and reads how the host
+//!     ended it as a [`PushReset`].
 //!   - Every other byte, or none in time: the send half is reset and the
 //!     receive half stopped with [`STREAM_REFUSED`].
 //! - **Explicit limits**: the host's endpoint lets a guest hold at most
 //!   [`MAX_BIDI_STREAMS`] bidi streams open at once (control included) and
 //!   no uni streams: **uni streams are never accepted**. A guest's endpoint
 //!   accepts no streams of either kind (the host never opens one; the
-//!   guest opens every SYNC and forward stream).
+//!   guest opens every SYNC, forward and PUSH stream).
 //! - **Flow control**: both endpoints give their peer
 //!   [`STREAM_RECV_WINDOW`] of credit per stream and [`CONN_RECV_WINDOW`]
 //!   per connection, sized so that every stream stalled at a full window
@@ -94,8 +105,8 @@
 //!   its own. A refused stream frees its slot once the guest closes its
 //!   side; a guest that never does only uses up its own
 //!   [`MAX_BIDI_STREAMS`]. A [`SyncStream`] the host holds keeps its
-//!   connection's SYNC slot until it is dropped, and a [`FwdStream`] one of
-//!   its forward slots.
+//!   connection's SYNC slot until it is dropped, a [`FwdStream`] one of
+//!   its forward slots, and a [`PushStream`] its PUSH slot.
 
 use std::{
     marker::PhantomData,
@@ -130,13 +141,13 @@ use tracing::{debug, warn};
 pub const ALPN: &[u8] = b"coroh/0";
 
 /// Most bidi streams a guest may hold open on the host at once, the control
-/// stream included (QUIC transport limit): control 1, SYNC 1,
+/// stream included (QUIC transport limit): control 1, SYNC 1, PUSH 1,
 /// [`FWD_STREAMS_PER_CONN`], and 6 of slack for streams being refused.
 /// noq hands closed streams' credit back only once more than an eighth of
-/// this is free, so a guest can always reopen up to 35 at once, which
-/// covers control, SYNC and every forward slot. The host's counters are the
-/// rule; this limit is the backstop.
-pub const MAX_BIDI_STREAMS: u32 = 40;
+/// this is free, so a guest can always reopen up to 36 at once, which
+/// covers control, SYNC, PUSH and every forward slot. The host's counters
+/// are the rule; this limit is the backstop.
+pub const MAX_BIDI_STREAMS: u32 = 41;
 /// Flow-control credit an endpoint gives its peer on each stream
 /// (`stream_receive_window`): what one stalled stream can hold.
 pub const STREAM_RECV_WINDOW: u32 = 256 * 1024;
@@ -160,8 +171,8 @@ pub const CONTROL_HEADROOM: u32 = 4 * 1024 * 1024;
 /// does make streams wait their turn: the stalled-stream tests show it).
 /// Set explicitly so a noq default change can't move it.
 pub const SEND_WINDOW: u64 = MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64;
-/// Send priority of the control stream on both ends; SYNC and forward
-/// streams keep noq's default, 0. Ordering only: it decides whose data is
+/// Send priority of the control stream on both ends; SYNC, forward and
+/// PUSH streams keep noq's default, 0. Ordering only: it decides whose data is
 /// sent first when several streams have data and credit, and grants no
 /// credit (the windows above do that).
 pub const CONTROL_PRIORITY: i32 = 1;
@@ -173,6 +184,13 @@ pub const STREAM_REFUSED: u32 = 2;
 /// Stream-kind byte of a code-sync stream (protocol v9; coroh-proto's
 /// [`coroh_proto::sync`] says what it carries).
 pub const STREAM_SYNC: u8 = 1;
+/// Stream-kind byte of a PUSH stream (protocol v11, a taken offer's pack;
+/// coroh-proto's [`coroh_proto::offer`] says what it carries).
+pub const STREAM_PUSH: u8 = 3;
+/// PUSH streams (all connections together) waiting for
+/// [`HostEndpoint::accept_push`]; one past this is reset with
+/// [`coroh_proto::offer::PUSH_BUSY`].
+pub const PUSH_QUEUE: usize = 4;
 /// SYNC streams (all connections together) waiting for
 /// [`HostEndpoint::accept_sync`]; one past this is refused with
 /// [`SYNC_BUSY`].
@@ -300,7 +318,7 @@ const _: () = assert!(SEND_WINDOW >= MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDO
 // MAX_STREAMS only once more than an eighth of the limit is free. A guest
 // holding its control stream, a SYNC stream and every forward slot must
 // still be able to replace a closed stream without waiting for a batch.
-const _: () = assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 2 + FWD_STREAMS_PER_CONN);
+const _: () = assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 3 + FWD_STREAMS_PER_CONN);
 
 /// The QUIC transport both endpoints use (`limits`: what the peer may
 /// open).
@@ -473,6 +491,7 @@ pub struct HostEndpoint {
     incoming: Mutex<mpsc::Receiver<HostConn>>,
     sync: Mutex<mpsc::Receiver<SyncStream>>,
     fwd: Mutex<mpsc::Receiver<FwdStream>>,
+    push: Mutex<mpsc::Receiver<PushStream>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -495,7 +514,8 @@ impl HostEndpoint {
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
         let (sync_tx, sync_rx) = mpsc::channel(SYNC_QUEUE);
         let (fwd_tx, fwd_rx) = mpsc::channel(FWD_QUEUE);
-        let streams = Streams { kind_timeout, sync: sync_tx, fwd: fwd_tx };
+        let (push_tx, push_rx) = mpsc::channel(PUSH_QUEUE);
+        let streams = Streams { kind_timeout, sync: sync_tx, fwd: fwd_tx, push: push_tx };
         let accept_task = tokio::spawn(accept_loop(endpoint.clone(), tx, streams));
         Ok(Self {
             endpoint,
@@ -503,6 +523,7 @@ impl HostEndpoint {
             incoming: Mutex::new(rx),
             sync: Mutex::new(sync_rx),
             fwd: Mutex::new(fwd_rx),
+            push: Mutex::new(push_rx),
             accept_task,
         })
     }
@@ -574,6 +595,13 @@ impl HostEndpoint {
         self.fwd.lock().await.recv().await
     }
 
+    /// Next PUSH stream a guest opened (see the contract), its kind byte
+    /// read and nothing else. Returns `None` once the endpoint is closed.
+    /// Cancel-safe. Nothing here checks that the peer may use it.
+    pub async fn accept_push(&self) -> Option<PushStream> {
+        self.push.lock().await.recv().await
+    }
+
     pub async fn close(&self) {
         self.endpoint.close().await;
         self.accept_task.abort();
@@ -595,6 +623,7 @@ struct Streams {
     kind_timeout: Duration,
     sync: mpsc::Sender<SyncStream>,
     fwd: mpsc::Sender<FwdStream>,
+    push: mpsc::Sender<PushStream>,
 }
 
 async fn accept_loop(endpoint: Endpoint, tx: mpsc::Sender<HostConn>, streams: Streams) {
@@ -658,6 +687,8 @@ struct Slots {
     sync: Arc<AtomicBool>,
     /// Forward streams handed over (or queued) and not yet dropped.
     fwd: Arc<AtomicUsize>,
+    /// Set while a handed-over PUSH stream is held.
+    push: Arc<AtomicBool>,
 }
 
 /// Every bidi stream after the control stream: read its kind byte (or give
@@ -699,6 +730,7 @@ async fn dispatch_stream(
     match kind {
         Some(STREAM_SYNC) => hand_sync(send, recv, peer, &streams, slots.sync),
         Some(STREAM_FORWARD) => hand_fwd(send, recv, peer, &streams, &slots.fwd),
+        Some(STREAM_PUSH) => hand_push(send, recv, peer, &streams, slots.push),
         _ => {
             debug!(%peer, ?kind, "refusing stream (not a known stream kind)");
             refuse(send, recv, STREAM_REFUSED);
@@ -739,6 +771,26 @@ fn hand_fwd(send: SendStream, recv: RecvStream, peer: EndpointId, streams: &Stre
         Err(mpsc::error::TrySendError::Full(s)) => {
             debug!(%peer, "forward queue full");
             s.refuse(FWD_BUSY);
+        }
+        // The host is shutting down.
+        Err(mpsc::error::TrySendError::Closed(s)) => s.refuse(STREAM_REFUSED),
+    }
+}
+
+/// A PUSH stream: hand it over if the connection's slot is free and the
+/// queue has room, else reset it with `PUSH_BUSY`.
+fn hand_push(send: SendStream, recv: RecvStream, peer: EndpointId, streams: &Streams, slot: Arc<AtomicBool>) {
+    use coroh_proto::offer::PUSH_BUSY;
+    if slot.swap(true, Ordering::SeqCst) {
+        debug!(%peer, "refusing a second PUSH stream");
+        return refuse(send, recv, PUSH_BUSY);
+    }
+    let stream = PushStream { peer, send, recv, _slot: SyncSlot(slot) };
+    match streams.push.try_send(stream) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(s)) => {
+            debug!(%peer, "PUSH queue full");
+            s.refuse(PUSH_BUSY);
         }
         // The host is shutting down.
         Err(mpsc::error::TrySendError::Closed(s)) => s.refuse(STREAM_REFUSED),
@@ -787,7 +839,7 @@ impl std::fmt::Debug for SyncStream {
     }
 }
 
-/// Frees a connection's SYNC slot when dropped.
+/// Frees a connection's SYNC (or PUSH) slot when dropped.
 struct SyncSlot(Arc<AtomicBool>);
 
 impl Drop for SyncSlot {
@@ -841,6 +893,40 @@ impl FwdSlot {
 impl Drop for FwdSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A PUSH stream a guest opened, its kind byte read and nothing else (the
+/// [`coroh_proto::PushHead`] is still unread). Holding it holds the
+/// connection's one PUSH slot; dropping it, [`refuse`](Self::refuse) or
+/// [`release`](Self::release) frees the slot.
+pub struct PushStream {
+    /// Who opened it (authenticated by QUIC/TLS).
+    pub peer: EndpointId,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    _slot: SyncSlot,
+}
+
+impl PushStream {
+    /// Reset the send half and stop the receive half with `code`, and free
+    /// the slot.
+    pub fn refuse(self, code: u32) {
+        let PushStream { send, recv, .. } = self;
+        refuse(send, recv, code);
+    }
+
+    /// Free the connection's PUSH slot and keep the stream (just before
+    /// finishing the send half, as [`SyncStream::release`]).
+    pub fn release(self) -> (SendStream, RecvStream) {
+        let PushStream { send, recv, .. } = self;
+        (send, recv)
+    }
+}
+
+impl std::fmt::Debug for PushStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushStream").field("peer", &self.peer).finish_non_exhaustive()
     }
 }
 
@@ -1183,6 +1269,142 @@ pub async fn open_fwd(conn: &Connection, port: u16) -> Result<FwdCall, FwdError>
     }
 }
 
+// ---------------------------------------------------------------- guest PUSH
+
+/// How the host ended a PUSH stream, from the application error code it
+/// reset (or stopped) the stream with. [`STREAM_REFUSED`] and the codes in
+/// [`coroh_proto::offer`] each have a variant; anything else is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushReset {
+    /// [`STREAM_REFUSED`]: not a joined guest, or the host is not taking
+    /// offers; nothing was read.
+    Refused,
+    /// [`coroh_proto::offer::PUSH_NOT_ASKED`].
+    NotAsked,
+    /// [`coroh_proto::offer::PUSH_BUSY`].
+    Busy,
+    /// [`coroh_proto::offer::PUSH_BAD_REQUEST`].
+    BadRequest,
+    /// [`coroh_proto::offer::PUSH_TIMEOUT`].
+    Timeout,
+    /// [`coroh_proto::offer::PUSH_REVOKED`].
+    Revoked,
+    /// [`coroh_proto::offer::PUSH_REJECTED`].
+    Rejected,
+    /// A code coroh does not use.
+    Other(u32),
+}
+
+impl PushReset {
+    pub fn from_code(code: u32) -> Self {
+        use coroh_proto::offer::{PUSH_BAD_REQUEST, PUSH_BUSY, PUSH_NOT_ASKED, PUSH_REJECTED, PUSH_REVOKED, PUSH_TIMEOUT};
+        match code {
+            STREAM_REFUSED => PushReset::Refused,
+            PUSH_NOT_ASKED => PushReset::NotAsked,
+            PUSH_BUSY => PushReset::Busy,
+            PUSH_BAD_REQUEST => PushReset::BadRequest,
+            PUSH_TIMEOUT => PushReset::Timeout,
+            PUSH_REVOKED => PushReset::Revoked,
+            PUSH_REJECTED => PushReset::Rejected,
+            other => PushReset::Other(other),
+        }
+    }
+
+    /// A short fixed code (never peer text).
+    pub fn code(self) -> &'static str {
+        match self {
+            PushReset::Refused => "refused",
+            PushReset::NotAsked => "not_asked",
+            PushReset::Busy => "busy",
+            PushReset::BadRequest => "bad_request",
+            PushReset::Timeout => "timeout",
+            PushReset::Revoked => "revoked",
+            PushReset::Rejected => "rejected",
+            PushReset::Other(_) => "other",
+        }
+    }
+}
+
+/// Why a guest's PUSH stream failed. Carries no peer text.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PushError {
+    /// The host reset or stopped the stream with this code.
+    #[error("the host ended the stream ({0:?})")]
+    Reset(PushReset),
+    /// The connection is gone (or the stream was already closed here).
+    #[error("the connection is closed")]
+    Closed,
+    /// The host sent bytes; it never does.
+    #[error("the host sent something on a PUSH stream")]
+    BadAnswer,
+}
+
+impl From<ReadError> for PushError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Reset(code) => PushError::Reset(PushReset::from_code(code.into_inner() as u32)),
+            _ => PushError::Closed,
+        }
+    }
+}
+
+impl From<WriteError> for PushError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::Stopped(code) => PushError::Reset(PushReset::from_code(code.into_inner() as u32)),
+            _ => PushError::Closed,
+        }
+    }
+}
+
+/// A PUSH stream this guest opened ([`open_push`]): the kind byte and the
+/// head are written; the pack's bytes follow ([`PushCall::write`]), then
+/// [`PushCall::finish`] and [`PushCall::ended`] for the host's verdict.
+#[derive(Debug)]
+pub struct PushCall {
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
+
+/// Guest side: open a PUSH stream on `conn` and write its kind byte
+/// ([`STREAM_PUSH`]) and `head`. Waits while the host's stream limit is
+/// reached; put a bound around it.
+pub async fn open_push(conn: &Connection, head: &coroh_proto::PushHead) -> Result<PushCall, PushError> {
+    let (mut send, recv) = conn.open_bi().await.map_err(|_| PushError::Closed)?;
+    let mut bytes = vec![STREAM_PUSH];
+    bytes.extend(coroh_proto::codec::encode(head).map_err(|_| PushError::Closed)?);
+    send.write_all(&bytes).await?;
+    Ok(PushCall { send, recv })
+}
+
+impl PushCall {
+    /// Write some pack bytes: how many were taken.
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<usize, PushError> {
+        Ok(self.send.write(bytes).await?)
+    }
+
+    /// Finish the send side: the whole pack was written.
+    pub fn finish(&mut self) -> Result<(), PushError> {
+        self.send.finish().map_err(|_| PushError::Closed)
+    }
+
+    /// Wait for the host's verdict: a clean finish of its side (with no
+    /// byte) is success; a reset or a stop carries its code.
+    pub async fn ended(&mut self) -> Result<(), PushError> {
+        let mut buf = [0u8; 1];
+        match self.recv.read(&mut buf).await? {
+            None => Ok(()),
+            Some(_) => Err(PushError::BadAnswer),
+        }
+    }
+
+    /// Give up on the stream (both halves, code 0).
+    pub fn cancel(mut self) {
+        let _ = self.send.reset(VarInt::from_u32(0));
+        let _ = self.recv.stop(VarInt::from_u32(0));
+    }
+}
+
 /// Convert an iroh public key to a [`EndpointId`].
 pub fn peer_id(key: &iroh::PublicKey) -> EndpointId {
     EndpointId(*key.as_bytes())
@@ -1200,11 +1422,11 @@ mod tests {
     fn windows_leave_the_control_stream_credit() {
         assert_eq!((STREAM_RECV_WINDOW, CONN_RECV_WINDOW, CONTROL_HEADROOM), (256 << 10, 16 << 20, 4 << 20));
         let stalled = MAX_BIDI_STREAMS as u64 * STREAM_RECV_WINDOW as u64;
-        assert_eq!(stalled, 10 << 20, "40 x 256 KiB");
+        assert_eq!(stalled, (10 << 20) + (256 << 10), "41 x 256 KiB");
         assert!(CONN_RECV_WINDOW as u64 >= stalled + CONTROL_HEADROOM as u64);
-        // Control, SYNC and every forward slot fit under the stream limit,
-        // less the credit noq may hold back (up to an eighth of it).
-        const { assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 1 + 1 + FWD_STREAMS_PER_CONN) };
+        // Control, SYNC, PUSH and every forward slot fit under the stream
+        // limit, less the credit noq may hold back (up to an eighth of it).
+        const { assert!((MAX_BIDI_STREAMS - MAX_BIDI_STREAMS / 8) as usize >= 1 + 1 + 1 + FWD_STREAMS_PER_CONN) };
         // Above SYNC's and forward's default, 0.
         const { assert!(CONTROL_PRIORITY > 0) };
     }
@@ -1217,8 +1439,8 @@ mod tests {
     fn the_send_window_is_set_on_both_endpoints() {
         for limits in [&HOST_STREAMS, &GUEST_STREAMS] {
             let cfg = format!("{:?}", transport_config(limits));
-            assert!(cfg.contains(&format!("send_window: {}", 10u64 << 20)), "{cfg}");
-            assert_eq!(SEND_WINDOW, 10 << 20);
+            assert!(cfg.contains(&format!("send_window: {}", 41u64 << 18)), "{cfg}");
+            assert_eq!(SEND_WINDOW, 41 << 18);
         }
     }
 
@@ -1268,6 +1490,6 @@ mod tests {
     /// older peer.
     #[test]
     fn stream_kind_bytes_are_pinned() {
-        assert_eq!((STREAM_SYNC, STREAM_FORWARD, STREAM_REFUSED), (1, 2, 2));
+        assert_eq!((STREAM_SYNC, STREAM_FORWARD, STREAM_PUSH, STREAM_REFUSED), (1, 2, 3, 2));
     }
 }

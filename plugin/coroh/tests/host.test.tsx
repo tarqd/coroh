@@ -4,6 +4,7 @@ import { REQUEST_TOAST, finishEnded } from '../hooks/feed'
 import { clearLink } from '../hooks/host'
 import { forwardCommand } from '../hooks/ports'
 import { S } from '../hooks/shared'
+import { requestsAbove } from '../hooks/view'
 
 // Checkpoint PK: the host pane (view.tsx, actions in host.ts), forward to
 // Claude, the status row and `/coroh kick`, against a stand-in daemon. Every
@@ -1391,7 +1392,7 @@ test('the room ending under the pane: the Code section goes and no switch is lef
 
 test('a reload into a live room: code sharing goes off but never on (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-5',
+    shape: 'room-6',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1442,7 +1443,7 @@ test('a turn-on the daemon refuses for its key answers NO_KEY, never the daemon\
 
 test('a reload into an ended room: the kept Code section goes', async ($, on) => {
   const keptRoom = {
-    shape: 'room-5',
+    shape: 'room-6',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1957,7 +1958,7 @@ test('/coroh forward while not sharing, and bare or off: not sharing, nothing as
 
 test('a reload into a live room: ports stop but are never added (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-5',
+    shape: 'room-6',
     value: {
       role: 'host',
       state: 'hosting',
@@ -2217,6 +2218,7 @@ const requestOf = (peer: string, name: string) => ({ peer, identity: peer, kind:
 const CONSENT_KEYS = [
   'admit', 'code', 'code-commits', 'code-uncommitted', 'code-recheck', 'tool-results', 'lock', 'kick:', 'reject:', 'fwd:',
   'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'copy-cd', 'copy-clone-cd', 'say', 'stop', 'leave',
+  'offers-accept', 'offer-take:', 'offer-take-cancel', 'offer-drop:', 'offer-copy:', 'offer-allow', 'offer-withdraw:',
 ]
 
 test('the tab keys are no consent key and share no consent key\'s family', () => {
@@ -2255,18 +2257,76 @@ for (const surface of SURFACES) {
     }
   })
 
-  test(`layout (${surface}): the regions in this surface's order; the chat newest first off the terminal`, async ($, on) => {
+  test(`layout (${surface}): header, attention, tabs, the body, the chat Input last; the chat oldest first, the newest at the bottom`, async ($, on) => {
     const w = world(on, { events: [chat(1, 1, ANA, 'Ana', 'one'), chat(2, 2, ANA, 'Ana', 'two')] })
     await shared($, w)
     await w.clock.settle()
     const ui = await $.ui.mount({ ...PANE, surface })
-    const want = surface === 'terminal' ? ['header', 'attention', 'tabs', 'scroll', 'input:say'] : ['header', 'attention', 'input:say', 'tabs', 'body']
+    // Desktop strips overflowY (its whole tree scrolls), so its body reads as a plain Box; there the
+    // pane is moved to its end, so the standing lines are drawn again right above the chat Input.
+    const want =
+      surface === 'terminal' ? ['header', 'attention', 'tabs', 'scroll', 'input:say'] : ['header', 'attention', 'tabs', 'body', 'attention', 'input:say']
     expect(await regions(ui)).toEqual(want)
     const t = await texts(ui)
     const [one, two] = [t.indexOf('Ana: one'), t.indexOf('Ana: two')]
     expect(one >= 0 && two >= 0).toBe(true)
-    expect(surface === 'terminal' ? one < two : two < one).toBe(true)
+    expect(one < two).toBe(true)
     await ui.unmount()
+  })
+
+  test(`layout (${surface}): every standing line stays in view at the pane's end too${surface === 'terminal' ? ' (pinned once on the terminal)' : ''}`, async ($, on) => {
+    const exposure = [
+      { code: 'shared', text: 'sharing this session: anyone you admit can read this conversation', ts: 1 },
+      { code: 'tool_results', text: 'tool results are now shared with guests', ts: 2 },
+    ]
+    const w = world(on, { shareState: { ...HOSTING, exposure }, events: [chat(1, 1, ANA, 'Ana', 'one')] })
+    await shared($, w)
+    await w.clock.settle()
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      const root = (await ui.drawn()) as El
+      const kids = (root.children ?? []) as El[]
+      const lines = (el: El | undefined) => {
+        const out: string[] = []
+        walk(el, x => {
+          if (x.type === 'Text' && /^! /.test(shownText(x))) out.push(shownText(x))
+        })
+        return out
+      }
+      const want = exposure.map(x => `! ${x.text}`)
+      expect(lines(kids[1])).toEqual(want)
+      const foot = kids.at(-2)
+      expect(lines(foot)).toEqual(surface === 'terminal' ? [] : want)
+      expect((await ui.findAll({ type: 'Text', text: /^! / })).length).toBe(surface === 'terminal' ? 2 : 4)
+      for (const el of await ui.findAll({ type: 'Text', text: /^! / })) expect(el.props.color).toBe('warning')
+      await ui.unmount()
+    }
+  })
+
+  test(`layout (${surface}): a second press's question and the waiting requests are said again at the pane's end${surface === 'terminal' ? ' (once, pinned, on the terminal)' : ''}`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    const press = await roomTab($, surface)
+    await press.press({ key: 'tool-results' })
+    await press.unmount()
+    const question = 'Guests will also read what tools return (file contents, command output) from now on. Press again to share.'
+    expect(w.room().notice).toBe(question)
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      const kids = ((await ui.drawn()) as El).children as El[]
+      const said = (el: El | undefined) => {
+        const out: string[] = []
+        walk(el, x => {
+          if (x.type === 'Text' && (shownText(x) === question || /^Join requests/.test(shownText(x)))) out.push(shownText(x))
+        })
+        return out
+      }
+      expect(said(kids[1])).toEqual([question, 'Join requests: 1 waiting'])
+      expect(said(kids.at(-2))).toEqual(surface === 'terminal' ? [] : [question, requestsAbove(1)])
+      // The box, with its Input, once.
+      expect((await ui.findAll({ type: 'Input', key: 'admit' })).length).toBe(1)
+      await ui.unmount()
+    }
   })
 
   test(`tabs (${surface}): Chat is shown first; Room shows the sections and not the chat; a tab press calls no route and answers nothing`, async ($, on) => {
@@ -2369,7 +2429,7 @@ for (const surface of SURFACES) {
   })
 
   // The engine draws a Pane's first 100,000 characters only: 300 guest lines
-  // of 2,000 characters each would leave the terminal's newest ones undrawn.
+  // of 2,000 characters each would leave the newest ones, at the end, undrawn.
   test(`budget (${surface}): 300 long chat lines: the newest drawn, the older counted on one line`, async ($, on) => {
     const events = Array.from({ length: 300 }, (_, i) => chat(i + 1, i + 1, ANA, 'Ana', `${i + 1} ${'x'.repeat(1990)}`))
     const w = world(on, { events })
@@ -2381,6 +2441,10 @@ for (const surface of SURFACES) {
     expect(t.some(x => x.startsWith('Ana: 1 x'))).toBe(false)
     const older = t.find(x => /^\d+ older items are not drawn here$/.test(x))
     expect(older).toBeDefined()
+    // The count sits at the old end, above every drawn line; the newest line is the last.
+    const chatAt = t.map((x, i) => (x.startsWith('Ana: ') ? i : -1)).filter(i => i >= 0)
+    expect(t.indexOf(older!)).toBeLessThan(chatAt[0]!)
+    expect(t[chatAt.at(-1)!]!.startsWith('Ana: 300 x')).toBe(true)
     expect(t.join('').length).toBeLessThan(100_000)
     // Each drawn guest line still has its `to Claude`.
     expect((await ui.findAll({ type: 'Button', text: 'to Claude' })).length).toBe(300 - Number(older!.split(' ')[0]))

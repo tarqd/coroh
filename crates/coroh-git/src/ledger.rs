@@ -228,7 +228,7 @@ pub fn sweep_root(repo_root: &Path) -> Result<Sweep> {
 }
 
 /// Delete `name` if it exists; `true` if it did.
-fn delete_ref(repo: &gix::Repository, name: FullName) -> Result<bool> {
+pub(crate) fn delete_ref(repo: &gix::Repository, name: FullName) -> Result<bool> {
     if repo.try_find_reference(name.as_ref())?.is_none() {
         return Ok(false);
     }

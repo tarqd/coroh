@@ -58,6 +58,8 @@ async fn room_with(limits: FwdLimits) -> HostHandle {
         sync_min_rate: SYNC_MIN_RATE,
         fwd_limits: limits,
         fwd_notify: None,
+        push_server: None,
+        push_limits: crate::host::PushLimits::DEFAULT,
     })
     .await
     .unwrap()

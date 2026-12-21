@@ -11,7 +11,7 @@ export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-5' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-6' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
 const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-1' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
@@ -72,16 +72,14 @@ export function setPaneUi($: $T, fn: (v: CorohPaneUi) => CorohPaneUi) {
 export const PANE = 'coroh'
 
 /**
- * Moves the pane's scroll Box to its first or last row, on the terminal only
- * (the one surface that keeps the Box; elsewhere the transcript is drawn
- * newest first and the whole tree scrolls). `surface`: the one a press or an
- * input came from; absent, the session's own surfaces decide. A refusal or a
- * failure changes nothing. Never called from a render hook.
+ * Moves the pane to its first or last row: on the terminal its scroll Box,
+ * elsewhere the whole tree (the one window there), so at the end the newest
+ * rows and the chat Input below them show. A refusal or a failure changes
+ * nothing. Never called from a render hook.
  */
-export async function scrollPane($: $T, to: 'start' | 'end', surface?: string): Promise<void> {
+export async function scrollPane($: $T, to: 'start' | 'end'): Promise<void> {
   try {
-    const terminal = surface !== undefined ? surface === 'terminal' : (await $.session.surfaces()).includes('terminal')
-    if (terminal) await $.ui.scroll({ in: PANE, to })
+    await $.ui.scroll({ in: PANE, to })
   } catch {
     // Nothing to move, or no pane to move it in.
   }
@@ -277,6 +275,25 @@ export const S: {
    * copy. Any other `/coroh` run and every room boundary drop it.
    */
   pendingClone: { room: string; path: string; at: number } | undefined
+  /**
+   * The first step of `/coroh take` (offers.ts): the room it was asked in,
+   * when (`$.clock`) and what its consent showed (`[available, root,
+   * guests]`). Only the person's own run sets it; the next bare `/coroh
+   * take` from the person in the same room, one second to five minutes
+   * later, with the same values, turns taking work from guests on. Any
+   * other `/coroh` verb and every room boundary drop it.
+   */
+  pendingTake: { room: string; at: number; seen: string } | undefined
+  /** The pending first press of the pane's `offers-accept` switch, with its consent text (dropped like `pendingCodePress`). */
+  pendingTakePress: { room: string; text: string; at: number; seen: string } | undefined
+  /**
+   * The first step of `/coroh offer` (guestoffer.ts): the room, when, and
+   * what its consent showed (`[source, root]`); the same lifetime as
+   * `pendingTake`. The second step turns offering work on with the join key.
+   */
+  pendingOffer: { room: string; at: number; seen: string } | undefined
+  /** The pending first press of the guest pane's `offer-allow` switch (dropped like `pendingCodePress`). */
+  pendingOfferPress: { room: string; text: string; at: number; seen: string } | undefined
 } = {
   mode: undefined,
   conn: undefined,
@@ -295,6 +312,10 @@ export const S: {
   pendingDiscard: undefined,
   discarding: undefined,
   pendingClone: undefined,
+  pendingTake: undefined,
+  pendingTakePress: undefined,
+  pendingOffer: undefined,
+  pendingOfferPress: undefined,
 }
 
 /** A fresh share's grant key: 32 random bytes as hex. */
@@ -313,7 +334,7 @@ export const CONFIRM_TOOL_RESULTS =
  * first press (and takes its consent out of the notice line). `keep` is the
  * switch being pressed, whose own press decides what its pending one means.
  */
-export async function cancelPending($: $T, keep?: 'tool_results' | 'commits' | 'uncommitted'): Promise<void> {
+export async function cancelPending($: $T, keep?: 'tool_results' | 'commits' | 'uncommitted' | 'offers-accept' | 'offer-allow'): Promise<void> {
   const texts: string[] = []
   if (S.pendingToolResults && keep !== 'tool_results') {
     S.pendingToolResults = false
@@ -323,6 +344,14 @@ export async function cancelPending($: $T, keep?: 'tool_results' | 'commits' | '
   if (press && keep !== press.level) {
     S.pendingCodePress = undefined
     texts.push(press.text)
+  }
+  if (S.pendingTakePress && keep !== 'offers-accept') {
+    texts.push(S.pendingTakePress.text)
+    S.pendingTakePress = undefined
+  }
+  if (S.pendingOfferPress && keep !== 'offer-allow') {
+    texts.push(S.pendingOfferPress.text)
+    S.pendingOfferPress = undefined
   }
   if (texts.length === 0) return
   await setRoom($, v => (v && v.notice !== undefined && texts.includes(v.notice) ? { ...v, notice: undefined } : v))
@@ -335,6 +364,10 @@ export function dropPending(): void {
   S.pendingCodePress = undefined
   S.pendingPort = undefined
   S.pendingClone = undefined
+  S.pendingTake = undefined
+  S.pendingTakePress = undefined
+  S.pendingOffer = undefined
+  S.pendingOfferPress = undefined
 }
 
 /**
@@ -344,6 +377,27 @@ export function dropPending(): void {
 export function codeOff(v: CorohRoomView): CorohRoomView {
   const { code: _code, guestCode: _guestCode, ...rest } = v
   return { ...rest, exposure: v.exposure.filter(x => x.code !== 'code_commits' && x.code !== 'code_uncommitted') }
+}
+
+/**
+ * A room view with offers gone (every end path): no Offers section (a
+ * host's, with the count of taken refs that stay kept as `offersKept`), no
+ * Offer section (a guest's), and no offers exposure line. No switch outlives
+ * its room.
+ */
+export function offersOff(v: CorohRoomView): CorohRoomView {
+  const { offers, guestOffer: _g, ...rest } = v
+  const kept = offers ? offers.list.filter(o => o.state === 'taken').length : 0
+  return {
+    ...rest,
+    exposure: v.exposure.filter(x => x.code !== 'offers'),
+    ...(kept > 0 ? { offersKept: kept } : {}),
+  }
+}
+
+/** Open offers in a host's view (open or being copied). */
+export function openOffers(v: CorohRoomView): number {
+  return v.offers?.list.filter(o => o.state !== 'taken').length ?? 0
 }
 
 /** Sharing or a guest: the mod does anything at all only then. */
@@ -382,6 +436,8 @@ export function statusText(v: CorohRoomView): string {
   if (v.session.tool_results) parts.push('tool results shared')
   if (v.code?.grant.commits || v.code?.grant.uncommitted) parts.push('code shared')
   if (v.ports?.list.length) parts.push('ports shared')
+  const offers = openOffers(v)
+  if (offers > 0) parts.push(`${offers} offer${offers === 1 ? '' : 's'}`)
   if (v.capture?.stopped) parts.push('capture stopped')
   return parts.join(' · ')
 }

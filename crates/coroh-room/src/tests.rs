@@ -2713,3 +2713,382 @@ fn denied_is_built_in_one_place() {
     let code = &src[..src.find("#[cfg(test)]").expect("a test module")];
     assert_eq!(code.matches("HostMsg::Denied {").count(), 1);
 }
+
+// ---- offers (CoClaude, v11) ------------------------------------------------
+
+use coroh_proto::offer::{
+    OFFER_RATE_EVERY_MS, OFFER_TAKES_MAX, OFFERS_PER_GUEST, OFFERS_PER_ROOM, OfferPhase, OfferRefusal, OfferState,
+};
+
+/// `fx`, after checking that no `OfferList` goes anywhere but the host's
+/// own client.
+fn checked(fx: Vec<Effect>) -> Vec<Effect> {
+    for e in &fx {
+        match e {
+            Effect::Broadcast(HostMsg::OfferList(_)) | Effect::SendTo(Target::Peer(_), HostMsg::OfferList(_)) => {
+                panic!("an OfferList left the host: {e:?}")
+            }
+            _ => {}
+        }
+    }
+    fx
+}
+
+fn accept(r: &mut Room, on: bool) -> (Result<(), HostActionError>, Vec<Effect>) {
+    let (res, fx) = r.host_action(HostAction::AcceptOffers(on), 10);
+    (res, checked(fx))
+}
+
+fn act(r: &mut Room, a: HostAction) -> (Result<(), HostActionError>, Vec<Effect>) {
+    let (res, fx) = r.host_action(a, 10);
+    (res, checked(fx))
+}
+
+fn offer_msg(n: u32, commits: u32) -> GuestMsg {
+    GuestMsg::Offer { n, tip: [n as u8; 20], base: [0xba; 20], commits }
+}
+
+fn offer(r: &mut Room, p: EndpointId, n: u32, commits: u32, now: TimestampMs) -> Vec<Effect> {
+    checked(r.handle(RoomInput::Guest { peer: p, msg: offer_msg(n, commits) }, now))
+}
+
+/// The `OfferState`s sent to `p`.
+fn states_to(fx: &[Effect], p: EndpointId) -> Vec<(u32, OfferState)> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(q), HostMsg::OfferState { n, state }) if *q == p => Some((*n, *state)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last `OfferList` the host got, if any.
+fn list_of(fx: &[Effect]) -> Option<Vec<OfferEntry>> {
+    fx.iter().rev().find_map(|e| match e {
+        Effect::SendTo(Target::Host, HostMsg::OfferList(l)) => Some(l.clone()),
+        _ => None,
+    })
+}
+
+/// A room taking offers, with alice (pid 1) let in.
+fn offering_room() -> (Room, EndpointId) {
+    let mut r = shared_room();
+    let a = pid(1);
+    checked(ask_and_admit(&mut r, a, "alice", 1));
+    assert_eq!(accept(&mut r, true).0, Ok(()));
+    (r, a)
+}
+
+#[test]
+fn taking_offers_needs_a_room_where_the_host_admits_everyone_and_a_join_code_ends_it() {
+    let mut join_code = cfg();
+    join_code.kind = RoomKind::CoClaude;
+    let mut allow = cfg();
+    allow.kind = RoomKind::CoClaude;
+    allow.code = None;
+    allow.approve = true;
+    allow.allow.insert(id(pid(9)));
+    let mut chat = cfg();
+    chat.code = None;
+    chat.approve = true;
+    for (what, c) in [("join code", join_code), ("allow list", allow), ("chat", chat)] {
+        let mut r = Room::new(c);
+        assert_eq!(accept(&mut r, true), (Err(HostActionError::OpenRoom), vec![]), "{what}");
+        assert!(!r.accept_offers());
+        assert_eq!(accept(&mut r, false), (Ok(()), vec![]), "{what}: off is never refused");
+    }
+    let mut r = shared_room();
+    assert_eq!(accept(&mut r, true), (Ok(()), vec![Effect::Broadcast(HostMsg::Offers { open: true })]));
+    assert_eq!(accept(&mut r, true), (Ok(()), vec![]), "no change");
+    assert!(r.accept_offers());
+    let fx = checked(r.handle(RoomInput::SetJoinCode(code()), 5));
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::Offers { open: false })), "{fx:?}");
+    assert!(!r.accept_offers());
+    assert_eq!(accept(&mut r, true).0, Err(HostActionError::OpenRoom));
+}
+
+#[test]
+fn offers_while_closed_store_nothing() {
+    let mut r = shared_room();
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 1);
+    let fx = offer(&mut r, a, 1, 2, 2);
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Refused(OfferRefusal::Closed))]);
+    assert_eq!(list_of(&fx), None);
+    assert!(r.offers().is_empty());
+    // A waiting guest's offer is ignored; a stranger's hangs it up.
+    let b = pid(2);
+    ask(&mut r, b, "bob", 3);
+    assert_eq!(offer(&mut r, b, 1, 2, 3), vec![]);
+    let c = pid(3);
+    r.handle(RoomInput::Connected { peer: c }, 3);
+    assert_eq!(offer(&mut r, c, 1, 2, 3), vec![Effect::Disconnect(c)]);
+    assert!(r.offers().is_empty());
+}
+
+/// While closed, the rate still comes first: a flood of offers gets one
+/// `Closed` answer per token, then silence.
+#[test]
+fn offers_while_closed_are_answered_within_the_rate() {
+    let mut r = shared_room();
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 1);
+    let answers: usize = (1..=50).map(|n| states_to(&offer(&mut r, a, n, 2, 2), a).len()).sum();
+    assert_eq!(answers, OFFER_RATE_BURST as usize);
+    assert!(r.offers().is_empty());
+}
+
+#[test]
+fn an_offer_is_listed_with_the_next_id() {
+    let (mut r, a) = offering_room();
+    let fx = offer(&mut r, a, 1, 2, 2);
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Listed)]);
+    let list = list_of(&fx).unwrap();
+    assert_eq!(list.len(), 1);
+    let e = list[0];
+    assert_eq!((e.id, e.peer, e.identity, e.n, e.tip, e.base, e.commits), (1, a, id(a), 1, [1; 20], [0xba; 20], 2));
+    assert_eq!((e.phase, e.fails), (OfferPhase::Open, 0));
+    let fx = offer(&mut r, a, 5, 1, 3);
+    assert_eq!(states_to(&fx, a), [(5, OfferState::Listed)]);
+    assert_eq!(list_of(&fx).unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn bad_counts_and_numbers_that_do_not_go_up_are_refused() {
+    let (mut r, a) = offering_room();
+    for commits in [0, 1001, u32::MAX] {
+        let fx = offer(&mut r, a, 1, commits, 2);
+        assert_eq!(states_to(&fx, a), [(1, OfferState::Refused(OfferRefusal::Bad))], "{commits}");
+    }
+    assert!(r.offers().is_empty());
+    assert_eq!(states_to(&offer(&mut r, a, 3, 1000, 100_000), a), [(3, OfferState::Listed)]);
+    for n in [3, 2, 0] {
+        let fx = offer(&mut r, a, n, 1, 200_000);
+        assert_eq!(states_to(&fx, a), [(n, OfferState::Refused(OfferRefusal::Bad))], "{n}");
+    }
+    assert_eq!(r.offers().len(), 1);
+}
+
+#[test]
+fn offers_are_rate_limited_per_identity() {
+    let (mut r, a) = offering_room();
+    // A burst of four, then silence: no answer at all.
+    for n in 1..=4 {
+        assert_eq!(states_to(&offer(&mut r, a, n, 1, 2), a), [(n, OfferState::Listed)]);
+    }
+    let fx = offer(&mut r, a, 5, 1, 2);
+    assert_eq!(fx, vec![], "over the rate: dropped silently");
+    // Withdraw one so the cap is not what stops the next.
+    let fx = checked(r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::OfferWithdraw { n: 1 } }, 3));
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Dropped)]);
+    assert_eq!(offer(&mut r, a, 6, 1, 2 + OFFER_RATE_EVERY_MS - 1), vec![]);
+    assert_eq!(states_to(&offer(&mut r, a, 7, 1, 2 + OFFER_RATE_EVERY_MS), a), [(7, OfferState::Listed)]);
+}
+
+#[test]
+fn offers_are_capped_per_guest_per_room_and_by_taken_ones() {
+    let mut r = shared_room();
+    assert_eq!(accept(&mut r, true).0, Ok(()));
+    let guests: Vec<EndpointId> = (1..=5).map(pid).collect();
+    for (i, g) in guests.iter().enumerate() {
+        ask_and_admit(&mut r, *g, &format!("g{i}"), 1);
+    }
+    let mut now = 10;
+    let mut next = |r: &mut Room, g: EndpointId, n: u32| {
+        now += OFFER_RATE_EVERY_MS;
+        offer(r, g, n, 1, now)
+    };
+    for n in 1..=OFFERS_PER_GUEST as u32 {
+        assert_eq!(states_to(&next(&mut r, guests[0], n), guests[0]), [(n, OfferState::Listed)]);
+    }
+    let fx = next(&mut r, guests[0], 99);
+    assert_eq!(states_to(&fx, guests[0]), [(99, OfferState::Refused(OfferRefusal::TooMany))]);
+    // Up to the room's cap with the others.
+    let mut open = OFFERS_PER_GUEST;
+    'fill: for g in &guests[1..] {
+        for n in 1..=OFFERS_PER_GUEST as u32 {
+            if open == OFFERS_PER_ROOM {
+                break 'fill;
+            }
+            assert_eq!(states_to(&next(&mut r, *g, n), *g), [(n, OfferState::Listed)]);
+            open += 1;
+        }
+    }
+    let g = guests[4];
+    let fx = next(&mut r, g, 1);
+    assert_eq!(states_to(&fx, g), [(1, OfferState::Refused(OfferRefusal::TooMany))], "room full");
+}
+
+#[test]
+fn the_taken_cap_counts_entries_kept() {
+    let (mut r, a) = offering_room();
+    let mut now = 10;
+    for n in 1..=coroh_proto::offer::OFFERS_TAKEN_MAX as u32 {
+        now += OFFER_RATE_EVERY_MS;
+        assert_eq!(states_to(&offer(&mut r, a, n, 1, now), a), [(n, OfferState::Listed)]);
+        let id = r.offers().last().unwrap().id;
+        assert_eq!(act(&mut r, HostAction::TakeOffer(id)).0, Ok(()));
+        assert_eq!(act(&mut r, HostAction::SettleOffer { id, taken: true }).0, Ok(()));
+    }
+    now += OFFER_RATE_EVERY_MS;
+    let fx = offer(&mut r, a, 100, 1, now);
+    assert_eq!(states_to(&fx, a), [(100, OfferState::Refused(OfferRefusal::TooMany))]);
+    let id = r.offers()[0].id;
+    let (res, fx) = act(&mut r, HostAction::DropOffer(id));
+    assert_eq!(res, Ok(()));
+    assert!(states_to(&fx, a).is_empty(), "a taken offer's drop tells nobody");
+    now += OFFER_RATE_EVERY_MS;
+    assert_eq!(states_to(&offer(&mut r, a, 101, 1, now), a), [(101, OfferState::Listed)]);
+}
+
+#[test]
+fn a_joiner_hears_offers_are_open_after_ports() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    assert_eq!(accept(&mut r, true).0, Ok(()));
+    let a = pid(1);
+    // Waiting: nothing.
+    let pair = ask(&mut r, a, "alice", 1);
+    let fx = checked(r.host_action(HostAction::Admit { code: pair }, 1).1);
+    let to_a: Vec<&HostMsg> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(p), m) if *p == a => Some(m),
+            _ => None,
+        })
+        .collect();
+    let ports = to_a.iter().position(|m| matches!(m, HostMsg::Ports { .. })).unwrap();
+    assert_eq!(*to_a[ports + 1], HostMsg::Offers { open: true }, "{to_a:?}");
+    // A reconnect gets it again; once off, nobody does.
+    let fx = checked(reconnect(&mut r, a, 2));
+    assert!(fx.contains(&Effect::SendTo(Target::Peer(a), HostMsg::Offers { open: true })), "{fx:?}");
+    assert_eq!(accept(&mut r, false).0, Ok(()));
+    let fx = checked(reconnect(&mut r, a, 3));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Offers { .. }))), "{fx:?}");
+    // A kicked identity never does.
+    assert_eq!(accept(&mut r, true).0, Ok(()));
+    assert_eq!(act(&mut r, HostAction::Kick(a)).0, Ok(()));
+    let fx = checked(reconnect(&mut r, a, 4));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Offers { .. }))), "{fx:?}");
+}
+
+#[test]
+fn leaving_and_kicks_drop_open_offers_and_keep_taken_ones() {
+    for how in ["bye", "disconnect", "kick"] {
+        let (mut r, a) = offering_room();
+        offer(&mut r, a, 1, 1, 2);
+        offer(&mut r, a, 2, 1, 3);
+        offer(&mut r, a, 3, 1, 4);
+        assert_eq!(act(&mut r, HostAction::TakeOffer(1)).0, Ok(()));
+        assert_eq!(act(&mut r, HostAction::SettleOffer { id: 1, taken: true }).0, Ok(()));
+        assert_eq!(act(&mut r, HostAction::TakeOffer(2)).0, Ok(()));
+        let fx = match how {
+            "bye" => r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Bye }, 5),
+            "disconnect" => r.handle(RoomInput::Disconnected { peer: a }, 5),
+            _ => r.host_action(HostAction::Kick(a), 5).1,
+        };
+        let fx = checked(fx);
+        let list = list_of(&fx).unwrap_or_else(|| panic!("{how}: {fx:?}"));
+        assert_eq!(list.iter().map(|e| (e.id, e.phase)).collect::<Vec<_>>(), [(1, OfferPhase::Taken)], "{how}");
+        assert_eq!(r.taking_for(a), None);
+    }
+}
+
+#[test]
+fn the_take_state_machine() {
+    let (mut r, a) = offering_room();
+    offer(&mut r, a, 1, 2, 2);
+    offer(&mut r, a, 2, 1, 3);
+    assert_eq!(act(&mut r, HostAction::TakeOffer(9)).0, Err(HostActionError::NoSuchOffer));
+    assert_eq!(act(&mut r, HostAction::SettleOffer { id: 1, taken: true }).0, Err(HostActionError::OfferNotOpen));
+    let (res, fx) = act(&mut r, HostAction::TakeOffer(1));
+    assert_eq!(res, Ok(()));
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Take)]);
+    assert_eq!(list_of(&fx).unwrap()[0].phase, OfferPhase::Taking);
+    assert_eq!(r.taking_for(a).map(|e| e.id), Some(1));
+    assert_eq!(r.taking_for(pid(2)), None);
+    // One take at a time in the room; a taking offer isn't open.
+    assert_eq!(act(&mut r, HostAction::TakeOffer(2)).0, Err(HostActionError::OfferBusy));
+    assert_eq!(act(&mut r, HostAction::TakeOffer(1)).0, Err(HostActionError::OfferNotOpen));
+    // Failures: open again twice, then dropped.
+    for round in 1..=OFFER_TAKES_MAX {
+        if round > 1 {
+            assert_eq!(act(&mut r, HostAction::TakeOffer(1)).0, Ok(()));
+        }
+        let (res, fx) = act(&mut r, HostAction::SettleOffer { id: 1, taken: false });
+        assert_eq!(res, Ok(()));
+        if round < OFFER_TAKES_MAX {
+            assert_eq!(states_to(&fx, a), [(1, OfferState::Failed)], "{round}");
+            let e = list_of(&fx).unwrap()[0];
+            assert_eq!((e.phase, e.fails), (OfferPhase::Open, round));
+        } else {
+            assert_eq!(states_to(&fx, a), [(1, OfferState::Dropped)], "the third failure drops it");
+            assert_eq!(list_of(&fx).unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
+        }
+    }
+    // A taken one.
+    assert_eq!(act(&mut r, HostAction::TakeOffer(2)).0, Ok(()));
+    let (res, fx) = act(&mut r, HostAction::SettleOffer { id: 2, taken: true });
+    assert_eq!(res, Ok(()));
+    assert_eq!(states_to(&fx, a), [(2, OfferState::Taken)]);
+    assert_eq!(act(&mut r, HostAction::TakeOffer(2)).0, Err(HostActionError::OfferNotOpen));
+    // Turning offers off keeps it.
+    let (_, fx) = accept(&mut r, false);
+    assert!(states_to(&fx, a).is_empty(), "{fx:?}");
+    assert_eq!(r.offers().iter().map(|e| (e.id, e.phase)).collect::<Vec<_>>(), [(2, OfferPhase::Taken)]);
+    assert_eq!(act(&mut r, HostAction::DropOffer(2)).0, Ok(()));
+    assert_eq!(act(&mut r, HostAction::DropOffer(2)).0, Err(HostActionError::NoSuchOffer));
+}
+
+#[test]
+fn off_and_withdraw_during_a_take_drop_it() {
+    let (mut r, a) = offering_room();
+    offer(&mut r, a, 1, 1, 2);
+    offer(&mut r, a, 2, 1, 3);
+    assert_eq!(act(&mut r, HostAction::TakeOffer(1)).0, Ok(()));
+    let fx = checked(r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::OfferWithdraw { n: 1 } }, 4));
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Dropped)]);
+    assert_eq!(r.taking_for(a), None);
+    assert_eq!(act(&mut r, HostAction::SettleOffer { id: 1, taken: true }).0, Err(HostActionError::NoSuchOffer));
+    // Withdrawing what isn't there says nothing.
+    let fx = checked(r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::OfferWithdraw { n: 42 } }, 4));
+    assert_eq!(fx, vec![]);
+    assert_eq!(act(&mut r, HostAction::TakeOffer(2)).0, Ok(()));
+    let (_, fx) = accept(&mut r, false);
+    assert_eq!(states_to(&fx, a), [(2, OfferState::Dropped)]);
+    assert!(fx.contains(&Effect::Broadcast(HostMsg::Offers { open: false })));
+    assert!(r.offers().is_empty());
+    // A drop of a taking entry tells its owner.
+    assert_eq!(accept(&mut r, true).0, Ok(()));
+    offer(&mut r, a, 3, 1, 100_000);
+    let id = r.offers()[0].id;
+    assert_eq!(id, 3, "ids are never reused");
+    assert_eq!(act(&mut r, HostAction::TakeOffer(id)).0, Ok(()));
+    let (_, fx) = act(&mut r, HostAction::DropOffer(id));
+    assert_eq!(states_to(&fx, a), [(3, OfferState::Dropped)]);
+}
+
+#[test]
+fn another_instance_of_one_identity_has_its_own_numbers_but_shares_the_caps() {
+    let (mut r, a) = offering_room();
+    // A second instance of alice's identity.
+    let a2 = pid(7);
+    r.handle(RoomInput::Connected { peer: a2 }, 2);
+    let fx = r.handle(RoomInput::Guest { peer: a2, msg: hello_as(&key_of(a), Kind::Person, a2, "alice", None) }, 2);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+    let mut now = 10;
+    for n in 1..=2 {
+        now += OFFER_RATE_EVERY_MS;
+        assert_eq!(states_to(&offer(&mut r, a, n, 1, now), a), [(n, OfferState::Listed)]);
+        now += OFFER_RATE_EVERY_MS;
+        assert_eq!(states_to(&offer(&mut r, a2, n, 1, now), a2), [(n, OfferState::Listed)]);
+    }
+    now += OFFER_RATE_EVERY_MS;
+    let fx = offer(&mut r, a2, 3, 1, now);
+    assert_eq!(states_to(&fx, a2), [(3, OfferState::Refused(OfferRefusal::TooMany))]);
+    // A take goes to the instance that offered.
+    let id = r.offers().iter().find(|e| e.peer == a2).unwrap().id;
+    let (_, fx) = act(&mut r, HostAction::TakeOffer(id));
+    assert_eq!(states_to(&fx, a2), [(1, OfferState::Take)]);
+    assert!(states_to(&fx, a).is_empty());
+}

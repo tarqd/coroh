@@ -1,5 +1,7 @@
 // The pane's transcript (view.tsx draws it inside its one scroll Box): the
-// host's rows a guest holds and the chat, merged by time.
+// host's rows a guest holds and the chat, merged by time and drawn oldest
+// first on every surface, the newest at the bottom, as the engine's own
+// transcript is.
 //
 // Each row is drawn under a speaker line: the host's prompt under
 // `› <host>`, a reply under `● Claude`. A tool call is one dim line (its
@@ -21,10 +23,10 @@
 // every styled span is one more Text, so the peer decides how many there
 // are: each reply draws at most REPLY_NODES (the blocks past it are one
 // plain Text), and the timeline at most TIMELINE_NODES, the newest items
-// first. The engine also draws only a Pane's first 100,000 characters of
-// text, which on the terminal (oldest first) would drop the newest rows, so
-// the timeline also stops at TIMELINE_CHARS. The older items are counted on
-// one dim line (`olderLine`), not drawn. Both are counted before drawing
+// kept first. The engine also draws only a Pane's first 100,000 characters
+// of text, which (oldest first) would drop the newest rows, so the timeline
+// also stops at TIMELINE_CHARS. The older items are counted on one dim line
+// (`olderLine`) at the top, not drawn. Both are counted before drawing
 // (`blockCost`, `drawRow`), each at least what the element makes.
 
 import type { RenderChildren, RenderInput } from 'claude-code'
@@ -52,7 +54,7 @@ export const RESULTS_KEY = 'tl-results'
 export const REPLY_NODES = 150
 /** Most elements and strings the whole timeline makes (the engine refuses a Pane of more than 20,000). */
 export const TIMELINE_NODES = 12_000
-/** Most characters of text the timeline draws (the engine draws a Pane's first 100,000 only, so on the terminal the newest would be lost). */
+/** Most characters of text the timeline draws (the engine draws a Pane's first 100,000 only, so the newest, at the end, would be lost). */
 export const TIMELINE_CHARS = 80_000
 /** The line in place of the items the timeline has no room for. */
 export function olderLine(n: number): string {
@@ -85,7 +87,6 @@ export type TimelineOpts = {
   /** The host's name, for the prompt rows' speaker line. */
   host?: string
   results: CorohPaneUi['results']
-  newestFirst: boolean
   /** A chat line's `to Claude` (the host's pane while hosting): its press. */
   forward?: (seq: number) => unknown
   /** This person's own peer id: their lines get no `to Claude`. */
@@ -99,18 +100,6 @@ export function timelineItems(rows: readonly CorohRowView[], lines: readonly Cor
   return [...rows.map((row, i) => ({ ts: row.ts, order: i, row })), ...lines.map((line, i) => ({ ts: line.ts, order: rows.length + i, line }))].sort(
     (a, b) => a.ts - b.ts || a.order - b.order,
   )
-}
-
-/** The items newest first, a tool call and the output that directly follows it (same name) kept together and in order. */
-export function newestFirst<T extends Item>(items: readonly T[]): T[] {
-  const units: T[][] = []
-  for (const it of items) {
-    const prev = units.at(-1)
-    const head = prev?.length === 1 ? prev[0]?.row : undefined
-    if (it.row?.kind === 'tool_result' && head?.kind === 'tool' && head.name === it.row.name) prev!.push(it)
-    else units.push([it])
-  }
-  return units.reverse().flat()
 }
 
 /** The first line of `text`, at most `max` code points, `…` when cut; and how many lines it has. */
@@ -344,8 +333,8 @@ const CHAT_CHARS = 30
 
 /**
  * The children of the pane's scroll Box: the newest items that fit in
- * TIMELINE_NODES and TIMELINE_CHARS, oldest first unless
- * `opts.newestFirst`, and `olderLine` at the old end for the rest.
+ * TIMELINE_NODES and TIMELINE_CHARS, oldest first, and `olderLine` above
+ * them (the old end) for the rest.
  */
 export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly CorohRowView[], lines: readonly CorohChatLine[], opts: TimelineOpts) {
   const { Box, Text } = $.ui.resolve(e)
@@ -371,7 +360,6 @@ export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly Coroh
       <Text dimColor>{olderLine(older)}</Text>
     </Box>
   ) : null
-  const els = (opts.newestFirst ? newestFirst(kept) : kept).map(it => it.el)
-  if (!line) return els
-  return opts.newestFirst ? [...els, line] : [line, ...els]
+  const els = kept.map(it => it.el)
+  return line ? [line, ...els] : els
 }

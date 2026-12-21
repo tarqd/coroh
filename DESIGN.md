@@ -22,9 +22,9 @@ host's two-level code switch, the guest's fetch and read tools, and the
 guest's worktree with leave and discard, over protocol v9 and the new crate
 `coroh-git`. The guest with no folder was built after Phase 4: `/coroh clone`
 makes a copy of the host's committed code in a folder of coroh's own, with no
-protocol change (§3, §10). Not built: a guest offering its work back to the
-host. Nothing was run on the desktop app, on Linux or over a relay; the
-hand-run steps are in
+protocol change (§3, §10). Offering work back (a guest's commits to the
+host as a ref) was built last, over protocol v11 (below). Nothing was run
+on the desktop app, on Linux or over a relay; the hand-run steps are in
 [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md) and
 [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
@@ -34,6 +34,16 @@ guest opens it on its own loopback by one press. Tested on one Mac, on
 loopback, against the mock Messages API. Not run: the desktop app, Linux or
 musl, a relayed link, real browsers and dev servers; the hand-run steps are
 in [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
+
+Offering work back is built the same way, over protocol v11: with a
+person-only switch on each side, a guest's Claude (or the guest) offers a
+commit, and the host's Claude (or the host) takes it as one ref,
+`refs/coroh/<room16>/from/<guest16>/<n>`, in the host's repository; coroh
+merges and checks out nothing. Tested on one Mac, on loopback, in a
+terminal against the mock Messages API (§9, §13). Not run: the desktop
+app, Linux, a relay, packs at the real size limits; the hand-run steps are
+in [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md)
+(steps 11 to 14).
 
 The old design (a read-only terminal mirror of the host's agent plus a group
 chat, with `@claude` summoning) and its mod, TUI, PTY mirror and end-to-end
@@ -78,8 +88,20 @@ Decisions that came later:
   and a summary run on the guest's own model. The guest's model is never
   called on the host's behalf.
 - **The mod does nothing in sessions that are not sharing.**
-- **Later, not planned in detail:** sending work back (a guest's branch
-  offered to the host as a ref), "ask the session" (a fork on the host's
+- **Offering work back (as built): commits only, as one ref.** A guest's
+  commit and the commits under it that the host lacks reach the host's
+  repository only when both people turned their switch on (each a
+  person-only widening gesture, with that side's in-memory key) and the
+  host's person or Claude takes that offer; the host's daemon checks the
+  pack in quarantine and writes `refs/coroh/<room16>/from/<guest16>/<n>`
+  and nothing else. The host asks on the control stream and the guest
+  still opens the stream (PUSH, kind `3`); the host names only the guest's
+  own offer number, so it cannot pull more than was offered. Taken refs
+  outlive the room until dropped. No uncommitted work, no note, no merge.
+  Decisions D1 to D17 in
+  [the plan](docs/co-clauding-plan.md#offering-work-back-built-protocol-v11);
+  design and threats: §7 and §10, "Offering work back".
+- **Later, not planned in detail:** "ask the session" (a fork on the host's
   model, with its own gate), a resolver entry for `*.localhost` where the
   browser defers to the system, and a coroh-owned guest client for people
   without Claude Code. See [Later](docs/co-clauding-plan.md#later).
@@ -104,19 +126,23 @@ host's Claude Code                         guest's Claude Code
   block (exposure lines, the last notice, the host's join-requests box with
   the pairing-code input, a guest's pairing code or end sentence), two tabs,
   `Chat` (the transcript and chat) and `Room` (people, the switches, Code,
-  Ports, the worktree or copy, the invite, the binary and identity), and the
+  Offers or Offer, Ports, the worktree or copy, the invite, the binary and
+  identity), and the
   chat input. The tab is the person's own choice, changed only by their
   press; both tabs are always Buttons (the shown one's label marked), so
   a press never removes the control that holds the focus; the tab keys
   (`tab:chat`, `tab:room`) and the tool-output toggle
   (`tl-results`) write that choice alone, call no daemon route, and share no
-  prefix with a consent key. On the terminal everything but the body stays
-  put around its one scroll Box, which the mod moves to its end (on open,
-  the guest's first rows, the person's own sent line, the `Chat` press) or
-  start (`Room`), never from a render hook; elsewhere the whole tree
-  scrolls, so the chat input comes before the tabs and the transcript is
-  drawn newest first. A new join request raises a toast of fixed words (no
-  name) and opens the pane again without taking the focus. The host's
+  prefix with a consent key. The regions keep that order on every surface,
+  and the transcript is drawn oldest first, the newest at the bottom just
+  above the chat input, as the engine's own. On the terminal everything but
+  the body stays put around its one scroll Box; elsewhere the whole tree
+  scrolls. The mod moves the pane (the Box, or elsewhere the whole tree) to
+  its end (on open, the guest's first rows, the person's own sent line, the
+  `Chat` press) or start (`Room`) with `$.ui.scroll`, never from a render
+  hook, a refusal or failure changing nothing. A new join request raises a
+  toast of fixed words (no name) and opens the pane again without taking
+  the focus. The host's
   pairing-code input stays drawn while hosting (inside the box while a
   request waits): on the terminal, when the input that holds the keys is no
   longer drawn the focus moves on to the chat input, so the host's next
@@ -141,9 +167,9 @@ host's Claude Code                         guest's Claude Code
 | Crate | What it is |
 | --- | --- |
 | [coroh-proto](crates/coroh-proto/src/lib.rs) | Wire types, codec, signatures, text cleaning. |
-| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, the guest's worktree, the guest's copy. |
+| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, the guest's worktree, the guest's copy, an offer's plan and a taken offer's ref. |
 | [coroh-net](crates/coroh-net/src/lib.rs) | iroh transport: tickets, the host endpoint, dialing, framed streams. |
-| [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
+| [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes, shared ports, offers. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
 | [coroh-cli](crates/coroh-cli/src/main.rs) | The `coroh` binary: identities, saved rooms, known peers, `host`, `join`, the daemon and its feed client (`coroh bridge watch`). |
 | [coroh-testkit](crates/coroh-testkit/src/lib.rs) | Dev-only: a mock Messages API, a throwaway Claude Code home, a PTY driver, an HTTP client over a Unix socket. |
 | [plugin/coroh](plugin/coroh) | The Claude Code mod: hooks module `hooks/register.tsx` and its siblings (daemon client, feed, capture, pane, host actions, guest tools, install), its own tests, and a [README](plugin/coroh/README.md). |
@@ -161,7 +187,9 @@ mod, JSON on stdout), and the hidden `coroh bridge watch`.
 **The mod's command** (`/coroh`, never registered `immediate`; every
 answer display-only, a fixed sentence plus host-owned values): `share`,
 `join <ticket>`, `lock`, `unlock`, `kick <name>`, `code [off]`,
-`forward [<port> | off [<port>]]`, `worktree`, `clone [cancel]`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
+`forward [<port> | off [<port>]]`, `worktree`, `clone [cancel]`,
+`take [<n> | drop <n>|all | off]`, `offer [send [<commit>] | withdraw
+<n>|all | off]`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
 invite, moderation (Reject, Kick, Lock) and the tool results switch live
 in the pane. The [README](plugin/coroh/README.md) is the person-facing
 summary.
@@ -228,7 +256,7 @@ The full rules are the module doc of
   and lines per message are capped, chat is rate-limited per identity, and
   the log keeps `LOG_CAP` entries (constants in coroh-room).
 
-## 7. Wire protocol v10 (built)
+## 7. Wire protocol v11 (built)
 
 [coroh-proto](crates/coroh-proto/src/lib.rs): postcard frames, length
 prefixed, on each guest's **control stream**: the first bidirectional QUIC
@@ -271,38 +299,42 @@ bump. A proto unit test pins both.
   into an empty queue is always taken. Broadcast frames are shared between
   guests, not copied.
 - **Streams:** any bidi stream after the control stream starts with one
-  stream-kind byte. v10 defines two: `1` = SYNC (code sync) and `2` =
-  FORWARD (port forwarding, below); the host refuses every other byte
+  stream-kind byte. v11 defines three: `1` = SYNC (code sync), `2` =
+  FORWARD (port forwarding, below) and `3` = PUSH (a taken offer's pack,
+  below); the host refuses every other byte
   (reset and stop with `STREAM_REFUSED`). (Kind bytes and reset codes are
   different number spaces: `STREAM_REFUSED = 2` is a reset code.) A
   per-connection dispatcher reads only that byte and hands the stream,
   unread, to a bounded queue; a second SYNC stream on one connection, or a
-  full queue, is reset with `SYNC_BUSY`, and the same for a forward stream
-  past its per-connection count or a full queue, with `FWD_BUSY`. The
-  host's endpoint allows `MAX_BIDI_STREAMS` (40) bidi streams per guest and
-  no uni streams (**uni streams are never accepted**); a guest's endpoint
-  accepts none: the host never opens a stream, the guest opens every SYNC
-  and forward stream, so the guest's zero stream limits stay and need no
-  raising (an earlier version of this paragraph said they would). The
+  full queue, is reset with `SYNC_BUSY`, the same for a forward stream
+  past its per-connection count or a full queue, with `FWD_BUSY`, and for
+  a second PUSH stream or a full PUSH queue (`PUSH_QUEUE`, 4), with
+  `PUSH_BUSY`. The host's endpoint allows `MAX_BIDI_STREAMS` (41) bidi
+  streams per guest and no uni streams (**uni streams are never
+  accepted**); a guest's endpoint accepts none: the host never opens a
+  stream, the guest opens every SYNC, forward and PUSH stream (a host that
+  wants a pack asks on the control stream), so the guest's zero stream
+  limits stay and need no raising (an earlier version of this paragraph
+  said they would). The
   control-stream framing and the kind-byte rule stay, and new stream kinds
   come with a `PROTO_VERSION` bump, because versions must match exactly.
-  `MAX_BIDI_STREAMS` is 40: control 1, SYNC 1, `FWD_STREAMS_PER_GUEST` (32)
-  and 6 of slack for streams being refused; the QUIC limit is the backstop
+  `MAX_BIDI_STREAMS` is 41: control 1, SYNC 1, PUSH 1,
+  `FWD_STREAMS_PER_GUEST` (32) and 6 of slack for streams being refused; the QUIC limit is the backstop
   and the host's counters are the rule.
-- **Flow control (v10).** Both endpoints set both receive windows
+- **Flow control (v10, v11).** Both endpoints set both receive windows
   explicitly: `STREAM_RECV_WINDOW` (256 KiB) per stream and
   `CONN_RECV_WINDOW` (16 MiB) per connection, with `CONTROL_HEADROOM`
   (4 MiB). The invariant, a compile-time assert and a unit test over the
   constants in coroh-net: `CONN_RECV_WINDOW >= MAX_BIDI_STREAMS *
-  STREAM_RECV_WINDOW + CONTROL_HEADROOM` (40 x 256 KiB is 10 MiB, plus 4
-  MiB, within 16 MiB). So every stream can be stalled at a full window and
+  STREAM_RECV_WINDOW + CONTROL_HEADROOM` (41 x 256 KiB is 10.25 MiB, plus 4
+  MiB, within 16 MiB; v10's 40 made 10 MiB). So every stream can be stalled at a full window and
   the control stream still has connection credit: a guest that stops reading
   its forwards cannot stop `Chat`, `Ports` or `Kicked` reaching it, and a
   host server that stops reading cannot stop the guest's control frames. The
   windows apply to the SYNC stream too. The control stream also has a higher
   send priority (`CONTROL_PRIORITY`) on both ends; that is ordering only,
   it grants no credit, and the windows are what keep the control stream
-  alive. `send_window` is set too (`SEND_WINDOW`, 10 MiB, the same product
+  alive. `send_window` is set too (`SEND_WINDOW`, 10.25 MiB, the same product
   of streams and window): it bounds what an endpoint holds written but
   unacknowledged per connection even if the peer advertises huge windows
   and reads slowly. It is not in the plan; see "where the code departs".
@@ -376,6 +408,43 @@ bump. A proto unit test pins both.
   connections, so a guest who quits Claude Code loses the port within 2
   minutes. If an open stream held the lease, a peer could keep an
   unattended room alive for as long as it liked.
+- **Offering work back (v11, `CoClaude` only).** Two guest frames are
+  appended, `Offer { n, tip, base, commits }` (variant 4) and
+  `OfferWithdraw { n }` (5), and three host frames, `Offers { open }` (17),
+  `OfferState { n, state }` (18) and `OfferList(entries)` (19, the host's
+  own client only, never to a guest, like `JoinRequests`); `Session` 14,
+  `Code` 15 and `Ports` 16 do not move (`offer_frames_are_pinned`). An
+  offer carries no text: the guest's own number `n` (ascending per
+  identity), the offered commit, the host commit it builds on and the
+  count of commits between. `Offers` goes to every joined guest on each
+  change of the host's switch and to a joiner right after `Ports` while
+  on (never to a waiting or kicked peer); a join code set later turns the
+  switch off. `OfferState` is `Listed`, `Refused(closed | too_many | rate
+  | bad)`, `Take` (the host asks for the pack), `Taken`, `Failed` or
+  `Dropped`. While the switch is off the room answers an offer
+  `Refused(closed)` and stores nothing. A PUSH stream is one the guest
+  opens with kind byte `3` after `OfferState { n, Take }`, then one
+  `PushHead { n, objects }` (length-prefixed postcard, at most
+  `PUSH_HEAD_MAX` = 16 bytes), then the raw pack until the guest finishes
+  its send half. The host's clean finish of its own send half, with no
+  byte, is the only success. Every failure is a reset with a code and no
+  text: `STREAM_REFUSED` (2: not a joined guest, or not taking offers),
+  `PUSH_NOT_ASKED` 23 (no take outstanding for this peer),
+  `PUSH_BUSY` 24, `PUSH_BAD_REQUEST` 25 (head too big, undecodable, the
+  wrong `n`, objects over the cap), `PUSH_TIMEOUT` 26 (head late, idle,
+  wall clock), `PUSH_REVOKED` 27 (switch off, kicked, left, dropped,
+  withdrawn, cancelled, room ended) and `PUSH_REJECTED` 28 (the pack failed
+  a check or a bound, or the host failed locally: one code for all, so a
+  guest learns nothing of the host's objects). The host decides before it
+  reads a byte of the head: a joined guest, the switch on, a take
+  outstanding for that exact peer, the room's one push slot free.
+- **Offer limits** (`coroh_proto::offer`): 1000 commits an offer; a pack of
+  at most 256 MiB and 200,000 objects; 1 GiB of taken packs a room; 4 open
+  offers a guest identity, 16 a room, 32 taken kept a room; 3 take attempts
+  an offer; one take at a time in a room; offers per identity at a burst of
+  4, one more every 15 s (past it, dropped with no answer); 30 s for the
+  PUSH stream to come after `Take`, 10 s for its head, 30 s idle, 10
+  minutes in all.
 - **Signed chat:** each line is signed by its sender over
   `"coroh-msg-v2" ‖ room ‖ sender endpoint ‖ seq ‖ text`, with `seq` going up
   per endpoint. The room relays signatures untouched and refuses text the
@@ -394,7 +463,7 @@ bump. A proto unit test pins both.
   a guest identity with a SYNC stream already open, from any of its
   instances, `SYNC_BUSY`; past the per-identity rate, `SYNC_RATE`. There
   are no offer or push
-  messages in v9. An op the grant does not cover is answered
+  messages in v9 (v11 adds them, below). An op the grant does not cover is answered
   `Refused(not_granted)`; the daemon answers every op from the repository
   fixed at share (§10); `Status` or `Diff` while the host's index has
   unmerged entries is `Refused(unmerged)` ("try again later"). A `Fetch` answer is `Pack { tip, wip, objects }`
@@ -407,7 +476,9 @@ bump. A proto unit test pins both.
   resize, agent exit, delivery status, summon), and added the room kind to
   `Welcome`. v8 added transcript rows, session state and the stream
   contract; v9 (Phase 3) adds code sync; v10 (Phase 4) adds port
-  forwarding: kind `2`, `HostMsg::Ports` and reset codes 16 to 22.
+  forwarding: kind `2`, `HostMsg::Ports` and reset codes 16 to 22; v11
+  adds offering work back: kind `3`, the two guest and three host frames,
+  `PushHead` and reset codes 23 to 28, and `MAX_BIDI_STREAMS` 41.
 - Nothing on the wire changed after v8 in Phase 2: the mod, the guest tools
   and `framed` on `GET /v1/rows` are HTTP between a mod and its own daemon.
 
@@ -436,7 +507,12 @@ copy them):
   port on loopback, and on which family), `POST /v1/forward` (share, needs
   the share's key) and `POST /v1/forward/stop`, with `ports` in
   `/v1/state`, a `ports` feed event and the daemon answering guests'
-  forward streams (§7, §10).
+  forward streams (§7, §10); and offers back: `GET /v1/offers` (the list,
+  with `framed`), `POST /v1/offers/accept` (on needs the share's key),
+  `POST /v1/offers/take` and `GET /v1/offers/take` (a take is a job, with
+  `framed` once done), `POST /v1/offers/take/cancel` and
+  `POST /v1/offers/drop`, with `offers` in `/v1/state` and `offers` and
+  `take` feed events.
 - **Guest** of someone else's room (`POST /v1/join` with the ticket,
   `POST /v1/code` for a join-code room, say, stop): it keeps the host's rows
   in memory (capped like the room's own log) and serves them:
@@ -445,7 +521,12 @@ copy them):
   `POST /v1/frame`, which wraps given text (the guest's summary) in the
   same block; and the host's offered ports: `ports` and `can_open_ports` in
   `/v1/state`, a `ports` feed event, `POST /v1/forward/open` (needs the
-  join's key) and `POST /v1/forward/close`.
+  join's key) and `POST /v1/forward/close`; and offering work back:
+  `POST /v1/offer/allow` (on needs the join's key and a join the host
+  pressed), `POST /v1/offer/preview` (sends nothing), `POST /v1/offer`,
+  `POST /v1/offer/withdraw`, with `offer` in `/v1/state` and an `offer`
+  feed event. No route of either role names a guest, a subject or a path
+  outside a `framed` block.
 - **Which identity.** A share and a join run as the identity `as` names
   (one of the person's own saved identities, by its exact name: another
   casing is unknown even where the file system ignores case), else the
@@ -466,9 +547,12 @@ copy them):
   `rejected`, `no_bots`, `identity_proof`, `other`); the guest's `kicked`
   feed event has no reason. No host-written text is in either.
 - **Every frame a model sees is built by the daemon**, once per kind: the
-  `<coroh-message …>` a forwarded chat line becomes, and the
-  `<coroh-session host="…">` block of every guest tool's answer. The mod
-  passes them on untouched and has no escaping code of its own.
+  `<coroh-message …>` a forwarded chat line becomes, the
+  `<coroh-session host="…">` block of every guest tool's answer, the
+  `<coroh-code …>` blocks of the code tools, and the host's
+  `<coroh-offer kind="list">` and `<coroh-offer kind="take" from="…">`
+  blocks of the offer tools. The mod passes them on untouched and has no
+  escaping code of its own.
 - **Single-use.** One role and one room per daemon, never reused: after the
   room ends the daemon lingers 30 s (its `/v1/hello` still names the old
   role) and exits. The mod decides on `/v1/state`'s `state`, never the
@@ -504,8 +588,8 @@ The phases, their steps and their "done when" are in
 - **Phase 2, host shares, people chat:** built; results below. The
   desktop checklist and the first release are left.
 - **Phase 3, code sync:** built; results below. The no-folder guest clone
-  was built after Phase 4 (below); offering work back to the host is
-  deferred.
+  and offering work back to the host (protocol v11) were built after Phase
+  4 (below).
 - **Phase 4, port forwarding:** built; results below. Explicit per port, raw
   TCP over iroh, shown as `<port>.<host8>.coroh.localhost` (display only).
 
@@ -586,9 +670,8 @@ API; §13 lists the tests). Built:
   lifetime and re-read of the preview; the quit dialog's Remove; the
   engine's refusal to remove a mod's copy after a resume. A guest in a
   different repository joins instead of being refused.
-- **Deferred:** offering work back to the host (a later protocol version). It
-  has no trace on the wire or in the UI. The guest with no folder, deferred
-  here at first, was built later (results after Phase 4).
+- **Deferred** at first and built later (results after Phase 4): offering
+  work back to the host (protocol v11) and the guest with no folder.
 
 Not verified: the desktop app (the Code section, the switches, the move, the
 cd notice, the Changes panel, quit dialogs), Linux, a relayed or slow link,
@@ -768,6 +851,83 @@ no protocol change and no change on the host:
   size, a slow or relayed link. The hand steps are in
   [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
+**Offering work back, results** (macOS, terminal, mock Messages API,
+loopback iroh with no relay; §13 lists the tests). Built after the guest
+with no folder, over protocol v11 (§7), with decisions D1 to D17 of
+[the plan](docs/co-clauding-plan.md#offering-work-back-built-protocol-v11):
+
+- **Wire** (`coroh-proto/src/offer.rs`, `coroh-net`): the five frames,
+  `PushHead`, the caps, the PUSH stream kind and its reset codes,
+  `MAX_BIDI_STREAMS` 41.
+- **Room** (`coroh-room`): the host's switch (`AcceptOffers`, only in a
+  room that admits every guest; a join code ends it), the table of offers
+  with its numbers, caps and rate, the take state machine, and every end
+  path (leave, kick, withdraw, switch off, room end) dropping open offers
+  and keeping taken ones.
+- **Git** (`coroh-git`): `Repo::offer_plan` on the guest (read-only: what
+  an offer would send, its commit and object counts, the project-setting
+  paths it changes, the refusals), the quarantined ingest on the host with
+  the commit count it carried, and `set_offer_ref` / `delete_offer_ref`
+  for the one ref a take writes.
+- **Host** (`host/push.rs`, `daemon/offer_host.rs`, `daemon/http/offer.rs`):
+  the PUSH server, which decides before it reads a byte; a take as a job of
+  its own; the `<coroh-offer>` frames.
+- **Guest** (`daemon/offer_guest.rs`): the switch, offers from the join's
+  repository or this room's copy, the push on `Take`.
+- **Mod** (`hooks/offers.ts` on the host, `hooks/guestoffer.ts` on the
+  guest): `/coroh take` and `/coroh offer` (two person-only runs each, one
+  second to five minutes apart) with their narrowing forms, the tools
+  (`offers_list`, `offer_take`, `offer_drop`; `code_offer`,
+  `code_offer_status`) registered only while both switches allow them, one
+  appended row per room on each side, the pane's Offers and Offer sections
+  (keyed Buttons only, two presses to turn a switch on), a standing
+  exposure line on the host, the join request's "admitting also lets them
+  offer you commits", and capture never sending the results of the three
+  host tools (D10).
+- **Where the code departs from the plan:** the host counts a take's
+  commits again in quarantine, the way the guest counted them (the commits
+  from the tip not under the base, through the host's objects; a root
+  commit among them is `unrelated`), and keeps it only at exactly the
+  offered count (`mismatch` otherwise); a tip the host's repository
+  already has is `have_it`, nothing copied, and offering a tip this guest's
+  host already took is `already_taken`; the guest's
+  answers and pane give a count of the project-setting paths an offer
+  changes, not their list (D7 said the pane lists them); after the host's
+  switch goes off (or the room ends) the engine keeps the tool list a
+  thread was already sent (§12), so the guest's Claude may still call
+  `code_offer` in that thread: the engine refuses the call ("No such tool
+  available") and nothing is offered, and a new thread (`/clear`) lists no
+  offer tool. `e2e_offer.rs` asserts that rather than the plan's "the next
+  request no longer lists `code_offer`". With no commit given, the offer
+  is of the HEAD of the checkout the session works in: the session's
+  folder picks the main checkout or one of the repository's own linked
+  worktrees (`Repo::checkout_of`), and a folder in neither is
+  `other_folder` (a commit must be named); D14 had this as the folder the
+  join was made from. Only a commit on a branch (HEAD or a local branch,
+  at or under its tip) is offered: a stash or a commit no branch holds is
+  `not_on_branch`. A take's ref counts as kept only once the room, asked
+  after the ref is written, still had that offer being taken; otherwise
+  (withdrawn, dropped, switched off, ended or cancelled meanwhile) the ref
+  is deleted again. A take of an offer already taken answers that take
+  again (its frame read once more). An offer the guest could not build
+  (D15) and one the host never answers (60 s) are `withdrawn` with a code,
+  not left open. Offer lists run oldest first everywhere (the pane, the
+  list frame, `/coroh take`, `code_offer_status`), as the transcript does.
+  The guest's tools stay at least 5 s once registered when only the host's
+  switch goes off, so a host flipping it cannot churn the guest's tool
+  list. `code_fetch`'s row tells the guest's Claude that offering back is
+  the person's `/coroh offer`.
+- **Not verified.** The desktop app (the Offers and Offer sections, their
+  two presses, the tools appearing, the scroll position with the new
+  sections, the notice and join-requests line repeated at the pane's
+  end), offering from this room's copy end to end with a real engine
+  session in the copy (`a_guest_offers_from_coroh_s_copy` covers the two
+  daemons and `open_copy_opens_only_this_rooms_copy` the copy itself),
+  Linux, a relayed or slow link, and the 256 MiB, 200,000-object
+  and 1 GiB caps at real size (tests lower them). The hand steps are steps
+  11 to 14 of
+  [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md).
+
 ## 10. Security
 
 - **Admission is the boundary.** Being admitted means being trusted to read
@@ -813,12 +973,15 @@ no protocol change and no change on the host:
   peer can make the pane draw is bounded: the engine refuses a Pane of more
   than 20,000 elements (and draws only its first 100,000 characters), so
   each reply makes at most 150 (the rest of it one plain Text) and the
-  timeline at most 12,000 and 80,000 characters, newest first, the older
-  items counted on one line (`plugin/coroh/hooks/timeline.tsx`).
+  timeline at most 12,000 and 80,000 characters, the newest items kept,
+  the older ones counted on one line at the top
+  (`plugin/coroh/hooks/timeline.tsx`).
   Not verified: the desktop app. The pane's layout, tabs, formatted
   replies, and the toast and reopen on a join request were checked through
   the test kit's tree for the desktop surface and on a real terminal only;
-  where focus lands after a tab press is unverified on both.
+  where focus lands after a tab press is unverified on both, and whether
+  `$.ui.scroll` moves the desktop pane to its end is unverified (the kit
+  has no scroll beneath the plugins).
 - **The daemon socket: same-uid socket trust plus the token.** Its
   directory is 0700 (checked with `lstat`: a real directory, ours, mode
   exactly 0700), the socket and info file are 0600, and the daemon drops
@@ -837,7 +1000,9 @@ no protocol change and no change on the host:
   `exposure: true` with a `code`, and stands in `GET /v1/state`'s
   `exposure` list (one entry per code), so a feed reset or a mod reload
   can't lose it; the pane draws them above everything else and they never
-  scroll away: `shared` ("sharing this session: anyone you admit can read
+  scroll away (off the terminal, where the whole pane scrolls and the mod
+  moves it to its end, they are drawn again right above the chat input,
+  so they show at either end): `shared` ("sharing this session: anyone you admit can read
   this conversation from this point on, including the rest of a turn that
   is running now", until the room ends), `admitted` ("a guest was let in:
   they can read this conversation since you started sharing", until the
@@ -1456,6 +1621,110 @@ no protocol change and no change on the host:
   own HTTP library has no TCP connector enabled) and
   `no_shipping_crate_depends_on_a_raw_socket_crate` (no shipping crate
   depends directly on a raw-socket crate).
+- **Offering work back, the two consents** (protocol v11;
+  `daemon/offer_host.rs`, `daemon/offer_guest.rs`, `hooks/offers.ts`,
+  `hooks/guestoffer.ts`). Each side widens by its own person-only gesture
+  (a press on that mod's own keyed Button, `offers-accept` or
+  `offer-allow`, twice, or `/coroh take` or `/coroh offer` typed twice,
+  1 s to 5 min apart, from a person origin), and the daemon needs that
+  side's in-memory key: the share's `grant_key` on the host (403
+  `grant_key` without it), the join's `join_key` and a join the host person
+  pressed on the guest (403 `join_key`, 403 `rejoin`). Off, withdraw and
+  drop need the token only: they narrow. The host's switch is allowed only
+  in a room that admits every guest (`open_room` otherwise), and a join
+  code set later turns it off, as for ports. While the host's switch is off
+  the room answers offers `Refused(closed)` within the identity's offer
+  rate (over it, no answer) and stores nothing; while
+  the guest's is off, the guest's daemon sends none. Consent is "now or
+  later": the host's consent text counts the guests in, the join request's
+  line says admitting also lets them offer commits, and a standing warning
+  line stays while the switch is on. Once both are on, an offer and a take
+  may be tool calls of either Claude (D5, D6); each tool's row says to use
+  it only when the person asks, and the guest's pane lists every offer
+  with a Withdraw.
+- **What a take can write, and what it cannot.** One pack, checked in
+  quarantine by the fetch's ingest (byte and object caps, wall clock, free
+  disk, the full walk with its name, mode, `.gitmodules` and depth rules),
+  then the checks that it is what was offered (the head's object count,
+  the tip pinned in the room at offer time, carried and new, and exactly
+  the offered count of commits from the tip not under the base, counted in
+  quarantine through the host's objects with no root commit among them),
+  then one ref,
+  `refs/coroh/<room16>/from/<guest16>/<n>`, built by coroh-git from the
+  daemon's own values and written only if absent, under the mutex room end
+  takes too (git's reflog for that ref is the only other file). The ref
+  stands only if the room, asked once it is written, still has that offer
+  being taken; a no deletes it again
+  (`a_take_revoked_after_its_ref_was_written_keeps_nothing`). It cannot
+  write a branch, HEAD, the index, a working file,
+  config, a hook or another ref, and no hook runs: nothing is checked out
+  and git's own commands are not run on the host's repository.
+  `a_taken_offer_changes_only_its_ref_and_its_pack` (coroh-git),
+  `a_take_changes_only_coroh_refs_and_packs_in_the_hosts_repository`
+  (`tests/daemon.rs`, with hooks that would leave a marker) and
+  `e2e_offer.rs` (the whole `.git` compared before and after a take, the
+  working tree, index entries, status, HEAD, branches, config, hooks and
+  `packed-refs` compared with before the launch, and no hook, canary or
+  instruction file run or written) prove it. A failed, refused, cancelled
+  or interrupted take deletes the quarantine and writes no ref
+  (`a_refused_offer_pack_leaves_nothing`,
+  `a_take_over_the_rooms_budget_keeps_nothing`). Taken refs stay after the
+  room until dropped; their packs stay until `git gc`.
+- **A hostile guest.** An offer is ids and a count, bounded per guest, per
+  room and by rate, and nothing is listed while the host's switch is off.
+  A PUSH stream is reset unread unless it comes from a joined guest, while
+  the switch is on, for the take outstanding for that exact peer, in the
+  room's one push slot; its head is 16 bytes at most and must name that
+  offer and an object count within the cap (`push_tests.rs`). Past the
+  idle bound of waiting on it, the body must average at least 16 KiB a
+  second, so a trickle cannot hold the push slot for the wall clock
+  (`a_trickled_body_is_cut_by_the_rate_floor`). A pack that is not what
+  was offered is `Mismatch` (`Unrelated` for a history that does not build
+  on the base), with nothing kept, and the count in the frame and the
+  answers is the host's own
+  (`a_hostile_guest_cannot_claim_commits_it_did_not_send`). Names,
+  subjects and paths are the guest's text: the room cleans names, the
+  daemon cleans subjects and paths and escapes every `<coroh` in them
+  (`&lt;coroh…`, so a look-alike close tag cannot end the frame) and every
+  attribute, and none of them is in state, the feed, a log or a command
+  answer; the pane looks a name up by identity. Commits may hold
+  `.claude/`, `CLAUDE.md`, `.env` files or symbolic links: nothing is
+  checked out, and the take frame warns about the project settings.
+- **A hostile host.** `Take` names only the guest's own offer number; the
+  pack was fixed at offer time from the recorded tip and base (built again
+  at push time, and a different count withdraws the offer), with no haves
+  and nothing the host chooses, so a host cannot pull more than was
+  offered (`a_hostile_host_pulls_no_more_than_was_offered`). A push runs
+  only for an offer that is listed (or failed before), while the guest's
+  switch is on and the room joined, at most three times an offer, one at a
+  time. The guest learns nothing of the host's objects from a refused
+  pack: every failure is the one `PUSH_REJECTED`.
+- **The chat-leak rule for offers.** Nothing a peer wrote reaches a model
+  except inside a daemon-built frame: the host's Claude sees guests' names,
+  subjects and paths only in `<coroh-offer kind="list">` and
+  `<coroh-offer kind="take" from="…">` blocks, the guest's Claude sees only
+  its own values and fixed sentences. Command answers are fixed strings
+  plus own-machine values (ids, counts, short identity hex, ref names). With
+  the host's tool results shared, capture still never sends the results of
+  `offers_list`, `offer_take` or `offer_drop` to guests (D10), so one
+  guest's subjects do not reach another's model; the tool rows (name, no
+  result) still go. `e2e_offer.rs` scans every request of both mocks.
+- **Risks of offering work back that remain by design.**
+  - Once the host merges or checks out a taken ref, its content is ordinary
+    repository content to the host's Claude, unframed, and its
+    `.claude/`, `CLAUDE.md` and hooks become live, as for a colleague's
+    branch.
+  - Taken refs and their packs stay until the host deletes them; `git push
+    --mirror` would send them.
+  - The tool rows of the host's offer tools name the tool to guests.
+  - A same-uid holder of the daemon's token can offer while the guest's
+    switch is on, and take or drop while the host's is on; it cannot turn
+    either switch on.
+  - Commit subjects are peer text, inside a frame, read as data; a frame is
+    not a guarantee that a model treats it as such.
+  - After a switch goes off, a thread keeps the tool list it was sent
+    (§12): a call is refused by the engine and by the daemon, and nothing
+    is offered or taken.
 
 ## 11. Parked: the Claude inbox-socket adapter
 
@@ -1748,6 +2017,53 @@ The plan's testing approach is under
   of both mocks is scanned for the instruction-file, `.env`, command and file
   body markers, and the guest's for the commit marker and the copy's path.
   It starts no engine in the copy.
+- Offering work back adds, in coroh-proto, `offer_frames_are_pinned` (the
+  five frames' bytes and `PushHead`'s bound); in coroh-net, a PUSH stream
+  handed over unread past its kind byte, a second one busy while the first
+  is held, a full queue busy, the reset codes mapped, kind `4` still
+  refused, and the window invariant over the new constants; in coroh-room,
+  sans-IO tests for the switch (only in a room that admits everyone, a join
+  code ending it), offers while closed storing nothing, numbering, bad
+  counts, the rate and the caps, the take state machine, and leave, kick,
+  withdraw and off during a take; in coroh-git, `src/offer_tests.rs` (the
+  ref named only from checked parts, `offer_plan`'s counts and refusals,
+  the quarantine's commit count, `a_taken_offer_changes_only_its_ref_and_its_pack`,
+  `delete_offer_ref_removes_only_that_ref`, `a_refused_offer_pack_leaves_nothing`,
+  links and gitlinks stored as git stores them); in `host/push_tests.rs`
+  (each reset code, a pack whose header differs from its head, the second
+  stream busy, stalls and cuts, an offers flood); in
+  [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), two real daemons
+  (`the_offer_switches_need_their_keys`,
+  `a_take_changes_only_coroh_refs_and_packs_in_the_hosts_repository`,
+  `a_take_over_the_rooms_budget_keeps_nothing`) and a scripted hostile host
+  (`a_hostile_host_pulls_no_more_than_was_offered`); and the mod's
+  `offers.test.tsx` and `guestoffer.test.tsx` (origins, the two steps and
+  their window, the keys, every code's sentence, the tools appearing and
+  going on every end path, the frames passed byte for byte, the appended
+  rows, the pane's sections and keys on both surfaces) and in
+  `capture.test.tsx` the three host tools' results never sent.
+- [e2e_offer.rs](crates/coroh-cli/tests/e2e_offer.rs), with a `claude` and
+  `git` on PATH and the mock API: a host and a guest in real Claude Codes.
+  The host's repository has a branch, a staged file, a changed file, an
+  alias and hooks that leave markers. Code on, join, chat, the guest's
+  fetch; the guest commits in a linked worktree a `CLAUDE.md` with an
+  instruction marker, a `.claude/settings.json` with a canary hook, a
+  `.env`, a symbolic link and a path that imitates a close tag. No offer
+  tool exists until both switches are on (the token alone refused with
+  `grant_key` and `join_key`, an offer refused `not_allowed`); `/coroh take`
+  and `/coroh offer` twice; the guest's Claude offers; the host's pane
+  lists it and nothing is written; the host's Claude lists and takes it
+  (the blocks' contents and escaping checked); then the ref is the guest's
+  commit and `fsck` passes, the whole `.git` differs only by that ref and
+  its log, and the rest is as before the launch, with no hook, canary or
+  instruction file run or written. With the host's tool results shared, a
+  second take reaches the guest's rows as a Tool row only. `/coroh take
+  off` drops a third offer, a further `code_offer` is refused and offers
+  nothing, `/coroh stop` keeps both refs, and after `/clear` neither side's
+  request lists an offer tool. Every request of both mocks is scanned:
+  chat and instruction and `.env` markers in neither, the guest's name
+  and subjects in the host's only inside `<coroh-offer>` blocks, the
+  host's markers in the guest's only inside `<coroh-code>` blocks.
 - [e2e_code.rs](crates/coroh-cli/tests/e2e_code.rs), with a `claude` on
   PATH and the mock API: a host and a guest in real Claude Codes. Code on by
   the two steps, the guest's tools, a fetch, the settings warning, `/coroh
@@ -1893,6 +2209,27 @@ hand steps are in
   refuses the flag has never run).
 - The caps at real size, slow links and relays, Linux, case-sensitive file
   systems, and the desktop app's pane lines and copy button.
+
+Offering work back left these open (none is answered by a test; the hand
+steps are 11 to 14 of
+[docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md)):
+
+- The desktop app: the Offers and Offer sections, their two presses and
+  whether those carry a person origin, the tools appearing and the
+  engine's permission ask at their first use, the Copy ref button, and the
+  pane's scroll position with the new sections.
+- A relayed or slow link: the 30 s idle bound and the 10-minute wall clock
+  against a real pack.
+- The caps at real size (256 MiB, 200,000 objects, 1 GiB a room; tests
+  lower them), and whether they are the right sizes.
+- Linux and musl.
+- Open choices built on their defaults, not yet confirmed by the owner: a
+  per-offer gesture on either side, taken refs at room end, offering
+  without a fetch, uncommitted work, a note, and refusing `.env`-like
+  files.
+- A take revoked after its ref was written deletes the ref, but its pack
+  stays in `objects/pack` until `git gc` and still counts against the
+  room's 1 GiB; "nothing was kept" there means no ref was kept.
 
 ## 15. References
 

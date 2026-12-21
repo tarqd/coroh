@@ -9,8 +9,10 @@ import { roomFromState, startFeed } from './feed'
 import type { Transport } from './feed'
 import { guestJoined, runTool } from './guest'
 import { runCodeTool } from './guestcode'
+import { offerVerb, runGuestOfferTool } from './guestoffer'
 import { clearLink, kickByName, stop } from './host'
 import { install } from './install'
+import { runHostOfferTool, syncHostOfferTools, takeVerb } from './offers'
 import { forwardCommand } from './ports'
 import {
   IDENTITY_NAME,
@@ -52,6 +54,10 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh worktree discard remove coroh's worktree and its branch (asks first, then a second run removes)
 //   /coroh clone            guest: copy the host's committed code into a folder of coroh's (asks first, then a second run copies)
 //   /coroh clone cancel     stop a copy being made
+//   /coroh take             host: take work from guests (asks first, then a second run turns it on; then lists offers)
+//   /coroh take <n> | take drop <n>|all | take off   host: copy one offer as a ref, drop offers, turn it off
+//   /coroh offer            guest: offer work to the host (asks first, then a second run turns it on; then lists offers)
+//   /coroh offer send [<commit>] | offer withdraw <n>|all | offer off   guest: offer a commit, withdraw, turn it off
 //   /coroh stop             end this session's room, or leave one
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
@@ -69,9 +75,11 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
 // install, unlock, code (except `code off`), forward (except `forward`
-// and `forward off [<port>]`), worktree (except `worktree leave`) and clone
-// (except `clone cancel`) run only from the person's own Enter or Remote
-// Control (`e.origin`), never from a channel, a peer, a schedule or a plugin.
+// and `forward off [<port>]`), worktree (except `worktree leave`), clone
+// (except `clone cancel`), take (except `take off`) and offer (except
+// `offer off` and `offer withdraw <n>|all`) run only from the person's own
+// Enter or Remote Control (`e.origin`), never from a channel, a peer, a
+// schedule or a plugin.
 //
 // Code sharing (code.ts): `/coroh code` turns it on in two runs, both the
 // person's own, in one room; what is typed after it never turns anything
@@ -122,6 +130,16 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // moves, no tool exists for it, and no clone path calls a tool, runs a
 // process or touches `vcs`. `/coroh clone cancel` stops a copy from any
 // origin.
+//
+// Offering work back (offers.ts, guestoffer.ts; DESIGN.md §10): a guest's
+// Claude may offer the host commits, and the host's Claude may copy one in as
+// a ref under refs/coroh/, nothing merged or checked out. Each side turns it
+// on with the person's own two-step gesture and that load's key (`/coroh
+// take` with the share's, `/coroh offer` with the join's, or two presses of
+// the pane's switch); off only narrows. The tools exist only while both are
+// on, each with one fixed row once per room; the host's model reads a guest's
+// offer only inside the daemon's `<coroh-offer>` blocks, and capture never
+// sends those tools' results to guests.
 
 /**
  * Whether text typed as `/coroh say <text>` stays out of every model request,
@@ -147,7 +165,7 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
 export const USAGE =
-  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install'
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | take [<n> | drop <n>|all | off] | offer [send [<commit>] | withdraw <n>|all | off] | stop | trust | install'
 export const SHARE_USAGE = 'usage: /coroh share [--as <identity>]'
 export const JOIN_USAGE = 'usage: /coroh join <ticket> [--as <identity>]'
 export const BAD_IDENTITY_NAME =
@@ -233,13 +251,16 @@ const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
  * shares a port, save its forms bare (the list, which only reads) and `off`
  * with at most one word after it (which only narrows); `clone` copies the
  * host's code into a folder of coroh's, save its exact form `clone cancel`,
- * which only stops a copy.
+ * which only stops a copy; `take` turns taking work from guests on, copies
+ * an offer and drops them, save its exact form `take off`; `offer` turns
+ * offering work on and offers a commit, save its exact forms `offer off` and
+ * `offer withdraw` with exactly one word after it (which only narrow).
  */
-const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree', 'clone']
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree', 'clone', 'take', 'offer']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 
 const DESCRIPTION = 'Share this session with people over iroh'
-const HINT = 'share | join <ticket> | clone | stop'
+const HINT = 'share | join <ticket> | clone | take | offer | stop'
 
 /** `session.end` reasons that end the room (sharing is consent for one conversation). */
 const STOP_REASONS = ['clear', 'resume', 'logout', 'prompt_input_exit']
@@ -319,8 +340,11 @@ async function reattach($: $T, cursor: number, transport: Transport, session: st
     const view = roomFromState(st, bin.path, undefined, kept)
     await setRoom($, () => view)
     await startFeed($, cursor, transport)
-    if (S.mode === 'host') await resumeCapture($, st)
-    else await guestJoined($, { reload: true })
+    if (S.mode === 'host') {
+      await resumeCapture($, st)
+      // An earlier load may have held the offer tools the switch no longer gives.
+      await syncHostOfferTools($, { reload: true })
+    } else await guestJoined($, { reload: true })
   } catch {
     await drop().catch(() => undefined)
   }
@@ -345,7 +369,7 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   } catch {
     // Another surface or plugin holds it; /coroh share can be typed again.
   }
-  // The terminal's scroll Box opens at its oldest row; once at the end it follows the end.
+  // The pane opens at its oldest row; once at the end it follows the end (the newest rows).
   await scrollPane($, 'end')
   await startFeed($, 0)
   if (role === 'guest') await guestJoined($).catch(() => undefined)
@@ -375,6 +399,7 @@ async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: a
   await scrollPane($, 'end')
   await startFeed($, cursor, held?.transport ?? 'stream')
   if (role === 'guest') await guestJoined($).catch(() => undefined)
+  else await syncHostOfferTools($)
 }
 
 function ticketAnswer(st: any): string {
@@ -556,8 +581,13 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   const tail = args.trim().slice(verb.length).trim()
   const narrowing =
     (rest.length === 1 &&
-      ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave') || (verb === 'clone' && rest[0] === 'cancel'))) ||
-    (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2)))
+      ((verb === 'code' && rest[0] === 'off') ||
+        (verb === 'worktree' && rest[0] === 'leave') ||
+        (verb === 'clone' && rest[0] === 'cancel') ||
+        (verb === 'take' && rest[0] === 'off') ||
+        (verb === 'offer' && rest[0] === 'off'))) ||
+    (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2))) ||
+    (verb === 'offer' && rest.length === 2 && rest[0] === 'withdraw')
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
   // The pending first step of `/coroh code` (and of `/coroh worktree
   // discard`, and of `/coroh forward <port>`) is for the very next run.
@@ -565,6 +595,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   if (verb !== 'worktree') S.pendingDiscard = undefined
   if (verb !== 'forward') S.pendingPort = undefined
   if (verb !== 'clone') S.pendingClone = undefined
+  if (verb !== 'take') S.pendingTake = undefined
+  if (verb !== 'offer') S.pendingOffer = undefined
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -594,6 +626,10 @@ async function run($: $T, args: string, origin: string): Promise<string> {
       return worktreeCommand($, rest)
     case 'clone':
       return cloneCommand($, rest)
+    case 'take':
+      return takeVerb($, rest)
+    case 'offer':
+      return offerVerb($, rest)
     case 'stop':
       return stop($)
     case 'trust':
@@ -693,6 +729,21 @@ export const register: Register = (on, options) => {
     if (S.mode === undefined) await init($)
     return runCodeTool($, e as { tool: string } & Record<string, unknown>)
   }).catch(() => ({ deny: "the host's code could not be read just now; try again" }))
+
+  // The host's three offer tools (offers.ts), registered while this session
+  // hosts with taking work from guests on. The second guard: otherwise a call
+  // answers a fixed sentence and reads nothing. A fault answers a fixed error.
+  on('tool.run', { tool: ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop'] }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return runHostOfferTool($, e as { tool: string } & Record<string, unknown>)
+  }).catch(() => ({ deny: 'the offers could not be read just now; try again' }))
+
+  // The guest's two offer tools (guestoffer.ts), registered while joined
+  // with offering work on and the host taking offers. The same second guard.
+  on('tool.run', { tool: ['mcp__coroh__code_offer', 'mcp__coroh__code_offer_status'] }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return runGuestOfferTool($, e as { tool: string } & Record<string, unknown>)
+  }).catch(() => ({ deny: 'the offer could not be made just now; try again' }))
 
   // The guest's worktree (workspace.ts). Here, in register(), so that it is
   // in the chain for every ask (probe 3); it passes each one on with

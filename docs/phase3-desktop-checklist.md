@@ -235,3 +235,80 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   kept", with no ref moved. Nobody has
   measured any of this.
 - **Result:**
+
+## Offering work back (protocol v11)
+
+Built after the guest with no folder, in the same terminal-and-mock-API
+way (`DESIGN.md` §9 "Offering work back, results", §10 and §13; the
+end-to-end run is `crates/coroh-cli/tests/e2e_offer.rs`). These steps need
+the host and the guest on the desktop app, after steps 1 to 5 above (the
+guest has fetched the host's commits at least once). `<guest16>` is the
+first 16 hex characters of the guest's identity (the host's
+`offers_list` answer and the pane's taken line show the ref whole).
+
+### 11. The two switches, by two presses each
+
+- Do: host, Room tab, Offers section: press "Take work from guests" once,
+  read the line, press it again (more than a second later). Guest, Room
+  tab, Offer section: press "Offer work to the host" once, then again. Then
+  type `/coroh take` and `/coroh offer` once each, the switches already on.
+- Expect: each first press posts nothing and shows the consent (the host's
+  names the folder and how many guests are in, the guest's says commits go
+  as they are, `.env` files and `CLAUDE.md` included); each second press
+  turns it on. The host's pane shows the standing line "guests can offer
+  commits; taking an offer copies them into this repository under
+  refs/coroh/, nothing more" at the top and, in the desktop app, again
+  right above the chat input; there the first press's question is shown
+  again above the chat input too, and while someone asks to join, "Join
+  requests: N waiting, at the top of the pane" (the box itself stays at the
+  top). Note whether, with the pane at its end, the question is in view
+  without scrolling. The two commands list the offers ("no guest
+  has offered anything", "nothing is offered"). Also turn both off and on
+  again with the commands typed twice: note whether the app takes a typed
+  command as the person's own (if not, it answers "only you, typing it,
+  can run that /coroh command; nothing was done" and nothing changes).
+- **Result:**
+
+### 12. The tools appear, and an offer reaches the pane
+
+- Do: on the guest, commit once on top of the fetched
+  `refs/coroh/<room>/host` (in coroh's worktree or a branch of your own),
+  then ask the guest's Claude to offer that commit to the host. On the
+  host, ask Claude what the guests offered.
+- Expect: the guest's Claude has `code_offer` and `code_offer_status` (and
+  one row saying it may offer commits only when you ask); the app may ask
+  permission at its first use (note what it asks). The answer names the
+  offer's number and commit count. The guest's Offer section shows
+  `#1 <7 hex> · 1 commit on <7 hex> · offered` with a Withdraw button. The
+  host's Offers section shows `#1 <guest name> · 1 commit on <7 hex> · tip <7 hex> · open` with
+  Take and Drop, the header says `Offers: 1 open`, and a notice says "a
+  guest offered work: see Room". The host's Claude has `offers_list`,
+  `offer_take` and `offer_drop`, and its `offers_list` answer is a
+  `<coroh-offer kind="list">` block. `git for-each-ref refs/coroh/` on the
+  host shows no new ref yet.
+- **Result:**
+
+### 13. A take
+
+- Do: on the host, press Take on the offer (or ask Claude to take it).
+  Before and after, in `<host repo>`: `git status`, `git branch -v`,
+  `git for-each-ref`, `ls .git/hooks`.
+- Expect: the row shows "being copied", then `#1 <guest name> · taken:
+  refs/coroh/<room>/from/<guest16>/1` with Copy ref and Drop; the guest's
+  row says "taken by the host". `git rev-parse` of that ref is the guest's
+  commit; status, branches, HEAD and hooks are as before; nothing is
+  checked out. Copy ref puts exactly the ref on the clipboard (note
+  whether the app's clipboard took it). `git log` of the ref shows the
+  guest's commit. After `/coroh stop` the ref is still there and the
+  pane's end lines say how many taken offers stay as refs.
+- **Result:**
+
+### 14. The pane's scroll position with the new sections
+
+- Do: with a long chat transcript on both sides, switch to the Room tab
+  and back to Chat while offers are listed, and while a take runs.
+- Expect: Room opens at its start with the Offers (or Offer) section
+  reachable by scrolling; Chat returns to its end with the newest rows and
+  the chat input in view; a new offer's notice does not move the view the
+  person is reading. Note anything that jumps.
+- **Result:**

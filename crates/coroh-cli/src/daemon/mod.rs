@@ -70,6 +70,16 @@
 //! | `POST /v1/forward/stop` | `{port?}` | `{ok, ports}`; host; every port when `port` is absent or null |
 //! | `POST /v1/forward/open` | `{port, join_key, local}` | `{ok, port: <guest port>}`; guest; 403 `join_key` without the join's key; 403 `rejoin` for a join the host let in without its press; 409 `wrong_state` until let in; 409 `changed` with `local` when the press would take another number than `local` named; 404 `not_offered`; 503 `bind_failed`; 400 `bad_port`, `bad_request` (also without `local`) |
 //! | `POST /v1/forward/close` | `{port?}` | `{ok, opened}`; guest; every open port when `port` is absent or null |
+//! | `GET /v1/offers` | `?framed=1` | `{available, reason, root, accept, guests, offers: [offer], kept_bytes, room_bytes}`, plus `framed` (a `<coroh-offer kind="list">` block) when asked; host |
+//! | `POST /v1/offers/accept` | `{on, grant_key?}` | `{ok, accept}`; host; on: 403 `grant_key` without the share's key, 409 `offers_unavailable` with a `reason` (an `Unavailable` code, or `open_room`); off: the token only, never refused |
+//! | `POST /v1/offers/take` | `{id}` | 202 `{take, new}` (a running take of that offer is answered, `new: false`); host; 409 `not_accepting`, `not_open`, `busy`, `guest_gone`, `room_limit`, `unavailable`; 404 `no_such_offer`; 400 `bad_request` |
+//! | `GET /v1/offers/take` | `?wait=<s>` (at most 25), `&framed=1` | `{take}` (`null` before the first), plus `framed` (a `<coroh-offer kind="take">` block) once it is done; host |
+//! | `POST /v1/offers/take/cancel` | | `{cancelled}`; host |
+//! | `POST /v1/offers/drop` | `{id}` or `{all: true}` | `{ok, dropped}`; host; a taken offer's ref is deleted first; the token only; 404 `no_such_offer` |
+//! | `POST /v1/offer/allow` | `{on, join_key?}` | `{ok, allow}`; guest; on: 403 `join_key`, 409 `wrong_state`, 403 `rejoin`; off: the token only, withdraws every open offer |
+//! | `POST /v1/offer/preview` | `{commit?, work_tree?, data_dir?}` | `{source, root, tip, base, commits, objects, settings, allow, host_open}`; guest; sends nothing; the errors of `POST /v1/offer` but `not_allowed` and `host_closed`; a refusal about the commit (`no_base`, `nothing_new`, `too_many`, `unrelated`, `too_big`, `bad_commit`) also names `error.source` and `error.root` when a source was found |
+//! | `POST /v1/offer` | `{commit?, work_tree?, data_dir?}` | `{ok, offer: mine, new}` (the same tip already open: that offer, `new: false`); guest; 409/400/500 with a fixed code (`offer_guest::OfferFail`) |
+//! | `POST /v1/offer/withdraw` | `{n}` or `{all: true}` | `{ok, withdrawn}`; guest; the token only |
 //!
 //! Member: `{peer, identity, kind, name, role}`. Request:
 //! `{peer, identity, kind, name, known}`, and on a host `ports` (what
@@ -198,6 +208,48 @@
 //!   daemon's HTTP side, a feed event or state: only port numbers, counts
 //!   and fixed codes do. Forward streams and their TCP connections count
 //!   as nothing for the lease.
+//!
+//! **Offers back** (protocol v11 PUSH streams; [`offer_host`] on the host,
+//! [`offer_guest`] on the guest). A guest offers the host commits made on
+//! top of the host's own; nothing moves until the host takes one.
+//! - The host's switch (`POST /v1/offers/accept`) widens what the room
+//!   accepts: on needs the share's `grant_key`, a repository that can take
+//!   commits and a room where the host admits every guest; it puts up the
+//!   `offers` exposure notice until it goes off. While it is off the room
+//!   drops every offer. Off needs the token only; it drops every open offer
+//!   and revokes a running take.
+//! - A take (`POST /v1/offers/take`, one at a time) asks the offering
+//!   instance to push; its PUSH stream must come within 30 s, is checked
+//!   and bounded by the room loop (`host::push`), and its pack is ingested
+//!   in quarantine (256 MiB, or what the room's 1 GiB of taken packs has
+//!   left; 200,000 objects; 10 min; free disk; the full walk). Still in
+//!   quarantine it must be what was offered (the head's object count, the
+//!   tip carried and new, at most the offered commit count, all of them
+//!   new); then one ref is set, `refs/coroh/<room>/from/<guest16>/<id>`
+//!   (`guest16`: the first 16 hex of the guest's proven identity, `id` the
+//!   room's number), and nothing else in the repository changes: no hook,
+//!   no branch, HEAD, index, config or working file. A failure keeps
+//!   nothing (a fixed code, `offer_host::TakeFailure`); the third failed
+//!   take of an offer drops it. Taken refs stay until dropped, also past
+//!   the room's end.
+//! - The model sees guests' text only inside `<coroh-offer>` blocks built
+//!   here (names in quotes, and after a take cleaned subjects and paths
+//!   read from the host's own repository, with the project-settings
+//!   warning); state, events and logs carry ids, counts, codes and refs.
+//! - The guest's switch (`POST /v1/offer/allow`) widens what it exposes: on
+//!   needs the join's key and a join the host person pressed; off
+//!   withdraws every open offer. An offer names a commit (40 hex, or HEAD)
+//!   of the join's repository, else of this room's copy in `data_dir`, and
+//!   the host commit it builds on (the room's `refs/coroh/<room>/host`, or
+//!   the copy's recorded tip; none: `no_base`); it is refused when it
+//!   sends nothing new, more than 1000 commits, a root commit, or more
+//!   than 200,000 objects. Commits go as they are; nothing is checked for
+//!   secrets (`settings` counts the project-setting paths). A host's
+//!   `Take` is answered only for an offer of this table that is listed (or
+//!   failed before), the switch on, the room joined, fewer than 3 pushes
+//!   of it so far and no push running; the pack is built again from the
+//!   recorded tip and base (a different count withdraws the offer, code
+//!   `local`), and the host's clean finish is the only success.
 //!
 //! **The guest's ports** (guest; [`forward_guest`]). A `Ports` frame opens
 //! nothing: the host's ports are offered (state's `ports`, the `ports`
@@ -457,7 +509,14 @@
 //!   forwarded connections now, `bytes_in` from guests and `bytes_out` to
 //!   them. `session`, `row_seq` and
 //!   `last_row` are read from the room loop (the last values read, once the
-//!   room has ended). `anchor` is the string `share` was given (1 to 128
+//!   room has ended). `offers`: `{available, reason, accept, list: [offer],
+//!   kept_bytes}`; an offer is `{id, identity, tip, base, commits, state:
+//!   "open"|"taking"|"taken", fails, has_base, ref?, taken_ts?, settings?,
+//!   error?}` (`identity` 64 hex, `tip`/`base` 40 hex, `error` the fixed
+//!   code of its last failed take); no name, subject or path. A take is
+//!   `{id, offer, state: "running"|"done"|"failed", phase, received,
+//!   result?: {ref, tip, commits, objects, bytes, summary}, error?: {code,
+//!   message}}`. `anchor` is the string `share` was given (1 to 128
 //!   printable ASCII characters, no space; opaque to the daemon: the newest
 //!   transcript id at share time), or `null`; fixed for the room's life,
 //!   never sent to guests, and absent from a guest's state.
@@ -469,7 +528,10 @@
 //!   host_proto?, own_proto?} | null,
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
 //!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
-//!   repo, job, clone}}`. A guest port is `{port, local, opened, loopback, links,
+//!   repo, job, clone}, offer: {allow, host_open, can_allow, source, list:
+//!   [mine]}}`. `mine` is `{n, tip, base, commits, settings, state:
+//!   "sent"|"listed"|"pushing"|"taken"|"failed"|"dropped"|"refused"|
+//!   "withdrawn", code?}` (newest first). A guest port is `{port, local, opened, loopback, links,
 //!   conns, bytes_sent, bytes_received, last_error}`, one per port the
 //!   host offers now, ascending (`[]` until a `Ports` frame and once the
 //!   role ended; a host's `ports` entries have `address` and `listening`
@@ -515,9 +577,10 @@
 //!   `unlocked` (until the room is locked again), `tool_results` (until they
 //!   are turned off), `code_commits` and `code_uncommitted` (each until its
 //!   level is turned off), `ports` (naming the ports shared now; until the
-//!   last is stopped). `admitted` says "and the code you share" when
+//!   last is stopped), `offers` (until taking offers is turned off). `admitted` says "and the code you share" when
 //!   the admit happened while a level was on, and names the ports shared
-//!   at the admit ("and your local ports 3000, 5173"). `[]` with no role,
+//!   at the admit ("and your local ports 3000, 5173"), and ends "and may
+//!   offer you commits" while offers are taken. `[]` with no role,
 //!   once the room has ended, and always on a guest.
 //! - `cursor` is the feed's newest `n`.
 //!
@@ -536,12 +599,18 @@
 //!   guest's read of uncommitted work carries `activity: "code_read"` and
 //!   the guest's `identity` (hex) instead (at most one a minute per guest);
 //!   one for a forwarded connection `activity: "port_open"`, `identity` and
-//!   `port` (at most one a minute per guest and port),
+//!   `port` (at most one a minute per guest and port); one for a new offer
+//!   `activity: "offer"`, `identity`, `id` and `commits` (at most one a
+//!   minute per guest identity),
 //! - host daemons: `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}`
 //!   each time the room's grant changes, or HEAD while `commits` is on
 //!   (`head` hex or null; the host's own values), and
 //!   `{"n","t":"ports","role":"host","ports":[…]}` each time the shared
 //!   ports change (the list after the change, ascending),
+//!   `{"n","t":"offers",…}` (state's `offers`, on each change; the same
+//!   body twice is not pushed) and `{"n","t":"take","id","offer","state",
+//!   "code"?}` (a take started, `running`, or finished, `done` or `failed`
+//!   with `code`),
 //! - `{"n","t":"ended","reason"}`: a host's reason is the `/v1/stop`
 //!   reason, `room_closed`, `lease`, `no_role`, `claude_exited` or
 //!   `signal`; a guest's is `denied`, `kicked`, `host_closed`, `left` (its
@@ -564,7 +633,8 @@
 //!   `{"n","t":"ports","role":"guest","ports":[<guest port>]}` (when what
 //!   it shows changed: the offered list, an open port, or a prediction;
 //!   the entries as state has them; a frame repeating the list pushes
-//!   nothing), and `{"n","t":"kicked"}` (before its `ended`; the host's
+//!   nothing), `{"n","t":"offer",…}` (state's `offer`, on each change; the
+//!   same body twice is not pushed), and `{"n","t":"kicked"}` (before its `ended`; the host's
 //!   reason is not kept).
 //!
 //! The host feed carries no `row` and no `session` events: the host's
@@ -672,6 +742,8 @@ mod forward_host;
 mod guest_role;
 mod host_role;
 pub(crate) mod http;
+mod offer_guest;
+mod offer_host;
 mod paths;
 mod store;
 mod sync_guest;
@@ -908,6 +980,9 @@ struct Config {
     fetch: fetch_guest::FetchConfig,
     fwd_guest: forward_guest::PortsConfig,
     fwd_host: crate::host::FwdLimits,
+    push_host: crate::host::PushLimits,
+    take: offer_host::TakeConfig,
+    push_guest: offer_guest::PushConfig,
 }
 
 impl Config {
@@ -921,6 +996,11 @@ impl Config {
                     .unwrap_or(default),
             )
         };
+        // Test overrides that can only lower a bound.
+        let lower_n = |k: &str, default: u64| {
+            std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0).map_or(default, |v| v.min(default))
+        };
+        let lower_ms = |k: &str, default: Duration| Duration::from_millis(lower_n(k, default.as_millis() as u64));
         let claude_gone = ms("COROH_CLAUDE_GONE_MS", 60_000);
         Config {
             lease: ms("COROH_LEASE_MS", 120_000),
@@ -977,6 +1057,29 @@ impl Config {
                     l.idle = l.idle.min(Duration::from_millis(ms));
                 }
                 l
+            },
+            push_host: {
+                let mut l = crate::host::PushLimits::DEFAULT;
+                l.head = lower_ms("COROH_PUSH_HEAD_MS", l.head);
+                l.idle = lower_ms("COROH_PUSH_IDLE_MS", l.idle);
+                l
+            },
+            take: {
+                let mut t = offer_host::TakeConfig::default();
+                t.push_wait = lower_ms("COROH_PUSH_WAIT_MS", t.push_wait);
+                t.room_bytes = lower_n("COROH_OFFER_ROOM_BYTES", t.room_bytes);
+                t.limits.max_bytes = lower_n("COROH_OFFER_PACK_BYTES", t.limits.max_bytes);
+                t.store_delay = std::env::var("COROH_TAKE_STORE_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .map_or(Duration::ZERO, Duration::from_millis);
+                t
+            },
+            push_guest: {
+                let mut p = offer_guest::PushConfig::default();
+                p.idle = lower_ms("COROH_PUSH_IDLE_MS", p.idle);
+                p.answer_wait = lower_ms("COROH_OFFER_ANSWER_MS", p.answer_wait);
+                p
             },
         }
     }
@@ -1148,6 +1251,17 @@ pub(crate) struct Daemon {
     /// A host's time bounds on each forward stream (test override:
     /// `COROH_FWD_IDLE_MS`).
     pub fwd_host: crate::host::FwdLimits,
+    /// A host's time bounds on each PUSH stream (test overrides:
+    /// `COROH_PUSH_HEAD_MS`, `COROH_PUSH_IDLE_MS`, lower only).
+    pub push_host: crate::host::PushLimits,
+    /// A host's bounds on taking an offer (test overrides, lower only:
+    /// `COROH_PUSH_WAIT_MS`, `COROH_OFFER_ROOM_BYTES`,
+    /// `COROH_OFFER_PACK_BYTES`; and `COROH_TAKE_STORE_DELAY_MS`, a pause
+    /// once a taken offer's ref is written).
+    pub take: offer_host::TakeConfig,
+    /// A guest's bounds on pushing an offer (test overrides, lower only:
+    /// `COROH_PUSH_IDLE_MS`, `COROH_OFFER_ANSWER_MS`).
+    pub push_guest: offer_guest::PushConfig,
     /// The lock file this daemon holds for its whole life (a snapshot
     /// ref's ledger entry names it, for the stale sweep).
     pub lock_path: std::path::PathBuf,
@@ -1182,6 +1296,9 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
         fetch_cfg: cfg.fetch.clone(),
         fwd_guest: cfg.fwd_guest,
         fwd_host: cfg.fwd_host,
+        push_host: cfg.push_host,
+        take: cfg.take.clone(),
+        push_guest: cfg.push_guest,
         lock_path: paths.lock.clone(),
     });
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;

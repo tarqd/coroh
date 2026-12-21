@@ -29,6 +29,7 @@
 
 import { call, errorCode } from './daemon'
 import { syncCodeTools } from './guestcode'
+import { syncGuestOfferTools } from './guestoffer'
 import { KEEP, S, getRoom, mergeRows, rowView, scrollPane, setRoom, setRows } from './shared'
 import type { $T } from './shared'
 import type { CorohRoomView } from '../types'
@@ -267,6 +268,8 @@ export async function guestJoined($: $T, opts: { reload?: boolean } = {}): Promi
   if (flipped) tell($, JOIN_ROW)
   // After the join row: the code row (once per room) follows it.
   await syncCodeTools($, { reload: opts.reload === true })
+  // The offer tools follow this session's switch and the host's (guestoffer.ts).
+  await syncGuestOfferTools($, { reload: opts.reload === true })
   if (first) await loadTail($)
 }
 
@@ -294,6 +297,7 @@ async function loadTail($: $T): Promise<void> {
 export async function guestEnded($: $T, opts: { reload?: boolean } = {}): Promise<void> {
   await disposeTools($, opts.reload === true)
   await syncCodeTools($, { end: true, reload: opts.reload === true })
+  await syncGuestOfferTools($, { end: true, reload: opts.reload === true })
   let flipped = false
   await setRoom($, r => {
     flipped = false

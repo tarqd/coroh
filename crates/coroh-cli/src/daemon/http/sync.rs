@@ -95,7 +95,7 @@ pub(super) async fn sync_grant(d: &Daemon, body: Value) -> Reply {
 }
 
 /// `framed=1` or `framed=0` in a query (absent: 0).
-fn framed_flag(v: &str) -> std::result::Result<bool, Resp> {
+pub(super) fn framed_flag(v: &str) -> std::result::Result<bool, Resp> {
     match v {
         "1" => Ok(true),
         "0" => Ok(false),
@@ -221,7 +221,7 @@ fn clone_failure(f: CloneFailure) -> Resp {
 }
 
 /// A copy's `data_dir`: absolute, with no `.` or `..` part.
-fn data_dir_ok(p: &str) -> bool {
+pub(super) fn data_dir_ok(p: &str) -> bool {
     let path = Path::new(p);
     path.is_absolute()
         && p.split('/').all(|part| part != "." && part != "..")

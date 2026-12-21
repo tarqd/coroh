@@ -59,8 +59,8 @@
 //! `commits` for as long as it is being sent. The guest leaving the room
 //! (kicked, gone) and the room ending (stop, lease) reset it the same way.
 //! A `Pack`'s bytes come from the server's [`Body`] (a blocking pack build
-//! on the other end of a channel bounded in bytes, [`sync::BODY_CHUNKS`] pieces
-//! of at most [`sync::BODY_CHUNK`]): dropping the body sets the build's
+//! on the other end of a channel bounded in bytes, [`crate::body::BODY_CHUNKS`] pieces
+//! of at most [`crate::body::BODY_CHUNK`]): dropping the body sets the build's
 //! interrupt flag and makes its next write fail, so revoke, kick and stop
 //! never wait on it. Every write to the guest has [`HostSetup::sync_idle`]
 //! ([`coroh_proto::sync::IDLE`] outside tests) without a byte moving, and the guest must
@@ -79,6 +79,14 @@
 //! answers a host action: a stop is in force (and its cuts begun) by the
 //! time its caller hears back, and [`FwdShared::listed`] already shows the
 //! new list.
+//!
+//! **PUSH streams** (offers back, protocol v11) arrive the same way
+//! ([`HostEndpoint::accept_push`]) as [`LoopIn::Push`]; the room loop lets
+//! one in only from the instance whose offer the room is taking, while it
+//! takes offers, one at a time in the room, and the room's
+//! [`PushServer`] (the daemon) takes the pack; `push.rs` has the checks,
+//! the bounds and the cuts. The room loop publishes whether it takes offers
+//! and which entry it is taking on a fourth watch channel for them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -86,7 +94,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use coroh_net::{FwdStream, HostEndpoint, NetOptions, SyncStream};
+use coroh_net::{FwdStream, HostEndpoint, NetOptions, PushStream, SyncStream};
 use coroh_proto::{CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, Member, RoomKind, Seq, SessionInfo, SessionStatus};
 use coroh_room::{
     Effect, HostAction, HostActionError, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, RowDraft, RowsError,
@@ -101,12 +109,15 @@ use crate::{HostArgs, identity, keyfile, lineio};
 mod client;
 mod forward;
 mod net;
+mod push;
 mod sync;
 
 use client::line_loop;
 use forward::{FwdCtx, FwdRate, fwd_accept_loop, let_fwd_in};
 pub(crate) use forward::{Family, FwdLimits, FwdNotify, FwdShared, connect_to, loopback, probe_loopback};
 use net::{GuestQueue, GuestSlot, accept_loop, close_slot};
+pub(crate) use push::{PushAnswer, PushBody, PushFail, PushLimits, PushServer, PushTake};
+use push::{OfferWatch, let_push_in, push_accept_loop};
 pub(crate) use sync::{Answer, Body, BodyWriter, SYNC_MIN_RATE, SyncAnswer, SyncServer};
 use sync::{SyncLimits, SyncRate, let_sync_in, sync_accept_loop};
 
@@ -179,6 +190,10 @@ pub(crate) enum LoopIn {
     /// it through to the task that serves it or refuse it, before its
     /// request is read (`forward.rs`).
     Fwd(FwdStream),
+    /// A PUSH stream a guest opened (kind byte read, nothing else): let it
+    /// through to the task that serves it or refuse it, before its head is
+    /// read (`push.rs`).
+    Push(PushStream),
 }
 
 /// The room's state, read inside the room loop.
@@ -234,6 +249,12 @@ pub(crate) struct HostSetup {
     /// Told of each forwarded connection that opens (the host daemon's
     /// activity notice); `None`: nobody is.
     pub fwd_notify: Option<FwdNotify>,
+    /// What takes the offered packs the room lets through (`None`: every
+    /// PUSH stream is refused unread).
+    pub push_server: Option<Arc<dyn PushServer>>,
+    /// The time bounds of a PUSH stream ([`PushLimits::DEFAULT`] outside
+    /// tests).
+    pub push_limits: PushLimits,
 }
 
 /// A running room: its loops and endpoint.
@@ -326,6 +347,8 @@ pub async fn run(a: HostArgs) -> Result<()> {
         sync_min_rate: SYNC_MIN_RATE,
         fwd_limits: FwdLimits::DEFAULT,
         fwd_notify: None,
+        push_server: None,
+        push_limits: PushLimits::DEFAULT,
     })
     .await?;
     let ticket = &handle.ticket;
@@ -369,6 +392,8 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         sync_min_rate,
         fwd_limits,
         fwd_notify,
+        push_server,
+        push_limits,
     } = setup;
 
     let endpoint = Arc::new(
@@ -423,11 +448,17 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
             min_rate: sync_min_rate,
         },
         fwd: FwdCtx { shared: fwd.clone(), rate: FwdRate::default(), limits: fwd_limits, notify: fwd_notify },
+        offers: watch::channel(OfferWatch::default()).0,
+        push_server,
+        push_limits,
+        push_open: Arc::default(),
+        loop_tx: loop_tx.clone(),
     };
     let tasks = vec![
         tokio::spawn(accept_loop(endpoint.clone(), loop_tx.clone(), guest_queue_bytes)),
         tokio::spawn(sync_accept_loop(endpoint.clone(), loop_tx.clone())),
         tokio::spawn(fwd_accept_loop(endpoint.clone(), loop_tx.clone())),
+        tokio::spawn(push_accept_loop(endpoint.clone(), loop_tx.clone())),
         tokio::spawn(room_loop(room, loop_rx, ctx)),
     ];
 
@@ -478,6 +509,15 @@ struct Ctx {
     sync_server: Option<Arc<dyn SyncServer>>,
     sync_limits: SyncLimits,
     fwd: FwdCtx,
+    /// Whether the room takes offers and the entry it is taking, published
+    /// the same way: a PUSH stream ends when its entry is no longer that.
+    offers: watch::Sender<OfferWatch>,
+    push_server: Option<Arc<dyn PushServer>>,
+    push_limits: PushLimits,
+    /// The room's one PUSH stream is being served.
+    push_open: Arc<std::sync::atomic::AtomicBool>,
+    /// Into this loop (a PUSH stream settles its take through it).
+    loop_tx: mpsc::UnboundedSender<LoopIn>,
 }
 
 async fn room_loop(mut room: Room, mut rx: mpsc::UnboundedReceiver<LoopIn>, mut ctx: Ctx) {
@@ -513,6 +553,8 @@ fn publish(room: &Room, ctx: &Ctx) {
         }
         changed
     });
+    let offers = OfferWatch::of(room);
+    ctx.offers.send_if_modified(|o| std::mem::replace(o, offers) != offers);
 }
 
 /// One input to the room loop.
@@ -595,6 +637,10 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
         }
         LoopIn::Sync(stream) => return let_sync_in(room, stream, ctx),
         LoopIn::Fwd(stream) => return let_fwd_in(room, stream, ctx),
+        LoopIn::Push(stream) => {
+            let_push_in(room, stream, ctx);
+            return;
+        }
     };
     apply(room, input, ctx);
 }

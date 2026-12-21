@@ -68,13 +68,24 @@ struct State {
     ticks: u32,
 }
 
+/// What a walk that passed found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Walked {
+    /// Commits the pack carries that the repository did not have (the
+    /// snapshot, when one came, included). A pack built against a base may
+    /// also carry the base commit itself; it is not counted.
+    pub(crate) commits: u32,
+    /// Whether the pack carries the tip and the repository did not have it.
+    pub(crate) carries_tip: bool,
+}
+
 fn refuse<T>(r: Rejection) -> Result<T, IngestError> {
     Err(IngestError::Refused(r))
 }
 
 impl Walker<'_> {
     /// Walk from `tip` (and `wip`, whose only parent must be `tip`).
-    pub(crate) fn run(&self, tip: ObjectId, wip: Option<ObjectId>) -> Result<(), IngestError> {
+    pub(crate) fn run(&self, tip: ObjectId, wip: Option<ObjectId>) -> Result<Walked, IngestError> {
         let mut st = State {
             reached: HashSet::new(),
             commits: HashSet::new(),
@@ -112,7 +123,11 @@ impl Walker<'_> {
         for id in std::iter::once(tip).chain(wip) {
             self.enqueue(&mut st, &mut stack, id)?;
         }
+        let mut carried_commits = 0u32;
         while let Some(id) = stack.pop() {
+            if self.real_kind(id).is_none() {
+                carried_commits = carried_commits.saturating_add(1);
+            }
             self.tick(&mut st)?;
             let obj = self.quarantine_object(id)?;
             if obj.0 != Kind::Commit {
@@ -138,7 +153,10 @@ impl Walker<'_> {
         {
             return refuse(Rejection::Unreferenced);
         }
-        Ok(())
+        Ok(Walked {
+            commits: carried_commits,
+            carries_tip: self.carried(tip) && self.real_kind(tip).is_none(),
+        })
     }
 
     /// Push `id` unless it was seen already. A commit the pack does not

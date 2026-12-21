@@ -8,7 +8,10 @@ the same way, with its desktop checklist
 ([phase3-desktop-checklist.md](phase3-desktop-checklist.md)) still to do;
 Phase 4 built and tested the same way (loopback, one Mac), with its hand
 checklist ([phase4-desktop-checklist.md](phase4-desktop-checklist.md)) still
-to do.
+to do; the guest with no folder and offering work back (protocol v11) built
+the same way, their hand steps in
+[phase5-desktop-checklist.md](phase5-desktop-checklist.md) and
+[phase3-desktop-checklist.md](phase3-desktop-checklist.md) still to do.
 Claims about the Claude Code mod API came from reading the
 generated types for 2.1.353; the ones the design depends on were checked by
 the [Phase 0](#phase-0-probes) probes.
@@ -163,10 +166,8 @@ the copy keeps the files the engine loads off disk, so the design does not
 depend on what the engine does with them (see "The guest with no folder"
 below).
 
-**Deferred**, with no trace on the wire or in the UI:
-
-- **Offering work back.** A guest offering its branch to the host as a ref
-  (it would need a later protocol version). It stays under "Later" below.
+Deferred from Phase 3 and built later: **offering work back** (protocol
+v11; see "Offering work back" below).
 
 Not verified: the desktop app, Linux, a relay (see the checklist and
 `DESIGN.md` §14).
@@ -246,15 +247,57 @@ host's history. Decisions taken:
     half-made staging folders.
 13. `/coroh worktree` from a copy is refused.
 
+## Offering work back (built, protocol v11)
+
+A guest's commits reach the host's repository on request, as one ref under
+`refs/coroh/`; coroh merges and checks out nothing. Details in `DESIGN.md`
+(§7 wire v11, §9 results and where the code departs from this plan, §10
+security, §13 tests) and `plugin/coroh/README.md`. Decisions taken:
+
+1. A new protocol version, v11: two guest frames, three host frames and a
+   PUSH stream kind (`3`); `Hello` and `Denied` do not move.
+2. The guest still opens every stream: the host asks for a taken offer on
+   the control stream and accepts a PUSH stream only while it holds that
+   take for that exact peer, decided before a byte is read.
+3. No haves and no host-chosen ids: the host names only the guest's own
+   offer number, and the pack was fixed at offer time.
+4. An offer needs a base, the host commit the guest's fetch or copy brought;
+   refused when nothing is new, past 1000 commits, with a root commit, or
+   past 200,000 objects.
+5. Host consent: one person-only room switch (two presses, or `/coroh
+   take` twice), the share's key, a room where the host admits every guest;
+   then the host's Claude may list, take and drop offers by tool calls.
+6. Guest consent: one person-only switch (`/coroh offer` twice), the join's
+   key and a join the host person pressed; then the guest's Claude may
+   offer by a tool call.
+7. Commits go as they are; nothing is checked for secrets; the guest is
+   told so and shown a count of project-setting paths.
+8. The host is told, inside the take frame: the changed project settings,
+   that the commits are a guest's data, that nothing was merged or checked
+   out.
+9. An offer carries no text: ids and a count. Guests' names, subjects and
+   paths reach the host's model only inside `<coroh-offer>` blocks the
+   daemon builds; ref names come only from the daemon's own values.
+10. Results of the offer tools are never sent to guests, even with tool
+    results shared.
+11. Taken refs stay until the host drops them, also after the room ends; a
+    failed take keeps nothing.
+12. Caps: 256 MiB and 200,000 objects a pack, 1000 commits an offer, 1 GiB a
+    room, 4 open offers a guest, 16 a room, 32 taken, 3 take attempts, one
+    take at a time, a rate per identity, and time bounds on the stream.
+13. One refusal code to the guest for every failed pack, so the guest learns
+    nothing of the host's objects.
+14. The source on the guest is the join's repository, else this room's
+    coroh copy, never both; a model's id selects only a commit.
+15. No ref on the guest for an offer.
+16. Stream budget 41 (one more for PUSH); the window invariant still holds.
+17. Verbs: `/coroh offer` (guest), `/coroh take` (host).
+
 ## Later
 
 - The socket writer: connecting a Claude session to a remote sender over
   iroh, using the parked `ClaudeSocket` adapter. Needs session discovery
   for a Claude that coroh did not launch.
-- Sending work back: a guest's branch offered to the host as a ref, fetched
-  with approval (deferred from Phase 3; needs its own review, since the host
-  would ingest a guest's pack, and a decision on whether accepting needs the
-  share's key).
 - "Ask the session": a question answered by a fork on the host's model. It
   sees the host's whole context and costs the host, so it needs its own
   gate.

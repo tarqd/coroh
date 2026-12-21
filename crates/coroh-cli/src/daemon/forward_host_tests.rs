@@ -41,10 +41,14 @@ async fn role(join_code: bool, allow: HashSet<IdentityId>, kind: RoomKind) -> (A
         sync_min_rate: host::SYNC_MIN_RATE,
         fwd_limits: FwdLimits::DEFAULT,
         fwd_notify: Some(notifier(feed.clone())),
+        push_server: None,
+        push_limits: crate::host::PushLimits::DEFAULT,
     })
     .await
     .unwrap();
-    let code = (Code::Unavailable(coroh_git::Unavailable::NoRepo), Some("k".repeat(32)));
+    let unavailable = Code::Unavailable(coroh_git::Unavailable::NoRepo);
+    let offers = crate::daemon::offer_host::OfferHost::new(Default::default(), feed.clone(), unavailable.clone());
+    let code = (unavailable, Some("k".repeat(32)), offers);
     let r = host_role::attach(feed.clone(), handle, (identity, "hana".into()), None, code, || {}).await.unwrap();
     (feed, r)
 }
@@ -100,7 +104,7 @@ async fn a_room_that_does_not_admit_every_guest_refuses_a_port() {
 /// the ones before ports existed.
 #[test]
 fn texts() {
-    let admitted = |code, ports: &[u16]| Exposure::Admitted { code, ports: ports.to_vec() }.text();
+    let admitted = |code, ports: &[u16]| Exposure::Admitted { code, ports: ports.to_vec(), offers: false }.text();
     assert_eq!(admitted(false, &[]), ADMITTED);
     assert_eq!(admitted(true, &[]), ADMITTED_CODE);
     assert_eq!(
@@ -120,7 +124,16 @@ fn texts() {
         "guests can reach your local ports 3000, 5173 as if they were on this machine"
     );
     assert_eq!(Exposure::Ports(vec![1]).code(), "ports");
-    assert_eq!(Exposure::Admitted { code: false, ports: vec![1] }.code(), "admitted");
+    assert_eq!(Exposure::Admitted { code: false, ports: vec![1], offers: false }.code(), "admitted");
+    assert_eq!(
+        Exposure::Admitted { code: true, ports: vec![], offers: true }.text(),
+        "a guest was let in: they can read this conversation since you started sharing, and the code you share, and may offer you commits"
+    );
+    assert_eq!(Exposure::Offers.code(), "offers");
+    assert_eq!(
+        Exposure::Offers.text(),
+        "guests can offer commits; taking an offer copies them into this repository under refs/coroh/, nothing more"
+    );
     assert!(Refused::TooMany.message().contains(&coroh_proto::forward::PORTS_MAX.to_string()));
     assert_eq!(PORT_MIN, 1024);
 }

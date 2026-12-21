@@ -35,6 +35,31 @@ pub const SUMMARY_PATHS: usize = 100;
 pub const SUMMARY_SETTINGS: usize = 50;
 /// Most distinct paths counted (the counts say "at least" past it).
 const DISTINCT_MAX: usize = 100_000;
+/// Most local branches an offered commit is looked for on.
+const BRANCHES_LOOKED_AT: usize = 256;
+
+/// The commits reachable from `tip` and not from `base` in `repo`, with
+/// [`Repo::offer_plan`]'s refusals for the walk.
+fn count_offer(repo: &gix::Repository, tip: ObjectId, base: ObjectId, interrupt: &AtomicBool) -> Result<u32, OfferRefusal> {
+    let mut commits = 0u32;
+    for info in repo.rev_walk([tip]).with_hidden([base]).all().map_err(Error::git)? {
+        if interrupt.load(Ordering::Relaxed) {
+            return Err(OfferRefusal::Interrupted);
+        }
+        let info = info.map_err(Error::git)?;
+        if info.parent_ids.is_empty() {
+            return Err(OfferRefusal::Unrelated);
+        }
+        commits += 1;
+        if commits > limits::OFFER_COMMITS {
+            return Err(OfferRefusal::TooMany);
+        }
+    }
+    if commits == 0 {
+        return Err(OfferRefusal::NothingNew);
+    }
+    Ok(commits)
+}
 
 /// Most bytes of names read and paths built while reading changed paths.
 /// A tree's entries count their names; each changed path counts its length
@@ -146,7 +171,161 @@ fn is_hfs_ignorable(c: char) -> bool {
         '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
+/// What an offer of a commit would send (guest side): counted before the
+/// offer is made, and again when the host asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OfferPlan {
+    /// Commits reachable from the tip and not from the base.
+    pub commits: u32,
+    /// Objects in the pack those commits make.
+    pub objects: u32,
+    /// Distinct project-settings paths those commits change (a count only).
+    pub settings: usize,
+}
+
+/// Why a commit can't be offered. Fixed codes; none carries repository
+/// text.
+#[derive(Debug, thiserror::Error)]
+pub enum OfferRefusal {
+    /// The tip is not a commit in this repository.
+    #[error("that is not a commit here")]
+    BadCommit,
+    /// The base (the host's commit this builds on) is not a commit here.
+    #[error("the host's commit is not here")]
+    NoBase,
+    /// The tip is the base, or behind it: nothing to send.
+    #[error("nothing new to offer")]
+    NothingNew,
+    /// More than [`limits::OFFER_COMMITS`] commits to send.
+    #[error("too many commits")]
+    TooMany,
+    /// A commit to send has no parent: the tip's history does not build on
+    /// the host's.
+    #[error("unrelated history")]
+    Unrelated,
+    /// The tip is neither HEAD nor on a local branch (a stash, a commit no
+    /// branch holds any more): only work on a branch is offered.
+    #[error("not on a branch")]
+    NotOnBranch,
+    /// The pack would hold more than [`limits::OFFER_PACK_OBJECTS`] objects.
+    #[error("too big")]
+    TooBig,
+    /// The interrupt flag was set.
+    #[error("interrupted")]
+    Interrupted,
+    /// Something failed on this side (the repository changed shape, a read
+    /// failed).
+    #[error(transparent)]
+    Local(Error),
+}
+
+impl OfferRefusal {
+    /// The fixed code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            OfferRefusal::BadCommit => "bad_commit",
+            OfferRefusal::NoBase => "no_base",
+            OfferRefusal::NothingNew => "nothing_new",
+            OfferRefusal::TooMany => "too_many",
+            OfferRefusal::Unrelated => "unrelated",
+            OfferRefusal::NotOnBranch => "not_on_branch",
+            OfferRefusal::TooBig => "too_big",
+            OfferRefusal::Interrupted => "interrupted",
+            OfferRefusal::Local(Error::Unavailable(u)) => u.code(),
+            OfferRefusal::Local(_) => "local",
+        }
+    }
+}
+
+impl From<Error> for OfferRefusal {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Interrupted => OfferRefusal::Interrupted,
+            Error::TooBig => OfferRefusal::TooBig,
+            e => OfferRefusal::Local(e),
+        }
+    }
+}
+
 impl Repo {
+    /// What offering `tip` to a host that has `base` would send: the commits
+    /// reachable from `tip` and not from `base`, at most
+    /// [`limits::OFFER_COMMITS`] (past it [`OfferRefusal::TooMany`]), none
+    /// of them a root commit ([`OfferRefusal::Unrelated`]), at least one
+    /// ([`OfferRefusal::NothingNew`]), and a pack of at most
+    /// [`limits::OFFER_PACK_OBJECTS`] objects ([`OfferRefusal::TooBig`];
+    /// never thin). The tip must be HEAD or on a local branch
+    /// ([`OfferRefusal::NotOnBranch`]: never a stash or a commit no branch
+    /// holds). Reads only.
+    pub fn offer_plan(&self, tip: ObjectId, base: ObjectId, interrupt: &AtomicBool) -> Result<OfferPlan, OfferRefusal> {
+        if let Some(u) = self.history_unavailable() {
+            return Err(OfferRefusal::Local(Error::Unavailable(u)));
+        }
+        if !self.has_commit(tip) {
+            return Err(OfferRefusal::BadCommit);
+        }
+        if !self.has_commit(base) {
+            return Err(OfferRefusal::NoBase);
+        }
+        if !self.on_a_branch(tip)? {
+            return Err(OfferRefusal::NotOnBranch);
+        }
+        let commits = count_offer(&self.local(), tip, base, interrupt)?;
+        let objects = self.build_pack(&[tip], &[base], interrupt)?.objects();
+        if objects > limits::OFFER_PACK_OBJECTS {
+            return Err(OfferRefusal::TooBig);
+        }
+        let settings = self.fetch_summary(&[tip], &[base], interrupt)?.settings_total;
+        Ok(OfferPlan { commits, objects, settings })
+    }
+
+    /// The host's side of [`Repo::offer_plan`]'s count, on a pack still in
+    /// quarantine (its objects seen together with this repository's): the
+    /// commits reachable from the pack's tip and not from `base`, with the
+    /// same refusals (no base here, a root commit among them, past
+    /// [`limits::OFFER_COMMITS`], none). An honest guest counted exactly
+    /// this on its side, so a different count is not what was offered.
+    pub fn offer_count(&self, q: &crate::Quarantined, base: ObjectId, interrupt: &AtomicBool) -> Result<u32, OfferRefusal> {
+        if !self.has_commit(base) {
+            return Err(OfferRefusal::NoBase);
+        }
+        let mut repo = self.local();
+        repo.objects = q.objects_with(self.common_dir()).map_err(|e| OfferRefusal::Local(Error::Io(e)))?;
+        count_offer(&repo, q.tip(), base, interrupt)
+    }
+
+    /// Whether `tip` is HEAD or an ancestor of it, or of a local branch's
+    /// tip (at most [`BRANCHES_LOOKED_AT`] branches).
+    fn on_a_branch(&self, tip: ObjectId) -> Result<bool, OfferRefusal> {
+        let repo = self.local();
+        let mut tips = Vec::new();
+        if let Some(head) = self.head()? {
+            tips.push(head);
+        }
+        let platform = repo.references().map_err(Error::git)?;
+        for r in platform.local_branches().map_err(Error::git)? {
+            if tips.len() > BRANCHES_LOOKED_AT {
+                break;
+            }
+            let Ok(mut r) = r else { continue };
+            if let Ok(id) = r.peel_to_id() {
+                tips.push(id.detach());
+            }
+        }
+        if tips.contains(&tip) {
+            return Ok(true);
+        }
+        let cache = repo.commit_graph_if_enabled().map_err(Error::git)?;
+        let mut graph = repo.revision_graph(cache.as_ref());
+        for t in tips {
+            if repo.merge_base_with_graph(tip, t, &mut graph).map_err(Error::git)?.is_some_and(|b| b.detach() == tip) {
+                return Ok(true);
+            }
+            graph.clear();
+        }
+        Ok(false)
+    }
+
     /// The `haves` a fetch for `room` names: the room's last fetched host
     /// commit, HEAD, then local branch tips, each a commit here, at most
     /// [`limits::HAVES`], no repeats. Only commits this repository has in

@@ -385,6 +385,20 @@ pub fn look(l: &CloneLayout) -> Result<Look, CloneError> {
     }
 }
 
+/// Open this room's finished copy at `l`, to read from (a guest offering
+/// work made in it): `None` when no copy made for this room is there.
+/// Opened with the copy's own configuration only ([`Scope::Isolated`]).
+/// The place is checked as [`look`] checks it.
+pub fn open_copy(l: &CloneLayout) -> Result<Option<(Repo, Marker)>, CloneError> {
+    match look(l)? {
+        Look::Made(m) => {
+            let repo = open_checkout(&l.path, Scope::Isolated).map_err(|u| CloneError::Io(io::Error::other(u.code())))?;
+            Ok(Some((repo, m)))
+        }
+        Look::Free | Look::Foreign => Ok(None),
+    }
+}
+
 /// What [`begin`] found.
 #[derive(Debug)]
 pub enum Begun {

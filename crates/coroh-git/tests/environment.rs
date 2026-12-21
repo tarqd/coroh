@@ -1,11 +1,13 @@
 //! `open` against the process environment: `GIT_*` variables have no
 //! effect, the user's own git configuration (found through `HOME` and
 //! `XDG_CONFIG_HOME`) does. This changes the process environment, so it is
-//! its own test binary with a single test.
+//! its own test binary with a single test. A take of a guest's offer, with
+//! the user's configuration naming a filter for every file and the
+//! repository's hooks all set, runs neither.
 
 use std::path::Path;
 
-use coroh_git::{Refusal, State, Unavailable, open};
+use coroh_git::{IngestLimits, PeerId, Refusal, RoomId, State, Unavailable, open};
 use gix::object::tree::EntryKind;
 use gix::refs::transaction::PreviousValue;
 
@@ -172,4 +174,52 @@ fn environment_overrides_are_ignored_and_user_config_is_honoured() {
         open(&root, None).unwrap().uncommitted_refusal().unwrap(),
         Some(Refusal::Filters)
     );
+
+    // A take runs no hook and no filter: the user's configuration names a
+    // filter for every file, and every hook the repository could run would
+    // leave a marker.
+    let marker = base.join("ran");
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[filter \"mark\"]\n\tclean = touch '{m}'\n\tsmudge = touch '{m}'\n\tprocess = touch '{m}'\n",
+            m = marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(xdg.join("git/attributes"), "* filter=mark\n").unwrap();
+    let hooks = root.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in [
+        "pre-commit",
+        "post-commit",
+        "post-checkout",
+        "post-merge",
+        "post-receive",
+        "post-update",
+        "reference-transaction",
+        "pre-auto-gc",
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = hooks.join(hook);
+        std::fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sender = base.join("sender");
+    fixture_repo(&sender, &[("offered.txt", "offered\n")]);
+    let from = open(&sender, None).unwrap();
+    let tip = from.head().unwrap().unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut pack = Vec::new();
+    from.build_pack(&[tip], &[], &stop).unwrap().write_to(&mut pack, &stop).unwrap();
+    let host = open(&root, None).unwrap();
+    let q = host
+        .ingest(&mut &pack[..], tip, None, &IngestLimits::default(), &stop)
+        .unwrap();
+    let room = RoomId::parse("0123456789abcdef").unwrap();
+    let guest = PeerId::parse("fedcba9876543210").unwrap();
+    host.set_offer_ref(&room, &guest, 1, q).unwrap();
+    assert_eq!(host.offer_ref(&room, &guest, 1).unwrap(), Some(tip));
+    assert!(!root.join("offered.txt").exists());
+    assert!(!marker.exists(), "a hook or filter ran during a take");
 }

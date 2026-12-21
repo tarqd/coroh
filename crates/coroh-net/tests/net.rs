@@ -346,7 +346,7 @@ async fn extra_bidi_stream_is_refused() {
 async fn many_extra_streams_are_refused_while_control_flows() {
     let host = HostEndpoint::bind(local()).await.unwrap();
     let (mut guest, mut hc) = connected(&host, "mallory").await;
-    for i in (0..=255u8).filter(|k| ![STREAM_SYNC, STREAM_FORWARD].contains(k)) {
+    for i in (0..=255u8).filter(|k| ![STREAM_SYNC, STREAM_FORWARD, coroh_net::STREAM_PUSH].contains(k)) {
         // Far more than MAX_BIDI_STREAMS in total: each refusal gives the
         // stream credit back. Every kind but SYNC and FORWARD is refused.
         let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
@@ -368,7 +368,7 @@ async fn silent_stream_is_refused_after_the_timeout_without_holding_up_others() 
     // `silent` never sends a byte, `loud` makes the host see both.
     let (mut silent_tx, mut silent_rx) = timed(guest.conn.open_bi()).await.unwrap();
     let (mut loud_tx, mut loud_rx) = timed(guest.conn.open_bi()).await.unwrap();
-    loud_tx.write_all(&[3]).await.unwrap();
+    loud_tx.write_all(&[4]).await.unwrap();
     assert_refused(&mut loud_tx, &mut loud_rx).await;
 
     // While the silent stream waits out its timeout: this guest's control
@@ -407,8 +407,8 @@ async fn uni_streams_are_never_accepted() {
 async fn host_holds_at_most_max_bidi_streams() {
     // Control 1 + SYNC 1 + a connection's forward streams + slack for
     // streams being refused.
-    assert_eq!(MAX_BIDI_STREAMS, 40);
-    assert_eq!(MAX_BIDI_STREAMS as usize, 2 + FWD_STREAMS_PER_CONN + 6);
+    assert_eq!(MAX_BIDI_STREAMS, 41);
+    assert_eq!(MAX_BIDI_STREAMS as usize, 3 + FWD_STREAMS_PER_CONN + 6);
     let host = HostEndpoint::bind(local()).await.unwrap();
     let (mut guest, mut hc) = connected(&host, "mallory").await;
     // The control stream plus MAX_BIDI_STREAMS - 1 extras use up the credit.
@@ -676,18 +676,18 @@ async fn forward_stream_is_handed_over_unread_past_the_kind_byte() {
     host.close().await;
 }
 
-/// Kind 3 (no stream kind yet) is still refused unread, before and after
+/// Kind 4 (no stream kind yet) is still refused unread, before and after
 /// forward streams are open.
 #[tokio::test]
-async fn kind_three_is_still_refused() {
+async fn kind_four_is_still_refused() {
     let host = HostEndpoint::bind(local()).await.unwrap();
     let (mut guest, mut hc) = connected(&host, "mallory").await;
     let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
-    send.write_all(&[3, 0xb8, 0x17]).await.unwrap();
+    send.write_all(&[4, 0xb8, 0x17]).await.unwrap();
     assert_refused(&mut send, &mut recv).await;
     let (_g, _h) = held_fwds(&host, &guest, 2).await;
     let (mut send, mut recv) = timed(guest.conn.open_bi()).await.unwrap();
-    send.write_all(&[3]).await.unwrap();
+    send.write_all(&[4]).await.unwrap();
     assert_refused(&mut send, &mut recv).await;
     assert!(tokio::time::timeout(Duration::from_millis(200), host.accept_fwd()).await.is_err());
     control_flows(&mut guest, &mut hc, 1).await;
@@ -1007,6 +1007,145 @@ async fn stalled_forwards_toward_the_guest_leave_control_and_sync_working() {
     each_filled_to_its_window(&filled);
     control_and_sync_still_work(&host, &mut guest, &mut hc).await;
     drop((filled, recvs, guest_side));
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+// ---------------------------------------------------------------- PUSH streams
+
+/// A PUSH stream reaches `accept_push` with its peer's id and every byte
+/// after the kind byte still unread; a clean finish of the host's side is
+/// what the guest's `ended` reports as success.
+#[tokio::test]
+async fn push_stream_is_handed_over_unread_past_the_kind_byte() {
+    use coroh_net::{STREAM_PUSH, open_push};
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+    let head = coroh_proto::PushHead { n: 3, objects: 2 };
+    let mut call = timed(open_push(&guest.conn, &head)).await.unwrap();
+    timed(call.write(b"PACK")).await.unwrap();
+    call.finish().unwrap();
+    let s = timed(host.accept_push()).await.unwrap();
+    assert_eq!(s.peer, guest.me);
+    assert_eq!(format!("{s:?}"), format!("PushStream {{ peer: {:?}, .. }}", guest.me));
+    let (mut send, mut recv) = s.release();
+    let got = timed(coroh_proto::codec::read_frame::<coroh_proto::PushHead, _>(&mut recv)).await.unwrap();
+    assert_eq!(got, Some(head), "the dispatcher read only the kind byte");
+    assert_eq!(timed(recv.read_to_end(64)).await.unwrap(), b"PACK");
+    send.finish().unwrap();
+    assert_eq!(timed(call.ended()).await, Ok(()));
+    // The raw kind byte is 3.
+    let (mut raw, _r) = timed(guest.conn.open_bi()).await.unwrap();
+    raw.write_all(&[STREAM_PUSH]).await.unwrap();
+    assert_eq!(timed(host.accept_push()).await.unwrap().peer, guest.me);
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// One PUSH stream per connection while the host holds it; another guest
+/// has its own slot; once it is dropped, the next one is handed over.
+#[tokio::test]
+async fn a_second_push_stream_is_busy_while_the_first_is_held() {
+    use coroh_net::STREAM_PUSH;
+    use coroh_proto::offer::PUSH_BUSY;
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+    let (mut a_send, _a_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    a_send.write_all(&[STREAM_PUSH]).await.unwrap();
+    let held = timed(host.accept_push()).await.unwrap();
+    let (mut b_send, mut b_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    b_send.write_all(&[STREAM_PUSH, 1, 2]).await.unwrap();
+    assert_reset_with(&mut b_send, &mut b_recv, PUSH_BUSY).await;
+    // The SYNC slot is apart.
+    let (mut s_send, _s_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    s_send.write_all(&[STREAM_SYNC]).await.unwrap();
+    let sync = timed(host.accept_sync()).await.unwrap();
+    let (other, _other_hc) = connected(&host, "bob").await;
+    let (mut o_send, _o_recv) = timed(other.conn.open_bi()).await.unwrap();
+    o_send.write_all(&[STREAM_PUSH]).await.unwrap();
+    assert_eq!(timed(host.accept_push()).await.unwrap().peer, other.me);
+    held.refuse(7);
+    let (mut c_send, _c_recv) = timed(guest.conn.open_bi()).await.unwrap();
+    c_send.write_all(&[STREAM_PUSH]).await.unwrap();
+    assert_eq!(timed(host.accept_push()).await.unwrap().peer, guest.me);
+    control_flows(&mut guest, &mut hc, 1).await;
+    drop(sync);
+    other.endpoint.close().await;
+    guest.endpoint.close().await;
+    host.close().await;
+}
+
+/// No one reading `accept_push`: the queue holds PUSH_QUEUE streams, and
+/// the next is refused with PUSH_BUSY.
+#[tokio::test]
+async fn a_full_push_queue_refuses_with_busy() {
+    use coroh_net::{PUSH_QUEUE, STREAM_PUSH};
+    use coroh_proto::offer::PUSH_BUSY;
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let mut guests = Vec::new();
+    for i in 0..=PUSH_QUEUE {
+        let (g, hc) = connected(&host, &format!("g{i}")).await;
+        let (mut send, recv) = timed(g.conn.open_bi()).await.unwrap();
+        send.write_all(&[STREAM_PUSH]).await.unwrap();
+        let tx = stopped_tx.clone();
+        let me = g.me;
+        tokio::spawn(async move {
+            let code = send.stopped().await;
+            let _ = tx.send((me, code));
+            drop(recv);
+        });
+        guests.push((g, hc));
+    }
+    let (busy, code) = timed(stopped.recv()).await.unwrap();
+    assert_eq!(code.unwrap(), Some(VarInt::from_u32(PUSH_BUSY)));
+    let mut queued = Vec::new();
+    for _ in 0..PUSH_QUEUE {
+        queued.push(timed(host.accept_push()).await.unwrap().peer);
+    }
+    assert!(!queued.contains(&busy));
+    for (g, _) in guests {
+        g.endpoint.close().await;
+    }
+    host.close().await;
+}
+
+/// Every code the host ends a PUSH stream with comes out of `ended` as its
+/// `PushReset`.
+#[tokio::test]
+async fn open_push_maps_reset_codes() {
+    use coroh_net::{PushError, PushReset, open_push};
+    use coroh_proto::offer::*;
+    let host = HostEndpoint::bind(local()).await.unwrap();
+    let (mut guest, mut hc) = connected(&host, "alice").await;
+    let codes = [
+        (STREAM_REFUSED, PushReset::Refused, "refused"),
+        (PUSH_NOT_ASKED, PushReset::NotAsked, "not_asked"),
+        (PUSH_BUSY, PushReset::Busy, "busy"),
+        (PUSH_BAD_REQUEST, PushReset::BadRequest, "bad_request"),
+        (PUSH_TIMEOUT, PushReset::Timeout, "timeout"),
+        (PUSH_REVOKED, PushReset::Revoked, "revoked"),
+        (PUSH_REJECTED, PushReset::Rejected, "rejected"),
+        (99, PushReset::Other(99), "other"),
+    ];
+    for (code, want, name) in codes {
+        assert_eq!(PushReset::from_code(code), want);
+        assert_eq!(want.code(), name);
+        let mut call = timed(open_push(&guest.conn, &coroh_proto::PushHead { n: 1, objects: 0 })).await.unwrap();
+        let s = timed(host.accept_push()).await.unwrap();
+        s.refuse(code);
+        assert_eq!(timed(call.ended()).await, Err(PushError::Reset(want)), "{code}");
+    }
+    // A host that sends bytes is a bad answer.
+    let mut call = timed(open_push(&guest.conn, &coroh_proto::PushHead { n: 1, objects: 0 })).await.unwrap();
+    let mut s = timed(host.accept_push()).await.unwrap();
+    s.send.write_all(b"x").await.unwrap();
+    assert_eq!(timed(call.ended()).await, Err(PushError::BadAnswer));
+    drop(s);
+    control_flows(&mut guest, &mut hc, 1).await;
+    guest.conn.close(0u32.into(), b"bye");
+    assert_eq!(timed(open_push(&guest.conn, &coroh_proto::PushHead { n: 1, objects: 0 })).await.err(), Some(PushError::Closed));
     guest.endpoint.close().await;
     host.close().await;
 }

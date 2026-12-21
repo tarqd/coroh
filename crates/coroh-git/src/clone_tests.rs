@@ -1223,3 +1223,32 @@ fn real_git_sees_a_clean_sparse_copy() {
     }
     assert_eq!(git(p, &["status", "--porcelain"]), "");
 }
+
+// ---- 15. offering from the copy ------------------------------------------------------------------
+
+/// `open_copy` opens only this room's finished copy: nothing for a free
+/// place or one holding something else, the copy and its marker for a made
+/// one; and an offer of a commit made in the copy is counted on the
+/// marker's tip and packs.
+#[test]
+fn open_copy_opens_only_this_rooms_copy() {
+    let cx = cx();
+    assert!(open_copy(&cx.layout).unwrap().is_none(), "free");
+    let made = clone_rows(&cx, &[file("a.txt", "a\n")]).unwrap();
+    let (repo, marker) = open_copy(&cx.layout).unwrap().expect("made");
+    assert_eq!(marker.tip, made.tip);
+    assert_eq!(repo.work_tree(), made.path.as_path());
+    // A commit made in the copy.
+    crate::tests::write(&made.path, "b.txt", "b\n");
+    let tip = crate::tests::commit(&made.path, &["b.txt"]);
+    let plan = repo.offer_plan(tip, marker.tip, &AtomicBool::new(false)).unwrap();
+    assert_eq!(plan.commits, 1);
+    let pack = repo.build_pack(&[tip], &[marker.tip], &AtomicBool::new(false)).unwrap();
+    assert_eq!(pack.objects(), plan.objects);
+
+    // Another room's copy at the place: not this room's.
+    let other = self::cx();
+    std::fs::create_dir_all(&other.layout.path).unwrap();
+    std::fs::write(other.layout.path.join("x.txt"), "x\n").unwrap();
+    assert!(open_copy(&other.layout).unwrap().is_none(), "foreign");
+}

@@ -711,7 +711,7 @@ test('share: a row appended while POST /v1/share runs is captured', async ($, on
 const KEPT = {
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-5',
+    shape: 'room-6',
     value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: '/opt/coroh' },
   },
 }
@@ -1123,7 +1123,7 @@ test('health: a feed `ended` does not set stopped, and the status row goes', asy
 })
 
 test('health: the counts survive a reload and go on from there', async ($, on) => {
-  const kept = { ...KEPT, 'coroh.room': { shape: 'room-5', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
+  const kept = { ...KEPT, 'coroh.room': { shape: 'room-6', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
   const w = world(on, {
     state: { ...HOSTING },
     kept,
@@ -1222,6 +1222,23 @@ function cut8k(s: string): string {
     out += ch
   }
   return out
+}
+
+for (const name of ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop']) {
+  test(`tool results on: the result of ${name} is never sent (a guest's offer is for the host alone); its Tool row is`, { options: { tool_results: true } }, async ($, on) => {
+    const w = world(on, { messages: transcript([{ tool_use_id: 'toolu_A', text: 'MARK-OFFER-RESULT <coroh-offer kind="take">', isError: false }]) })
+    await shared($, w)
+    await append($, responseRow(RESP, [{ type: 'tool_use', id: 'toolu_A', name, input: { offer: 3 } }]))
+    await append($, responseRow(NEXT, [text('done')]))
+    await $.session.state({ status: 'idle' })
+    await w.clock.settle()
+    expect(readsAfterOf(w)).toEqual([])
+    expect(w.posted().map(r => [r.kind, r.name ?? null])).toEqual([
+      ['tool', name],
+      ['reply', null],
+    ])
+    expect(w.sent('MARK-OFFER-RESULT')).toBe(false)
+  })
 }
 
 test('tool results on: a session.state change also sends the result (no next row needed)', { options: { tool_results: true } }, async ($, on) => {

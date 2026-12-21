@@ -632,7 +632,7 @@ test('no data folder: CLONE_NO_DATA, and no clone route is called', async ($, on
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const KEPT_ROOM = {
-  shape: 'room-5',
+  shape: 'room-6',
   value: {
     role: 'guest',
     state: 'joined',
