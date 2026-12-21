@@ -216,6 +216,14 @@ export const S: {
    * this name, and only then; it writes back what became of it.
    */
   discarding: { name: string; released?: boolean; code?: string } | undefined
+  /**
+   * The first step of `/coroh clone` (clone.ts): the room it was asked in
+   * (`roomKey()`), the path its ask named, and when (`$.clock`). Only the
+   * person's own run sets it; the next `/coroh clone` from the person in the
+   * same room for the same path, one second to five minutes later, makes the
+   * copy. Any other `/coroh` run and every room boundary drop it.
+   */
+  pendingClone: { room: string; path: string; at: number } | undefined
 } = {
   mode: undefined,
   conn: undefined,
@@ -233,6 +241,7 @@ export const S: {
   pendingMove: undefined,
   pendingDiscard: undefined,
   discarding: undefined,
+  pendingClone: undefined,
 }
 
 /** A fresh share's grant key: 32 random bytes as hex. */
@@ -272,6 +281,7 @@ export function dropPending(): void {
   S.pendingCode = undefined
   S.pendingCodePress = undefined
   S.pendingPort = undefined
+  S.pendingClone = undefined
 }
 
 /**

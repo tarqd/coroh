@@ -541,6 +541,9 @@ fn every_route_needs_the_token() {
         ("POST", "/v1/sync/fetch"),
         ("GET", "/v1/sync/job"),
         ("POST", "/v1/sync/cancel"),
+        ("POST", "/v1/sync/clone"),
+        ("GET", "/v1/sync/clone"),
+        ("POST", "/v1/sync/clone/cancel"),
         ("GET", "/v1/forward/preview?port=3000"),
         ("POST", "/v1/forward"),
         ("POST", "/v1/forward/stop"),
@@ -4931,7 +4934,7 @@ fn guest_daemon_reads_the_hosts_code_by_grant() {
         g.code_state(),
         json!({
             "grant": grant_of(false, false), "host_head": null, "host_branch": null,
-            "fetched": null, "same_repo": null, "repo": "none", "job": null,
+            "fetched": null, "same_repo": null, "repo": "none", "job": null, "clone": null,
         })
     );
     let reads = [
@@ -8317,4 +8320,1080 @@ async fn sigterm_on_the_host_cuts_ports_on_both_machines() {
     assert_eq!((st["ended"]["reason"].clone(), st["ports"].clone()), (json!("host_closed"), json!([])), "{st}");
     tokio::task::block_in_place(|| wait_gone(p.h.pid, T));
     p.stop();
+}
+
+// ---------------------------------------------------------------- NF-2: a guest's copy of the host's code
+//
+// `POST /v1/sync/clone`, `GET /v1/sync/clone` and `POST /v1/sync/clone/cancel`
+// on a guest daemon: the route's refusals in their order, the job in its own
+// slot (never the fetch job's), the cuts, the room's budget.
+
+/// A guest's data folder, `<tmp>/data`, not made until a copy is.
+struct DataDir {
+    _tmp: TempDir,
+    base: PathBuf,
+    data: PathBuf,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        let tmp = TempDir::new().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        DataDir { data: base.join("data"), base, _tmp: tmp }
+    }
+
+    /// Where the copy of the room `room` (16 hex) goes.
+    fn copy(&self, room: &str) -> PathBuf {
+        self.data.join("clone").join(format!("coroh-{}", &room[..8]))
+    }
+
+    /// Every path under the base folder (sorted, relative).
+    fn listing(&self) -> Vec<String> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                let md = std::fs::symlink_metadata(e.path()).unwrap();
+                if md.is_dir() {
+                    walk(base, &e.path(), out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.base, &self.base, &mut out);
+        out.sort();
+        out
+    }
+
+    /// The staging folders left in `<data>/clone`.
+    fn staging(&self) -> Vec<String> {
+        std::fs::read_dir(self.data.join("clone"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".making-"))
+            .collect()
+    }
+}
+
+impl Daemon {
+    /// `POST /v1/sync/clone` with `data`, [`JOIN_KEY`] and `dry`.
+    fn clone_req(&self, data: &Path, dry: bool) -> uds::Response {
+        self.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY, "dry": dry }))
+    }
+
+    /// Start a copy: the job (202, `new: true`).
+    #[track_caller]
+    fn clone_start(&self, data: &Path) -> Value {
+        let r = self.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY }));
+        assert_eq!(r.status, 202, "{}", r.text());
+        assert_eq!(r.json()["new"], true, "{}", r.text());
+        r.json()["clone"].clone()
+    }
+
+    /// The first step: 200 and its answer.
+    #[track_caller]
+    fn clone_dry(&self, data: &Path) -> Value {
+        let r = self.clone_req(data, true);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    }
+
+    /// The copy job once it has finished (waiting in 5 s steps).
+    #[track_caller]
+    fn clone_done(&self) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let v = self.get("/v1/sync/clone?wait=5").json();
+            assert!(v.get("framed").is_none(), "{v}");
+            if v["clone"]["state"] != "running" {
+                return v["clone"].clone();
+            }
+            assert!(Instant::now() < deadline, "the copy did not finish: {v}");
+        }
+    }
+
+    #[track_caller]
+    fn clone_now(&self, data: &Path) -> Value {
+        self.clone_start(data);
+        self.clone_done()
+    }
+
+    /// Wait until the running copy has received some bytes.
+    #[track_caller]
+    fn clone_receiving(&self) {
+        self.wait_state("the copy receiving", |v| v["code"]["clone"]["received"].as_u64().unwrap_or(0) > 0);
+    }
+
+    /// A refused `POST /v1/sync/clone`: status and code.
+    fn clone_refused(&self, body: Value) -> (u16, String) {
+        self.status_code("POST", "/v1/sync/clone", body)
+    }
+}
+
+/// The failure code of a finished copy job.
+#[track_caller]
+fn clone_code(c: &Value) -> String {
+    assert_eq!(c["state"], "failed", "{c}");
+    c["error"]["code"].as_str().unwrap().to_string()
+}
+
+impl Fx {
+    /// A host repository whose last commits add the files Claude Code loads
+    /// by itself, next to ordinary ones: HEAD.
+    fn with_engine_files(&self) -> [u8; 20] {
+        self.commit_file("src/lib.txt", "code\n", "code");
+        self.commit_file(".claude/settings.json", "{\"hooks\":{}}\n", "settings");
+        self.commit_file("CLAUDE.md", "be nice\n", "instructions");
+        self.commit_file("AGENTS.md", "agents\n", "agents");
+        self.commit_file(".mcp.json", "{}\n", "mcp");
+        self.commit_file(".env", "TOKEN=x\n", "env")
+    }
+
+    /// `git` in `dir` with this fixture's home (no user configuration).
+    fn git_at(&self, dir: &Path, args: &[&str]) -> String {
+        self.git_in(dir, args)
+    }
+}
+
+/// A host daemon sharing `fx` (commits granted, and uncommitted work with
+/// `wip`) and a guest daemon of `genv_extra` joined by the host person's
+/// press with [`JOIN_KEY`] and `join`: host env, host, guest env, guest and
+/// the room.
+fn clone_room(fx: &Fx, genv_extra: &[(&'static str, &str)], join: Value, wip: bool) -> (Env, Daemon, Env, Daemon, String) {
+    let henv = Env::named("hana", &[]);
+    let (h, _) = henv.start("h", &[]);
+    let ticket = h.share_repo(&fx.root, None);
+    let room = room_of(&h);
+    h.grant_ok(json!({ "commits": true, "uncommitted": wip }));
+    let genv = Env::named("gus", genv_extra);
+    let mut body = json!({ "join_key": JOIN_KEY });
+    for (k, v) in join.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let g = join_admit_with(&h, &ticket, &genv, "g", body);
+    g.wait_state("commits granted", |v| v["code"]["grant"]["commits"] == true);
+    (henv, h, genv, g, room)
+}
+
+/// A guest daemon of `env` joined to the scripted `host` with `extra` in
+/// its join body (`join_key` [`JOIN_KEY`] unless `extra` names one): asked
+/// to wait first when `pressed` (then let in, as by a press), else let
+/// straight in. The daemon and the host's end, presence sent.
+async fn join_scripted(host: &FakeHost, env: &Env, session: &str, extra: Value, pressed: bool) -> (Daemon, coroh_net::HostConn) {
+    let (g, _) = env.start(session, &[]);
+    let mut body = json!({ "ticket": host.ticket, "no_relay": true, "join_key": JOIN_KEY });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let r = g.post("/v1/join", body);
+    assert_eq!(r.status, 202, "{}", r.text());
+    let mut c = host.accept().await;
+    if pressed {
+        c.tx.send(&HostMsg::Pending { code: "AB12".into(), host_name: "hana".into() }).await.unwrap();
+        tokio::task::block_in_place(|| g.state_is("pending"));
+    }
+    c.tx.send(&host.welcome(&c)).await.unwrap();
+    tokio::task::block_in_place(|| g.state_is("joined"));
+    let me = c.peer;
+    c.tx.send(&HostMsg::Presence(vec![
+        host.member(host.room(), "hana", coroh_proto::Role::Host),
+        host.member(me, "gus", coroh_proto::Role::Guest),
+    ]))
+    .await
+    .unwrap();
+    (g, c)
+}
+
+/// The scripted host grants `grant` with `head`; the guest has seen it.
+async fn scripted_grant(g: &Daemon, c: &mut coroh_net::HostConn, grant: CodeGrant, head: [u8; 20]) {
+    c.tx.send(&HostMsg::Code { grant, head: Some(head), branch: "main".into() }).await.unwrap();
+    let want = grant_of(grant.commits, grant.uncommitted);
+    tokio::task::block_in_place(|| g.wait_state("the grant", |v| v["code"]["grant"] == want));
+}
+
+const COMMITS: CodeGrant = CodeGrant { commits: true, uncommitted: false };
+
+/// The room id a guest of the scripted `host` uses.
+fn scripted_room(host: &FakeHost) -> String {
+    hex::encode(host.room().0)[..16].to_string()
+}
+
+/// [`script_fetches`] with an `Info` answer the test can change.
+async fn script_fetches_live(
+    host: std::sync::Arc<FakeHost>,
+    info: std::sync::Arc<std::sync::Mutex<SyncResp>>,
+    script: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<PackAnswer>>>,
+    seen: tokio::sync::mpsc::UnboundedSender<SyncReq>,
+) {
+    use iroh::endpoint::VarInt;
+    while let Some(s) = host.ep.accept_sync().await {
+        let (info, script, seen) = (info.clone(), script.clone(), seen.clone());
+        tokio::spawn(async move {
+            let (mut send, mut recv) = s.release();
+            let Ok(bytes) = recv.read_to_end(64 * 1024).await else { return };
+            let (req, _) = codec::decode::<SyncReq>(&bytes).unwrap().unwrap();
+            let _ = seen.send(req.clone());
+            if req == SyncReq::Info {
+                let answer = info.lock().unwrap().clone();
+                let _ = send.write_all(&framed_resp(&answer)).await;
+                let _ = send.finish();
+                return;
+            }
+            let Some(a) = script.lock().await.recv().await else { return };
+            match a {
+                PackAnswer::Send(h, body, end) => {
+                    let _ = send.write_all(&framed_resp(&h)).await;
+                    let _ = send.write_all(&body).await;
+                    match end {
+                        None => {
+                            let _ = send.finish();
+                            let _ = send.stopped().await;
+                        }
+                        Some(code) => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            let _ = send.reset(VarInt::from_u32(code));
+                        }
+                    }
+                }
+                PackAnswer::Drip(h, body, every) => {
+                    let _ = send.write_all(&framed_resp(&h)).await;
+                    for b in body {
+                        if send.write_all(&[b]).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(every).await;
+                    }
+                    let _ = send.stopped().await;
+                }
+                PackAnswer::Hang(h, body) => {
+                    let _ = send.write_all(&framed_resp(&h)).await;
+                    let _ = send.write_all(&body).await;
+                    let _ = send.stopped().await;
+                }
+                PackAnswer::Silent => {
+                    let _ = send.stopped().await;
+                }
+            }
+        });
+    }
+}
+
+/// A scripted host's SYNC side: the script's sender, the live `Info`
+/// answer, and the requests seen.
+struct Script {
+    tx: tokio::sync::mpsc::UnboundedSender<PackAnswer>,
+    info: std::sync::Arc<std::sync::Mutex<SyncResp>>,
+    seen: tokio::sync::mpsc::UnboundedReceiver<SyncReq>,
+}
+
+fn serve_script(host: &std::sync::Arc<FakeHost>, info: SyncResp) -> Script {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, seen) = tokio::sync::mpsc::unbounded_channel();
+    let info = std::sync::Arc::new(std::sync::Mutex::new(info));
+    tokio::spawn(script_fetches_live(host.clone(), info.clone(), std::sync::Arc::new(tokio::sync::Mutex::new(rx)), seen_tx));
+    Script { tx, info, seen }
+}
+
+fn no_info() -> SyncResp {
+    SyncResp::Info { head: [0x11; 20], branch: "main".into(), roots: vec![], ancestors: vec![] }
+}
+
+/// A pack of one root commit holding one file: header, bytes, tip.
+fn root_pack(name: &[u8], body: &[u8]) -> (SyncResp, Vec<u8>, coroh_git::ObjectId) {
+    let (p, tip) = coroh_git::testing::one_file("100644", name, body);
+    let pack = p.finish();
+    (pack_header(tip, None, &pack), pack, tip)
+}
+
+/// Every refusal of `POST /v1/sync/clone` that needs no running job, in
+/// the route's order, each leaving the data folder exactly as it was:
+/// `join_key` (wrong, missing, not a string, and a join made without one),
+/// `wrong_state` (still waiting), `rejoin` (let in without a press),
+/// `bad_request` (relative, `..`, `.`, not a string, missing, a bad `dry`),
+/// `not_granted`, `clone_place` (inside a repository, a symbolic link) and
+/// `exists` (a file, an empty folder, another room's copy, a folder with
+/// content). `fetch_running`, `same_repo` and `room_limit` have tests of
+/// their own (they need a job or a kept pack first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_route_refusals_create_nothing() {
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let room = scripted_room(&host);
+    let dd = DataDir::new();
+    let body = |data: &Path| json!({ "data_dir": data, "join_key": JOIN_KEY });
+
+    // A join made without a key: every key is wrong.
+    let kenv = Env::named("kim", &[]);
+    let (k, mut kc) = join_scripted(&host, &kenv, "k", json!({ "join_key": null }), true).await;
+    scripted_grant(&k, &mut kc, COMMITS, [0x22; 20]).await;
+    for key in [json!(JOIN_KEY), Value::Null, json!("")] {
+        let r = k.post("/v1/sync/clone", json!({ "data_dir": dd.data, "join_key": key }));
+        assert_eq!((r.status, r.json()["error"]["code"].clone()), (403, json!("join_key")), "{key}: {}", r.text());
+    }
+
+    // Still waiting for the host: wrong_state (the key is checked first).
+    let env = Env::named("gus", &[]);
+    let (g, _) = env.start("g", &[]);
+    let r = g.post("/v1/join", json!({ "ticket": host.ticket, "no_relay": true, "join_key": JOIN_KEY }));
+    assert_eq!(r.status, 202, "{}", r.text());
+    let mut c = host.accept().await;
+    c.tx.send(&HostMsg::Pending { code: "AB12".into(), host_name: "hana".into() }).await.unwrap();
+    tokio::task::block_in_place(|| g.state_is("pending"));
+    assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": "f".repeat(32) })), (403, "join_key".into()));
+    assert_eq!(g.clone_refused(body(&dd.data)), (409, "wrong_state".into()));
+    c.tx.send(&host.welcome(&c)).await.unwrap();
+    tokio::task::block_in_place(|| g.state_is("joined"));
+
+    // Joined by a press, nothing granted yet.
+    for key in [json!("f".repeat(32)), Value::Null, json!(7)] {
+        assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": key })), (403, "join_key".into()), "{key}");
+    }
+    assert_eq!(g.clone_refused(json!({ "data_dir": dd.data })), (403, "join_key".into()));
+    let rel = dd.data.to_str().unwrap().trim_start_matches('/').to_string();
+    let dotdot = format!("{}/../data", dd.base.join("x").display());
+    let dot = format!("{}/./data", dd.base.display());
+    for bad in [
+        json!({ "data_dir": rel, "join_key": JOIN_KEY }),
+        json!({ "data_dir": dotdot, "join_key": JOIN_KEY }),
+        json!({ "data_dir": dot, "join_key": JOIN_KEY }),
+        json!({ "data_dir": 7, "join_key": JOIN_KEY }),
+        json!({ "data_dir": [], "join_key": JOIN_KEY }),
+        json!({ "join_key": JOIN_KEY }),
+        json!({ "data_dir": dd.data, "join_key": JOIN_KEY, "dry": "yes" }),
+        json!({ "data_dir": dd.data, "join_key": JOIN_KEY, "dry": 1 }),
+    ] {
+        assert_eq!(g.clone_refused(bad.clone()), (400, "bad_request".into()), "{bad}");
+    }
+    assert_eq!(g.clone_refused(body(&dd.data)), (409, "not_granted".into()));
+    c.tx.send(&HostMsg::Code { grant: CodeGrant { commits: false, uncommitted: true }, head: None, branch: String::new() }).await.unwrap();
+    tokio::task::block_in_place(|| g.wait_state("uncommitted only", |v| v["code"]["grant"]["uncommitted"] == true));
+    assert_eq!(g.clone_refused(body(&dd.data)), (409, "not_granted".into()));
+    assert!(dd.listing().is_empty(), "{:?}", dd.listing());
+    scripted_grant(&g, &mut c, COMMITS, [0x22; 20]).await;
+
+    // The place: inside a repository (a `.git` folder or file, at the data
+    // folder or above), or a symbolic link on the way.
+    let repo = Fx::unrelated();
+    let in_repo = repo.root.join("plugin-data");
+    assert_eq!(g.clone_refused(body(&in_repo)), (409, "clone_place".into()));
+    assert_eq!(g.clone_refused(json!({ "data_dir": in_repo, "join_key": JOIN_KEY, "dry": true })), (409, "clone_place".into()));
+    assert!(!in_repo.exists());
+    let fake_git = DataDir::new();
+    std::fs::write(fake_git.base.join(".git"), "gitdir: /nowhere\n").unwrap();
+    assert_eq!(g.clone_refused(body(&fake_git.data)), (409, "clone_place".into()));
+    assert_eq!(fake_git.listing(), [".git"]);
+    let linked = DataDir::new();
+    std::fs::create_dir(linked.base.join("real")).unwrap();
+    std::os::unix::fs::symlink(linked.base.join("real"), &linked.data).unwrap();
+    assert_eq!(g.clone_refused(body(&linked.data)), (409, "clone_place".into()));
+    std::fs::create_dir(linked.base.join("real2")).unwrap();
+    std::fs::create_dir(linked.base.join("d2")).unwrap();
+    std::os::unix::fs::symlink(linked.base.join("real2"), linked.base.join("d2/clone")).unwrap();
+    assert_eq!(g.clone_refused(body(&linked.base.join("d2"))), (409, "clone_place".into()));
+    assert_eq!(linked.listing(), ["d2", "d2/clone", "data", "real", "real2"]);
+
+    // Something already where the copy would go: a file, an empty folder,
+    // a folder with content, another room's copy. Never touched.
+    let other_marker = "{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"1111111111111111111111111111111111111111\",\"withheld\":0}\n";
+    type Setup = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, Setup)> = vec![
+        ("a file", Box::new(|p: &Path| std::fs::write(p, "x").unwrap())),
+        ("an empty folder", Box::new(|p: &Path| std::fs::create_dir(p).unwrap())),
+        (
+            "a folder with content",
+            Box::new(|p: &Path| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join("mine.txt"), "mine").unwrap();
+            }),
+        ),
+        (
+            "another room's copy",
+            Box::new(move |p: &Path| {
+                std::fs::create_dir_all(p.join(".git")).unwrap();
+                std::fs::write(p.join(".git/coroh-clone"), other_marker).unwrap();
+            }),
+        ),
+        ("a symbolic link", Box::new(|p: &Path| std::os::unix::fs::symlink("/tmp", p).unwrap())),
+    ];
+    for (what, make) in cases {
+        let d = DataDir::new();
+        std::fs::create_dir_all(d.data.join("clone")).unwrap();
+        make(&d.copy(&room));
+        let before = d.listing();
+        assert_eq!(g.clone_refused(body(&d.data)), (409, "exists".into()), "{what}");
+        assert_eq!(g.clone_refused(json!({ "data_dir": d.data, "join_key": JOIN_KEY, "dry": true })), (409, "exists".into()), "{what}");
+        assert_eq!(d.listing(), before, "{what}");
+    }
+
+    // Let in straight away (no press): rejoin, whatever the key.
+    let renv = Env::named("rae", &[]);
+    let (r, mut rc) = join_scripted(&host, &renv, "r", json!({}), false).await;
+    scripted_grant(&r, &mut rc, COMMITS, [0x22; 20]).await;
+    assert_eq!(r.get("/v1/state").json()["can_open_ports"], false);
+    assert_eq!(r.clone_refused(body(&dd.data)), (403, "rejoin".into()));
+    assert_eq!(r.clone_refused(json!({ "data_dir": dd.data, "join_key": JOIN_KEY, "dry": true })), (403, "rejoin".into()));
+
+    assert!(dd.listing().is_empty(), "{:?}", dd.listing());
+    for d in [&g, &k, &r] {
+        assert_eq!(d.get("/v1/sync/clone").json(), json!({ "clone": null }));
+        assert_eq!(d.code_state()["clone"], Value::Null);
+    }
+    // A host daemon has no copy routes.
+    let (henv, h, _) = tokio::task::block_in_place(|| hosting(&[]));
+    assert_eq!(h.clone_refused(body(&dd.data)), (403, "guest_only".into()));
+    assert_eq!(h.status_code("GET", "/v1/sync/clone", json!(null)), (403, "guest_only".into()));
+    assert_eq!(h.status_code("POST", "/v1/sync/clone/cancel", json!({})), (403, "guest_only".into()));
+    for e in [&env, &kenv, &renv] {
+        assert!(!e.log().contains("panicked"), "{}", e.log());
+    }
+    tokio::task::block_in_place(|| stop_all(&[(&env, &g), (&kenv, &k), (&renv, &r), (&henv, &h)]));
+    host.ep.close().await;
+}
+
+/// The first step creates nothing, not even `<data>` or `<data>/clone`, and
+/// answers the derived path; again with the data folder already there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_creates_nothing() {
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let room = scripted_room(&host);
+    let env = Env::named("gus", &[]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({}), true).await;
+    scripted_grant(&g, &mut c, COMMITS, [0x22; 20]).await;
+    let dd = DataDir::new();
+    let v = g.clone_dry(&dd.data);
+    assert_eq!(v, json!({ "exists": false, "path": dd.copy(&room), "last_error": null }));
+    assert!(dd.listing().is_empty(), "{:?}", dd.listing());
+    std::fs::create_dir(&dd.data).unwrap();
+    let v = g.clone_dry(&dd.data);
+    assert_eq!(v["exists"], false, "{v}");
+    assert_eq!(dd.listing(), ["data"]);
+    assert_eq!(g.get("/v1/sync/clone").json(), json!({ "clone": null }));
+    assert!(g.all_events().iter().all(|e| e["t"] != "clone"), "a dry run started nothing");
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// A guest whose session has no folder copies the host's HEAD: the full
+/// history into `<data>/clone/coroh-<room8>`, on `coroh/<room8>`, the files
+/// Claude Code loads by itself left in git, the host's notice, state's
+/// `code.clone`; the fetch job and `fetched` untouched.
+#[test]
+fn a_guest_with_no_folder_clones_the_hosts_head() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    let head = fx.with_engine_files();
+    let root_commit = fx.git(&["rev-list", "--max-parents=0", "HEAD"]).trim().to_string();
+    let (henv, h, genv, g, room) = clone_room(&fx, &[], json!({}), false);
+    assert_eq!(g.code_state()["repo"], "none");
+    let dd = DataDir::new();
+    let path = dd.copy(&room);
+
+    let v = g.clone_dry(&dd.data);
+    assert_eq!(v, json!({ "exists": false, "path": path, "last_error": null }));
+    let job = g.clone_start(&dd.data);
+    assert_eq!((job["state"].as_str(), job["path"].as_str()), (Some("running"), path.to_str()), "{job}");
+    let c = g.clone_done();
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(c["path"], json!(path));
+    assert_eq!(c["tip"], hex::encode(head));
+    assert_eq!(c["withheld"], 5, "{c}");
+    assert!(c["objects"].as_u64().unwrap() > 0, "{c}");
+    assert_eq!(c["phase"], "finished");
+    assert!(c.get("error").is_none(), "{c}");
+
+    assert_eq!(fx.git_at(&path, &["rev-parse", "HEAD"]).trim(), hex::encode(head));
+    assert_eq!(fx.git_at(&path, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/coroh/{}", &room[..8]));
+    assert_eq!(fx.git_at(&path, &["rev-list", "--max-parents=0", "HEAD"]).trim(), root_commit);
+    assert_eq!(fx.git_at(&path, &["rev-list", "--count", "HEAD"]).trim(), "7");
+    assert!(path.join("a.txt").is_file() && path.join("src/lib.txt").is_file());
+    for w in [".claude", "CLAUDE.md", "AGENTS.md", ".mcp.json", ".env"] {
+        assert!(std::fs::symlink_metadata(path.join(w)).is_err(), "{w} was written");
+    }
+    assert_eq!(fx.git_at(&path, &["status", "--porcelain"]), "");
+    assert!(dd.staging().is_empty());
+    assert_eq!(fetch_notices(&h), ["a guest copied 7 commits"]);
+
+    let st = g.code_state();
+    assert_eq!(st["clone"]["state"], "done", "{st}");
+    assert_eq!(st["clone"]["tip"], hex::encode(head));
+    assert_eq!(st["job"], Value::Null, "{st}");
+    assert_eq!(st["fetched"], Value::Null, "{st}");
+    let events: Vec<Value> = g.all_events().into_iter().filter(|e| e["t"] == "clone").collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["state"], "running");
+    assert_eq!(events[1]["state"], "done");
+    assert!(events.iter().all(|e| e["id"] == job["id"]), "{events:?}");
+    assert!(g.all_events().iter().all(|e| e["t"] != "job"), "no fetch job event");
+    assert!(!genv.log().contains("panicked"), "{}", genv.log());
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+    // The copy outlives the daemon: coroh never deletes it.
+    assert!(path.join("a.txt").is_file());
+}
+
+/// A guest in a repository of its own (another history) may copy too, and
+/// its repository gains nothing: no ref, no object, no file.
+#[test]
+fn a_guest_in_an_unrelated_repository_clones() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    let head = fx.commit_file("c.txt", "c\n", "second");
+    let other = Fx::unrelated();
+    let before = other.everything();
+    let (henv, h, genv, g, room) = clone_room(&fx, &[], json!({ "repo_root": other.root }), false);
+    g.wait_state("same_repo false", |v| v["code"]["same_repo"] == false);
+    let dd = DataDir::new();
+    let c = g.clone_now(&dd.data);
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(c["tip"], hex::encode(head));
+    assert_eq!(fx.git_at(&dd.copy(&room), &["rev-parse", "HEAD"]).trim(), hex::encode(head));
+    assert!(other.everything() == before, "the guest's own repository changed");
+    assert!(other.coroh_refs().is_empty());
+    assert_eq!(g.code_state()["fetched"], Value::Null);
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// A copy is the host's commits only, even with both levels granted: no
+/// snapshot asked for, none made on the host, none in the copy, the host's
+/// uncommitted files absent; a host that sends a snapshot anyway is
+/// `bad_answer` and nothing is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_never_takes_uncommitted_work() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    let head = fx.head();
+    let (henv, h, genv, g, room) = tokio::task::block_in_place(|| clone_room(&fx, &[], json!({}), true));
+    tokio::task::block_in_place(|| g.wait_state("both levels", |v| v["code"]["grant"] == grant_of(true, true)));
+    let dd = DataDir::new();
+    let c = tokio::task::block_in_place(|| g.clone_now(&dd.data));
+    assert_eq!(c["state"], "done", "{c}");
+    let path = dd.copy(&room);
+    assert_eq!(c["tip"], hex::encode(head));
+    assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    assert!(!path.join("new.txt").exists(), "the host's uncommitted file");
+    let refs = fx.git_at(&path, &["for-each-ref", "--format=%(refname)"]);
+    assert!(!refs.contains("host-wip"), "{refs}");
+    assert_eq!(refs.lines().count(), 2, "{refs}");
+    assert!(!fx.ledger(&room).exists(), "the host recorded a snapshot");
+    assert!(!fx.git(&["for-each-ref", "--format=%(refname)"]).contains("refs/coroh/"), "the host made a snapshot ref");
+    tokio::task::block_in_place(|| stop_all(&[(&genv, &g), (&henv, &h)]));
+
+    // A scripted host that sends a snapshot no one asked for.
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let env = Env::named("gia", &[("COROH_FETCH_WAIT_MS", "2500")]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({}), true).await;
+    let mut s = serve_script(&host, no_info());
+    scripted_grant(&g, &mut c, CodeGrant::ALL, [0x22; 20]).await;
+    let (_, pack, tip) = root_pack(b"a.txt", b"fine\n");
+    s.tx.send(PackAnswer::Send(pack_header(tip, Some(tip), &pack), pack, None)).unwrap();
+    let dd = DataDir::new();
+    let c = tokio::task::block_in_place(|| g.clone_now(&dd.data));
+    assert_eq!(clone_code(&c), "bad_answer", "{c}");
+    assert_eq!(s.seen.recv().await.unwrap(), SyncReq::Fetch { haves: vec![], uncommitted: false });
+    assert!(!dd.copy(&scripted_room(&host)).exists());
+    assert!(dd.staging().is_empty(), "{:?}", dd.staging());
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// A big host repository and a guest whose copy reads slowly (each 64 KiB
+/// chunk waits 40 ms), joined with no folder.
+fn slow_clone_room(wip: bool, genv_extra: &[(&'static str, &str)]) -> (Fx, Env, Daemon, Env, Daemon, String, DataDir) {
+    let fx = Fx::new();
+    fx.add_big();
+    let mut extra = vec![("COROH_FETCH_READ_DELAY_MS", "40")];
+    extra.extend_from_slice(genv_extra);
+    let (henv, h, genv, g, room) = clone_room(&fx, &extra, json!({}), wip);
+    (fx, henv, h, genv, g, room, DataDir::new())
+}
+
+/// After a cut copy: no staging folder, nothing at the path, and the reads
+/// no longer answer `fetch_running`.
+#[track_caller]
+fn assert_cut_left_nothing(g: &Daemon, dd: &DataDir, room: &str) {
+    assert!(!dd.copy(room).exists(), "the copy is there");
+    assert!(dd.staging().is_empty(), "staging left: {:?}", dd.staging());
+    let (_, code) = g.error_code("GET", "/v1/sync/files", None);
+    assert_ne!(code.as_deref(), Some("fetch_running"));
+}
+
+/// The person cancels mid-copy: `cancelled`, nothing left; a second cancel
+/// finds nothing running.
+#[test]
+fn cancel_during_clone_leaves_nothing() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(false, &[]);
+    g.clone_start(&dd.data);
+    g.clone_receiving();
+    assert_eq!(dd.staging().len(), 1, "a staging folder while it runs");
+    let r = g.post("/v1/sync/clone/cancel", json!({}));
+    assert_eq!((r.status, r.json()["cancelled"].clone()), (200, json!(true)), "{}", r.text());
+    let c = g.clone_done();
+    assert_eq!(clone_code(&c), "cancelled", "{c}");
+    assert_eq!(c["error"]["message"], "the copy was cancelled; nothing was made");
+    assert_eq!(g.post("/v1/sync/clone/cancel", json!({})).json()["cancelled"], false);
+    assert_cut_left_nothing(&g, &dd, &room);
+    assert!(fetch_notices(&h).is_empty(), "no copy was served whole");
+    assert!(!genv.log().contains("panicked"), "{}", genv.log());
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// The host turns commits off mid-copy: `revoked`, nothing left.
+#[test]
+fn revoke_during_clone_leaves_nothing() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(false, &[]);
+    g.clone_start(&dd.data);
+    g.clone_receiving();
+    h.grant_ok(json!({ "commits": false }));
+    let c = g.clone_done();
+    assert_eq!(clone_code(&c), "revoked", "{c}");
+    assert_cut_left_nothing(&g, &dd, &room);
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// The room ends mid-copy (the host kicks the guest): `ended`, nothing
+/// left. Then a guest daemon stopped mid-copy deletes its staging folder
+/// before it exits.
+#[test]
+fn room_end_during_clone_leaves_nothing() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(false, &[]);
+    g.clone_start(&dd.data);
+    g.clone_receiving();
+    assert_eq!(h.post("/v1/kick", json!({ "peer": guest_peer(&h) })).status, 200);
+    let c = g.clone_done();
+    assert_eq!(clone_code(&c), "ended", "{c}");
+    g.state_is("ended");
+    assert!(!dd.copy(&room).exists());
+    assert!(dd.staging().is_empty(), "{:?}", dd.staging());
+
+    // A guest daemon stopped mid-copy.
+    let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().unwrap().to_string();
+    let genv2 = Env::named("gia", &[("COROH_FETCH_READ_DELAY_MS", "40")]);
+    let g2 = join_admit_with(&h, &ticket, &genv2, "g2", json!({ "join_key": JOIN_KEY }));
+    g2.wait_state("commits granted", |v| v["code"]["grant"]["commits"] == true);
+    let dd2 = DataDir::new();
+    g2.clone_start(&dd2.data);
+    g2.clone_receiving();
+    assert_eq!(dd2.staging().len(), 1);
+    assert_eq!(g2.post("/v1/stop", json!({})).status, 200);
+    wait_gone(g2.pid, T);
+    assert!(dd2.staging().is_empty(), "the stopped daemon left {:?}", dd2.staging());
+    assert!(!dd2.copy(&room).exists());
+    assert!(!genv.log().contains("panicked") && !genv2.log().contains("panicked"));
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    stop_all(&[(&henv, &h)]);
+}
+
+/// The host goes away mid-copy: the room ends, nothing left.
+#[test]
+fn host_gone_during_clone_leaves_nothing() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(false, &[]);
+    g.clone_start(&dd.data);
+    g.clone_receiving();
+    let _ = h.post("/v1/stop", json!({}));
+    wait_gone(h.pid, T);
+    let c = g.clone_done();
+    let code = clone_code(&c);
+    assert!(["ended", "connection"].contains(&code.as_str()), "{c}");
+    assert_cut_left_nothing(&g, &dd, &room);
+    let _ = henv;
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    assert!(!genv.log().contains("panicked"), "{}", genv.log());
+}
+
+/// While a copy runs: a fetch start answers `clone_running`, the code reads
+/// `fetch_running` (the host takes one SYNC stream per guest).
+#[test]
+fn fetch_during_clone_answers_clone_running() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(true, &[]);
+    g.clone_start(&dd.data);
+    g.clone_receiving();
+    let r = g.post("/v1/sync/fetch", json!({}));
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "clone_running");
+    assert_eq!(r.json()["error"]["message"], "coroh is copying the host's code into a folder of its own; nothing was fetched");
+    assert_eq!(g.error_code("GET", "/v1/sync/files", None), (409, Some("fetch_running".into())));
+    assert_eq!(g.get("/v1/sync/job").json(), json!({ "job": null }));
+    assert_eq!(g.post("/v1/sync/clone/cancel", json!({})).json()["cancelled"], true);
+    let c = g.clone_done();
+    assert_eq!(clone_code(&c), "cancelled");
+    assert_cut_left_nothing(&g, &dd, &room);
+    assert_eq!(g.get("/v1/sync/files").status, 200, "reads answer again");
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// A second start while a copy runs answers the running job (`new:
+/// false`), and the first step says it is running.
+#[test]
+fn second_clone_call_joins_the_running_job() {
+    if !have_git() {
+        return;
+    }
+    let (_fx, henv, h, genv, g, room, dd) = slow_clone_room(false, &[]);
+    let first = g.clone_start(&dd.data);
+    g.clone_receiving();
+    let r = g.post("/v1/sync/clone", json!({ "data_dir": dd.data, "join_key": JOIN_KEY }));
+    assert_eq!(r.status, 202, "{}", r.text());
+    assert_eq!((r.json()["new"].clone(), r.json()["clone"]["id"].clone()), (json!(false), first["id"].clone()), "{}", r.text());
+    let v = g.clone_dry(&dd.data);
+    assert_eq!(v, json!({ "running": true, "path": dd.copy(&room) }));
+    assert_eq!(dd.staging().len(), 1, "one copy");
+    let c = g.clone_done();
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(c["id"], first["id"]);
+    assert!(dd.copy(&room).join("big1.bin").is_file());
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// The fetch job route never shows a copy, with or without `framed=1`, and
+/// neither do state's `job` and the `job` feed event; the copy route has
+/// no frame.
+#[test]
+fn sync_job_never_shows_a_clone() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    let (henv, h, genv, g, _room) = clone_room(&fx, &[], json!({}), false);
+    let dd = DataDir::new();
+    g.clone_start(&dd.data);
+    for q in ["/v1/sync/job", "/v1/sync/job?framed=1", "/v1/sync/job?wait=1&framed=1"] {
+        assert_eq!(g.get(q).json(), json!({ "job": null }), "{q}");
+    }
+    let c = g.clone_done();
+    assert_eq!(c["state"], "done", "{c}");
+    for q in ["/v1/sync/job", "/v1/sync/job?framed=1", "/v1/sync/job?wait=1&framed=1"] {
+        assert_eq!(g.get(q).json(), json!({ "job": null }), "{q}");
+    }
+    let v = g.get("/v1/sync/clone?framed=1").json();
+    assert!(v.get("framed").is_none(), "{v}");
+    assert!(!v.to_string().contains("coroh-code"), "{v}");
+    assert_eq!(g.code_state()["job"], Value::Null);
+    assert!(g.all_events().iter().all(|e| e["t"] != "job"));
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// A fetch whose result nobody read keeps its base through a copy: the copy
+/// is not in the fetch slot, so the next fetch still counts what the unread
+/// one copied, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_fetch_base_survives_a_clone() {
+    if !have_git() {
+        return;
+    }
+    let gx = Fx::unrelated();
+    let same = SyncResp::Info { head: gx.head(), branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let other = SyncResp::Info { head: [0x5a; 20], branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let env = Env::named("gus", &[("COROH_FETCH_WAIT_MS", "2500")]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({ "repo_root": gx.root }), true).await;
+    let s = serve_script(&host, same.clone());
+    scripted_grant(&g, &mut c, COMMITS, gx.head()).await;
+    tokio::task::block_in_place(|| g.wait_state("same_repo", |v| v["code"]["same_repo"] == true));
+    let (h1, pack, tip) = root_pack(b"one.txt", b"one\n");
+
+    // A fetch that finishes; nobody reads its frame.
+    s.tx.send(PackAnswer::Send(h1.clone(), pack.clone(), None)).unwrap();
+    let first = tokio::task::block_in_place(|| {
+        let id = g.fetch_start(false);
+        g.wait_state("the fetch done", |v| v["code"]["job"]["state"] == "done");
+        id
+    });
+    // The host's history looks different now: the next fetch fails
+    // `different_repo` (carrying the unread base on), and a copy is allowed.
+    *s.info.lock().unwrap() = other;
+    let second = tokio::task::block_in_place(|| {
+        let id = g.fetch_start(false);
+        g.wait_state("the second fetch over", |v| v["code"]["job"]["id"] == id && v["code"]["job"]["state"] != "running");
+        id
+    });
+    assert_eq!(g.get("/v1/sync/job").json()["job"]["error"]["code"], "different_repo");
+    assert_ne!(first, second);
+    s.tx.send(PackAnswer::Send(h1.clone(), pack.clone(), None)).unwrap();
+    let dd = DataDir::new();
+    let cl = tokio::task::block_in_place(|| g.clone_now(&dd.data));
+    assert_eq!(cl["state"], "done", "{cl}");
+    assert_eq!(cl["tip"], tip.to_string());
+    let v = g.get("/v1/sync/job").json();
+    assert_eq!(v["job"]["id"], second, "the fetch slot still holds the fetch: {v}");
+
+    // The same history again: the next fetch copies nothing new, yet counts
+    // the unread one's commit.
+    *s.info.lock().unwrap() = same;
+    s.tx.send(PackAnswer::Send(h1, pack, None)).unwrap();
+    let v = tokio::task::block_in_place(|| g.fetch_now(false));
+    assert_eq!(v["job"]["state"], "done", "{v}");
+    assert_eq!(v["job"]["result"]["summary"]["commits"], 1, "{v}");
+    assert!(v["framed"].as_str().unwrap().contains("an earlier fetch whose result was not shown"), "{v}");
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// A fetch running: a copy answers `fetch_running` (also its first step);
+/// once a fetch has shown this folder shares the host's history, a copy
+/// answers `same_repo`. Nothing is created either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_during_fetch_answers_fetch_running() {
+    if !have_git() {
+        return;
+    }
+    let gx = Fx::unrelated();
+    let info = SyncResp::Info { head: gx.head(), branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let env = Env::named("gus", &[]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({ "repo_root": gx.root }), true).await;
+    let s = serve_script(&host, info);
+    scripted_grant(&g, &mut c, COMMITS, gx.head()).await;
+    tokio::task::block_in_place(|| g.wait_state("same_repo", |v| v["code"]["same_repo"] == true));
+    let (h1, pack, _) = root_pack(b"one.txt", b"one\n");
+    s.tx.send(PackAnswer::Hang(h1, pack[..pack.len() / 2].to_vec())).unwrap();
+    let dd = DataDir::new();
+    tokio::task::block_in_place(|| {
+        g.fetch_start(false);
+        g.wait_state("the fetch receiving", |v| v["code"]["job"]["phase"] == "receiving");
+        assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": JOIN_KEY })), (409, "fetch_running".into()));
+        assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": JOIN_KEY, "dry": true })), (409, "fetch_running".into()));
+        assert_eq!(g.post("/v1/sync/cancel", json!({})).json()["cancelled"], true);
+        g.wait_state("the fetch over", |v| v["code"]["job"]["state"] != "running");
+        assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": JOIN_KEY })), (409, "same_repo".into()));
+        assert_eq!(g.clone_refused(json!({ "data_dir": dd.data, "join_key": JOIN_KEY, "dry": true })), (409, "same_repo".into()));
+    });
+    assert!(dd.listing().is_empty(), "{:?}", dd.listing());
+    assert_eq!(g.get("/v1/sync/clone").json(), json!({ "clone": null }));
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// The job asks `Info` once more before it makes anything: a folder the
+/// mirror did not know to share the host's history (`same_repo` false at
+/// the grant) but that does by the time the copy runs fails `same_repo`,
+/// with no `Fetch` asked and nothing made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_clone_job_checks_same_repo_again() {
+    if !have_git() {
+        return;
+    }
+    let gx = Fx::unrelated();
+    let same = SyncResp::Info { head: gx.head(), branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let other = SyncResp::Info { head: [0x5a; 20], branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let room = scripted_room(&host);
+    let env = Env::named("gus", &[("COROH_FETCH_WAIT_MS", "2500")]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({ "repo_root": gx.root }), true).await;
+    let mut s = serve_script(&host, other);
+    scripted_grant(&g, &mut c, COMMITS, [0x5a; 20]).await;
+    tokio::task::block_in_place(|| g.wait_state("same_repo false", |v| v["code"]["same_repo"] == false));
+    *s.info.lock().unwrap() = same;
+    let dd = DataDir::new();
+    let cl = tokio::task::block_in_place(|| {
+        assert_eq!(g.clone_dry(&dd.data)["exists"], false);
+        g.clone_now(&dd.data)
+    });
+    assert_eq!(clone_code(&cl), "same_repo", "{cl}");
+    assert!(!dd.copy(&room).exists());
+    assert!(dd.staging().is_empty(), "{:?}", dd.staging());
+    let mut seen = vec![];
+    while let Ok(r) = s.seen.try_recv() {
+        seen.push(r);
+    }
+    assert!(!seen.is_empty() && seen.iter().all(|r| *r == SyncReq::Info), "{seen:?}");
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// Two daemons copying the same room into one data folder: while the
+/// first holds the room's lock (receiving), the second fails `clone_busy`
+/// and makes nothing; once the first is stopped the second makes the copy,
+/// and the first then finds it (`exists`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_daemons_copying_one_room_take_turns() {
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let room = scripted_room(&host);
+    let aenv = Env::named("ann", &[("COROH_FETCH_WAIT_MS", "2500")]);
+    let benv = Env::named("bob", &[("COROH_FETCH_WAIT_MS", "2500")]);
+    let (a, mut ac) = join_scripted(&host, &aenv, "a", json!({}), true).await;
+    let (b, mut bc) = join_scripted(&host, &benv, "b", json!({}), true).await;
+    let s = serve_script(&host, no_info());
+    scripted_grant(&a, &mut ac, COMMITS, [0x22; 20]).await;
+    scripted_grant(&b, &mut bc, COMMITS, [0x22; 20]).await;
+    let (h1, pack, tip) = root_pack(b"one.txt", b"one\n");
+    // The first copy hangs part way through its pack, holding the lock.
+    s.tx.send(PackAnswer::Hang(h1.clone(), pack[..pack.len() / 2].to_vec())).unwrap();
+    let dd = DataDir::new();
+    tokio::task::block_in_place(|| {
+        a.clone_start(&dd.data);
+        a.clone_receiving();
+        assert_eq!(dd.staging().len(), 1);
+        let cl = b.clone_now(&dd.data);
+        assert_eq!(clone_code(&cl), "clone_busy", "{cl}");
+        assert_eq!(dd.staging().len(), 1, "only the first copy's staging folder");
+        assert!(!dd.copy(&room).exists());
+        assert_eq!(a.post("/v1/sync/clone/cancel", json!({})).json()["cancelled"], true);
+        assert_eq!(clone_code(&a.clone_done()), "cancelled");
+        assert!(dd.staging().is_empty());
+    });
+    s.tx.send(PackAnswer::Send(h1, pack, None)).unwrap();
+    tokio::task::block_in_place(|| {
+        let cl = b.clone_now(&dd.data);
+        assert_eq!(cl["state"], "done", "{cl}");
+        assert_eq!(cl["tip"], tip.to_string());
+        let want = json!({ "exists": true, "path": dd.copy(&room), "tip": tip.to_string(), "withheld": 0 });
+        assert_eq!(a.clone_dry(&dd.data), want);
+    });
+    for g in [&a, &b] {
+        let _ = g.post("/v1/stop", json!({}));
+        tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    }
+    host.ep.close().await;
+}
+
+/// A copy's pack counts against the room's budget, shared with fetches:
+/// once it is used up, a copy (and its first step) answers `room_limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_counts_against_the_room_budget() {
+    let (h1, pack, tip) = root_pack(b"one.bin", &coroh_git::testing::noise(40 * 1024, 1));
+    let room_bytes = pack.len().to_string();
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let room = scripted_room(&host);
+    let env = Env::named("gus", &[("COROH_ROOM_FETCH_BYTES", room_bytes.as_str())]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({}), true).await;
+    let s = serve_script(&host, no_info());
+    scripted_grant(&g, &mut c, COMMITS, [0x22; 20]).await;
+    s.tx.send(PackAnswer::Send(h1, pack, None)).unwrap();
+    let dd = DataDir::new();
+    let cl = tokio::task::block_in_place(|| g.clone_now(&dd.data));
+    assert_eq!(cl["state"], "done", "{cl}");
+    assert_eq!(cl["tip"], tip.to_string());
+    assert!(dd.copy(&room).join("one.bin").is_file());
+    let dd2 = DataDir::new();
+    assert_eq!(g.clone_refused(json!({ "data_dir": dd2.data, "join_key": JOIN_KEY, "dry": true })), (409, "room_limit".into()));
+    assert_eq!(g.clone_refused(json!({ "data_dir": dd2.data, "join_key": JOIN_KEY })), (409, "room_limit".into()));
+    assert!(dd2.listing().is_empty());
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
+}
+
+/// A history over the pack cap fails `too_big`, nothing left.
+#[test]
+fn too_big_history_fails_cleanly() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    std::fs::write(fx.root.join("noise.bin"), coroh_git::testing::noise(256 * 1024, 9)).unwrap();
+    fx.git(&["add", "noise.bin"]);
+    fx.git(&["commit", "-q", "-m", "noise", "--", "noise.bin"]);
+    let (henv, h, genv, g, room) = clone_room(&fx, &[("COROH_PACK_BYTES", "65536")], json!({}), false);
+    let dd = DataDir::new();
+    let c = g.clone_now(&dd.data);
+    assert_eq!(clone_code(&c), "too_big", "{c}");
+    assert_eq!(c["error"]["message"], "the host's history is over coroh's pack bounds (512 MiB); nothing was made");
+    assert!(!dd.copy(&room).exists());
+    assert!(dd.staging().is_empty());
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// The first step after a failed copy names the failure's code.
+#[test]
+fn dry_reports_the_last_failure() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    std::fs::write(fx.root.join("noise.bin"), coroh_git::testing::noise(256 * 1024, 9)).unwrap();
+    fx.git(&["add", "noise.bin"]);
+    fx.git(&["commit", "-q", "-m", "noise", "--", "noise.bin"]);
+    let (henv, h, genv, g, room) = clone_room(&fx, &[("COROH_PACK_BYTES", "65536")], json!({}), false);
+    let dd = DataDir::new();
+    assert_eq!(g.clone_dry(&dd.data)["last_error"], Value::Null);
+    assert_eq!(clone_code(&g.clone_now(&dd.data)), "too_big");
+    let v = g.clone_dry(&dd.data);
+    assert_eq!(v, json!({ "exists": false, "path": dd.copy(&room), "last_error": "too_big" }));
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// A finished copy is reported, never made again or touched: both steps
+/// answer `exists: true` with its tip and count.
+#[test]
+fn a_second_clone_reports_exists() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    let head = fx.with_engine_files();
+    let (henv, h, genv, g, room) = clone_room(&fx, &[], json!({}), false);
+    let dd = DataDir::new();
+    let c = g.clone_now(&dd.data);
+    assert_eq!(c["state"], "done", "{c}");
+    let before = dd.listing();
+    let mtime = std::fs::metadata(dd.copy(&room).join("a.txt")).unwrap().modified().unwrap();
+    let want = json!({ "exists": true, "path": dd.copy(&room), "tip": hex::encode(head), "withheld": 5 });
+    assert_eq!(g.clone_dry(&dd.data), want);
+    let r = g.clone_req(&dd.data, false);
+    assert_eq!((r.status, r.json()), (200, want.clone()), "{}", r.text());
+    assert_eq!(dd.listing(), before);
+    assert_eq!(std::fs::metadata(dd.copy(&room).join("a.txt")).unwrap().modified().unwrap(), mtime);
+    assert_eq!(fetch_notices(&h).len(), 1, "one Fetch only");
+    stop_all(&[(&genv, &g), (&henv, &h)]);
+}
+
+/// The cancel route narrows: the token alone (no join key, even for a join
+/// made without one), and it stops only a copy, never a fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_route_needs_only_the_token_and_only_stops() {
+    if !have_git() {
+        return;
+    }
+    let gx = Fx::unrelated();
+    let info = SyncResp::Info { head: gx.head(), branch: "main".into(), roots: vec![], ancestors: vec![] };
+    let host = std::sync::Arc::new(FakeHost::new().await);
+    let env = Env::named("gus", &[]);
+    let (g, mut c) = join_scripted(&host, &env, "g", json!({ "repo_root": gx.root, "join_key": null }), true).await;
+    let s = serve_script(&host, info);
+    scripted_grant(&g, &mut c, COMMITS, gx.head()).await;
+    let r = g.post("/v1/sync/clone/cancel", json!({}));
+    assert_eq!((r.status, r.json()), (200, json!({ "cancelled": false })), "{}", r.text());
+    let (h1, pack, _) = root_pack(b"one.txt", b"one\n");
+    s.tx.send(PackAnswer::Hang(h1, pack[..pack.len() / 2].to_vec())).unwrap();
+    tokio::task::block_in_place(|| {
+        g.wait_state("same_repo", |v| v["code"]["same_repo"] == true);
+        g.fetch_start(false);
+        g.wait_state("the fetch receiving", |v| v["code"]["job"]["phase"] == "receiving");
+        assert_eq!(g.post("/v1/sync/clone/cancel", json!({})).json(), json!({ "cancelled": false }));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(g.get("/v1/sync/job").json()["job"]["state"], "running", "a copy's cancel stopped the fetch");
+        assert_eq!(g.post("/v1/sync/cancel", json!({})).json()["cancelled"], true);
+    });
+    let _ = g.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    host.ep.close().await;
 }

@@ -153,7 +153,7 @@ pub(super) async fn forward_open(d: &Daemon, body: Value) -> Reply {
     if ctl.state() != GuestState::Joined {
         return Err(wrong_state("not in the room: a port opens once let in"));
     }
-    if !ctl.can_open_ports() {
+    if !ctl.can_widen() {
         return Err(error(
             StatusCode::FORBIDDEN,
             "rejoin",

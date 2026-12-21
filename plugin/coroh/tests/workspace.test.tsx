@@ -583,6 +583,37 @@ test('the one-shot refuses: its fixed code in the answer, the engine makes nothi
   expect(t.workspace()?.moved).toBe(undefined)
 })
 
+test('a session in a copy coroh made of a host\'s code: the one-shot\'s clone_base answers WT_CLONE_BASE, and nothing moves', async ($, on) => {
+  const t = world($, on)
+  await joined($, t)
+  t.add = { exitCode: 1, deny: false, stdout: `${JSON.stringify({ error: 'clone_base', message: 'MARKER-ONESHOT-TEXT' })}\n` }
+  const answer = await t.run('worktree')
+  expect(answer).toBe(
+    'this folder is a copy coroh made of a host\'s code, and a worktree of it would write the files the copy left out; nothing was moved',
+  )
+  expect(t.isolated).toEqual([{ deny: answer }])
+  expect(t.engineMade).toEqual([])
+  expect(t.workspace()?.moved).toBe(undefined)
+})
+
+test('at the session start, a staging folder a stopped copy left starts the sweep, even with no worktree kept', async ($, on) => {
+  const t = world($, on)
+  t.dirs[`${DATA}/clone`] = [`.making-coroh-${'ab'.repeat(4)}-${'0123456789abcdef'}`]
+  await $.session.start(START)
+  await t.clock.settle()
+  expect(t.runs.filter(r => r[1] === 'workspace')).toEqual([[BIN, 'workspace', 'sweep', '--data-dir', DATA]])
+  expect(t.logs).toEqual([])
+})
+
+test('at the session start, a finished copy alone (no staging folder) starts nothing', async ($, on) => {
+  const t = world($, on)
+  t.dirs[`${DATA}/clone`] = [`coroh-${'ab'.repeat(4)}`, `.coroh-${'ab'.repeat(4)}.lock`]
+  await $.session.start(START)
+  await t.clock.settle()
+  expect(t.runs).toEqual([])
+  expect(t.logs).toEqual([])
+})
+
 for (const [what, stdout] of [
   ['a path outside the data folder', { path: '/etc/x', branch: BRANCH, revision: REV }],
   ['a path with ..', { path: `${DATA}/wt/../wt/${NAME}`, branch: BRANCH, revision: REV }],

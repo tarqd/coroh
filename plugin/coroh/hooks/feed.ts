@@ -26,7 +26,7 @@ import { stopCapture } from './capture'
 import { activityOf, addActivity, applyCodeEvent, codeFromState } from './code'
 import { call, helloOk, readState } from './daemon'
 import { guestEnded, guestJoined } from './guest'
-import { applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
+import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
 import { KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
@@ -366,7 +366,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   // A host's shared ports (ports.ts); the activity seen is carried over.
   const ports = guest || st?.state === 'ended' ? undefined : portsFromState(st?.ports, kept?.role === 'host' ? kept.ports : undefined)
   // A guest's view of the host's code sharing (guestcode.ts).
-  const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code) : undefined
+  const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code, st?.host?.id) : undefined
   // A guest's offered ports (guestports.ts), and whether this join may open
   // one (read only once joined: before that the daemon's answer is false).
   const guestPorts = guest && st?.state !== 'ended' ? guestPortsOf(st?.ports) : undefined
@@ -424,6 +424,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let joinSeen = false
   let codeSeen = false
   let jobDone = false
+  // A guest's copy of the host's code changed (clone.ts): its path is read from /v1/state.
+  let cloneSeen = false
   // A host's port list as the latest `ports` event gave it.
   let portsNow: number[] | undefined
   // A guest's `ports` event came (guestports.ts).
@@ -522,6 +524,14 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           edits.push(applyJobEvent(e))
         }
         break
+      case 'clone':
+        // A guest's copy of the host's code (`/coroh clone`): its own job,
+        // never the fetch's (no `fetched` head, no settings warning).
+        if (S.mode === 'guest') {
+          cloneSeen = true
+          edits.push(applyCloneEvent(e))
+        }
+        break
       case 'same_repo':
         // A guest's same-repository answer (the check at join): the pane
         // says "different repository" before any fetch is tried.
@@ -572,7 +582,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   if (joinSeen) await guestJoined($).catch(() => undefined)
   else if (codeSeen) await syncCodeTools($)
   // A finished fetch: its settings warning, `fetched` and `same_repo` are read from /v1/state.
-  if (jobDone) await refreshGuestCode($).catch(() => undefined)
+  if (jobDone || cloneSeen) await refreshGuestCode($).catch(() => undefined)
   await saveLink($)
   return 'ok'
 }

@@ -630,3 +630,77 @@ fn a_copy_another_live_session_holds_is_kept_and_not_entered() {
     let _ = a.kill();
     let _ = a.wait();
 }
+
+#[test]
+fn workspace_add_refuses_a_clone_base() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fx::new();
+    // What coroh's copy of a host's code writes in its `.git`.
+    let head = fx.head();
+    std::fs::write(
+        fx.repo.join(".git").join("coroh-clone"),
+        format!("{{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"{head}\",\"withheld\":0}}\n"),
+    )
+    .unwrap();
+    let linked = fx.base.join("linked");
+    fx.git(&fx.repo, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+    for from in [fx.repo.clone(), linked.clone()] {
+        let (ok, v) = fx.coroh(&[
+            "add",
+            "--data-dir",
+            fx.d(),
+            "--name",
+            NAME,
+            "--from",
+            from.to_str().unwrap(),
+        ]);
+        assert!(!ok, "{v}");
+        assert_eq!(v["error"], "clone_base", "{from:?}: {v}");
+    }
+    assert!(!fx.copy().exists());
+    assert!(!fx.branches().contains("refs/heads/coroh/"));
+}
+
+/// `coroh workspace sweep` also deletes the staging folders a killed copy
+/// of a host's code left in `<data>/clone`, for every room, and nothing
+/// else there: not a finished copy, not a look-alike name, not a file.
+#[test]
+fn sweep_deletes_stale_clone_staging_only() {
+    let tmp = TempDir::new().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let data = base.join("data");
+    let clone = data.join("clone");
+    for room in ["0123abcd", "89abcdef"] {
+        let staging = clone.join(format!(".making-coroh-{room}-0123456789abcdef"));
+        std::fs::create_dir_all(staging.join(".git/objects")).unwrap();
+        std::fs::write(staging.join("a.txt"), "half\n").unwrap();
+    }
+    std::fs::create_dir_all(clone.join("coroh-0123abcd/.git")).unwrap();
+    std::fs::write(clone.join("coroh-0123abcd/a.txt"), "made\n").unwrap();
+    std::fs::create_dir_all(clone.join(".making-coroh-0123abcd-xyz")).unwrap();
+    std::fs::write(clone.join(".making-coroh-89abcdef-fedcba9876543210"), "a file\n").unwrap();
+    let o = Command::new(COROH)
+        .args(["workspace", "sweep", "--data-dir", data.to_str().unwrap()])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &base)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["staging_removed"], 2, "{v}");
+    assert_eq!(v["removed"], 0, "{v}");
+    let mut left: Vec<String> = std::fs::read_dir(&clone)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [".making-coroh-0123abcd-xyz", ".making-coroh-89abcdef-fedcba9876543210", "coroh-0123abcd"]
+    );
+    assert!(clone.join("coroh-0123abcd/a.txt").is_file());
+}

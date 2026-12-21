@@ -70,7 +70,12 @@
 //   no worktree.
 // - Every `coroh workspace` run that succeeds sweeps what releases left in
 //   `<data>/trash`; the start runs the sweep on its own when only trash is
-//   left.
+//   left, and whenever `<data>/clone` holds a `.making-` staging folder a
+//   stopped `/coroh clone` left (the sweep deletes it under its room's lock;
+//   a finished copy is never listed or touched).
+// - A base repository that is a coroh clone (`/coroh clone`) is refused by
+//   the one-shot (`clone_base`): its worktree would write the files the copy
+//   left out. The hook answers WT_CLONE_BASE.
 // - One session at a time works in a copy. Each one-shot gets `--pid` (this
 //   Claude Code process, `CLAUDE_PID` from `$.process.hookEnv()`): the
 //   session that enters a copy holds it, and leaving lets go (`coroh
@@ -99,6 +104,13 @@ export const WT_IN_WORKTREE = 'this session is already in a worktree; coroh did 
 export const WT_NO_DATA = 'coroh could not find its data folder; nothing was moved'
 export const WT_FAILED = 'the session could not be moved into a worktree; nothing was moved'
 export const WT_NOT_COROHS = 'the session moved into a worktree that coroh did not make; coroh made nothing'
+/**
+ * The one-shot's `clone_base`: the session's repository is a copy coroh made
+ * of a host's code (`/coroh clone`), whose withheld files a full checkout
+ * would write.
+ */
+export const WT_CLONE_BASE =
+  "this folder is a copy coroh made of a host's code, and a worktree of it would write the files the copy left out; nothing was moved"
 /** Another live session holds the copy (the move, a reopen). */
 export const WT_IN_USE = "another Claude Code session is working in coroh's worktree for this room; nothing was moved"
 /** A refusal of the one-shot `coroh workspace add`, by its fixed code. */
@@ -341,6 +353,7 @@ export async function isolateHook<E extends IsolateIn, R>($: $T, e: E, next: (e:
         code = ''
       }
       if (code === 'in_use') return refuse(armed, WT_IN_USE)
+      if (code === 'clone_base') return refuse(armed, WT_CLONE_BASE)
       return refuse(armed, wtMakeFailed(/^[a-z_]{1,40}$/.test(code) ? code : `exit ${r.exitCode}`))
     }
     const added = parseAdded(r.stdout, armed.name)
@@ -521,7 +534,7 @@ const HEX40 = /^[0-9a-f]{40}$/
 const STATES = ['modified', 'added', 'deleted', 'untracked', 'conflict'] as const
 
 /** The data folder (`CLAUDE_PLUGIN_DATA`), absolute, or undefined. */
-async function dataFolder($: $T): Promise<string | undefined> {
+export async function dataFolder($: $T): Promise<string | undefined> {
   try {
     const env = await $.process.hookEnv()
     const d = env.CLAUDE_PLUGIN_DATA
@@ -904,14 +917,17 @@ export async function tellKept($: $T): Promise<void> {
     .sort()
     .slice(0, 10)
   const trash = names.length === 0 ? (await list(`${dataDir}/trash`)).length > 0 : false
-  if (names.length === 0 && !trash) return
+  // A staging folder a stopped `/coroh clone` left (clone.ts): the sweep
+  // deletes it under its room's lock (a finished copy is never touched).
+  const making = (await list(`${dataDir}/clone`)).some(f => f.name.startsWith('.making-'))
+  if (names.length === 0 && !trash && !making) return
   const r = await wsBin($)
   const bin = 'bin' in r ? r.bin.path : undefined
   // The copy this session already stands in (a resume into it) needs no word.
   const cwd = await $.session.cwd().catch(() => '')
-  if (names.length === 0) {
+  if (names.length === 0 || making) {
     if (bin) await $.process.run([bin, 'workspace', 'sweep', '--data-dir', dataDir], { cwd: dataDir, timeoutMs: 60_000 }).catch(() => undefined)
-    return
+    if (names.length === 0) return
   }
   const pid = await pidArgs($)
   const log = (text: string) => {

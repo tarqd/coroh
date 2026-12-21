@@ -20,10 +20,13 @@ and Linux only.
 Phase 3 (code sync) is built, in the same terminal-and-mock-API way: the
 host's two-level code switch, the guest's fetch and read tools, and the
 guest's worktree with leave and discard, over protocol v9 and the new crate
-`coroh-git`. Not built: the guest with no folder (a clone coroh would make),
-and a guest offering its work back to the host. Nothing was run on the desktop
-app, on Linux or over a relay; the hand-run steps are in
-[docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md).
+`coroh-git`. The guest with no folder was built after Phase 4: `/coroh clone`
+makes a copy of the host's committed code in a folder of coroh's own, with no
+protocol change (§3, §10). Not built: a guest offering its work back to the
+host. Nothing was run on the desktop app, on Linux or over a relay; the
+hand-run steps are in
+[docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md) and
+[docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
 Phase 4 (port forwarding) is built the same way, over protocol v10: a host
 shares a TCP port of its own loopback with the room's admitted guests, and a
@@ -56,12 +59,18 @@ Decisions that came later:
 - **Where a guest may join from (as built):** anywhere. A session in a
   different repository, or in none, joins, chats and reads the host's
   changes; it cannot fetch commits (the answer says why) and `/coroh
-  worktree` needs a repository. "Same repo" is checked by shared history,
-  never by remote URL, and is not a gate (§10).
-- **The guest with no folder is deferred.** The plan's clone for a guest
-  with no repository, and its history choice, are not built. When they are,
-  there is one history mode (full history, bounded by the byte cap) and the
-  clone waits for a probe of what the engine does with a clone's own settings.
+  worktree` needs a repository. Such a guest can instead copy the host's
+  committed code with `/coroh clone` (next item). "Same repo" is checked by
+  shared history, never by remote URL, and is not a gate (§10).
+- **The guest with no folder (as built): `/coroh clone`.** Two person-only
+  runs (the window of `/coroh code`) make a new repository at
+  `<plugin data>/clone/coroh-<room8>` holding the full history of the host's
+  HEAD, on branch `coroh/<room8>`, with the files Claude Code loads by itself
+  left out of the checkout. The session never moves, nothing runs from the
+  folder, and no wire change was needed (the daemon's clone job asks the same
+  SYNC pack a fetch does). One history mode; no destination argument; never
+  uncommitted work; a guest whose folder already shares history is told to
+  fetch instead. Design and threats: §10, "The guest with no folder".
 - **Not handled, and said so in the UI or the README:** submodules (their
   contents are not shared), LFS and line-ending filters (they refuse the
   uncommitted level), sparse indexes, shallow and partial clones.
@@ -110,7 +119,7 @@ host's Claude Code                         guest's Claude Code
 | Crate | What it is |
 | --- | --- |
 | [coroh-proto](crates/coroh-proto/src/lib.rs) | Wire types, codec, signatures, text cleaning. |
-| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, the guest's worktree. |
+| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, the guest's worktree, the guest's copy. |
 | [coroh-net](crates/coroh-net/src/lib.rs) | iroh transport: tickets, the host endpoint, dialing, framed streams. |
 | [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
 | [coroh-cli](crates/coroh-cli/src/main.rs) | The `coroh` binary: identities, saved rooms, known peers, `host`, `join`, the daemon and its feed client (`coroh bridge watch`). |
@@ -130,7 +139,7 @@ mod, JSON on stdout), and the hidden `coroh bridge watch`.
 **The mod's command** (`/coroh`, never registered `immediate`; every
 answer display-only, a fixed sentence plus host-owned values): `share`,
 `join <ticket>`, `lock`, `unlock`, `kick <name>`, `code [off]`,
-`forward [<port> | off [<port>]]`, `worktree`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
+`forward [<port> | off [<port>]]`, `worktree`, `clone [cancel]`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
 invite, moderation (Reject, Kick, Lock) and the tool results switch live
 in the pane. The [README](plugin/coroh/README.md) is the person-facing
 summary.
@@ -454,7 +463,8 @@ The phases, their steps and their "done when" are in
 - **Phase 2, host shares, people chat:** built; results below. The
   desktop checklist and the first release are left.
 - **Phase 3, code sync:** built; results below. The no-folder guest clone
-  and offering work back to the host are deferred.
+  was built after Phase 4 (below); offering work back to the host is
+  deferred.
 - **Phase 4, port forwarding:** built; results below. Explicit per port, raw
   TCP over iroh, shown as `<port>.<host8>.coroh.localhost` (display only).
 
@@ -535,9 +545,9 @@ API; §13 lists the tests). Built:
   lifetime and re-read of the preview; the quit dialog's Remove; the
   engine's refusal to remove a mod's copy after a resume. A guest in a
   different repository joins instead of being refused.
-- **Deferred:** the guest with no folder (a clone coroh would make) and
-  offering work back to the host (a later protocol version). Neither has a trace on the
-  wire or in the UI.
+- **Deferred:** offering work back to the host (a later protocol version). It
+  has no trace on the wire or in the UI. The guest with no folder, deferred
+  here at first, was built later (results after Phase 4).
 
 Not verified: the desktop app (the Code section, the switches, the move, the
 cd notice, the Changes panel, quit dialogs), Linux, a relayed or slow link,
@@ -686,6 +696,36 @@ no relay; §13 lists the tests). Built:
   several users; and the `SO_REUSEADDR` case with a real Node server, and
   on Linux (a Rust wildcard listener is tested on macOS). The hand steps are in
   [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
+
+**The guest with no folder, results** (macOS, terminal, mock Messages API,
+loopback iroh with no relay; §13 lists the tests). Built after Phase 4, with
+no protocol change and no change on the host:
+
+- **coroh-git** (`src/clone.rs`): where the copy goes and the checks on that
+  place, the staging folder, the per-room lock, a `.git` written by coroh,
+  the withheld set, the sparse checkout and the atomic rename (§10).
+- **Daemon** (`daemon/clone_guest.rs`, `daemon/http/sync.rs`): `POST
+  /v1/sync/clone` (a dry run, then the real one), `GET /v1/sync/clone?wait=`,
+  `POST /v1/sync/clone/cancel`, a `clone` feed event and `code.clone` in the
+  state. A clone is a job of its own in its own slot; a fetch during one
+  answers `clone_running`.
+- **Mod** (`hooks/clone.ts`): `/coroh clone` (two person-only runs, one
+  second to five minutes apart, waiting at most 15 s for the job) and
+  `/coroh clone cancel` (any origin); the guest's pane draws the copy's line,
+  its `cd` command and a "Copy cd command" button.
+- **Where the code departs from the plan:** a daemon path is accepted when it
+  names the same folder as the one the mod derived (the daemon canonicalises
+  the data folder's parent, which on macOS adds `/private`), not only when
+  the strings are equal; one withheld file is told in the singular; the
+  pane's clone lines are drawn while joined whatever the grant, so a revoke
+  does not hide a finished copy; a finished job whose object count is
+  missing (the copy was already there) is answered as already made; a wait
+  that gets no answer is answered as still running.
+- **Not verified.** Everything in a real engine session opened in the copy
+  (no engine was started there), the desktop app, Linux and case-sensitive
+  file systems, real git versions other than the local one, the caps at real
+  size, a slow or relayed link. The hand steps are in
+  [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
 ## 10. Security
 
@@ -893,7 +933,9 @@ no relay; §13 lists the tests). Built:
   `host-wip`. Nothing is merged or checked out. What a model sees is one
   daemon-built block: ref names, ids, a count, cleaned subjects and paths,
   and a warning naming changed project settings (`.claude/`, `.mcp.json`,
-  `CLAUDE.md`, `CLAUDE.local.md`, `.gitmodules`, `.gitattributes`, `.env…` at any depth), since
+  `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.gitmodules`, `.gitattributes`,
+  `.env…` at any depth; one table, `summary::is_project_setting`, shared with
+  the clone's withheld set), since
   those act on the session only once merged or checked out. The summary
   behind it is bounded in commits, tree entries and bytes of names and
   paths (32 MiB; no path past 4096 bytes is built), since a small pack can
@@ -909,7 +951,8 @@ no relay; §13 lists the tests). Built:
   workspace hold`), and one held by another live process is not entered
   and not released, discard included; `add` writes its record first and
   an unfinished one is cleared later; mutating one-shots take a per-copy
-  lock.
+  lock. While a clone runs a fetch answers `clone_running`, and while a
+  fetch runs a clone answers `fetch_running`; the two never share the slot.
 - **The guest's worktree** (`plugin/coroh/hooks/workspace.ts`, the
   one-shot `coroh workspace add`). `/coroh worktree` is person-only and
   needs a joined room and a repository; no grant. It arms the mod's
@@ -928,7 +971,10 @@ no relay; §13 lists the tests). Built:
   session id, raises no `session.end` and keeps the mod loaded, so the room
   and its tools carry on (`e2e_code.rs`). In a session that runs in a
   linked worktree, `$.session.repo().root` is the main checkout, which is
-  what the join names and the daemon opens.
+  what the join names and the daemon opens. The one-shot refuses a base
+  repository that is a coroh clone (`clone_base`, answered as
+  `WT_CLONE_BASE`): its worktree would be a full checkout, the withheld
+  files included, with the session moved into it.
 - **Leaving, quitting and discarding the guest's worktree** (C9b, the
   same file; the one-shots `coroh workspace status`, `release`, `add
   --existing`, `sweep`). `vcs.status` and `vcs.release` are registered with
@@ -980,8 +1026,90 @@ no relay; §13 lists the tests). Built:
   not remove it (it can't check a mod's copy it did not see made): discard
   says to restart with `--worktree NAME`, and quitting keeps it. At each
   start the mod names every copy it kept (a transcript line, never sent to
-  a model), and runs the sweep when only trash is left. The real-engine
-  runs are in `e2e_code.rs`.
+  a model), and runs the sweep when only trash is left or when
+  `<data>/clone` holds a staging folder a stopped clone left. The
+  real-engine runs are in `e2e_code.rs`.
+- **The guest with no folder** (`crates/coroh-git/src/clone.rs`,
+  `daemon/clone_guest.rs`, `plugin/coroh/hooks/clone.ts`). `/coroh clone`
+  copies the host's committed code into a new repository of coroh's making;
+  the session never moves and coroh never runs anything from the folder.
+  - **Where.** `<data>/clone/coroh-<room8>`, derived only from the plugin's
+    data folder and the checked room id; no argument and no peer text names
+    a path. Every folder from the data folder down must be a real folder at
+    its canonical path, and none from `<data>/clone` up to the root may hold
+    a `.git` entry, else `clone_place`. Something already there that is not
+    a copy coroh made for this room is never touched (`exists`). The copy is
+    made in `<data>/clone/.making-coroh-<room8>-<16 hex>` under a per-room
+    `flock` (`clone_busy` for a second maker) and renamed into place with
+    `RENAME_NOREPLACE` only once whole, so a folder made meanwhile is not
+    replaced. A staging folder left by a killed daemon is deleted, under its
+    room's lock, by the next clone or `coroh workspace sweep`. coroh never
+    changes, updates, lists or deletes a finished copy; a further `/coroh
+    clone` reports it.
+  - **What is in it.** The full history of the host's HEAD through the same
+    SYNC pack and ingest walk as a fetch (512 MiB, the 1 GiB room budget it
+    shares with fetches), never uncommitted work, on branch `coroh/<room8>`.
+    `.git` is coroh's: its `config` is fixed text (no remote, include,
+    filter, hooks path or fsmonitor; `symlinks=false`, sparse checkout on),
+    there is no `hooks/` folder, and the repository is opened with its own
+    configuration only, so no filter driver of the guest's or the host's
+    runs and LFS stays as pointer files. A marker,
+    `.git/coroh-clone`, records the room, tip and withheld count.
+  - **What is left out.** The files Claude Code loads by itself, at any
+    depth and by the folded name: a `.claude` path part, `.mcp.json`,
+    `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (loaded when there is no
+    `CLAUDE.md`) and `.env*`. They are in the index with skip-worktree and
+    kept out by fixed sparse patterns (no host byte), so `git status` is
+    clean and a Claude Code opened there finds none of them. Names that only
+    imitate them (other than an ASCII case variant) fail the clone
+    (`odd_names`), names the file system cannot tell apart fail it
+    (`collision`), symbolic links are written as plain files, submodules are
+    empty folders, and the files, folders and bytes are counted from the
+    trees (each read once, however often it is named) before the index is
+    built or any file is written (200,000 files, 200,000 folders, 2 GiB;
+    `tree_too_big`). Each file holds exactly its committed bytes: the
+    host's `.gitattributes` converts nothing (no `ident`, line-ending or
+    `working-tree-encoding` conversion; the checkout is given the index
+    without the `.gitattributes` entries, which coroh writes itself), so
+    what is written is what was counted.
+  - **Who can start it.** Only the person: two runs of a bare `/coroh clone`
+    one second to five minutes apart in one room for one path (the first is
+    a dry run that makes nothing and shows what will happen); from any other
+    origin it answers the person-only refusal. The daemon also needs the
+    join key held in the joining session's memory and a join the host
+    person pressed (`rejoin` otherwise). `/coroh clone cancel` and the
+    daemon token alone can only stop one. The guest's Claude has no clone
+    tool, and answers, the job, the state and the feed event carry only the
+    guest's own path, counts, hex ids and fixed codes; nothing in the copy is
+    read into a frame, a tool answer, a command answer or the pane.
+  - **Threats and answers** (each with a test, §13): a committed
+    `.claude/settings.json` hook, `env` or `.mcp.json` server, and a
+    `CLAUDE.md`, `AGENTS.md` or `.claude/commands` that would steer the
+    guest's model: not on disk (the unit and e2e tests check each file is
+    absent from disk and present in the index; no engine is started in the
+    copy, so the e2e canaries prove nothing by not firing; and no marker
+    reaches a request). Disguised names: `odd_names`. Links: plain files.
+    Colliding names: `collision`. A small pack naming a huge tree, or a
+    deep one many times over: counted from the trees before the index or
+    checkout. Host attributes that would grow the files (`ident`,
+    `eol=crlf`, `working-tree-encoding`): not applied. The guest's own `filter.*`, a host `.lfsconfig`: not
+    read. A revoke, cancel, room end, lost host or stopped daemon during the
+    copy: nothing is renamed into place and staging goes. Something at the
+    destination, a link above it, a data folder inside a repository
+    (including a home or Claude configuration folder kept in git, as a
+    dotfiles setup does: refused, with no way around it, README):
+    `exists` or `clone_place`. The model calling `code_fetch` during a
+    clone: `clone_running`. `/coroh worktree` from a session later opened in
+    the copy: `clone_base`. Two makers of one room: `clone_busy`. A hostile
+    pack: the fetch's walk, unchanged. No wire change.
+  - **What stays the person's own act**, and the ask and the README say so:
+    opening the copy in Claude Code, an editor or a shell; running anything
+    in it (build files, `mise.toml`, `.tool-versions`, `.vscode`,
+    `package.json` scripts are ordinary host-written files; `.envrc`, like
+    every `.env*` name, is withheld); `git sparse-checkout disable`;
+    a worktree or second clone made from it with other tools, which may
+    write the withheld files; and an engine that one day loads a project
+    file not in the withheld set.
 - **A guest daemon treats everything the host sends as untrusted.** The
   connection checks every row frame against the protocol's bounds (per-row
   checks, seqs that only go up, a backlog of at most 500 rows and 2 MiB plus
@@ -1100,6 +1228,9 @@ no relay; §13 lists the tests). Built:
     fetch.
   - **Same-uid processes** can turn levels off and admit guests, as with the
     socket token; not turn them on (the grant key).
+  - **A guest's copy is host-written code on disk.** coroh keeps the files
+    Claude Code loads by itself out of the checkout, nothing more; what the
+    guest person opens or runs there is theirs to judge, as with any clone.
 - **Port forwarding, what the host consents to** (Phase 4, `host/forward.rs`,
   `daemon/forward_host.rs`, `daemon/http/forward.rs`, the mod's
   `hooks/ports.ts`). The consent text says: every guest admitted to this
@@ -1515,6 +1646,40 @@ The plan's testing approach is under
   daemons carries only numbers, counts, fixed codes and `host8`, and every
   recorded request of both mocks is scanned: neither marker appears, and the
   host's port number only in the host's own command arguments.
+- The guest with no folder adds, in `coroh-git`, `src/clone_tests.rs` (the
+  place checks, the lock, the staging sweep, `engine_settings_are_not_written`,
+  `disguised_setting_names_fail`, `symlinks_are_plain_files`,
+  `colliding_names_fail`, the tree caps, `low_disk`,
+  `clone_git_dir_is_corohs`, interrupts leaving nothing,
+  `an_empty_folder_made_meanwhile_is_not_replaced`, and a sparse copy real
+  git reads as clean, a tree bomb and a deep fan-out refused before the
+  index, blobs written as they are under `ident`/`eol`/encoding attributes,
+  the watchdog stopping a running checkout, stale lock files swept) and
+  `tests/clone_environment.rs` (no user filter runs); in
+  [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a real guest daemon
+  against a real or scripted host (the route's refusals making nothing, a guest with no folder and
+  one in an unrelated repository cloning the host's HEAD, never uncommitted
+  work, cancel, revoke, room end and a lost host each leaving nothing, a
+  fetch and a clone refusing each other, the shared room budget, a second
+  clone reporting the first, the job's own `same_repo` check, two daemons
+  copying one room into one data folder taking turns); in
+  [tests/workspace.rs](crates/coroh-cli/tests/workspace.rs), `clone_base`
+  and the staging sweep; in `daemon/clone_guest.rs`, the mod's sentence
+  codes pinned to the daemon's; and the mod's `clone.test.tsx` (origins, the
+  two steps and their window, every code's sentence, paths the daemon
+  answers, the join key's reach, no tool, process or `vcs` call, the pane).
+- [e2e_clone.rs](crates/coroh-cli/tests/e2e_clone.rs), with a `claude` and
+  `git` on PATH and the mock API: a host whose commit holds
+  `.claude/settings.json` with canary hooks, `.mcp.json`, `CLAUDE.md`,
+  `AGENTS.md` and `.env`, and a guest launched in a folder in no
+  repository. Join, code on, `/coroh clone` asking and making nothing, the
+  second run making the copy (HEAD, branch, clean status, withheld files in
+  the index but not on disk, no hooks folder), no canary, the guest's
+  session not moved and offered no `code_fetch`, a third run reporting the
+  copy, and the copy kept after the room and the daemon end. Every request
+  of both mocks is scanned for the instruction-file, `.env`, command and file
+  body markers, and the guest's for the commit marker and the copy's path.
+  It starts no engine in the copy.
 - [e2e_code.rs](crates/coroh-cli/tests/e2e_code.rs), with a `claude` on
   PATH and the mock API: a host and a guest in real Claude Codes. Code on by
   the two steps, the guest's tools, a fetch, the settings warning, `/coroh
@@ -1572,8 +1737,9 @@ The plan's testing approach is under
   setting the `pin` job needs.
 - What only a person at the desktop app can check:
   [docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md),
-  [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md) and
-  [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
+  [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md),
+  [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md) and
+  [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
 ## 14. Open questions
 
@@ -1635,6 +1801,30 @@ Phase 4 left these open (none is answered by a test; the hand steps are in
   needing only the token, a host alternating port lists) are acceptable, and
   whether a polite leave ending the admission in these rooms is the wanted
   change to Phase 2 and 3 behaviour.
+
+The guest with no folder left these open (none is answered by a test; the
+hand steps are in
+[docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md)):
+
+- How the real engine behaves in a coroh-made folder: a trust prompt or
+  none (including trust carried from a parent folder), and whether any
+  setting, hook, MCP server, instruction file or `env` of the host's loads.
+  No engine session was started in a copy; the design does not depend on it.
+- That `AGENTS.md` is loaded when a project has no `CLAUDE.md`: read from the
+  text of the local engine binary (2.1.353), not seen in a run. It is
+  withheld either way.
+- Whether the engine loads `bunfig.toml` or `.env` from its working folder.
+  `.env*` is withheld; `bunfig.toml` is not.
+- What the engine does after `git sparse-checkout disable`, and what its own
+  worktree commands (`EnterWorktree`, `claude -w`) write from a session in
+  the copy (git 2.36 and later copy the sparse patterns to a new worktree;
+  older git does not).
+- Real git's handling of the sparse patterns across versions (tests use the
+  local `git` and skip without it), and `RENAME_NOREPLACE` on file systems
+  other than APFS (Linux untested; the fallback for a file system that
+  refuses the flag has never run).
+- The caps at real size, slow links and relays, Linux, case-sensitive file
+  systems, and the desktop app's pane lines and copy button.
 
 ## 15. References
 

@@ -17,7 +17,14 @@
 //! `coroh workspace sweep` so a release fits the engine's exit budget; any
 //! later run that succeeds starts that sweep again if `<data>/trash` still
 //! holds something release put there. A refused run starts none: its
-//! `--data-dir` may not be coroh's at all.
+//! `--data-dir` may not be coroh's at all. The sweep also deletes the
+//! staging folders a killed copy of a host's code left in `<data>/clone`
+//! (`coroh_git::clone::sweep_stale`: every room's, each under its room's
+//! lock; never a finished copy).
+//!
+//! `add` refuses a working copy that is coroh's copy of a host's code
+//! (`clone_base`): a worktree of it would write the files the copy left
+//! out.
 
 use std::path::{Path, PathBuf};
 
@@ -100,7 +107,9 @@ pub enum WorkspaceCmd {
         #[arg(long)]
         drop: bool,
     },
-    /// Delete what released workspaces left in `<data-dir>/trash`.
+    /// Delete what released workspaces left in `<data-dir>/trash`, and the
+    /// staging folders killed copies of a host's code left in
+    /// `<data-dir>/clone`.
     #[command(hide = true)]
     Sweep {
         #[arg(long)]
@@ -182,10 +191,24 @@ fn answer(cmd: &WorkspaceCmd) -> Result<Value, WsError> {
             drop,
         } => json!({ "held": workspace::hold(data_dir, name, *pid, *drop)? }),
         WorkspaceCmd::Sweep { data_dir } => {
-            let n = workspace::sweep_trash(data_dir)?;
-            json!({ "removed": n })
+            // Both run, whichever fails.
+            let trash = workspace::sweep_trash(data_dir);
+            let staging = coroh_git::clone::sweep_stale(data_dir).map_err(clone_error);
+            json!({ "removed": trash?, "staging_removed": staging? })
         }
     })
+}
+
+/// A copy's sweep error as a workspace refusal.
+fn clone_error(e: coroh_git::clone::CloneError) -> WsError {
+    use coroh_git::clone::CloneError;
+    match e {
+        CloneError::Place => WsError::BadDataDir,
+        CloneError::Busy => WsError::Busy,
+        CloneError::Git(e) => WsError::Git(e),
+        CloneError::Io(e) => WsError::Io(e),
+        other => WsError::Io(std::io::Error::other(other.code())),
+    }
 }
 
 fn data_dir(cmd: &WorkspaceCmd) -> &Path {

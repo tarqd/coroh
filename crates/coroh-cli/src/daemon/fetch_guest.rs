@@ -54,7 +54,7 @@
 //! - **What a model sees** is one `<coroh-code kind="fetch">` block built
 //!   here: our ref names, the tip ids, how many commits are new, up to 30
 //!   cleaned subjects and 100 cleaned paths, the project-settings warning
-//!   (paths under `.claude/`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitmodules`,
+//!   (paths under `.claude/`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.gitmodules`,
 //!   `.gitattributes`, `.env…`, at any depth; up to 50, then a count), and
 //!   fixed hints. The commits it counts are those not reachable from the
 //!   job's haves, or, when the job before it finished and its frame was
@@ -64,6 +64,16 @@
 //!   frame out (`GET /v1/sync/job?framed=1`) marks it read; a failed job
 //!   passes the base it had on. Every failure is a fixed code and sentence
 //!   ([`FetchFailure`]), never host text.
+//! - **A guest's copy** ([`super::clone_guest`]) is a job of its own type in
+//!   a slot of its own ([`Fetcher::clone`]), never in the fetch job's: no
+//!   reader of a fetch job (its route, state's `job`, the `job` event, the
+//!   carried base) is ever handed a copy. The two never run together (the
+//!   host takes one SYNC stream per guest): a fetch start answers
+//!   `clone_running` while a copy runs, and a copy start `fetch_running`
+//!   while a fetch runs; each start holds [`Fetcher::job`], then
+//!   [`Fetcher::clone`], while it looks at the other slot and fills its own.
+//!   The transfer code is shared ([`Xfer`], [`open_fetch`], [`receive`]),
+//!   not copied, and so is the room's byte budget.
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -113,6 +123,8 @@ pub(crate) struct FetchConfig {
     pub room_bytes: u64,
     /// Test only: a pause after each chunk read (a slow link).
     pub read_delay: Duration,
+    /// A guest's copy's own bounds (tests may lower them).
+    pub clone: coroh_git::clone::CloneLimits,
 }
 
 impl Default for FetchConfig {
@@ -122,6 +134,7 @@ impl Default for FetchConfig {
             limits: IngestLimits::default(),
             room_bytes: ROOM_FETCH_BYTES,
             read_delay: Duration::ZERO,
+            clone: coroh_git::clone::CloneLimits::default(),
         }
     }
 }
@@ -148,6 +161,8 @@ pub(crate) enum FetchFailure {
     Cancelled,
     Ended,
     Local,
+    /// A copy of the host's code is running ([`super::clone_guest`]).
+    CloneRunning,
 }
 
 impl FetchFailure {
@@ -172,6 +187,7 @@ impl FetchFailure {
             FetchFailure::Cancelled => "cancelled",
             FetchFailure::Ended => "ended",
             FetchFailure::Local => "local",
+            FetchFailure::CloneRunning => "clone_running",
         }
     }
 
@@ -203,6 +219,7 @@ impl FetchFailure {
             FetchFailure::Cancelled => "the fetch was cancelled; nothing was kept",
             FetchFailure::Ended => "the room ended during the fetch; nothing was kept",
             FetchFailure::Local => "the fetch failed on this machine (its repository or disk); nothing was kept",
+            FetchFailure::CloneRunning => "coroh is copying the host's code into a folder of its own; nothing was fetched",
         }
     }
 
@@ -234,31 +251,37 @@ impl From<Failure> for FetchFailure {
 
 /// The room's fetch state, kept by the guest role.
 pub(crate) struct Fetcher {
-    cfg: FetchConfig,
-    timing: Timing,
+    pub(super) cfg: FetchConfig,
+    pub(super) timing: Timing,
     /// This daemon's lock file (the ledger entry names it).
     lock_path: PathBuf,
-    feed: Arc<Feed>,
-    /// The last job started (running or finished).
-    job: Mutex<Option<Arc<Job>>>,
-    next_id: AtomicU64,
-    /// Held while refs are set, and at room end.
-    refs: Mutex<Refs>,
+    pub(super) feed: Arc<Feed>,
+    /// The last fetch job started (running or finished). Never a copy.
+    pub(super) job: Mutex<Option<Arc<Job>>>,
+    /// The last copy job started ([`super::clone_guest`]). Locked after
+    /// `job`, never before.
+    pub(super) clone: Mutex<Option<Arc<super::clone_guest::CloneJob>>>,
+    /// Ids of fetch and copy jobs alike.
+    pub(super) next_id: AtomicU64,
+    /// Held while refs are set, and at room end (and while a copy is
+    /// stored).
+    pub(super) refs: Mutex<Refs>,
     /// Room end's deletion of `host-wip`, for the role's end to wait on.
     end_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The same-repository check at join is running.
     checking: AtomicBool,
     /// The room ended: set by [`end_room`] before it stops the job, so a
     /// job woken by that stop reports `ended`.
-    room_ended: AtomicBool,
-    /// Pack bytes this room's fetches kept (accepted packs only).
-    kept: AtomicU64,
+    pub(super) room_ended: AtomicBool,
+    /// Pack bytes this room's fetches and copies kept (accepted packs
+    /// only).
+    pub(super) kept: AtomicU64,
 }
 
 #[derive(Default)]
-struct Refs {
+pub(super) struct Refs {
     /// The room ended: no ref is set any more.
-    ended: bool,
+    pub(super) ended: bool,
     /// This role set `host-wip` (and its ledger entry), and room end must
     /// delete it.
     wip_set: bool,
@@ -272,6 +295,7 @@ impl Fetcher {
             lock_path,
             feed,
             job: Mutex::new(None),
+            clone: Mutex::new(None),
             next_id: AtomicU64::new(1),
             refs: Mutex::new(Refs::default()),
             end_task: Mutex::new(None),
@@ -286,8 +310,13 @@ impl Fetcher {
         self.job.lock().unwrap().clone()
     }
 
-    /// Pack bytes the room's fetches may still keep.
-    fn room_left(&self) -> u64 {
+    /// The last copy job started, if any.
+    pub fn current_clone(&self) -> Option<Arc<super::clone_guest::CloneJob>> {
+        self.clone.lock().unwrap().clone()
+    }
+
+    /// Pack bytes the room's fetches and copies may still keep.
+    pub(super) fn room_left(&self) -> u64 {
         self.cfg.room_bytes.saturating_sub(self.kept.load(Ordering::SeqCst))
     }
 
@@ -297,16 +326,48 @@ impl Fetcher {
     }
 }
 
+/// One transfer's handle, held by a fetch job and by a copy job alike: the
+/// stop flag and its wake-up, and the bytes received.
+pub(super) struct Xfer {
+    /// Set by a cancel or the room's end: the blocking work stops.
+    pub(super) interrupt: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
+    pub(super) received: AtomicU64,
+}
+
+impl Xfer {
+    pub(super) fn new() -> Self {
+        Xfer { interrupt: Arc::new(AtomicBool::new(false)), cancel_tx: watch::channel(false).0, received: AtomicU64::new(0) }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.interrupt.store(true, Ordering::SeqCst);
+        self.cancel_tx.send_replace(true);
+    }
+
+    /// Until [`Xfer::cancel`] is called.
+    pub(super) async fn cancelled(&self) {
+        let mut rx = self.cancel_tx.subscribe();
+        let _ = rx.wait_for(|c| *c).await;
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn received(&self) -> u64 {
+        self.received.load(Ordering::SeqCst)
+    }
+}
+
 /// One fetch.
 pub(crate) struct Job {
     pub id: u64,
     /// Whether the uncommitted snapshot was asked for.
     uncommitted: bool,
-    /// Set by a cancel or the room's end: the blocking work stops.
-    interrupt: Arc<AtomicBool>,
-    cancel_tx: watch::Sender<bool>,
+    /// The transfer: cancel, interrupt, bytes received.
+    xfer: Arc<Xfer>,
     done_tx: watch::Sender<bool>,
-    received: AtomicU64,
     state: Mutex<JobState>,
     /// The commits the summary counts from: this job's haves, or, when the
     /// job before it finished and its frame was never handed out (a client
@@ -358,10 +419,8 @@ impl Job {
         Job {
             id,
             uncommitted,
-            interrupt: Arc::new(AtomicBool::new(false)),
-            cancel_tx: watch::channel(false).0,
+            xfer: Arc::new(Xfer::new()),
             done_tx: watch::channel(false).0,
-            received: AtomicU64::new(0),
             state: Mutex::new(JobState { phase: "starting", outcome: None }),
             carried: carry.is_some(),
             base: Mutex::new(carry),
@@ -380,13 +439,11 @@ impl Job {
     }
 
     fn cancel(&self) {
-        self.interrupt.store(true, Ordering::SeqCst);
-        self.cancel_tx.send_replace(true);
+        self.xfer.cancel();
     }
 
     async fn cancelled(&self) {
-        let mut rx = self.cancel_tx.subscribe();
-        let _ = rx.wait_for(|c| *c).await;
+        self.xfer.cancelled().await;
     }
 
     fn phase(&self, p: &'static str) {
@@ -411,7 +468,7 @@ impl Job {
             "id": self.id,
             "state": match &st.outcome { None => "running", Some(Ok(_)) => "done", Some(Err(_)) => "failed" },
             "phase": st.phase,
-            "received": self.received.load(Ordering::Relaxed),
+            "received": self.xfer.received.load(Ordering::Relaxed),
             "uncommitted": self.uncommitted,
         });
         match &st.outcome {
@@ -437,24 +494,24 @@ impl Job {
     }
 }
 
-fn oid(id: ObjectId) -> Oid {
+pub(super) fn oid(id: ObjectId) -> Oid {
     let mut out = [0u8; 20];
     out.copy_from_slice(id.as_bytes());
     out
 }
 
-fn object_id(o: &Oid) -> ObjectId {
+pub(super) fn object_id(o: &Oid) -> ObjectId {
     ObjectId::try_from(&o[..]).expect("BUG: 20 bytes make a SHA-1 id")
 }
 
 /// The room's id for ref names: the first 16 hex digits of the host's
 /// endpoint id (the host names its refs the same way).
-fn room_id(ctl: &GuestCtl) -> Option<RoomId> {
+pub(super) fn room_id(ctl: &GuestCtl) -> Option<RoomId> {
     RoomId::parse(&hex::encode(ctl.room.0)[..16])
 }
 
 /// The guest's repository, or why a fetch can't use it.
-fn repo_of(ctl: &GuestCtl) -> Result<Arc<Repo>, FetchFailure> {
+pub(super) fn repo_of(ctl: &GuestCtl) -> Result<Arc<Repo>, FetchFailure> {
     match (ctl.repo.state, &ctl.repo.repo) {
         ("ok", Some(r)) => Ok(r.clone()),
         ("shallow", _) => Err(FetchFailure::Shallow),
@@ -469,6 +526,10 @@ pub(crate) fn start(ctl: &GuestCtl, uncommitted: bool) -> Result<(Arc<Job>, bool
     let mut slot = f.job.lock().unwrap();
     if let Some(j) = slot.as_ref().filter(|j| j.running()) {
         return Ok((j.clone(), false));
+    }
+    // Lock order: `job`, then `clone`.
+    if f.clone.lock().unwrap().as_ref().is_some_and(|c| c.running()) {
+        return Err(FetchFailure::CloneRunning);
     }
     {
         let m = ctl.mirror.lock().unwrap();
@@ -512,6 +573,11 @@ pub(crate) fn end_room(ctl: &GuestCtl) {
     if let Some(j) = f.current() {
         j.cancel();
     }
+    // A running copy stops too; dropping its staging folder is its own
+    // last step (the role's end waits for it).
+    if let Some(c) = f.current_clone() {
+        c.xfer.cancel();
+    }
     let repo = ctl.repo.repo.clone();
     let room = room_id(ctl);
     let task = {
@@ -549,7 +615,7 @@ fn shares_history(repo: &Repo, head: &Oid, roots: &[Oid], ancestors: &[Oid]) -> 
 
 /// `Info`, then whether the guest's repository shares the host's history
 /// (set in state either way it is answered).
-async fn same_repo(ctl: &GuestCtl, repo: &Arc<Repo>, t: Timing) -> Result<bool, FetchFailure> {
+pub(super) async fn same_repo(ctl: &GuestCtl, repo: &Arc<Repo>, t: Timing) -> Result<bool, FetchFailure> {
     let resp = sync_guest::ask_held(ctl, &SyncReq::Info, t).await?;
     let SyncResp::Info { head, roots, ancestors, .. } = resp else {
         return Err(FetchFailure::BadAnswer);
@@ -601,7 +667,7 @@ pub(crate) fn check_at_join(ctl: &GuestCtl) {
 /// How long a job the host reset as revoked waits for the room's end: a
 /// kick resets the stream as revoked just before the room says this guest
 /// was removed, and that job ended with the room.
-const REVOKED_SETTLE: Duration = Duration::from_secs(1);
+pub(super) const REVOKED_SETTLE: Duration = Duration::from_secs(1);
 
 async fn run(ctl: GuestCtl, job: Arc<Job>, repo: Arc<Repo>) {
     let f = ctl.fetch.clone();
@@ -609,7 +675,7 @@ async fn run(ctl: GuestCtl, job: Arc<Job>, repo: Arc<Repo>) {
         let outcome = match steps(&ctl, &job, &repo).await {
             Err(FetchFailure::Revoked) => {
                 let _ = tokio::time::timeout(REVOKED_SETTLE, job.cancelled()).await;
-                Err(if job.interrupt.load(Ordering::SeqCst) { stopped(&f) } else { FetchFailure::Revoked })
+                Err(if job.xfer.interrupted() { stopped(&f) } else { FetchFailure::Revoked })
             }
             r => r.map_err(|e| settle(&f, &job, e)),
         };
@@ -681,11 +747,11 @@ fn finish(job: &Job, running: &AtomicBool, feed: &Feed, outcome: Result<Done, Fe
     job.done_tx.send_replace(true);
 }
 
-/// `fut`, unless the job is cancelled first.
-async fn or_cancel<T>(job: &Job, fut: impl std::future::Future<Output = Result<T, FetchFailure>>) -> Result<T, FetchFailure> {
+/// `fut`, unless the transfer is cancelled first.
+pub(super) async fn or_cancel<T>(xfer: &Xfer, fut: impl std::future::Future<Output = Result<T, FetchFailure>>) -> Result<T, FetchFailure> {
     tokio::select! {
         r = fut => r,
-        _ = job.cancelled() => Err(FetchFailure::Cancelled),
+        _ = xfer.cancelled() => Err(FetchFailure::Cancelled),
     }
 }
 
@@ -693,11 +759,11 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, repo: &Arc<Repo>) -> Result<Done,
     let f = ctl.fetch.clone();
     let room = room_id(ctl).ok_or(FetchFailure::Local)?;
     let t = f.timing;
-    let _one = or_cancel(job, async { Ok(ctl.sync_lock.lock().await) }).await?;
+    let _one = or_cancel(&job.xfer, async { Ok(ctl.sync_lock.lock().await) }).await?;
 
     // Same repository, before any pack is asked for.
     job.phase("checking");
-    if !or_cancel(job, same_repo(ctl, repo, t)).await? {
+    if !or_cancel(&job.xfer, same_repo(ctl, repo, t)).await? {
         return Err(FetchFailure::DifferentRepo);
     }
 
@@ -709,10 +775,10 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, repo: &Arc<Repo>) -> Result<Done,
     let req = SyncReq::Fetch { haves: haves.iter().map(|h| oid(*h)).collect(), uncommitted: ask_wip };
 
     job.phase("waiting");
-    let (call, tip, wip, objects) = or_cancel(job, open_fetch(ctl, &f.cfg, t, &req, ask_wip)).await?;
+    let (call, tip, wip, objects) = or_cancel(&job.xfer, open_fetch(ctl, &f.cfg, t, &req, ask_wip)).await?;
 
     job.phase("receiving");
-    let q = receive(&f.cfg, t, job, repo, call, tip, wip, objects, f.room_left()).await?;
+    let (_, q) = receive(&f.cfg, t, &job.xfer, repo.clone(), call, tip, wip, objects, f.room_left()).await?;
 
     // Only now may a ref move: not after the room ended or a cancel.
     job.phase("storing");
@@ -722,12 +788,12 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, repo: &Arc<Repo>) -> Result<Done,
         if refs.ended {
             return Err(FetchFailure::Ended);
         }
-        if job2.interrupt.load(Ordering::SeqCst) {
+        if job2.xfer.interrupted() {
             return Err(FetchFailure::Cancelled);
         }
         let got = r.set_fetched_refs(&room2, &lock, q);
         if got.is_ok() {
-            f2.kept.fetch_add(job2.received.load(Ordering::SeqCst), Ordering::SeqCst);
+            f2.kept.fetch_add(job2.xfer.received(), Ordering::SeqCst);
         }
         // Whatever happened, a ledger entry may now exist for host-wip.
         refs.wip_set = r.fetched_refs(&room2).map(|x| x.host_wip.is_some()).unwrap_or(true);
@@ -741,7 +807,7 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, repo: &Arc<Repo>) -> Result<Done,
     job.phase("summarizing");
     let mut tips = vec![object_id(&tip)];
     tips.extend(wip.map(|w| object_id(&w)));
-    let interrupt = job.interrupt.clone();
+    let interrupt = job.xfer.interrupt.clone();
     let summary = blocking(repo, move |r| r.fetch_summary(&tips, &base, &interrupt)).await?;
     let summary = match summary {
         Ok(s) => Some(clean_summary(&s)),
@@ -775,7 +841,7 @@ fn local(e: &coroh_git::Error) -> FetchFailure {
 }
 
 /// A cancel, or the room's end, as the failure a job reports.
-fn stopped(f: &Fetcher) -> FetchFailure {
+pub(super) fn stopped(f: &Fetcher) -> FetchFailure {
     if f.room_ended.load(Ordering::SeqCst) || f.refs.lock().unwrap_or_else(|e| e.into_inner()).ended {
         FetchFailure::Ended
     } else {
@@ -785,7 +851,7 @@ fn stopped(f: &Fetcher) -> FetchFailure {
 
 /// A cancel that raced a failure reports the cancel (or the room's end).
 fn settle(f: &Fetcher, job: &Job, e: FetchFailure) -> FetchFailure {
-    if job.interrupt.load(Ordering::SeqCst) && matches!(e, FetchFailure::Cancelled | FetchFailure::Connection | FetchFailure::Timeout) {
+    if job.xfer.interrupted() && matches!(e, FetchFailure::Cancelled | FetchFailure::Connection | FetchFailure::Timeout) {
         stopped(f)
     } else {
         e
@@ -794,7 +860,7 @@ fn settle(f: &Fetcher, job: &Job, e: FetchFailure) -> FetchFailure {
 
 /// Open the `Fetch` stream and read its header (busy is asked again after
 /// [`BACKOFF`]): the stream, `tip`, `wip` and the object count.
-async fn open_fetch(
+pub(super) async fn open_fetch(
     ctl: &GuestCtl,
     cfg: &FetchConfig,
     t: Timing,
@@ -888,42 +954,69 @@ impl Read for ChanReader {
     }
 }
 
+/// What a pack is received into: the guest's own repository (a fetch), or
+/// a copy's staging repository ([`coroh_git::clone::Making`]), moved to the
+/// blocking thread and handed back with the pack.
+pub(super) trait Target: Send + 'static {
+    fn repo(&self) -> &Repo;
+}
+
+impl Target for Arc<Repo> {
+    fn repo(&self) -> &Repo {
+        self
+    }
+}
+
+impl Target for Box<coroh_git::clone::Making> {
+    fn repo(&self) -> &Repo {
+        coroh_git::clone::Making::repo(self)
+    }
+}
+
 /// Read the pack body into the ingest. `Ok` only for a pack that passed
-/// every check and whose stream finished cleanly. The byte cap is the
-/// smaller of the ingest's and what the room may still keep (`room_left`).
+/// every check and whose stream finished cleanly, with `target` handed
+/// back (on a failure it is dropped on the blocking thread). The byte cap
+/// is the smaller of the ingest's and what the room may still keep
+/// (`room_left`).
 #[allow(clippy::too_many_arguments)]
-async fn receive(
+pub(super) async fn receive<T: Target>(
     cfg: &FetchConfig,
     t: Timing,
-    job: &Arc<Job>,
-    repo: &Arc<Repo>,
+    xfer: &Arc<Xfer>,
+    target: T,
     call: coroh_net::SyncCall,
     tip: Oid,
     wip: Option<Oid>,
     objects: u32,
     room_left: u64,
-) -> Result<coroh_git::Quarantined, FetchFailure> {
+) -> Result<(T, coroh_git::Quarantined), FetchFailure> {
     let (tx, rx) = mpsc::channel(CHANNEL);
     let why: Arc<Mutex<Option<FetchFailure>>> = Arc::default();
-    let pump = tokio::spawn(pump(call, tx, t.idle, objects, job.clone(), why.clone(), cfg.read_delay));
+    let pump = tokio::spawn(pump(call, tx, t.idle, objects, xfer.clone(), why.clone(), cfg.read_delay));
     let mut limits = cfg.limits.clone();
     limits.max_bytes = limits.max_bytes.min(room_left);
-    let interrupt = job.interrupt.clone();
-    let got = blocking(repo, move |r| {
+    let interrupt = xfer.interrupt.clone();
+    let got = tokio::task::spawn_blocking(move || {
         let mut reader = ChanReader { rx, cur: Vec::new(), at: 0, ended: false };
-        r.ingest(&mut reader, object_id(&tip), wip.as_ref().map(object_id), &limits, &interrupt)
+        match target.repo().ingest(&mut reader, object_id(&tip), wip.as_ref().map(object_id), &limits, &interrupt) {
+            Ok(q) if q.objects() == objects && q.tip() == object_id(&tip) => Ok((target, q)),
+            // Dropped here, off the async threads (both delete folders).
+            Ok(_) => Err(None),
+            Err(e) => Err(Some(e)),
+        }
     })
-    .await;
+    .await
+    .map_err(|_| FetchFailure::Local);
     pump.abort();
     let recorded = why.lock().unwrap().take();
     match got? {
-        Ok(q) if q.objects() == objects && q.tip() == object_id(&tip) => Ok(q),
-        Ok(_) => Err(FetchFailure::BadPack),
-        Err(IngestError::Refused(r)) => {
+        Ok(got) => Ok(got),
+        Err(None) => Err(FetchFailure::BadPack),
+        Err(Some(IngestError::Refused(r))) => {
             tracing::info!(reason = r.code(), "a pack from the host was refused");
             Err(match r {
                 Rejection::StreamFailed | Rejection::Interrupted => {
-                    recorded.unwrap_or(if job.interrupt.load(Ordering::SeqCst) {
+                    recorded.unwrap_or(if xfer.interrupted() {
                         FetchFailure::Cancelled
                     } else {
                         FetchFailure::Connection
@@ -936,7 +1029,7 @@ async fn receive(
                 _ => recorded.unwrap_or(FetchFailure::BadPack),
             })
         }
-        Err(IngestError::Local(e)) => Err(local(&e)),
+        Err(Some(IngestError::Local(e))) => Err(local(&e)),
     }
 }
 
@@ -948,7 +1041,7 @@ async fn pump(
     tx: mpsc::Sender<Chunk>,
     idle: Duration,
     objects: u32,
-    job: Arc<Job>,
+    xfer: Arc<Xfer>,
     why: Arc<Mutex<Option<FetchFailure>>>,
     delay: Duration,
 ) {
@@ -960,7 +1053,7 @@ async fn pump(
     loop {
         let read = tokio::select! {
             r = tokio::time::timeout(idle, call.read(&mut buf)) => r,
-            _ = job.cancelled() => {
+            _ = xfer.cancelled() => {
                 fail(FetchFailure::Cancelled);
                 break;
             }
@@ -992,7 +1085,7 @@ async fn pump(
                         }
                     }
                 }
-                job.received.fetch_add(n as u64, Ordering::Relaxed);
+                xfer.received.fetch_add(n as u64, Ordering::Relaxed);
                 if tx.send(Chunk::Data(data.to_vec())).await.is_err() {
                     // The ingest stopped (it refused the pack).
                     break;
@@ -1112,7 +1205,7 @@ fn fetch_frame(host: &str, d: &Done, max: usize) -> String {
             if !s.paths_complete {
                 head.push_str(
                     "Not every new commit was checked for changed paths (too many, or too long); look at project settings \
-                     (.claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, .gitmodules, .gitattributes, .env files) before you merge or check out.\n",
+                     (.claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, AGENTS.md, .gitmodules, .gitattributes, .env files) before you merge or check out.\n",
                 );
             }
             if !s.subjects.is_empty() {

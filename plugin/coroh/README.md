@@ -28,16 +28,18 @@ Linux only.
 | `/coroh worktree` | Guest: move this session into a worktree of your own repository, on a new branch `coroh/<room8>` at your HEAD (`<room8>`: the first 8 characters of the room's id). Only you, typing it, can run it. |
 | `/coroh worktree leave` | Go back from coroh's worktree to where the session was; the worktree stays, with everything in it. |
 | `/coroh worktree discard` | Remove coroh's worktree and its branch. The first run shows what would be lost; a second `/coroh worktree discard` removes it. Only you, typing it, can run it. |
+| `/coroh clone` | Guest whose session has no folder of the host's history: copy the host's committed code into a new folder of coroh's own. The first run shows what will happen; a second `/coroh clone` makes the copy. This session does not move. Only you, typing it, can run it. |
+| `/coroh clone cancel` | Stop a copy that is being made; nothing is kept. |
 | `/coroh stop` | Ends this session's room, or leaves one. |
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
 `share`, `join`, `trust`, `install`, `unlock`, `code`, `forward <port>`,
-`worktree` and `worktree discard` run only when you type them (or from your
-Remote Control), never from another plugin, a channel or a schedule. `lock`,
-`kick`, `stop`, `code off`, `forward off`, the bare `forward` list and
-`worktree leave` only narrow, end, read or go back, so they run from
-anywhere.
+`worktree`, `worktree discard` and `clone` run only when you type them (or
+from your Remote Control), never from another plugin, a channel or a
+schedule. `lock`, `kick`, `stop`, `code off`, `forward off`, the bare
+`forward` list, `worktree leave` and `clone cancel` only narrow, end, read
+or go back, so they run from anywhere.
 
 ## Chat and codes go through the pane
 
@@ -189,6 +191,73 @@ the run stopped at its time limit on a very large repository), the next
 `/coroh worktree` for that room clears what was made and starts over, and
 the next start removes it and says so.
 
+### A guest with no folder: `/coroh clone`
+
+A guest whose session is in no repository, or in one that does not share
+the host's history, cannot fetch the host's commits into it. `/coroh clone`
+makes a copy instead, once the host shares its commits and you have been let
+in:
+
+1. The first `/coroh clone` makes nothing. It names the folder the copy
+   will go to and says what it will and will not hold.
+2. A second `/coroh clone`, at least a second later and within five
+   minutes, in the same room, makes it. The command waits up to 15 seconds;
+   a longer copy goes on by itself, the pane shows when it is done, and a
+   further `/coroh clone` waits for it again. `/coroh clone cancel` stops it
+   and keeps nothing.
+
+The copy is a new git repository with the full history of the commit the
+host's checkout is on (never uncommitted work), on a branch
+`coroh/<room8>`. It goes to `clone/coroh-<room8>` under the plugin's data
+folder (Claude Code's `plugins/data/<plugin>` folder), and nowhere else:
+coroh takes no folder name from you or from the host. If something already
+there is not a copy coroh made for this room, coroh does not touch it and
+says so. If the data folder is inside a git repository, coroh refuses
+("clone_place"). That includes a home folder or Claude configuration folder
+kept in git, as a dotfiles setup with a `.git` in your home does: coroh
+refuses whenever any folder above the copy holds a `.git`, and has no way
+around it. A dotfiles repository kept bare outside your home (used with
+`git --git-dir=<it> --work-tree=$HOME`) leaves no `.git` there.
+
+**What is left out, and why.** The files Claude Code loads by itself when it
+opens a folder are in the copy's git history and index but are not written
+to disk: `.claude` folders (settings, hooks, commands, agents, skills),
+`.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and every name
+starting `.env` (`.env`, `.env.local`, `.envrc`), at any depth. With them on disk, a Claude Code opened in the copy would run the
+host's hooks and MCP servers and follow the host's instructions. `git status`
+in the copy is clean. Symbolic links are written as plain files holding
+their target, submodules are empty folders, and LFS files stay pointer
+files. Every file holds exactly the bytes committed: the host's
+`.gitattributes` converts nothing (no `ident`, line-ending or
+`working-tree-encoding` conversion), so what is written is what was
+counted. A host whose code has names that imitate those files, or names your
+file system cannot tell apart, gets no copy at all.
+
+**coroh runs nothing there, and your session does not move.** Everything
+else in the folder is written by the host: build files, a `Makefile`,
+`package.json` scripts, `mise.toml`, `.tool-versions`, `.vscode` and the like
+are ordinary files.
+Opening the folder in Claude Code, an editor or a shell, or running anything
+in it, is like doing that in any repository someone else wrote.
+
+**How to work in the copy.** When it is made, the answer and the pane show a
+`cd` command (the pane has a "Copy cd command" button). Start a new Claude
+Code session in that folder. To follow the host there, join the room again
+from that session: its repository now shares the host's history, so the
+guest's `code_fetch` brings new commits in the ordinary way. `/coroh
+worktree` refuses to run from a copy, because its worktree would write the
+files the copy left out. `git -C <copy> sparse-checkout disable` writes
+them, and so does a worktree or a clone made from the copy with other tools;
+Claude Code then reads them when it opens there. Do that only if you trust
+the host with your machine.
+
+**coroh never deletes a copy.** It never changes, updates or lists one
+either; a further `/coroh clone` in the same room says the copy is already
+there. Delete it yourself when you are done (it is under
+`plugins/data/<plugin>/clone/` in Claude Code's configuration folder). A copy
+left half made by a stopped Claude Code or daemon (a `.making-` folder next
+to the copies) is removed at the next copy or start.
+
 ### Limits
 
 - **Pack size.** coroh makes packs without searching for new deltas, so a pack
@@ -212,11 +281,13 @@ the next start removes it and says so.
 - **Not supported.** Shallow and partial clones and SHA-256 repositories
   (neither side), a session in a folder that is not the top of a repository
   (the host's, at share), submodule contents, LFS objects (a pointer file is
-  committed text; the objects are not sent), and a guest whose session has no
-  folder in a repository: it joins, chats and reads the host's changes, but
-  cannot fetch commits and `/coroh worktree` has nothing to copy. A clone
-  coroh would make for such a guest, and a guest offering work back to the
-  host, are not built.
+  committed text; the objects are not sent), and a guest offering work back
+  to the host. A guest whose session has no folder in the host's history
+  joins, chats and reads the host's changes, but cannot fetch commits and
+  `/coroh worktree` has nothing to copy: `/coroh clone` makes a copy instead
+  (above). A copy holds one history (the host's HEAD; no other branch, no
+  depth, no folder of your choice), at most 200,000 files, 200,000 folders
+  and 2 GiB written out, and shares the room's 1 GiB with fetches.
 - **Your repository's own settings.** coroh reads your repository's
   configuration when you share and again when `.git/config` (or your user or
   system git config) changes. A change in a file that config pulls in with
@@ -226,7 +297,9 @@ the next start removes it and says so.
   leaves, the other's is removed until its next fetch.
 - **What has not been tried.** Linux and a relay: every test ran on one Mac
   over loopback. The desktop app is
-  untested: see `docs/phase3-desktop-checklist.md`.
+  untested: see `docs/phase3-desktop-checklist.md` and, for `/coroh clone`,
+  `docs/phase5-desktop-checklist.md`. No Claude Code session was started in
+  a copy by the tests.
 
 ### What a guest's tools return
 
@@ -234,7 +307,8 @@ What a guest's own tools return is framed. Commits a guest copies are not:
 once they are in the guest's repository, the guest's Claude reads them with
 its own git, unframed, like a colleague's branch. If the guest merges or
 checks them out, the host's `.claude/` settings and hooks, `.mcp.json`,
-`CLAUDE.md` and `CLAUDE.local.md` become live in the guest's session.
+`CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` become live in the guest's
+session. A `/coroh clone` copy keeps those files off disk (above).
 
 ## Sharing a port
 

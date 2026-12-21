@@ -16,9 +16,16 @@
 //! - A received pack ([`Repo::ingest`]) is held in a quarantine folder,
 //!   walked in full and checked against [`IngestLimits`]; a refused pack
 //!   leaves no object, no ref and no file behind.
+//! - A guest's copy of the host's code ([`clone`]) goes only to a path
+//!   derived from the data folder and the room, outside every repository,
+//!   is made in a staging folder and renamed into place without replacing
+//!   anything, is created and checked out with the copy's own fixed
+//!   configuration only, and leaves the files Claude Code loads by itself
+//!   ([`is_engine_setting`]) in git, not on disk.
 //!
 //! Each of these is blocking work; the daemon runs it in `spawn_blocking`.
 
+pub mod clone;
 mod diff;
 mod info;
 mod ingest;
@@ -35,6 +42,8 @@ pub mod testing;
 mod walk;
 pub mod workspace;
 
+#[cfg(test)]
+mod clone_tests;
 #[cfg(test)]
 mod diff_tests;
 #[cfg(test)]
@@ -55,7 +64,7 @@ pub use pack::PackBuild;
 pub use refs::{PeerId, RoomId};
 pub use snapshot::{LeftOut, LeftOutReason, Snapshot};
 pub use status::{Entry, State, Status};
-pub use summary::{FetchSummary, is_project_setting};
+pub use summary::{FetchSummary, is_engine_setting, is_project_setting};
 
 /// Bounds this crate applies on its own. Those the protocol also has (in
 /// `coroh_proto::sync`) must equal it; coroh-cli's `tests/bounds.rs` pins
@@ -131,6 +140,19 @@ pub mod limits {
     pub const DISK_FLOOR: u64 = 128 * 1024 * 1024;
     /// How often (in bytes received) free disk is checked again.
     pub const DISK_CHECK_EVERY: u64 = 16 * 1024 * 1024;
+
+    // A guest's copy ([`clone`](crate::clone)); local to the guest, not on
+    // the wire.
+    /// Most bytes (summed object sizes) a copy writes out.
+    pub const CLONE_TREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    /// Most files a copy writes out, and most it withholds.
+    pub const CLONE_TREE_FILES: usize = 200_000;
+    /// Most folders a copy's checkout makes.
+    pub const CLONE_TREE_FOLDERS: usize = 200_000;
+    /// A copy's checkout, wall clock.
+    pub const CLONE_CHECKOUT_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    /// Largest marker file read.
+    pub const CLONE_MARKER_BYTES: u64 = 4 * 1024;
 }
 
 /// What can go wrong after a repository was opened.

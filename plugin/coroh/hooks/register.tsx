@@ -1,6 +1,7 @@
 import type { Register } from 'claude-code'
 
 import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, setCaptureOptions, startCapture, stopCapture } from './capture'
+import { cloneCommand } from './clone'
 import { CODE_USAGE, codeGesture, codeOffCommand } from './code'
 import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
 import type { Bin } from './daemon'
@@ -32,6 +33,8 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh worktree         guest: move this session into a worktree of its own repository
 //   /coroh worktree leave   go back from coroh's worktree (it stays, with its work)
 //   /coroh worktree discard remove coroh's worktree and its branch (asks first, then a second run removes)
+//   /coroh clone            guest: copy the host's committed code into a folder of coroh's (asks first, then a second run copies)
+//   /coroh clone cancel     stop a copy being made
 //   /coroh stop             end this session's room, or leave one
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
@@ -43,8 +46,9 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
-// install, unlock, code (except `code off`) and forward (except `forward`
-// and `forward off [<port>]`) run only from the person's own Enter or Remote
+// install, unlock, code (except `code off`), forward (except `forward`
+// and `forward off [<port>]`), worktree (except `worktree leave`) and clone
+// (except `clone cancel`) run only from the person's own Enter or Remote
 // Control (`e.origin`), never from a channel, a peer, a schedule or a plugin.
 //
 // Code sharing (code.ts): `/coroh code` turns it on in two runs, both the
@@ -86,7 +90,16 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // `vcs.release` hear only coroh's own copies (`vcs: 'coroh'`); work is
 // deleted only by the person's two-step `/coroh worktree discard`. The one
 // thing the mod does in a session that never shares or joins: at its start,
-// a transcript line for each worktree coroh kept (none when it kept none).
+// a transcript line for each worktree coroh kept (none when it kept none),
+// and the sweep of what a stopped release or copy left behind.
+//
+// The guest with no folder (clone.ts): `/coroh clone`, person-only and in
+// two runs, has the guest daemon copy the host's committed code into a new
+// repository at `<plugin data>/clone/coroh-<room8>`, with the files Claude
+// Code loads by itself left in git and off the disk. The session never
+// moves, no tool exists for it, and no clone path calls a tool, runs a
+// process or touches `vcs`. `/coroh clone cancel` stops a copy from any
+// origin.
 
 /**
  * Whether text typed as `/coroh say <text>` stays out of every model request,
@@ -112,7 +125,7 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
 export const USAGE =
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | stop | trust | install'
+  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install'
 
 /**
  * Where a run may come from to trust a binary, approve a download, open or
@@ -128,13 +141,15 @@ const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
  * `worktree` moves the session or discards its worktree, save its exact form
  * `worktree leave`, which only goes back and keeps everything; `forward`
  * shares a port, save its forms bare (the list, which only reads) and `off`
- * with at most one word after it (which only narrows).
+ * with at most one word after it (which only narrows); `clone` copies the
+ * host's code into a folder of coroh's, save its exact form `clone cancel`,
+ * which only stops a copy.
  */
-const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree']
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree', 'clone']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 
 const DESCRIPTION = 'Share this session with people over iroh'
-const HINT = 'share | join <ticket> | stop'
+const HINT = 'share | join <ticket> | clone | stop'
 
 /** `session.end` reasons that end the room (sharing is consent for one conversation). */
 const STOP_REASONS = ['clear', 'resume', 'logout', 'prompt_input_exit']
@@ -411,7 +426,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   // `kick` takes the rest of the line as the name (a name may hold spaces).
   const tail = args.trim().slice(verb.length).trim()
   const narrowing =
-    (rest.length === 1 && ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave'))) ||
+    (rest.length === 1 &&
+      ((verb === 'code' && rest[0] === 'off') || (verb === 'worktree' && rest[0] === 'leave') || (verb === 'clone' && rest[0] === 'cancel'))) ||
     (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2)))
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
   // The pending first step of `/coroh code` (and of `/coroh worktree
@@ -419,6 +435,7 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   if (verb !== 'code') S.pendingCode = undefined
   if (verb !== 'worktree') S.pendingDiscard = undefined
   if (verb !== 'forward') S.pendingPort = undefined
+  if (verb !== 'clone') S.pendingClone = undefined
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -438,6 +455,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
       return forwardCommand($, rest)
     case 'worktree':
       return worktreeCommand($, rest)
+    case 'clone':
+      return cloneCommand($, rest)
     case 'stop':
       return stop($)
     case 'trust':

@@ -92,28 +92,49 @@ pub struct FetchSummary {
 }
 
 /// Whether a path, if merged or checked out, can change how a Claude Code
-/// session in that folder behaves: a component named `.claude`, or a file
-/// named `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitmodules`, `.gitattributes` or
-/// `.env…` (`.env`, `.envrc`, `.env.local`), at any depth. Compared without
-/// ASCII case, trailing dots and spaces, and the code points HFS+ ignores,
-/// since a checkout on macOS or Windows would treat those as the same name.
+/// session in that folder behaves: an engine setting
+/// ([`is_engine_setting`]), or a file named `.gitmodules` or
+/// `.gitattributes`, at any depth. Compared as [`is_engine_setting`]
+/// compares.
 pub fn is_project_setting(path: &BStr) -> bool {
+    if is_engine_setting(path) {
+        return true;
+    }
+    let last = path.rsplit(|b| *b == b'/').next().map(fold_name).unwrap_or_default();
+    matches!(last.as_str(), ".gitmodules" | ".gitattributes")
+}
+
+/// The file names Claude Code loads from a project by itself, compared
+/// folded ([`fold_name`]).
+pub(crate) const ENGINE_FILES: [&str; 4] = [".mcp.json", "claude.md", "claude.local.md", "agents.md"];
+
+/// Whether a path is one Claude Code loads by itself when a session starts
+/// in the folder holding it: a component named `.claude`, or a file named
+/// `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.env…`
+/// (`.env`, `.envrc`, `.env.local`), at any depth. Compared folded
+/// ([`fold_name`]): without case (Unicode, as case-insensitive APFS folds
+/// it, so `ſ` is `s` and the Kelvin sign is `k`), trailing dots and
+/// spaces, and the code points HFS+ ignores, since a checkout on macOS or
+/// Windows would treat those as the same name. One table drives the fetch
+/// warning ([`is_project_setting`]) and what a clone leaves out.
+pub fn is_engine_setting(path: &BStr) -> bool {
     let parts: Vec<String> = path.split(|b| *b == b'/').map(fold_name).collect();
     let Some(last) = parts.last() else {
         return false;
     };
-    parts.iter().any(|p| p == ".claude")
-        || matches!(last.as_str(), ".mcp.json" | "claude.md" | "claude.local.md" | ".gitmodules" | ".gitattributes")
-        || last.starts_with(".env")
+    parts.iter().any(|p| p == ".claude") || ENGINE_FILES.contains(&last.as_str()) || last.starts_with(".env")
 }
 
-/// A name as a case-insensitive, HFS+/NTFS-tolerant file system sees it.
-fn fold_name(raw: &[u8]) -> String {
+/// A name as a case-insensitive, HFS+/NTFS-tolerant file system sees it:
+/// the HFS+-ignored code points dropped, each character mapped through
+/// upper case then lower case, trailing dots and spaces trimmed.
+pub(crate) fn fold_name(raw: &[u8]) -> String {
     let lossy = String::from_utf8_lossy(raw);
     let kept: String = lossy
         .chars()
         .filter(|c| !is_hfs_ignorable(*c))
-        .map(|c| c.to_ascii_lowercase())
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
         .collect();
     kept.trim_end_matches(['.', ' ']).to_string()
 }
@@ -402,6 +423,60 @@ mod tests {
         }
         for p in ["README.md", "src/claude.rs", "claude/x", ".claudex/y", "env", "x.env", "CLAUDE.mdx", "my.mcp.json", "CLAUDE.local.mdx", "x.CLAUDE.local.md"] {
             assert!(!is_project_setting(p.into()), "{p}");
+        }
+    }
+
+    #[test]
+    fn engine_setting_table() {
+        for p in [
+            ".claude/settings.json",
+            "sub/.claude/x",
+            ".claude",
+            ".mcp.json",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+            "sub/AGENTS.md",
+            "agents.MD",
+            ".env",
+            ".envrc",
+            "app/.env.local",
+            ".CLAUDE/x",
+            ".claude./x",
+            "\u{200c}.claude/x",
+            "AGENTS.md ",
+            // `ſ` folds to `s` and the Kelvin sign to `k`, as on
+            // case-insensitive APFS.
+            ".mcp.j\u{17f}on",
+            "x/.mcp.j\u{17f}on",
+            "AGENT\u{17f}.md",
+        ] {
+            assert!(is_engine_setting(p.into()), "{p}");
+            assert!(is_project_setting(p.into()), "{p}");
+        }
+        for p in [
+            "AGENTS.mdx",
+            "x.AGENTS.md",
+            ".gitattributes",
+            ".gitmodules",
+            "x/.gitattributes",
+            "README.md",
+            ".claude-plugin/plugin.json",
+            "bunfig.toml",
+            "mise.toml",
+            ".vscode/settings.json",
+            "env",
+        ] {
+            assert!(!is_engine_setting(p.into()), "{p}");
+        }
+        // The Kelvin sign folds to `k`; no engine name holds a `k`, so its
+        // fold is checked on the name itself.
+        assert_eq!(fold_name("\u{212a}".as_bytes()), "k");
+        assert_eq!(fold_name(".mcp.j\u{17f}on".as_bytes()), ".mcp.json");
+        assert_eq!(fold_name("\u{212a}\u{17f}.".as_bytes()), "ks");
+        // `.gitmodules` and `.gitattributes` stay project settings.
+        for p in [".gitmodules", "x/.gitattributes", ".GITMODULES"] {
+            assert!(is_project_setting(p.into()), "{p}");
         }
     }
 

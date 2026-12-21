@@ -1289,6 +1289,8 @@ test('a fetch refused at the start answers its sentence; a 202 with no job id an
     [503, 'busy', 'the host is busy; try again shortly'],
     [409, 'wrong_state', 'not in the room; nothing was fetched'],
     [409, 'room_limit', "this room's fetches have already kept as much on disk as coroh allows for one room; nothing was fetched"],
+    // NF-3: a copy of the host's code is running (it is never in the fetch's slot).
+    [409, 'clone_running', "coroh is copying the host's code into a folder of its own; nothing was fetched"],
   ] as const) {
     next = { status, body: { error: { code, message: DAEMON_MSG } } }
     const r = await call($, CODE_IDS[2]!, {})
@@ -1420,7 +1422,7 @@ for (const surface of SURFACES) {
 
   test(`pane (${surface}): a fetch whose summary is incomplete keeps a settings warning, with or without paths`, async ($, on) => {
     const UNCHECKED =
-      'Not every new commit was checked for project settings. Look at .claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, .gitmodules, ' +
+      'Not every new commit was checked for project settings. Look at .claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, AGENTS.md, .gitmodules, ' +
       '.gitattributes and .env files with git before you merge or check them out.'
     const w = world(on)
     await joinedWithCode($, w, COMMITS)

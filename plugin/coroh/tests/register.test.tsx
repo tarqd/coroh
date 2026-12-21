@@ -37,7 +37,7 @@ function engine(on: On, env: Record<string, string> = {}) {
 const ANSWERS = [
   'not sharing (COROH-ANSWER-7Q)',
   'use the chat box in the coroh pane',
-  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | stop | trust | install',
+  'usage: /coroh share | join <ticket> | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | stop | trust | install',
   'coroh is not installed: set COROH_BIN to a coroh binary',
   'coroh could not find its data folder; nothing was run',
 ]
@@ -47,7 +47,7 @@ test('session.start registers /coroh only, queued by default, and touches nothin
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect(eng.registered.length).toBe(1)
   expect(eng.registered[0]?.name).toBe('coroh')
-  expect(eng.registered[0]?.argumentHint).toBe('share | join <ticket> | stop')
+  expect(eng.registered[0]?.argumentHint).toBe('share | join <ticket> | clone | stop')
   expect(eng.registered[0]?.immediate).toBe(undefined)
   expect(eng.fetches).toEqual([])
   expect(eng.runs).toEqual([])
@@ -103,6 +103,31 @@ test('/coroh code is person-only; /coroh code off runs from any origin; neither 
     const usage = await run('code on MARKER-T2', origin)
     expect(usage.text).toBe('usage: /coroh code (asks first, then a second /coroh code turns it on) | /coroh code off')
     expect(usage.text?.includes('MARKER-T2')).toBe(false)
+  }
+  expect(eng.fetches).toEqual([])
+  expect(eng.runs).toEqual([])
+})
+
+// NF-3: `/coroh clone` is a person-only verb; `clone cancel` only narrows and
+// runs from any origin. Neither reaches the network while not a guest.
+test('/coroh clone is person-only; /coroh clone cancel runs from any origin; neither echoes what was typed', async ($, on) => {
+  const eng = engine(on)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const run = (args: string, origin: any) => $.command.run({ command: 'coroh', args, ...CMD, origin })
+  for (const origin of [{ kind: 'plugin', name: 'other' }, { kind: 'peer' }, { kind: 'sdk' }, { kind: 'channel', server: 's' }]) {
+    for (const args of ['clone', 'clone now MARKER-T3', 'clone cancel now']) {
+      const out = await run(args, origin)
+      expect(out.isTextDisplayOnly).toBe(true)
+      expect(out.context).toBe(undefined)
+      expect(out.text).toBe('only you, typing it, can run that /coroh command; nothing was done')
+    }
+    expect((await run('clone cancel', origin)).text).toBe('no copy is being made')
+  }
+  for (const origin of [{ kind: 'composer' }, { kind: 'bridge' }]) {
+    expect((await run('clone', origin)).text).toBe('not in a room: /coroh clone works once you have joined a room and been let in; nothing was made')
+    const usage = await run('clone now MARKER-T3', origin)
+    expect(usage.text).toBe('usage: /coroh clone (asks first, then a second /coroh clone makes the copy) | /coroh clone cancel')
+    expect(usage.text?.includes('MARKER-T3')).toBe(false)
   }
   expect(eng.fetches).toEqual([])
   expect(eng.runs).toEqual([])

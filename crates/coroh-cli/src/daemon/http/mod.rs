@@ -143,6 +143,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/sync/files") => sync::sync_files(d, &query).await,
         (Method::GET, "/v1/sync/diff") => sync::sync_diff(d, &query).await,
         (Method::GET, "/v1/sync/job") => sync::sync_job(d, &query).await,
+        (Method::GET, "/v1/sync/clone") => sync::sync_clone_job(d, &query).await,
         (Method::GET, "/v1/forward/preview") => forward::forward_preview(d, &query).await,
         (Method::POST, p) => {
             let limit = if p == "/v1/rows" { ROWS_MAX_BODY } else { MAX_BODY };
@@ -163,6 +164,8 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/sync/grant" => sync::sync_grant(d, body).await,
                 "/v1/sync/fetch" => sync::sync_fetch(d, body).await,
                 "/v1/sync/cancel" => sync::sync_cancel(d).await,
+                "/v1/sync/clone" => sync::sync_clone(d, body).await,
+                "/v1/sync/clone/cancel" => sync::sync_clone_cancel(d).await,
                 "/v1/forward" => forward::forward_share(d, body).await,
                 "/v1/forward/stop" => forward::forward_stop(d, body).await,
                 "/v1/forward/open" => forward::forward_open(d, body).await,

@@ -256,6 +256,66 @@ pub fn commit_with(tree: ObjectId, parents: &[ObjectId], msg: &str) -> Vec<u8> {
     s.into_bytes()
 }
 
+// ---- a whole tree from rows ---------------------------------------------
+
+#[derive(Default)]
+struct Dir {
+    files: std::collections::BTreeMap<Vec<u8>, (String, Vec<u8>)>,
+    dirs: std::collections::BTreeMap<Vec<u8>, Dir>,
+}
+
+/// Each object once: a pack carrying one twice is refused.
+fn put(p: &mut RawPack, seen: &mut std::collections::HashSet<ObjectId>, kind: Kind, data: &[u8]) -> ObjectId {
+    let id = oid(kind, data);
+    if seen.insert(id) {
+        p.obj(kind, data);
+    }
+    id
+}
+
+fn write_dir(p: &mut RawPack, seen: &mut std::collections::HashSet<ObjectId>, d: &Dir) -> ObjectId {
+    // Git's order: a folder sorts as its name followed by `/`.
+    let mut rows: Vec<(Vec<u8>, String, Vec<u8>, ObjectId)> = Vec::new();
+    for (name, (mode, content)) in &d.files {
+        let id = if mode == "160000" {
+            rand_id(0x42)
+        } else {
+            put(p, seen, Kind::Blob, content)
+        };
+        rows.push((name.clone(), mode.clone(), name.clone(), id));
+    }
+    for (name, sub) in &d.dirs {
+        let id = write_dir(p, seen, sub);
+        let mut key = name.clone();
+        key.push(b'/');
+        rows.push((key, "40000".into(), name.clone(), id));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries: Vec<(&str, &[u8], ObjectId)> = rows.iter().map(|(_, m, n, id)| (m.as_str(), n.as_slice(), *id)).collect();
+    put(p, seen, Kind::Tree, &tree_bytes(&entries))
+}
+
+/// A pack of one root commit whose tree holds `rows` (mode, `/`-separated
+/// path, content; a gitlink's (`160000`) content is ignored and it points
+/// at a commit the pack does not carry), each object once, trees in git's
+/// order. Names are taken as given: for packs a receiver must check.
+pub fn tree_pack(rows: &[(&str, &[u8], &[u8])]) -> (Vec<u8>, ObjectId) {
+    let mut root = Dir::default();
+    for (mode, path, content) in rows {
+        let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
+        let mut d = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            d = d.dirs.entry(part.to_vec()).or_default();
+        }
+        d.files
+            .insert(parts[parts.len() - 1].to_vec(), (mode.to_string(), content.to_vec()));
+    }
+    let mut p = RawPack::default();
+    let tree = write_dir(&mut p, &mut Default::default(), &root);
+    let c = p.obj(Kind::Commit, &commit_bytes(tree, &[]));
+    (p.finish(), c)
+}
+
 /// A pack a receiver must refuse, the tip (and snapshot) it is sent with,
 /// and the reason it must give.
 pub struct HostilePack {

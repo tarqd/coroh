@@ -26,7 +26,10 @@
 // Input, the host session's status and whether tool results are shared
 // (then, while the host shares code, the Code section, `drawGuestCode`: the
 // host's checkout, what is shared, the staleness line or how the last fetch
-// stands, and the project-settings warning of the last fetch; then, while
+// stands, and the project-settings warning of the last fetch; then the copy
+// `/coroh clone` asked for, `drawClone`, at the path this session expects
+// only: running, done with its `cd` line and `Copy cd command`
+// (`copy-clone-cd`), or failed with its fixed sentence; then, while
 // the host offers ports, the Ports section, `drawGuestPorts`: each port with
 // an Open naming the local port it will take, `port-open:<port>`, or once
 // open its counts, both links (named first, plain second) each with Copy,
@@ -46,6 +49,7 @@
 
 import type { RenderInput } from 'claude-code'
 
+import { cloneLine, cloneRunningLine, cloneSentence, copyCloneCd, paneClonePath } from './clone'
 import { LOCK_NOTE, activityText, codePress, codeRecheck, headPhrase, reasonText } from './code'
 import { sendCode } from './guest'
 import {
@@ -71,6 +75,7 @@ import type { $T } from './shared'
 import { cdCommand, copyCd } from './workspace'
 import type {
   CorohChatLine,
+  CorohCloneView,
   CorohCodeView,
   CorohGuestCodeView,
   CorohGuestPortView,
@@ -146,7 +151,12 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
       </Box>
     )
   }
-  if (view.role === 'guest') return drawGuest($, e, view, lines, await getRows($), await getWorkspace($).catch(() => null))
+  if (view.role === 'guest') {
+    // The copy's path, only if it is the one this session expects (clone.ts).
+    const clone = view.state === 'joined' ? view.guestCode?.clone : undefined
+    const clonePath = clone ? await paneClonePath($, clone).catch(() => undefined) : undefined
+    return drawGuest($, e, view, lines, await getRows($), await getWorkspace($).catch(() => null), clone && clonePath ? { clone, path: clonePath } : undefined)
+  }
   const live = view.state !== 'ended'
   const host = view.role === 'host'
   const hosting = host && view.state === 'hosting'
@@ -355,7 +365,7 @@ export const SETTINGS_WARNING =
   'These commits change project settings or instructions. They take effect in your session only if you merge or check them out:'
 /** The warning that stays when the last fetch's summary did not check every new commit. */
 export const SETTINGS_UNCHECKED =
-  'Not every new commit was checked for project settings. Look at .claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, .gitmodules, ' +
+  'Not every new commit was checked for project settings. Look at .claude/, .mcp.json, CLAUDE.md, CLAUDE.local.md, AGENTS.md, .gitmodules, ' +
   '.gitattributes and .env files with git before you merge or check them out.'
 /** Why this session's repository can't take a fetch, by the daemon's `repo` code. */
 export const REPO_REASONS: Readonly<Record<string, string>> = {
@@ -504,6 +514,28 @@ function drawWorktree($: $T, e: RenderInput<'Pane'>, moved: NonNullable<CorohWor
   )
 }
 
+/**
+ * The copy `/coroh clone` asked for (clone.ts), at the path this session
+ * expects (checked by the caller): running, done with its `cd` line and
+ * `Copy cd command`, or failed with its code's sentence (until the next copy
+ * starts or the room ends). The guest's own path and fixed sentences only.
+ */
+function drawClone($: $T, e: RenderInput<'Pane'>, c: { clone: CorohCloneView; path: string }) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  if (c.clone.state === 'running') return <Text dimColor>{cloneRunningLine(c.path)}</Text>
+  if (c.clone.state === 'failed') return <Text color="warning">{cloneSentence(c.clone.code)}</Text>
+  return (
+    <Box flexDirection="column">
+      <Text>{cloneLine(c.path)}</Text>
+      <Box flexDirection="row">
+        <Text>{cdCommand(c.path)}</Text>
+        <Text> </Text>
+        <Button key="copy-clone-cd" label="Copy cd command" onPress={press => copyCloneCd($, press.surface)} />
+      </Box>
+    </Box>
+  )
+}
+
 /** A guest's pane (plan §4 "Guest pane"). */
 function drawGuest(
   $: $T,
@@ -512,6 +544,7 @@ function drawGuest(
   lines: readonly CorohChatLine[],
   rows: readonly CorohRowView[],
   ws: CorohWorkspace | null,
+  clone: { clone: CorohCloneView; path: string } | undefined,
 ) {
   const { Box, Text, Input, Button } = $.ui.resolve(e)
   const status = ['guest', view.state].join(' · ')
@@ -587,6 +620,7 @@ function drawGuest(
       {joined && view.guestCode && (view.guestCode.grant.commits || view.guestCode.grant.uncommitted)
         ? drawGuestCode($, e, view.guestCode)
         : null}
+      {joined && clone ? drawClone($, e, clone) : null}
       {joined && view.guestPorts?.length ? drawGuestPorts($, e, view.guestPorts, view.canOpenPorts) : null}
       {ws?.moved ? drawWorktree($, e, ws.moved, view.state === 'ended') : null}
       {view.state === 'ended' ? (

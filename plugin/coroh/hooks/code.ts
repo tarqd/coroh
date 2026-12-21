@@ -380,7 +380,9 @@ export async function codeGesture($: $T): Promise<string> {
   if (now?.commits && (now.uncommitted || !uncommittedOk(p))) return ALREADY_ON
   // No consent for what the second step could not turn on.
   if (!S.grantKey) return NO_KEY
-  S.pendingCode = { room: roomKey(), uncommitted: uncommittedOk(p), at, seen: seen(p) }
+  // Timed from now, when the consent text is shown, not from before the
+  // preview (a slow one would let a second line queued straight after count).
+  S.pendingCode = { room: roomKey(), uncommitted: uncommittedOk(p), at: await $.clock.now(), seen: seen(p) }
   return lead + consentText(p)
 }
 

@@ -366,6 +366,43 @@ fn add_refuses_a_folder_it_did_not_make() {
     assert!(w.copy().join("mine.txt").exists());
 }
 
+#[test]
+fn workspace_add_refuses_a_clone_base() {
+    let w = ws();
+    let cx = crate::clone_tests::cx();
+    let clone = crate::clone_tests::make_clone(&cx.data);
+    let before = (tree_of(&clone.join(".git")), all_refs(&clone));
+    let e = add_scoped(&w.data, NAME, &clone, None, Scope::Isolated).unwrap_err();
+    assert_eq!(e.code(), "clone_base");
+    std::fs::create_dir(clone.join("folder")).unwrap();
+    let e = add_scoped(&w.data, NAME, &clone.join("folder"), None, Scope::Isolated).unwrap_err();
+    assert_eq!(e.code(), "clone_base");
+    std::fs::remove_dir(clone.join("folder")).unwrap();
+    assert_eq!((tree_of(&clone.join(".git")), all_refs(&clone)), before, "the copy changed");
+    assert!(!w.copy().exists());
+    assert!(!w.record().exists());
+
+    // From a linked worktree of the copy: its common dir holds the marker.
+    let repo = raw(&clone);
+    let tip = repo.head_id().unwrap().detach();
+    repo.reference("refs/heads/side", tip, PreviousValue::MustNotExist, "t").unwrap();
+    let linked = cx.base.join("linked");
+    repo.add_worktree(
+        &linked,
+        gix::worktree::add::Head::Attached("refs/heads/side".try_into().unwrap()),
+        gix::progress::Discard,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let e = add_scoped(&w.data, NAME, &linked, None, Scope::Isolated).unwrap_err();
+    assert_eq!(e.code(), "clone_base");
+    assert!(!w.copy().exists());
+    assert!(raw(&clone).try_find_reference(BRANCH).unwrap().is_none());
+
+    // An ordinary repository is still served.
+    assert!(!w.add().unwrap().existing);
+}
+
 // ---- status ---------------------------------------------------------------
 
 #[test]

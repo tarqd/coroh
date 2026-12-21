@@ -33,6 +33,8 @@
 //!   shown for an open port are built here from host-owned values only:
 //!   the host's port number and `host8`, the first 8 hex digits of the
 //!   identity the host proved, never a host-written string.
+//! - the same press, and the join's key, are what a copy of the host's
+//!   code needs ([`super::clone_guest`]): [`GuestCtl::can_widen`].
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -206,9 +208,10 @@ impl GuestCtl {
         self.mirror.lock().unwrap().state
     }
 
-    /// Whether this join may open a port: let in by the host person's
-    /// press, and made with a join key.
-    pub fn can_open_ports(&self) -> bool {
+    /// Whether this join may widen what it reaches of the host's (open a
+    /// port, make a copy of its code): let in by the host person's press,
+    /// and made with a join key. (State's key is still `can_open_ports`.)
+    pub fn can_widen(&self) -> bool {
         self.join_key.is_some() && self.mirror.lock().unwrap().pressed
     }
 
@@ -224,6 +227,10 @@ impl GuestCtl {
     /// `GET /v1/state` for a guest.
     pub fn state_json(&self, cursor: u64) -> Value {
         let (row_first, row_seq) = self.rows.lock().unwrap().bounds();
+        // Read before the mirror is locked: a job start locks its slot,
+        // then the mirror.
+        let job = self.fetch.current().map(|j| j.json());
+        let clone = self.fetch.current_clone().map(|j| j.json());
         let m = self.mirror.lock().unwrap();
         let joined = m.host_identity.is_some();
         json!({
@@ -259,7 +266,8 @@ impl GuestCtl {
                 })),
                 "same_repo": m.same_repo,
                 "repo": self.repo.state,
-                "job": self.fetch.current().map(|j| j.json()),
+                "job": job,
+                "clone": clone,
             },
             "ended": m.ended.as_ref().map(|(reason, detail)| {
                 let mut v = json!({ "reason": reason });
@@ -335,6 +343,10 @@ impl GuestRole {
         // Room end's deletion of `host-wip`, before the daemon exits.
         if let Some(t) = self.ctl.fetch.take_end_task() {
             let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+        }
+        // A copy the room's end stopped deletes its staging folder first.
+        if let Some(c) = self.ctl.fetch.current_clone().filter(|c| c.running()) {
+            c.wait(super::clone_guest::END_WAIT).await;
         }
     }
 }

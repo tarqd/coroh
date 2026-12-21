@@ -47,6 +47,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | Code sync | Real commits only, on demand, into a private ref on the guest. Nothing is merged or checked out automatically. |
 | Guest workspace | A coroh-made git worktree the guest's session moves into. Writable; it is the guest's own. |
 | Where a guest may join from | Anywhere (as built). A session in a different repo, or in none, joins and chats; it cannot fetch commits. |
+| The guest with no folder | `/coroh clone` (built after Phase 4): a coroh-made repository under the plugin's data folder with the full history of the host's HEAD, the files Claude Code loads by itself kept off disk. The session never moves; no wire change. |
 | Git implementation | `gix` in the daemon, with our own small "have / want" exchange. No dependency on a git binary. |
 | Port forwarding | Explicit per port, raw TCP over iroh, shown to the guest as `<port>.<host8>.coroh.localhost` (display only). |
 | Socket writer | The `ClaudeSocket` delivery adapter is kept, unwired, for a later separate feature (a remote thing writing to a Claude session's socket over iroh). |
@@ -156,13 +157,14 @@ Built; the details are in `DESIGN.md` (§7 wire v9, §9 results, §10 security,
 4. **Limits, said in the UI or the README:** submodules, LFS and line-ending
    filters, sparse indexes, shallow and partial clones, pack size.
 
+Left out of Phase 3 and built later: **the guest with no folder**, after
+Phase 4, with one history mode and without the probe it was waiting for:
+the copy keeps the files the engine loads off disk, so the design does not
+depend on what the engine does with them (see "The guest with no folder"
+below).
+
 **Deferred**, with no trace on the wire or in the UI:
 
-- **The guest with no folder.** A clone coroh would make for a guest whose
-  session has no repository, and the history choice that went with it
-  ("current commit only, full history on approval") is dropped: if it is built
-  there will be one history mode. It waits for a probe of what the engine does
-  with settings, hooks and `env` in a mod-made clone.
 - **Offering work back.** A guest offering its branch to the host as a ref
   (it would need a later protocol version). It stays under "Later" below.
 
@@ -201,6 +203,49 @@ model. Shown so far: all but the browser, on one Mac, on loopback (a test
 HTTP server and a raw TCP client stand in); the hand checklist covers the
 rest.
 
+## The guest with no folder (built after Phase 4)
+
+`/coroh clone`, for a guest whose session has no folder that shares the
+host's history. Decisions taken:
+
+1. No wire change and no new protocol version; the host's code is untouched.
+   The host sees the ordinary fetch notice.
+2. One history mode: the full history of the host's HEAD. Never uncommitted
+   work, even when granted. No depth, no branch choice.
+3. The copy goes to `<plugin data>/clone/coroh-<room8>` only; no destination
+   argument. The person may move it afterwards. A data folder inside a
+   repository is refused.
+4. The session never moves: no `EnterWorktree` and no `vcs` hook for a copy.
+5. Two person-only runs of `/coroh clone` in the window of `/coroh code` (one
+   second to five minutes), plus the join key and a join the host person
+   pressed at the daemon. `/coroh clone cancel` runs from any origin with the
+   token alone. The command waits at most 15 s; the pane and a further run
+   report the rest.
+6. Withheld from disk by skip-worktree and fixed sparse patterns: `.claude`
+   (any depth), `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+   `.env*`. The same table drives the fetch warning. `.gitattributes`,
+   `.gitmodules`, `.claude-plugin/`, `.vscode`, `mise.toml`, build files are
+   ordinary files under the ask's statement. The person's own `git
+   sparse-checkout disable` writes the withheld files; coroh offers no
+   command for it.
+7. Disguised engine-file names and colliding names fail the copy. Symbolic
+   links are plain files. Checkout caps of 2 GiB, 200,000 files and 200,000
+   folders, counted from the trees before the index is built, refuse rather
+   than write part; blobs are written as committed (no `.gitattributes`
+   conversion), so what is written is what was counted.
+8. The copy's `.git` is coroh's: fixed `config`, no `hooks/`, opened with
+   its own configuration only (no user filters; LFS stays pointers).
+9. A guest whose folder already shares history is told to fetch
+   (`same_repo`); any other guest may clone.
+10. A copy is its own daemon job, in its own slot; a copy and a fetch never
+    run together and share the 1 GiB room budget.
+11. No host text in any answer, job, state or event; no frame, no summary.
+12. An existing destination is never touched; an existing copy of the room is
+    reported, never updated (open a session there and fetch to update).
+    coroh never deletes or lists a finished copy; it deletes only its own
+    half-made staging folders.
+13. `/coroh worktree` from a copy is refused.
+
 ## Later
 
 - The socket writer: connecting a Claude session to a remote sender over
@@ -210,7 +255,6 @@ rest.
   with approval (deferred from Phase 3; needs its own review, since the host
   would ingest a guest's pack, and a decision on whether accepting needs the
   share's key).
-- A guest with no folder: a clone made by coroh (deferred from Phase 3).
 - "Ask the session": a question answered by a fork on the host's model. It
   sees the host's whole context and costs the host, so it needs its own
   gate.

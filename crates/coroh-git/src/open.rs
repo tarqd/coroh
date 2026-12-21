@@ -91,12 +91,13 @@ pub(crate) enum Scope {
     /// found through `HOME` and `XDG_CONFIG_HOME` only. This is what a person
     /// gets: their global excludes hide files here as they do in git.
     User,
-    /// The repository's own configuration only (tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The repository's own configuration only: no user or system
+    /// configuration or attributes, no `GIT_*` variable. A coroh clone is
+    /// made and checked out this way (and tests use it).
     Isolated,
 }
 
-fn options(scope: Scope) -> gix::open::Options {
+pub(crate) fn options(scope: Scope) -> gix::open::Options {
     let mut p = gix::open::Permissions::isolated();
     if scope == Scope::User {
         p.config = gix::open::permissions::Config {

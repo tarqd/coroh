@@ -109,6 +109,8 @@ function world(on: On, opts: Opts = {}) {
     grantKey: undefined as string | undefined,
     /** What GET /v1/sync/preview answers from now on (absent: `opts.preview`, else PREVIEW). */
     preview: undefined as any,
+    /** How long GET /v1/sync/preview takes to answer (on the mock clock). */
+    previewDelayMs: 0,
   }
 
   on('command.register', (_, e) => ({ value: { command: e.name } }))
@@ -207,6 +209,7 @@ function world(on: On, opts: Opts = {}) {
         if (typeof c.body?.tool_results === 'boolean') d.toolResults = c.body.tool_results
         return reply(200, { ok: true, session: { status: 'idle', tool_results: d.toolResults } })
       case 'GET /v1/sync/preview':
+        if (d.previewDelayMs) await clock.sleep(d.previewDelayMs)
         return reply(200, d.preview ?? opts.preview ?? PREVIEW)
       case 'POST /v1/sync/grant': {
         const want = {
@@ -919,6 +922,19 @@ test('/coroh code: a second run less than a second after the first is refused (t
   expect(await w.run($, 'code')).toBe(CODE_ON)
   expect(grants(w)).toEqual([{ commits: true, uncommitted: true, grant_key: SHARE_KEY }])
   nothingToModel(w)
+})
+
+test('/coroh code: the second is timed from when the consent was shown, not from before a slow preview', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
+  await codeShared($, w)
+  w.d.previewDelayMs = 1500
+  const first = w.run($, 'code')
+  await w.clock.advance(1500)
+  expect(await first).toBe(CONSENT)
+  w.d.previewDelayMs = 0
+  // A line queued straight after: 1.5 s after the first began, but none after the consent showed.
+  expect(await w.run($, 'code')).toBe(TOO_SOON)
+  expect(grants(w)).toEqual([])
 })
 
 test('/coroh code: the first step expires after five minutes; the next run asks again', async ($, on) => {

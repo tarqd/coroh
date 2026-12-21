@@ -57,6 +57,11 @@
 //! - One mutating run at a time per workspace: [`add`], [`release`] and
 //!   [`hold`] take an exclusive lock on `wt/.<name>.lock` without waiting
 //!   (`busy` when another run holds it).
+//! - [`add`] refuses a repository coroh made as a guest's copy of a host's
+//!   code (its common git dir holds the `coroh-clone` marker of
+//!   [`crate::clone`]): that copy leaves the files Claude Code loads by
+//!   itself out of its checkout, and a worktree of it would write them
+//!   ([`WsError::CloneBase`]).
 //! - A session that works in a copy holds it (`wt/<name>.hold`: the Claude
 //!   Code process id). While another live process holds it, [`add`] does
 //!   not answer it (`in_use`), [`status`] says `in_use`, and [`release`],
@@ -154,6 +159,10 @@ pub enum WsError {
     Busy,
     #[error("another Claude Code session is working in this workspace")]
     InUse,
+    /// The repository is a copy coroh made of a host's code: a worktree of
+    /// it would be a full checkout, writing the files the copy left out.
+    #[error("the repository is a copy coroh made of a host's code")]
+    CloneBase,
     #[error(transparent)]
     Git(#[from] crate::Error),
     #[error(transparent)]
@@ -180,6 +189,7 @@ impl WsError {
             WsError::OtherRepo => "other_repo",
             WsError::Busy => "busy",
             WsError::InUse => "in_use",
+            WsError::CloneBase => "clone_base",
             WsError::Git(_) => "git",
             WsError::Io(_) => "io",
         }
@@ -254,21 +264,18 @@ impl Layout {
             (&self.path, true),
             (&self.trash_dir, false),
         ] {
-            match std::fs::symlink_metadata(dir) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-                Ok(md) if md.file_type().is_symlink() => return Err(WsError::Symlink),
-                Ok(md) if !md.is_dir() => {
+            match real_dir_or_absent(dir) {
+                Ok(_) => {}
+                Err(DirFault::Symlink) => return Err(WsError::Symlink),
+                Err(DirFault::NotADir) => {
                     return Err(if is_copy {
                         WsError::ExistsForeign
                     } else {
                         WsError::BadDataDir
                     });
                 }
-                Ok(_) => {}
-            }
-            if std::fs::canonicalize(dir)? != *dir {
-                return Err(WsError::Escape);
+                Err(DirFault::Escape) => return Err(WsError::Escape),
+                Err(DirFault::Io(e)) => return Err(e.into()),
             }
         }
         match std::fs::symlink_metadata(&self.record) {
@@ -305,8 +312,38 @@ impl Layout {
     }
 }
 
+/// Why a path that should be a real folder (or nothing) is not.
+#[derive(Debug)]
+pub(crate) enum DirFault {
+    /// A symbolic link.
+    Symlink,
+    /// Something that is not a folder.
+    NotADir,
+    /// Its canonical path is not the path itself (a link above it).
+    Escape,
+    Io(std::io::Error),
+}
+
+/// The rule of [`Layout::check`] for one path: absent (`false`), or a real
+/// folder, not a symbolic link, whose canonical path is the path itself
+/// (`true`).
+pub(crate) fn real_dir_or_absent(dir: &Path) -> std::result::Result<bool, DirFault> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(DirFault::Io(e)),
+        Ok(md) if md.file_type().is_symlink() => return Err(DirFault::Symlink),
+        Ok(md) if !md.is_dir() => return Err(DirFault::NotADir),
+        Ok(_) => {}
+    }
+    match std::fs::canonicalize(dir) {
+        Ok(c) if c == dir => Ok(true),
+        Ok(_) => Err(DirFault::Escape),
+        Err(e) => Err(DirFault::Io(e)),
+    }
+}
+
 /// Open a folder with no link followed at its last component.
-fn open_dir(path: &Path) -> Result<OwnedFd> {
+pub(crate) fn open_dir(path: &Path) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rustix::fs::open(path, flags, Mode::empty()).map_err(|e| match e {
         rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => WsError::Symlink,
@@ -315,7 +352,7 @@ fn open_dir(path: &Path) -> Result<OwnedFd> {
 }
 
 /// `mkdir` mode 0700 at `path` if missing, then require a real folder.
-fn ensure_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_dir(path: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -480,8 +517,9 @@ fn remove_record(l: &Layout) -> Result<()> {
 /// One mutating run per workspace: an exclusive `flock` on
 /// `wt/.<name>.lock`, taken without waiting. The lock goes with the process
 /// that holds it, however it ends; the file is removed when released.
+/// (Also a clone's lock: [`lock_in`].)
 pub(crate) struct Lock {
-    wt: OwnedFd,
+    dir: OwnedFd,
     file: String,
     _fd: OwnedFd,
 }
@@ -490,17 +528,25 @@ impl Drop for Lock {
     fn drop(&mut self) {
         // Removed while still held: a run that opened the old file finds,
         // once it has the lock, that the name no longer leads to it.
-        let _ = rustix::fs::unlinkat(&self.wt, self.file.as_str(), AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&self.dir, self.file.as_str(), AtFlags::empty());
     }
 }
 
 /// Take the workspace's lock (`wt/` must exist), or [`WsError::Busy`].
 pub(crate) fn lock(l: &Layout) -> Result<Lock> {
-    let wt = open_dir(&l.wt_dir)?;
-    let file = format!(".{}.lock", l.name.as_str());
+    lock_in(&l.wt_dir, &format!(".{}.lock", l.name.as_str()))
+}
+
+/// Take an exclusive lock on the file `file` in the folder `dir` (which
+/// must exist and is opened without following a link), without waiting:
+/// [`WsError::Busy`] when another open file holds it, in this process or
+/// another.
+pub(crate) fn lock_in(dir: &Path, file: &str) -> Result<Lock> {
+    let dir = open_dir(dir)?;
+    let file = file.to_owned();
     for _ in 0..3 {
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&wt, file.as_str(), flags, Mode::from_raw_mode(0o600))
+        let fd = rustix::fs::openat(&dir, file.as_str(), flags, Mode::from_raw_mode(0o600))
             .map_err(|e| match e {
                 rustix::io::Errno::LOOP => WsError::Symlink,
                 e => WsError::Io(e.into()),
@@ -511,9 +557,9 @@ pub(crate) fn lock(l: &Layout) -> Result<Lock> {
             Err(e) => return Err(WsError::Io(e.into())),
         }
         let held = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
-        match rustix::fs::statat(&wt, file.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        match rustix::fs::statat(&dir, file.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(now) if now.st_ino == held.st_ino && now.st_dev == held.st_dev => {
-                return Ok(Lock { wt, file, _fd: fd });
+                return Ok(Lock { dir, file, _fd: fd });
             }
             // The run that held it removed it as it let go: take the new one.
             _ => continue,
@@ -1050,6 +1096,13 @@ pub(crate) fn add_scoped(
 
     let top = checkout_top(from).map_err(WsError::Repo)?;
     let base_repo = open_checkout(&top, scope).map_err(WsError::Repo)?;
+    // A copy coroh made of a host's code left the files Claude Code loads
+    // by itself out of its checkout; a worktree of it would write them, and
+    // the session would be moved into it.
+    match std::fs::symlink_metadata(base_repo.common_dir().join(crate::clone::MARKER)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(WsError::CloneBase),
+    }
     let base = base_repo.head()?.ok_or(WsError::NoHead)?;
     let repo = base_repo.local();
     let git_dir = base_repo.common_dir().to_owned();

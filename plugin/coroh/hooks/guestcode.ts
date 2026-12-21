@@ -26,6 +26,7 @@
 //   `$.http` time limit), then waits for it up to 5 minutes; past that it
 //   answers a fixed sentence saying it is still running.
 
+import { cloneFromState } from './clone'
 import { branchOf, count, grantOf, hex40, plain, word } from './code'
 import { call, errorCode, readState } from './daemon'
 import { S, getRoom, setRoom } from './shared'
@@ -91,6 +92,9 @@ export const FETCH_SENTENCES: Readonly<Record<string, string>> = {
   cancelled: 'the fetch was cancelled; nothing was kept',
   ended: 'the room ended during the fetch; nothing was kept',
   local: 'the fetch failed on this machine (its repository or disk); nothing was kept',
+  // A copy of the host's code (`/coroh clone`, clone.ts) holds the one SYNC
+  // stream; it is never in the fetch's job slot.
+  clone_running: "coroh is copying the host's code into a folder of its own; nothing was fetched",
 }
 /** A fetch that failed for any other reason. */
 export const FETCH_OTHER = 'the fetch could not be done just now; try again'
@@ -179,8 +183,8 @@ function settingsOf(summary: any): CorohGuestCodeView['settings'] {
   return total > 0 ? { paths, total } : undefined
 }
 
-/** `code` of a guest's /v1/state as the pane keeps it. */
-export function guestCodeFromState(c: any): CorohGuestCodeView | undefined {
+/** `code` of a guest's /v1/state as the pane keeps it; `hostId` is the room's (`host.id`), for the copy's expected path. */
+export function guestCodeFromState(c: any, hostId?: unknown): CorohGuestCodeView | undefined {
   if (!c || typeof c !== 'object' || Array.isArray(c)) return undefined
   const grant = grantOf(c.grant)
   const hostHead = grant.commits ? hex40(c.host_head) : undefined
@@ -188,6 +192,7 @@ export function guestCodeFromState(c: any): CorohGuestCodeView | undefined {
   const fetchedHead = hex40(c.fetched?.head)
   const job = jobState(c.job?.state)
   const settings = job === 'done' ? settingsOf(c.job?.result?.summary) : undefined
+  const clone = cloneFromState(c.clone, hostId)
   return {
     grant,
     ...(hostHead ? { hostHead } : {}),
@@ -197,6 +202,7 @@ export function guestCodeFromState(c: any): CorohGuestCodeView | undefined {
     ...(typeof c.same_repo === 'boolean' ? { sameRepo: c.same_repo } : {}),
     ...(job ? { job } : {}),
     ...(settings ? { settings } : {}),
+    ...(clone ? { clone } : {}),
   }
 }
 
@@ -225,6 +231,20 @@ export function applyJobEvent(e: any): (v: CorohRoomView) => CorohRoomView {
   }
 }
 
+/**
+ * A guest feed `clone` event (`/coroh clone`, clone.ts): the copy's state and
+ * a failed one's code; its path is read from /v1/state after the batch.
+ */
+export function applyCloneEvent(e: any): (v: CorohRoomView) => CorohRoomView {
+  const state = (['running', 'done', 'failed'] as const).find(s => s === e?.state)
+  const code = state === 'failed' ? word(e?.code) : undefined
+  return v => {
+    if (v.role !== 'guest' || !v.guestCode || !state) return v
+    const { code: _c, ...kept } = v.guestCode.clone ?? {}
+    return { ...v, guestCode: { ...v.guestCode, clone: { ...kept, state, ...(code ? { code } : {}) } } }
+  }
+}
+
 /** A guest feed `same_repo` event (the daemon's same-repository answer, at join or a fetch) applied to the view. */
 export function applySameRepoEvent(e: any): (v: CorohRoomView) => CorohRoomView {
   const same = e?.same
@@ -240,7 +260,7 @@ export async function refreshGuestCode($: $T): Promise<void> {
   if (S.mode !== 'guest' || !conn) return
   const st = await readState($, conn)
   if (st?.role !== 'guest' || S.mode !== 'guest') return
-  const gc = guestCodeFromState(st.code)
+  const gc = guestCodeFromState(st.code, st.host?.id)
   await setRoom($, v => (v?.role === 'guest' && v.state !== 'ended' && gc ? { ...v, guestCode: gc } : v))
 }
 

@@ -1,6 +1,7 @@
-//! The `/v1/sync/*` routes: the host's code grant and the guest's SYNC and
-//! fetch calls. The route table stays in [`super`].
+//! The `/v1/sync/*` routes: the host's code grant and the guest's SYNC,
+//! fetch and copy calls. The route table stays in [`super`].
 
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use hyper::StatusCode;
@@ -8,8 +9,9 @@ use serde_json::{Value, json};
 
 use super::{Reply, Resp, bad_request, code_unavailable, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state};
 use crate::daemon::Daemon;
+use crate::daemon::clone_guest::{self, CloneFailure, Started};
 use crate::daemon::fetch_guest;
-use crate::daemon::guest_role::GuestCtl;
+use crate::daemon::guest_role::{GuestCtl, GuestState};
 use crate::daemon::host_role;
 use crate::daemon::sync_guest;
 use crate::daemon::sync_host::Code;
@@ -210,4 +212,106 @@ pub(super) async fn sync_job(d: &Daemon, query: &str) -> Reply {
 pub(super) async fn sync_cancel(d: &Daemon) -> Reply {
     let ctl = guest_ctl(d).await?;
     Ok(ok_json(json!({ "cancelled": fetch_guest::cancel(&ctl) })))
+}
+
+/// A copy could not start: its fixed code and sentence.
+fn clone_failure(f: CloneFailure) -> Resp {
+    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
+    error(status, f.code(), f.message())
+}
+
+/// A copy's `data_dir`: absolute, with no `.` or `..` part.
+fn data_dir_ok(p: &str) -> bool {
+    let path = Path::new(p);
+    path.is_absolute()
+        && p.split('/').all(|part| part != "." && part != "..")
+        && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+/// `POST /v1/sync/clone {data_dir, join_key, dry?}` (guest): a copy of the
+/// host's committed code in `<data_dir>/clone/coroh-<room8>`. Checked in
+/// this order, the first failure answering and nothing created before the
+/// last passes: the join's key (403 `join_key`), the state (409
+/// `wrong_state`), the host person's press (403 `rejoin`), the body (400
+/// `bad_request`), then [`clone_guest::start`]'s. `dry` (the first step)
+/// creates nothing.
+pub(super) async fn sync_clone(d: &Daemon, body: Value) -> Reply {
+    let ctl = guest_ctl(d).await?;
+    let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
+    let held = ctl.join_key.as_deref().unwrap_or_default();
+    if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
+        return Err(clone_failure(CloneFailure::JoinKey));
+    }
+    if ctl.state() != GuestState::Joined {
+        return Err(clone_failure(CloneFailure::WrongState));
+    }
+    if !ctl.can_widen() {
+        return Err(clone_failure(CloneFailure::Rejoin));
+    }
+    let data_dir = match body.get("data_dir") {
+        Some(Value::String(p)) if data_dir_ok(p) => p.clone(),
+        _ => return Err(clone_failure(CloneFailure::BadRequest)),
+    };
+    let dry = match body.get("dry") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(clone_failure(CloneFailure::BadRequest)),
+    };
+    match clone_guest::start(&ctl, Path::new(&data_dir), dry).await.map_err(clone_failure)? {
+        Started::Running(job) if dry => Ok(ok_json(json!({ "running": true, "path": job.json()["path"] }))),
+        Started::Running(job) => Ok(json_resp(StatusCode::ACCEPTED, &json!({ "clone": job.json(), "new": false }))),
+        Started::Exists { path, tip, withheld } => {
+            Ok(ok_json(json!({ "exists": true, "path": path, "tip": tip.to_string(), "withheld": withheld })))
+        }
+        Started::Free { path, last_error } => {
+            Ok(ok_json(json!({ "exists": false, "path": path, "last_error": last_error })))
+        }
+        Started::New(job) => Ok(json_resp(StatusCode::ACCEPTED, &json!({ "clone": job.json(), "new": true }))),
+    }
+}
+
+/// `GET /v1/sync/clone[?wait=<s>]` (guest): the last copy job, after
+/// waiting up to `wait` seconds (at most 25) for it to finish; the wait
+/// counts as attached for the lease. There is no frame for a copy.
+pub(super) async fn sync_clone_job(d: &Daemon, query: &str) -> Reply {
+    let mut wait = 0;
+    for (k, v) in query_pairs(query)? {
+        if k == "wait" {
+            wait = v
+                .parse::<u64>()
+                .map_err(|_| bad_request("bad_query", "wait: a whole number is required"))?
+                .min(fetch_guest::JOB_WAIT_MAX_S);
+        }
+    }
+    let ctl = guest_ctl(d).await?;
+    let Some(job) = ctl.fetch.current_clone() else {
+        return Ok(ok_json(json!({ "clone": null })));
+    };
+    if wait > 0 && job.running() {
+        let _attached = d.activity.waiting();
+        job.wait(Duration::from_secs(wait)).await;
+    }
+    Ok(ok_json(json!({ "clone": job.json() })))
+}
+
+/// `POST /v1/sync/clone/cancel` (guest): stop the running copy. Narrows:
+/// the token is enough.
+pub(super) async fn sync_clone_cancel(d: &Daemon) -> Reply {
+    let ctl = guest_ctl(d).await?;
+    Ok(ok_json(json!({ "cancelled": clone_guest::cancel(&ctl) })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::data_dir_ok;
+
+    #[test]
+    fn a_data_dir_is_absolute_with_no_dot_parts() {
+        for ok in ["/a", "/a/b", "/a/b/", "/a/.b", "/a/..b/c", "/a b/c"] {
+            assert!(data_dir_ok(ok), "{ok}");
+        }
+        for bad in ["", "a", "a/b", "./a", "/a/./b", "/a/../b", "/a/..", "/a/.", "/.."] {
+            assert!(!data_dir_ok(bad), "{bad}");
+        }
+    }
 }

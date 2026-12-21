@@ -153,6 +153,21 @@ export type CorohGuestCodeView = {
    * new commit was checked (no summary, or its paths were cut).
    */
   settings?: { paths: string[]; total: number; incomplete?: boolean }
+  /** The last copy `/coroh clone` asked for (clone.ts), as the daemon's `code.clone` and `clone` events give it. */
+  clone?: CorohCloneView
+}
+
+/**
+ * Guest only: the last copy of the host's code (`/coroh clone`). `path` is
+ * the daemon's, kept only if absolute; the pane draws it only when it is the
+ * one this session expects (`<data>/clone/coroh-<room8>`, `room8` read from
+ * the room's id with it). `code` is a failed copy's fixed reason code.
+ */
+export type CorohCloneView = {
+  state: 'running' | 'done' | 'failed'
+  path?: string
+  room8?: string
+  code?: string
 }
 
 /** The room as the pane draws it. */
