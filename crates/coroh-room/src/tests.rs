@@ -2392,6 +2392,32 @@ fn admitted_identities_count_offline_ones_until_kicked() {
     assert_eq!(r.admitted_identities(), 0, "kicked");
 }
 
+/// A polite leave (`Bye`) ends the admission in a room that shares code
+/// and ports: joining again waits for the host's press, and the identity
+/// no longer counts as getting the ports. A dropped connection keeps it.
+#[test]
+fn a_polite_leave_forgets_the_admission() {
+    let mut r = shared_room();
+    assert_eq!(share(&mut r, 3000).0, Ok(()));
+    let a = pid(1);
+    ask_and_admit(&mut r, a, "alice", 1);
+    r.handle(RoomInput::Guest { peer: a, msg: GuestMsg::Bye }, 2);
+    assert_eq!(r.admitted_identities(), 0, "left politely: not admitted");
+    r.handle(RoomInput::Disconnected { peer: a }, 2);
+    r.handle(RoomInput::Connected { peer: a }, 3);
+    let fx = r.handle(RoomInput::Guest { peer: a, msg: hello_with(a, "alice", None) }, 3);
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Pending { .. }))), "{fx:?}");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Welcome { .. }))), "{fx:?}");
+    assert!(any_ports(&fx).is_empty(), "{fx:?}");
+
+    // A drop is not a leave: straight back in.
+    let mut r = shared_room();
+    let b = pid(2);
+    ask_and_admit(&mut r, b, "bob", 1);
+    let fx = reconnect(&mut r, b, 2);
+    assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
+}
+
 #[test]
 fn waiting_and_kicked_peers_never_get_ports() {
     let mut r = shared_room();

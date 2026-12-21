@@ -219,14 +219,15 @@ pub(crate) struct HostRole {
 }
 
 /// Open the room: the default identity, approval, `CoClaude`, with the
-/// repository the share named and its grant key ([`HostCtl::grant_key`]).
+/// repository the share named and its grant key ([`HostCtl::grant_key`]),
+/// each guest's outbound byte budget and the forward streams' time bounds.
 /// `on_end` is called if the room loop ends by itself.
 pub(crate) async fn start(
     feed: Arc<Feed>,
     name: Option<String>,
     anchor: Option<String>,
     no_relay: bool,
-    guest_queue_bytes: usize,
+    (guest_queue_bytes, fwd_limits): (usize, host::FwdLimits),
     (code, grant_key): (Code, Option<String>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
@@ -264,7 +265,7 @@ pub(crate) async fn start(
         sync_idle: coroh_proto::sync::IDLE,
         sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: host::SYNC_MIN_RATE,
-        fwd_limits: host::FwdLimits::DEFAULT,
+        fwd_limits,
         fwd_notify: Some(forward_host::notifier(feed.clone())),
     })
     .await?;
@@ -630,7 +631,7 @@ async fn pump(
                 // now (this frame may be older than a route's change).
                 let now = fwd.listed();
                 forward_host::restate(&mirror, &now);
-                feed.push(event("ports", json!({ "ports": ports })));
+                feed.push(event("ports", json!({ "role": "host", "ports": ports })));
                 // What admitting a waiting guest gives changed: their
                 // requests again, naming the list now.
                 let waiting = {

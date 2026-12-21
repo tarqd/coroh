@@ -1,13 +1,18 @@
 //! The `/v1/forward/*` routes: the host's shared ports (the steps of
-//! `/coroh forward`, [`forward_host`]). The route table stays in
+//! `/coroh forward`, [`forward_host`]) and the guest's open ports
+//! ([`crate::daemon::forward_guest`]). The route table stays in
 //! [`super`].
 
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-use super::{Reply, Resp, bad_request, error, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state};
+use super::{
+    Reply, Resp, bad_request, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state,
+};
 use crate::daemon::Daemon;
+use crate::daemon::forward_guest::OpenError;
 use crate::daemon::forward_host::{self, PORT_MIN, PortsFailed, Refused};
+use crate::daemon::guest_role::{self, GuestState};
 use crate::host::Family;
 
 /// 400 `bad_port`: below [`PORT_MIN`] (or 0).
@@ -114,4 +119,88 @@ pub(super) async fn forward_stop(d: &Daemon, body: Value) -> Reply {
     }
     let ports = forward_host::stop(&ctl, port).await.map_err(ports_failed)?;
     Ok(ok_json(json!({ "ok": true, "ports": ports })))
+}
+
+/// `POST /v1/forward/open {port, join_key, local}` (guest): open the
+/// offered `port` on this machine's loopback, on `local`, the number the
+/// Open button named (`null`: another number). Widens what reaches the
+/// host from here, so it needs the join's `join_key` (403 `join_key`
+/// otherwise, and always for a join made without one): the token is
+/// readable by any process of this user, the key lives in the joining
+/// session's memory only. And only a join the host let in by its person's
+/// press may open (403 `rejoin` for one let in straight away, which can be
+/// made with any key). 409 `changed` with the fresh `local` when the press
+/// would take another number than the button named; nothing is opened.
+pub(super) async fn forward_open(d: &Daemon, body: Value) -> Reply {
+    let ctl = guest_ctl(d).await?;
+    let port = port_field(body.get("port"))?.ok_or_else(|| bad_request("bad_request", "port: a port number"))?;
+    if port == 0 {
+        return Err(bad_request("bad_port", "port 0 is never offered"));
+    }
+    let want = match body.get("local") {
+        None => return Err(bad_request("bad_request", "local: the number the Open button named, or null for another")),
+        Some(v) => port_field(Some(v))?,
+    };
+    let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
+    let held = ctl.join_key.as_deref().unwrap_or_default();
+    if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "join_key",
+            "opening a port needs the key the join was made with; only the session that joined holds it",
+        ));
+    }
+    if ctl.state() != GuestState::Joined {
+        return Err(wrong_state("not in the room: a port opens once let in"));
+    }
+    if !ctl.can_open_ports() {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "rejoin",
+            "the host let this join in without asking its person; to open a port, leave and join again",
+        ));
+    }
+    let view = ctl.ports.open(port, want).await.map_err(|e| match e {
+        OpenError::NotJoined => wrong_state("not in the room: a port opens once let in"),
+        OpenError::NotOffered => error(StatusCode::NOT_FOUND, "not_offered", "the host doesn't share that port"),
+        OpenError::Bind => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "bind_failed",
+            "no free port on this machine's loopback could be taken for it",
+        ),
+        OpenError::Changed(local) => {
+            guest_role::push_ports(&ctl, &d.feed);
+            json_resp(
+                StatusCode::CONFLICT,
+                &json!({ "error": {
+                    "code": "changed",
+                    "message": "the number this port would take has changed; press Open again",
+                    "local": local,
+                } }),
+            )
+        }
+    })?;
+    guest_role::push_ports(&ctl, &d.feed);
+    let host = ctl.mirror.lock().unwrap().host_identity;
+    Ok(ok_json(json!({ "ok": true, "port": guest_role::port_json(&view, host) })))
+}
+
+/// `POST /v1/forward/close {port?}` (guest): close `port`, or every open
+/// port: its listener goes at once and its connections are cut. Narrows,
+/// so the token is enough, and it is never refused. `opened` is the ports
+/// open after it.
+pub(super) async fn forward_close(d: &Daemon, body: Value) -> Reply {
+    let ctl = guest_ctl(d).await?;
+    let port = port_field(body.get("port"))?;
+    if port == Some(0) {
+        return Err(bad_request("bad_port", "port 0 is never offered"));
+    }
+    let before = ctl.ports.view();
+    let opened = ctl.ports.close(port);
+    if before.iter().filter(|p| p.opened).count() != opened.len() {
+        guest_role::push_ports(&ctl, &d.feed);
+        // Freed numbers are worth a new prediction.
+        guest_role::predict_soon(&ctl, &d.feed);
+    }
+    Ok(ok_json(json!({ "ok": true, "opened": opened })))
 }

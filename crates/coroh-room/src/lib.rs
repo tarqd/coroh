@@ -143,7 +143,11 @@
 //! requests.
 //! - Admitted ids are remembered for the session: a reconnect skips
 //!   approval. `/kick` bans the id instead (no code to rotate); a fresh
-//!   identity can only ask again.
+//!   identity can only ask again. In a `CoClaude` room a polite leave
+//!   (`Bye`) forgets the id: joining again asks the host, whose press is
+//!   what lets a guest daemon open a shared port (a dropped connection
+//!   keeps the admission, and such a rejoin may close ports but not open
+//!   one).
 //! - Bounds: at most [`MAX_REQUESTS`] waiting (a new one pushes out the
 //!   oldest), each dropped after [`REQUEST_TTL_MS`] (checked on every input),
 //!   and at most [`REQUEST_RATE_MAX`] requests per [`REQUEST_RATE_WINDOW_MS`]
@@ -894,6 +898,13 @@ impl Room {
                 }
             }
             GuestMsg::Bye => {
+                // In a co-clauding room a polite leave ends the admission
+                // (see "Approval"): joining again asks the host.
+                if self.cfg.kind == RoomKind::CoClaude
+                    && let Some(identity) = self.guest(peer).map(|g| g.identity)
+                {
+                    self.admitted.remove(&identity);
+                }
                 self.leave(peer, "left", now_ms, fx);
                 fx.push(Effect::Disconnect(peer));
             }

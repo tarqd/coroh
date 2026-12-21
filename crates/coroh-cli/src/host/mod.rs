@@ -105,7 +105,7 @@ mod sync;
 
 use client::line_loop;
 use forward::{FwdCtx, FwdRate, fwd_accept_loop, let_fwd_in};
-pub(crate) use forward::{Family, FwdLimits, FwdNotify, FwdShared, probe_loopback};
+pub(crate) use forward::{Family, FwdLimits, FwdNotify, FwdShared, connect_to, loopback, probe_loopback};
 use net::{GuestQueue, GuestSlot, accept_loop, close_slot};
 pub(crate) use sync::{Answer, Body, BodyWriter, SYNC_MIN_RATE, SyncAnswer, SyncServer};
 use sync::{SyncLimits, SyncRate, let_sync_in, sync_accept_loop};

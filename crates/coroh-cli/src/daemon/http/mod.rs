@@ -165,6 +165,8 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/sync/cancel" => sync::sync_cancel(d).await,
                 "/v1/forward" => forward::forward_share(d, body).await,
                 "/v1/forward/stop" => forward::forward_stop(d, body).await,
+                "/v1/forward/open" => forward::forward_open(d, body).await,
+                "/v1/forward/close" => forward::forward_close(d, body).await,
                 _ => Err(not_found()),
             }
         }
@@ -206,7 +208,14 @@ async fn state(d: &Daemon) -> Resp {
             }));
         }
         RoleState::Host(h) => h.ctl.clone(),
-        RoleState::Guest(g) => return ok_json(g.ctl.state_json(cursor)),
+        RoleState::Guest(g) => {
+            let ctl = g.ctl.clone();
+            drop(role);
+            // The numbers the offered ports would take, probed again off
+            // this request now and then; a change goes on the feed.
+            guest_role::refresh_soon(&ctl, &d.feed);
+            return ok_json(ctl.state_json(d.feed.newest()));
+        }
     };
     // Read the room loop without holding the role.
     drop(role);
@@ -565,7 +574,7 @@ async fn open_room(
         name,
         anchor,
         no_relay,
-        d.guest_queue_bytes,
+        (d.guest_queue_bytes, d.fwd_host),
         (code, grant_key),
         move || {
             let _ = exit.send(Exit::RoomEnded);
@@ -636,6 +645,12 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
     };
     let repo_root = folder("repo_root")?;
     let work_tree = folder("work_tree")?;
+    // The mirror of the share's `grant_key`: opening a port needs it.
+    let join_key = match body.get("join_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) if sync::grant_key_ok(k) => Some(k.clone()),
+        Some(_) => return Err(bad_request("bad_request", "join_key: 32 to 128 letters, digits, - or _")),
+    };
     // Opened before the role is taken (a quick read of the folder; no
     // walk), so the role starts with it.
     let repo = tokio::task::spawn_blocking(move || {
@@ -658,7 +673,7 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
     }
     let exit = d.exit.clone();
     let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone());
-    let g = guest_role::start(d.feed.clone(), ticket, name, no_relay, repo, fetch, move || {
+    let g = guest_role::start(d.feed.clone(), ticket, name, no_relay, repo, fetch, (join_key, d.fwd_guest), move || {
         let _ = exit.send(Exit::RoomEnded);
     });
     *role = RoleState::Guest(Box::new(g));

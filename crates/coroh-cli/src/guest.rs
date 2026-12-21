@@ -9,7 +9,9 @@
 //! backlog, nothing after its last chunk, no rows in a chat room; a bad
 //! frame ends the connection with [`FailKind::BadRows`]), and every code
 //! grant against its bounds (`coroh_proto::sync::check_code`, `CoClaude`
-//! rooms only; else [`FailKind::BadCode`]), and talks to its
+//! rooms only; else [`FailKind::BadCode`]), and every port list
+//! ([`ports_from_frame`]: a list breaking its bounds, or one in a chat
+//! room, is taken as empty and logged; it never ends the connection), and talks to its
 //! client through [`GuestCmd`]s in and [`GuestEvent`]s out. A failure
 //! carries a fixed [`FailKind`] next to its message, so a client can say
 //! why without repeating host text.
@@ -98,6 +100,9 @@ pub(crate) enum GuestEvent {
     /// What the host shares of its code (already checked against the
     /// protocol's bounds).
     Code { grant: CodeGrant, head: Option<Oid>, branch: String },
+    /// The ports the host offers now ([`ports_from_frame`]: sorted, at
+    /// most `PORTS_MAX`, no 0; empty for a list that broke a bound).
+    Ports(Vec<u16>),
     /// Removed (kicked, or refused after being let in).
     Kicked(String),
     /// The connection is closed: `None` when it ended cleanly (either side),
@@ -391,6 +396,7 @@ impl Session {
                             Ok(()) => self.emit(GuestEvent::Code { grant, head, branch }).await,
                             Err(e) => break Some(Failure::new(FailKind::BadCode, format!("the host sent a bad code grant: {e}"))),
                         },
+                        HostMsg::Ports { ports } => self.emit(GuestEvent::Ports(ports_from_frame(kind, ports))).await,
                         _ => {}
                     },
                 },
@@ -474,6 +480,24 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::Session(_) => "Session",
         HostMsg::Code { .. } => "Code",
         HostMsg::Ports { .. } => "Ports",
+    }
+}
+
+/// A `Ports` frame's list as the guest takes it: checked with
+/// [`coroh_proto::forward::check_ports`] (at most `PORTS_MAX`, strictly
+/// ascending, no 0) in a `CoClaude` room; anything else is taken as empty
+/// (nothing offered) and logged, without the list's contents.
+pub(crate) fn ports_from_frame(kind: RoomKind, ports: Vec<u16>) -> Vec<u16> {
+    if kind != RoomKind::CoClaude {
+        tracing::warn!(entries = ports.len(), "the host sent a port list in a chat room; taken as empty");
+        return Vec::new();
+    }
+    match coroh_proto::forward::check_ports(&ports) {
+        Ok(()) => ports,
+        Err(_) => {
+            tracing::warn!(entries = ports.len(), "the host sent a port list outside the protocol's bounds; taken as empty");
+            Vec::new()
+        }
     }
 }
 
@@ -829,6 +853,20 @@ mod tests {
             text: text.into(),
             truncated: false,
         }
+    }
+
+    /// A port list breaking a bound, or one in a chat room, offers nothing.
+    #[test]
+    fn port_lists_out_of_bounds_offer_nothing() {
+        let co = RoomKind::CoClaude;
+        assert_eq!(ports_from_frame(co, vec![3000, 5173]), vec![3000, 5173]);
+        assert_eq!(ports_from_frame(co, vec![]), Vec::<u16>::new());
+        assert_eq!(ports_from_frame(co, (1..=1000).collect()), Vec::<u16>::new(), "1000 entries");
+        assert_eq!(ports_from_frame(co, (3001..=3009).collect()), Vec::<u16>::new(), "9 entries");
+        assert_eq!(ports_from_frame(co, vec![0, 3000]), Vec::<u16>::new(), "a 0");
+        assert_eq!(ports_from_frame(co, vec![3000, 3000]), Vec::<u16>::new(), "a duplicate");
+        assert_eq!(ports_from_frame(co, vec![5173, 3000]), Vec::<u16>::new(), "unsorted");
+        assert_eq!(ports_from_frame(RoomKind::Chat, vec![3000]), Vec::<u16>::new(), "a chat room");
     }
 
     #[test]

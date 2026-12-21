@@ -2259,6 +2259,20 @@ fn guest_leaves_politely() {
 /// guest's daemon is gone), and a new `/coroh join` from the same person is
 /// let back in without a pairing code, even before the host has noticed the
 /// old connection is dead; while the room is locked it is refused.
+/// `d` dies with no Bye (`kill -9`); what it left behind is cleared so
+/// the env checks hold.
+fn drop_daemon(env: &Env, d: &Daemon) {
+    let out = Command::new("kill").args(["-KILL", &d.pid.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    wait_gone(d.pid, T);
+    for e in std::fs::read_dir(env.rt.path()).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".sock") || n.ends_with(".json") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+}
+
 #[test]
 fn rejoin_after_a_drop_needs_no_code() {
     let (henv, h, ticket) = hosting(&[]);
@@ -2268,16 +2282,8 @@ fn rejoin_after_a_drop_needs_no_code() {
     h.wait_state("two members", |v| v["members"].as_array().unwrap().len() == 2);
 
     // The drop: the guest's daemon dies with no Bye (a sleeping laptop, a
-    // network change). Clear what it left behind so the env checks hold.
-    let out = Command::new("kill").args(["-KILL", &g.pid.to_string()]).output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    wait_gone(g.pid, T);
-    for e in std::fs::read_dir(genv.rt.path()).unwrap().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.ends_with(".sock") || n.ends_with(".json") {
-            std::fs::remove_file(e.path()).unwrap();
-        }
-    }
+    // network change).
+    drop_daemon(&genv, &g);
 
     // Join again: straight in, no pending step and no code.
     let (g2, _) = genv.start("g2", &[]);
@@ -2287,9 +2293,10 @@ fn rejoin_after_a_drop_needs_no_code() {
     assert!(joins.iter().all(|e| e["state"] != "pending"), "{joins:?}");
     assert!(h.get("/v1/state").json()["requests"].as_array().unwrap().is_empty());
 
-    // Locked: the same person is turned away, with no code offered.
-    assert_eq!(g2.post("/v1/stop", json!({})).status, 200);
-    wait_gone(g2.pid, T);
+    // Locked: the same person is turned away, with no code offered. (A
+    // drop again: a polite leave would end the admission, so the unlocked
+    // join below would wait for the host.)
+    drop_daemon(&genv, &g2);
     assert_eq!(h.post("/v1/lock", json!({ "locked": true })).status, 200);
     let (g3, _) = genv.start("g3", &[]);
     let mut ga = g3.cursor();
@@ -6372,6 +6379,7 @@ fn sharing_a_port_needs_the_key_a_server_and_a_high_port() {
     let mut after = before;
     let ev = d.wait_event(&mut after, "a ports event", |e| e["t"] == "ports");
     assert_eq!(ev["ports"], json!([p]), "{ev}");
+    assert_eq!(ev["role"], "host", "the host's ports event says whose it is: {ev}");
     // Again: no change, no second notice.
     assert_eq!(d.forward_ok(p), json!([p]));
 
@@ -6893,4 +6901,1403 @@ async fn forwarded_connections_are_cut_by_stop_kick_and_room_end() {
     assert!(!env.log().contains("panicked"), "{}", env.log());
     g2.close().await;
     assert_cleaned_up(&env);
+}
+
+// ---------------------------------------------------------------- the guest's ports (P4-8)
+//
+// The guest daemon's side: a real guest daemon against a real host daemon
+// (bytes round trip, the join key), and against the scripted host (port
+// lists out of bounds, a host that never answers or refuses, stalled
+// local clients). The bind rule, the caps and the pacing are tested in
+// process (`daemon/forward_guest_tests.rs`).
+
+/// The join key a guest's mod would make at `/coroh join`.
+const JOIN_KEY: &str = "fedcba9876543210fedcba9876543210";
+
+impl Daemon {
+    /// `POST /v1/forward/open` with `key` as the join key, naming the
+    /// number the state shows for `port` now (what the Open button names).
+    fn open_port(&self, port: u16, key: Option<&str>) -> uds::Response {
+        let shown = self.get("/v1/state").json()["ports"]
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["port"] == port).map(|p| p["local"].clone()))
+            .unwrap_or(Value::Null);
+        self.open_port_as(port, key, shown)
+    }
+
+    /// `POST /v1/forward/open` naming `local` as the button's number.
+    fn open_port_as(&self, port: u16, key: Option<&str>, local: Value) -> uds::Response {
+        self.post("/v1/forward/open", json!({ "port": port, "join_key": key, "local": local }))
+    }
+
+    /// Open `port` with [`JOIN_KEY`]: the port as the answer shows it. A
+    /// `changed` answer is pressed again with the fresh number, as the
+    /// mod redraws the button.
+    #[track_caller]
+    fn open_port_ok(&self, port: u16) -> Value {
+        let mut r = self.open_port(port, Some(JOIN_KEY));
+        if r.status == 409 && r.json()["error"]["code"] == "changed" {
+            r = self.open_port_as(port, Some(JOIN_KEY), r.json()["error"]["local"].clone());
+        }
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["port"].clone()
+    }
+}
+
+impl DevServer {
+    /// The next connection that sends something, and its first `n` bytes
+    /// (the guest daemon's probes connect and hang up without a byte).
+    async fn next_with(&mut self, n: usize) -> (tokio::net::TcpStream, Vec<u8>) {
+        loop {
+            let mut c = self.next().await;
+            let mut buf = vec![0u8; n];
+            if tokio::time::timeout(T, c.read_exact(&mut buf)).await.unwrap().is_ok() {
+                return (c, buf);
+            }
+        }
+    }
+}
+
+/// A guest daemon of `env` joined to the scripted host with [`JOIN_KEY`]:
+/// the daemon and the host's end of its connection.
+async fn join_fake(host: &FakeHost, env: &Env, session: &str) -> (Daemon, coroh_net::HostConn) {
+    join_fake_with(host, env, session, json!(JOIN_KEY)).await
+}
+
+/// [`join_fake`] with `key` as the join body's `join_key`. The scripted
+/// host asks the guest to wait first (`Pending`), as a host that admits by
+/// press does.
+async fn join_fake_with(host: &FakeHost, env: &Env, session: &str, key: Value) -> (Daemon, coroh_net::HostConn) {
+    let (g, _) = env.start(session, &[]);
+    let r = g.post("/v1/join", json!({ "ticket": host.ticket, "no_relay": true, "join_key": key }));
+    assert_eq!(r.status, 202, "{}", r.text());
+    let mut c = host.accept().await;
+    c.tx.send(&HostMsg::Pending { code: "AB12".into(), host_name: "hana".into() }).await.unwrap();
+    tokio::task::block_in_place(|| g.state_is("pending"));
+    c.tx.send(&host.welcome(&c)).await.unwrap();
+    tokio::task::block_in_place(|| g.state_is("joined"));
+    (g, c)
+}
+
+/// `/v1/state` once `pred` accepts it, within `within` (polled every 10 ms).
+#[track_caller]
+fn state_within(d: &Daemon, within: Duration, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + within;
+    loop {
+        let v = d.get("/v1/state").json();
+        if pred(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "no state {what} within {within:?}: {v}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The offered port numbers in a guest's state.
+fn offered(v: &Value) -> Vec<u64> {
+    v["ports"].as_array().unwrap().iter().map(|p| p["port"].as_u64().unwrap()).collect()
+}
+
+/// A guest daemon opens a port the host daemon shares, with the join's key
+/// only, and bytes go both ways to the host's server; closing refuses at
+/// once. The routes answer `guest_only` and `host_only` on the wrong role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_daemon_opens_a_shared_port_with_the_join_key() {
+    let (henv, h, ticket) = tokio::task::block_in_place(|| hosting(&[]));
+    let mut srv = DevServer::v4().await;
+    let port = srv.port;
+    tokio::task::block_in_place(|| h.forward_ok(port));
+    srv.probed().await;
+    let genv = Env::named("gus", &[]);
+    // A join key out of bounds is refused, no role taken.
+    let (bad, _) = genv.start("b", &[]);
+    for key in [json!("short"), json!(7), json!("x".repeat(129)), json!("has space 0123456789abcdef0123456789")] {
+        let r = bad.post("/v1/join", json!({ "ticket": ticket, "no_relay": true, "join_key": key }));
+        assert_eq!(r.status, 400, "{key}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "bad_request");
+    }
+    assert_eq!(bad.get("/v1/hello").json()["role"], "none");
+    let g = tokio::task::block_in_place(|| join_admit_with(&h, &ticket, &genv, "g", json!({ "join_key": JOIN_KEY })));
+
+    // Offered, not open: the host's server holds that number on this
+    // machine's 127.0.0.1, so the guest would take another.
+    let st = tokio::task::block_in_place(|| g.wait_state("the port offered", |v| offered(v) == vec![port as u64]));
+    let entry = &st["ports"][0];
+    assert_eq!(entry["opened"], false, "{entry}");
+    assert_eq!(entry["local"], Value::Null, "{entry}");
+    assert_eq!(entry["links"], Value::Null, "{entry}");
+    assert!(entry.get("address").is_none() && entry.get("listening").is_none(), "a guest entry: {entry}");
+    let ev = g.all_events().into_iter().find(|e| e["t"] == "ports").expect("a ports event");
+    assert_eq!(ev["role"], "guest", "{ev}");
+
+    // Without the join key, or a wrong one: 403, nothing opened.
+    for key in [None, Some("f".repeat(32))] {
+        let r = g.open_port(port, key.as_deref());
+        assert_eq!(r.status, 403, "{}", r.text());
+        assert_eq!(r.json()["error"]["code"], "join_key");
+    }
+    assert_eq!(g.get("/v1/state").json()["ports"][0]["opened"], false);
+    // Not offered, port 0, not a port.
+    assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": 1, "join_key": JOIN_KEY, "local": null })), (404, "not_offered".into()));
+    assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": 0, "join_key": JOIN_KEY, "local": null })), (400, "bad_port".into()));
+    assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": "x", "join_key": JOIN_KEY, "local": null })), (400, "bad_request".into()));
+    assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": port, "join_key": JOIN_KEY, "local": "x" })), (400, "bad_request".into()));
+    // The wrong role, each way.
+    for path in ["/v1/forward/open", "/v1/forward/close"] {
+        assert_eq!(h.status_code("POST", path, json!({ "port": port, "join_key": JOIN_KEY })), (403, "guest_only".into()), "{path}");
+    }
+    assert_eq!(g.status_code("GET", &format!("/v1/forward/preview?port={port}"), json!(null)), (403, "host_only".into()));
+    for path in ["/v1/forward", "/v1/forward/stop"] {
+        assert_eq!(g.status_code("POST", path, json!({ "port": port, "address": "127.0.0.1", "grant_key": GRANT_KEY })).0, 403, "{path}");
+    }
+
+    // Open: another number, both links, the state and the feed agree.
+    let opened = g.open_port_ok(port);
+    let local = opened["local"].as_u64().unwrap() as u16;
+    assert!(local != port && local >= 1024, "{opened}");
+    assert_eq!(opened["opened"], true);
+    let host8 = &g.get("/v1/state").json()["host"]["identity"].as_str().unwrap()[..8].to_string();
+    assert_eq!(opened["links"]["named"], format!("http://{port}.{host8}.coroh.localhost:{local}/"), "{opened}");
+    let plain = if opened["loopback"] == "both" { format!("http://localhost:{local}/") } else { format!("http://127.0.0.1:{local}/") };
+    assert_eq!(opened["links"]["plain"], plain, "{opened}");
+    assert_eq!(g.get("/v1/state").json()["ports"][0]["local"], local);
+    assert_eq!(g.open_port_ok(port)["local"], local, "opening again is no change");
+
+    // A round trip to the host's server through the guest's port.
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    client.write_all(b"guest-marker").await.unwrap();
+    let (mut server, got) = srv.next_with(12).await;
+    assert_eq!(got, b"guest-marker");
+    server.write_all(b"host-body").await.unwrap();
+    let mut back = [0u8; 9];
+    tokio::time::timeout(T, client.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"host-body");
+    let st = tokio::task::block_in_place(|| g.wait_state("the counters", |v| v["ports"][0]["bytes_received"] == 9));
+    assert_eq!((st["ports"][0]["bytes_sent"].clone(), st["ports"][0]["conns"].clone()), (json!(12), json!(1)), "{st}");
+    assert_eq!(st["ports"][0]["last_error"], Value::Null);
+
+    // Close: the token alone; refused at once, both ends cut.
+    let r = g.post("/v1/forward/close", json!({ "port": port }));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["opened"], json!([]));
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "refused at once");
+    tcp_closed_within(&mut client, CUT).await;
+    tcp_closed_within(&mut server, Duration::from_secs(3)).await;
+    assert_eq!(g.get("/v1/state").json()["ports"][0]["opened"], false);
+    assert!(!genv.log().contains("panicked"), "{}", genv.log());
+    let _ = bad.post("/v1/stop", json!({}));
+    tokio::task::block_in_place(|| stop_all(&[(&genv, &g), (&henv, &h)]));
+}
+
+/// A port list the host sends out of bounds (1000 entries, a 0, a
+/// duplicate, out of order) offers nothing and opens nothing, and doesn't
+/// end the role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_port_lists_offer_nothing() {
+    let env = Env::named("gus", &[]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    let good = vec![3000u16, 5173];
+    for bad in [(1..=1000).collect::<Vec<u16>>(), vec![0, 3000], vec![3000, 3000], vec![5173, 3000]] {
+        c.tx.send(&HostMsg::Ports { ports: good.clone() }).await.unwrap();
+        tokio::task::block_in_place(|| g.wait_state("the good list", |v| offered(v) == vec![3000, 5173]));
+        c.tx.send(&HostMsg::Ports { ports: bad.clone() }).await.unwrap();
+        let st = tokio::task::block_in_place(|| g.wait_state("nothing offered", |v| offered(v).is_empty()));
+        assert_eq!(st["state"], "joined", "{st}");
+        assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": 3000, "join_key": JOIN_KEY, "local": null })), (404, "not_offered".into()));
+    }
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+/// A host that never answers holds a local connection for the open wait
+/// only; one that refuses gets a fixed reason in state, never its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hostile_host_gets_fixed_reasons() {
+    let env = Env::named("gus", &[("COROH_FWD_OPEN_WAIT_MS", "800")]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    c.tx.send(&HostMsg::Ports { ports: vec![3001] }).await.unwrap();
+    tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![3001]));
+    let local = g.open_port_ok(3001)["local"].as_u64().unwrap() as u16;
+
+    let t0 = Instant::now();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    let silent = tokio::time::timeout(T, host.ep.accept_fwd()).await.unwrap().unwrap();
+    tcp_closed_within(&mut tcp, Duration::from_secs(4)).await;
+    assert!(t0.elapsed() >= Duration::from_millis(700), "{:?}", t0.elapsed());
+    let st = tokio::task::block_in_place(|| g.wait_state("no_answer", |v| v["ports"][0]["last_error"]["code"] == "no_answer"));
+    assert_eq!(st["ports"][0]["last_error"]["message"], "the host didn't answer in time");
+    drop(silent);
+
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    let s = tokio::time::timeout(T, host.ep.accept_fwd()).await.unwrap().unwrap();
+    s.refuse(coroh_proto::forward::FWD_CONNECT);
+    tcp_closed_within(&mut tcp, Duration::from_secs(3)).await;
+    let st = tokio::task::block_in_place(|| g.wait_state("host_connect", |v| v["ports"][0]["last_error"]["code"] == "host_connect"));
+    assert_eq!(st["ports"][0]["last_error"]["message"], "the host's server on this port isn't answering");
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+/// With 32 local clients that read nothing while the host writes to each,
+/// a `Ports` frame and then `Kicked` are still handled within 1 s, and the
+/// kick closes every local connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn stalled_local_clients_do_not_delay_ports_or_kicked() {
+    let env = Env::named("gus", &[]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    c.tx.send(&HostMsg::Ports { ports: vec![3002] }).await.unwrap();
+    tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![3002]));
+    let local = g.open_port_ok(3002)["local"].as_u64().unwrap() as u16;
+
+    // 32 local clients, none reading; the host fills every stream.
+    let mut clients = Vec::new();
+    let mut writers = Vec::new();
+    for _ in 0..32 {
+        clients.push(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap());
+        let mut s = tokio::time::timeout(T, host.ep.accept_fwd()).await.unwrap().unwrap();
+        writers.push(tokio::spawn(async move {
+            let _ = s.send.write_all(&[coroh_proto::forward::FWD_OPEN]).await;
+            let chunk = vec![7u8; 64 * 1024];
+            while s.send.write_all(&chunk).await.is_ok() {}
+        }));
+    }
+    tokio::task::block_in_place(|| g.wait_state("32 connections", |v| v["ports"][0]["conns"] == 32));
+    // Every stream fills its window and every local socket buffer: the
+    // bytes received stop growing.
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = g.get("/v1/state").json()["ports"][0]["bytes_received"].as_u64().unwrap();
+        if now > 0 && now == last {
+            break;
+        }
+        last = now;
+    }
+
+    c.tx.send(&HostMsg::Ports { ports: vec![3002, 3003] }).await.unwrap();
+    tokio::task::block_in_place(|| state_within(&g, CUT, "the new list", |v| offered(v) == vec![3002, 3003]));
+    c.tx.send(&HostMsg::Kicked { reason: "bye".into() }).await.unwrap();
+    let st = tokio::task::block_in_place(|| state_within(&g, CUT, "kicked", |v| v["state"] == "ended"));
+    assert_eq!(st["ended"]["reason"], "kicked", "{st}");
+    assert_eq!(st["ports"], json!([]));
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "the port refuses after the kick");
+    for tcp in &mut clients {
+        tcp_closed_within(tcp, Duration::from_secs(3)).await;
+    }
+    for w in writers {
+        w.abort();
+    }
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+// ---------------------------------------------------------------- lifetimes across two daemons (P4-9)
+//
+// A real host daemon shares a test server's port and a real guest daemon
+// opens it. Every way a port's life ends (the host stopping that port or
+// every port, a kick, the guest leaving, the room ending, the lease on
+// either side) refuses new connections on the guest's port at once and
+// closes the host's server's connections. A forwarded connection, however
+// busy, never holds either daemon's lease. Then the volume cases: 100 MiB
+// each way, the idle bound, a page of 300 assets from a server without
+// keep-alive, and stalled streams end to end.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use tokio::io::AsyncRead;
+use tokio::net::TcpStream;
+
+/// Polls a daemon's state every 200 ms while it lives: the mod attached,
+/// as far as the lease can tell. Dropped, the daemon is unattended.
+struct Keeper {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Keeper {
+    fn new(d: &Daemon) -> Keeper {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (d, flag) = (d.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                let _ = uds::get(&d.socket, "/v1/state", &d.auth());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        Keeper { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A host daemon sharing `srv`'s port and a guest daemon that opened it.
+struct Ported {
+    henv: Env,
+    h: Daemon,
+    genv: Env,
+    g: Daemon,
+    srv: DevServer,
+    /// The host's number (its test server's).
+    port: u16,
+    /// The number the guest's port took.
+    local: u16,
+    /// Whether the guest's port is bound on `::1` too.
+    v6: bool,
+    /// Both daemons attached until these are dropped.
+    keep_h: Option<Keeper>,
+    keep_g: Option<Keeper>,
+}
+
+impl Ported {
+    /// Both daemons stopped (either may be gone already); both envs
+    /// cleaned up.
+    fn stop(mut self) {
+        self.keep_h.take();
+        self.keep_g.take();
+        assert!(!self.henv.log().contains("panicked"), "{}", self.henv.log());
+        assert!(!self.genv.log().contains("panicked"), "{}", self.genv.log());
+        tokio::task::block_in_place(|| {
+            for d in [&self.g, &self.h] {
+                let _ = uds::post_json(&d.socket, "/v1/stop", &d.auth(), &json!({}));
+            }
+            for d in [&self.g, &self.h] {
+                wait_gone(d.pid, T);
+            }
+            assert_cleaned_up(&self.genv);
+            assert_cleaned_up(&self.henv);
+        });
+    }
+}
+
+/// [`ported_with`] without a repository.
+async fn ported(hextra: &[(&'static str, &str)], gextra: &[(&'static str, &str)]) -> Ported {
+    ported_with(hextra, gextra, None).await
+}
+
+/// A host daemon (sharing `repo` if given) shares a test server's port; a
+/// guest daemon joins with [`JOIN_KEY`], is admitted, and opens the port.
+async fn ported_with(hextra: &[(&'static str, &str)], gextra: &[(&'static str, &str)], repo: Option<&Path>) -> Ported {
+    let henv = Env::named("hana", hextra);
+    let (h, _) = henv.start("h", &[]);
+    let keep_h = Keeper::new(&h);
+    let ticket = tokio::task::block_in_place(|| match repo {
+        Some(root) => h.share_repo(root, None),
+        None => h.share(),
+    });
+    let mut srv = DevServer::v4().await;
+    let port = srv.port;
+    tokio::task::block_in_place(|| h.forward_ok(port));
+    srv.probed().await;
+    let genv = Env::named("gus", gextra);
+    let g = tokio::task::block_in_place(|| join_admit_with(&h, &ticket, &genv, "g", json!({ "join_key": JOIN_KEY })));
+    let keep_g = Keeper::new(&g);
+    tokio::task::block_in_place(|| g.wait_state("the port offered", |v| offered(v) == vec![port as u64]));
+    let opened = tokio::task::block_in_place(|| g.open_port_ok(port));
+    let local = opened["local"].as_u64().unwrap() as u16;
+    let v6 = opened["loopback"] == "both";
+    Ported { henv, h, genv, g, srv, port, local, v6, keep_h: Some(keep_h), keep_g: Some(keep_g) }
+}
+
+/// A connection through the guest's `local` port to the host's `srv`,
+/// with a round trip made: the local client and the server's end.
+async fn through(srv: &mut DevServer, local: u16) -> (TcpStream, TcpStream) {
+    let mut client = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    client.write_all(b"from-guest").await.unwrap();
+    let (mut server, got) = srv.next_with(10).await;
+    assert_eq!(got, b"from-guest");
+    round_trip(&mut client, &mut server).await;
+    (client, server)
+}
+
+/// One exchange each way on an open connection.
+async fn round_trip(client: &mut TcpStream, server: &mut TcpStream) {
+    server.write_all(b"from-host").await.unwrap();
+    let mut back = [0u8; 9];
+    tokio::time::timeout(T, client.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"from-host");
+    client.write_all(b"again").await.unwrap();
+    let mut got = [0u8; 5];
+    tokio::time::timeout(T, server.read_exact(&mut got)).await.unwrap().unwrap();
+    assert_eq!(&got, b"again");
+}
+
+/// `what` reads end of file or an error within `within` (data before it
+/// is drained).
+async fn closed_within(tcp: &mut (impl AsyncRead + Unpin), within: Duration, what: &str) {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match tokio::time::timeout_at(deadline, tcp.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(_)) => continue,
+            Err(_) => panic!("{what} is still open after {within:?}"),
+        }
+    }
+}
+
+/// The guest's `local` port refuses a new connection (on `::1` too when
+/// it was bound there) before `since + within`: how long after `since`.
+async fn refused_by(local: u16, v6: bool, since: Instant, within: Duration) -> Duration {
+    let families: &[&str] = if v6 { &["127.0.0.1", "::1"] } else { &["127.0.0.1"] };
+    for addr in families {
+        loop {
+            match TcpStream::connect((*addr, local)).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                other => {
+                    drop(other);
+                    assert!(since.elapsed() < within, "{addr}:{local} still takes connections {within:?} after the cut");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+    since.elapsed()
+}
+
+/// A cut reached both machines: the guest's port refuses at once, and
+/// each connection is closed at the local client and at the host's server.
+async fn cut_on_both(local: u16, v6: bool, since: Instant, conns: &mut [(TcpStream, TcpStream)], within: Duration) {
+    let took = refused_by(local, v6, since, within).await;
+    eprintln!("refused {took:?} after the cut");
+    for (client, server) in conns.iter_mut() {
+        closed_within(client, within, "the guest's local client").await;
+        closed_within(server, within, "the host's server's connection").await;
+    }
+    assert!(since.elapsed() < within * 2, "{:?}", since.elapsed());
+}
+
+/// The guest's entry for the host's `port` in `v`, if offered.
+fn guest_port(v: &Value, port: u16) -> Option<Value> {
+    v["ports"].as_array().unwrap().iter().find(|p| p["port"] == port).cloned()
+}
+
+/// An opened port's entry is consistent: the number in the answer is the
+/// one state and both links show.
+#[track_caller]
+fn shows_number(g: &Daemon, port: u16, answer: &Value) -> u16 {
+    let local = answer["local"].as_u64().unwrap() as u16;
+    assert!(local >= 1024, "{answer}");
+    let st = g.get("/v1/state").json();
+    let entry = guest_port(&st, port).expect("offered");
+    assert_eq!((entry["opened"].clone(), entry["local"].clone()), (json!(true), json!(local)), "{entry}");
+    let named = entry["links"]["named"].as_str().unwrap();
+    let plain = entry["links"]["plain"].as_str().unwrap();
+    assert!(named.starts_with(&format!("http://{port}.")) && named.ends_with(&format!(".coroh.localhost:{local}/")), "{named}");
+    assert!(plain.ends_with(&format!(":{local}/")), "{plain}");
+    local
+}
+
+/// The host's tracing log (`COROH_LOG`, debug by default).
+fn tracing_log(env: &Env) -> String {
+    std::fs::read_to_string(env.cfg.path().join("coroh.log")).unwrap_or_default()
+}
+
+/// Stopping one port, then every port, refuses the guest's port at once
+/// and closes the host's server's connections; the other port is
+/// untouched by the first stop. Sharing it again and opening it again
+/// shows the number the port took (the host's server holds the host's
+/// number on this one machine, so another one), and that number carries
+/// bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_ports_cuts_both_machines_and_reopening_shows_the_number() {
+    let mut p = ported(&[], &[]).await;
+    let mut srv2 = DevServer::v4().await;
+    let port2 = srv2.port;
+    tokio::task::block_in_place(|| p.h.forward_ok(port2));
+    srv2.probed().await;
+    tokio::task::block_in_place(|| p.g.wait_state("both offered", |v| offered(v).len() == 2));
+    let opened2 = tokio::task::block_in_place(|| p.g.open_port_ok(port2));
+    let local2 = opened2["local"].as_u64().unwrap() as u16;
+    let v6_2 = opened2["loopback"] == "both";
+    let mut one = vec![through(&mut p.srv, p.local).await];
+    let mut two = through(&mut srv2, local2).await;
+
+    // One port stopped: that one cut on both machines, the other carries on.
+    let t0 = Instant::now();
+    tokio::task::block_in_place(|| p.h.stop_port(json!({ "port": p.port })));
+    cut_on_both(p.local, p.v6, t0, &mut one, CUT).await;
+    round_trip(&mut two.0, &mut two.1).await;
+    let st = tokio::task::block_in_place(|| p.g.wait_state("one port offered", |v| offered(v) == vec![port2 as u64]));
+    assert_eq!(st["ports"][0]["opened"], true, "{st}");
+
+    // Every port stopped (`/coroh forward off`).
+    let mut two = vec![two];
+    let t0 = Instant::now();
+    tokio::task::block_in_place(|| p.h.stop_port(json!({})));
+    cut_on_both(local2, v6_2, t0, &mut two, CUT).await;
+    tokio::task::block_in_place(|| p.g.wait_state("nothing offered", |v| offered(v).is_empty()));
+
+    // Shared again, opened again: the number shown is the one that works.
+    tokio::task::block_in_place(|| p.h.forward_ok(p.port));
+    tokio::task::block_in_place(|| p.g.wait_state("offered again", |v| offered(v) == vec![p.port as u64]));
+    let answer = tokio::task::block_in_place(|| p.g.open_port_ok(p.port));
+    let again = tokio::task::block_in_place(|| shows_number(&p.g, p.port, &answer));
+    assert_ne!(again, p.port, "the host's own server holds {} here", p.port);
+    eprintln!("reopened on {again} (first {})", p.local);
+    if again != p.local {
+        refused_by(p.local, p.v6, Instant::now(), CUT).await;
+    }
+    let mut c = through(&mut p.srv, again).await;
+    round_trip(&mut c.0, &mut c.1).await;
+    p.stop();
+}
+
+/// A kick refuses the guest's port at once and closes the host's server's
+/// connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kick_cuts_ports_on_both_machines() {
+    let mut p = ported(&[], &[]).await;
+    let mut conns = vec![through(&mut p.srv, p.local).await, through(&mut p.srv, p.local).await];
+    let peer = tokio::task::block_in_place(|| guest_peer(&p.h));
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| p.h.post("/v1/kick", json!({ "peer": peer })));
+    assert_eq!(r.status, 200, "{}", r.text());
+    cut_on_both(p.local, p.v6, t0, &mut conns, CUT).await;
+    let st = tokio::task::block_in_place(|| p.g.wait_state("kicked", |v| v["state"] == "ended"));
+    assert_eq!((st["ended"]["reason"].clone(), st["ports"].clone()), (json!("kicked"), json!([])), "{st}");
+    let r = tokio::task::block_in_place(|| p.g.open_port(p.port, Some(JOIN_KEY)));
+    assert_eq!(r.status, 409, "{}", r.text());
+    p.stop();
+}
+
+/// The guest leaving (`/coroh leave`, the daemon's stop) refuses its port
+/// at once and closes the host's server's connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_cuts_ports_on_both_machines() {
+    let mut p = ported(&[], &[]).await;
+    let mut conns = vec![through(&mut p.srv, p.local).await];
+    p.keep_g.take();
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| p.g.post("/v1/stop", json!({})));
+    assert_eq!(r.status, 200, "{}", r.text());
+    cut_on_both(p.local, p.v6, t0, &mut conns, CUT).await;
+    tokio::task::block_in_place(|| p.h.wait_state("the guest gone", |v| v["members"].as_array().unwrap().len() == 1));
+    tokio::task::block_in_place(|| p.h.wait_state("nothing open", |v| v["ports"][0]["open"] == 0));
+    p.stop();
+}
+
+/// The room ending (the host's stop) refuses the guest's port at once and
+/// closes the host's server's connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_ending_cuts_ports_on_both_machines() {
+    let mut p = ported(&[], &[]).await;
+    let mut conns = vec![through(&mut p.srv, p.local).await];
+    p.keep_h.take();
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| p.h.post("/v1/stop", json!({})));
+    assert_eq!(r.status, 200, "{}", r.text());
+    cut_on_both(p.local, p.v6, t0, &mut conns, CUT).await;
+    let st = tokio::task::block_in_place(|| p.g.wait_state("ended", |v| v["state"] == "ended"));
+    assert_eq!((st["ended"]["reason"].clone(), st["ports"].clone()), (json!("host_closed"), json!([])), "{st}");
+    p.stop();
+}
+
+/// Bytes moving every 50 ms each way on a forwarded connection until it
+/// is cut. The tasks end with the instant each side saw the close.
+struct Busy {
+    /// When the last full exchange finished.
+    last: Arc<std::sync::Mutex<Instant>>,
+    exchanges: Arc<AtomicU64>,
+    client: tokio::task::JoinHandle<Instant>,
+    server: tokio::task::JoinHandle<Instant>,
+}
+
+impl Busy {
+    fn start((mut client, mut server): (TcpStream, TcpStream)) -> Busy {
+        let last = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let exchanges = Arc::new(AtomicU64::new(0));
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match server.read(&mut buf).await {
+                    Ok(0) | Err(_) => return Instant::now(),
+                    Ok(n) => {
+                        if server.write_all(&buf[..n]).await.is_err() {
+                            return Instant::now();
+                        }
+                    }
+                }
+            }
+        });
+        let (l, x) = (last.clone(), exchanges.clone());
+        let client = tokio::spawn(async move {
+            let chunk = [b'b'; 1024];
+            let mut back = [0u8; 1024];
+            loop {
+                if client.write_all(&chunk).await.is_err() {
+                    return Instant::now();
+                }
+                match client.read_exact(&mut back).await {
+                    Ok(_) => {
+                        *l.lock().unwrap() = Instant::now();
+                        x.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => return Instant::now(),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        Busy { last, exchanges, client, server }
+    }
+
+    /// Both sides closed within `within`, the local client within 1 s of
+    /// the host's server: when the server saw it, the last exchange and
+    /// how many there were.
+    async fn cut_within(self, within: Duration) -> (Instant, Instant, u64) {
+        let server = tokio::time::timeout(within, self.server).await.expect("the host's server's connection stayed open").unwrap();
+        let client = tokio::time::timeout(within, self.client).await.expect("the guest's local client stayed open").unwrap();
+        assert!(client.saturating_duration_since(server) < CUT, "the local client closed {:?} after the server", client - server);
+        let last = *self.last.lock().unwrap();
+        (server, last, self.exchanges.load(Ordering::SeqCst))
+    }
+}
+
+/// `COROH_LEASE_MS` on the host: with nobody attached the room ends after
+/// the lease even while a forwarded connection moves bytes every 50 ms;
+/// the end cuts it on both machines and refuses the guest's port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hosts_lease_is_not_held_by_a_busy_forward() {
+    let lease = Duration::from_millis(2000);
+    let mut p = ported(&[("COROH_LEASE_MS", "2000")], &[]).await;
+    let busy = Busy::start(through(&mut p.srv, p.local).await);
+    // Nobody asks the host anything from here.
+    let t0 = Instant::now();
+    p.keep_h.take();
+    let (server_closed, last, exchanges) = busy.cut_within(lease + T).await;
+    let took = server_closed - t0;
+    eprintln!("the host's lease cut the forward after {took:?}, {exchanges} exchanges");
+    assert!(took >= lease - Duration::from_millis(300), "cut after {took:?}, before the lease");
+    assert!(took < lease + Duration::from_secs(5), "cut after {took:?}");
+    assert!(server_closed.duration_since(last) < Duration::from_millis(600), "bytes stopped moving {:?} before the cut", server_closed.duration_since(last));
+    assert!(exchanges as u128 >= lease.as_millis() / 100, "{exchanges} exchanges");
+    refused_by(p.local, p.v6, server_closed, CUT * 3).await;
+    let st = tokio::task::block_in_place(|| p.g.wait_state("ended", |v| v["state"] == "ended"));
+    assert_eq!(st["ports"], json!([]), "{st}");
+    tokio::task::block_in_place(|| wait_gone(p.h.pid, T));
+    p.stop();
+}
+
+/// `COROH_LEASE_MS` on the guest: with nobody attached the guest daemon
+/// leaves after the lease even while a forwarded connection moves bytes
+/// every 50 ms; leaving cuts it on both machines and refuses the port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guests_lease_is_not_held_by_a_busy_forward() {
+    let lease = Duration::from_millis(2000);
+    let mut p = ported(&[], &[("COROH_LEASE_MS", "2000")]).await;
+    let busy = Busy::start(through(&mut p.srv, p.local).await);
+    // Nobody asks the guest daemon anything from here.
+    let t0 = Instant::now();
+    p.keep_g.take();
+    let (server_closed, last, exchanges) = busy.cut_within(lease + T).await;
+    let took = server_closed - t0;
+    eprintln!("the guest's lease cut the forward after {took:?}, {exchanges} exchanges");
+    assert!(took >= lease - Duration::from_millis(300), "cut after {took:?}, before the lease");
+    assert!(took < lease + Duration::from_secs(5), "cut after {took:?}");
+    assert!(server_closed.duration_since(last) < Duration::from_millis(600), "bytes stopped moving {:?} before the cut", server_closed.duration_since(last));
+    assert!(exchanges as u128 >= lease.as_millis() / 100, "{exchanges} exchanges");
+    refused_by(p.local, p.v6, server_closed, CUT).await;
+    tokio::task::block_in_place(|| wait_gone(p.g.pid, T));
+    tokio::task::block_in_place(|| p.h.wait_state("the guest gone", |v| v["members"].as_array().unwrap().len() == 1));
+    p.stop();
+}
+
+/// The host's idle bound (`COROH_FWD_IDLE_MS`, lowered for the test): a
+/// forwarded connection with no byte either way is cut on both machines
+/// after it, and the guest says `timeout`; one moving bytes is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_idle_bound_cuts_a_quiet_forward_only() {
+    let idle = Duration::from_millis(1500);
+    let mut p = ported(&[("COROH_FWD_IDLE_MS", "1500")], &[]).await;
+    let (mut client, mut server) = through(&mut p.srv, p.local).await;
+    let busy = Busy::start(through(&mut p.srv, p.local).await);
+    let t0 = Instant::now();
+    closed_within(&mut server, idle + CUT * 2, "the quiet connection at the host's server").await;
+    let took = t0.elapsed();
+    closed_within(&mut client, CUT, "the quiet connection at the guest's client").await;
+    assert!(took >= idle - Duration::from_millis(200), "cut after {took:?}");
+    eprintln!("idle cut after {took:?}");
+    let st = tokio::task::block_in_place(|| p.g.wait_state("timeout", |v| v["ports"][0]["last_error"]["code"] == "timeout"));
+    assert_eq!(st["ports"][0]["last_error"]["message"], "the host's time limit for the connection ran out", "{st}");
+    // The busy one carries on well past the bound.
+    tokio::time::sleep(idle * 2).await;
+    assert!(!busy.client.is_finished() && !busy.server.is_finished(), "the busy connection was cut");
+    let before = busy.exchanges.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(busy.exchanges.load(Ordering::SeqCst) > before);
+    busy.client.abort();
+    busy.server.abort();
+    p.stop();
+}
+
+/// A repeating pattern with a prime period, so a shifted or dropped byte
+/// shows.
+const PATTERN_PERIOD: usize = 65_521;
+
+fn pattern() -> Vec<u8> {
+    (0..PATTERN_PERIOD * 2).map(|i| ((i % PATTERN_PERIOD) * 31 + (i % PATTERN_PERIOD) / 257) as u8).collect()
+}
+
+/// Write `total` bytes of [`pattern`], then shut the write half.
+async fn send_pattern(mut w: impl tokio::io::AsyncWrite + Unpin, total: usize) {
+    let p = pattern();
+    let mut off = 0usize;
+    let mut left = total;
+    while left > 0 {
+        let n = left.min(64 * 1024).min(PATTERN_PERIOD);
+        w.write_all(&p[off..off + n]).await.unwrap();
+        off = (off + n) % PATTERN_PERIOD;
+        left -= n;
+    }
+    w.shutdown().await.unwrap();
+}
+
+/// Read to end of file, checking every byte against [`pattern`]: how many.
+async fn recv_pattern(mut r: impl AsyncRead + Unpin) -> usize {
+    let p = pattern();
+    // At most one period per read: `off` is below one period and the
+    // pattern holds two, so `off + n` stays in it.
+    let mut buf = vec![0u8; PATTERN_PERIOD];
+    let (mut off, mut total) = (0usize, 0usize);
+    loop {
+        let n = r.read(&mut buf).await.unwrap();
+        if n == 0 {
+            return total;
+        }
+        assert!(buf[..n] == p[off..off + n], "the bytes differ near offset {total}");
+        off = (off + n) % PATTERN_PERIOD;
+        total += n;
+    }
+}
+
+/// 100 MiB each way at once through the guest's port and the host's
+/// loopback, every byte checked, the counters on both daemons exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_hundred_mib_each_way() {
+    const TOTAL: usize = 100 * 1024 * 1024;
+    let mut p = ported(&[], &[]).await;
+    let mut client = TcpStream::connect(("127.0.0.1", p.local)).await.unwrap();
+    client.write_all(b"bulk").await.unwrap();
+    let (server, got) = p.srv.next_with(4).await;
+    assert_eq!(got, b"bulk");
+    let t0 = Instant::now();
+    let (cr, cw) = client.into_split();
+    let (sr, sw) = server.into_split();
+    let up = tokio::spawn(send_pattern(cw, TOTAL));
+    let down = tokio::spawn(send_pattern(sw, TOTAL));
+    let at_host = tokio::spawn(recv_pattern(sr));
+    let at_guest = tokio::spawn(recv_pattern(cr));
+    let within = Duration::from_secs(300);
+    let (a, b) = tokio::time::timeout(within, async { (at_host.await.unwrap(), at_guest.await.unwrap()) }).await.expect("200 MiB within 5 minutes");
+    up.await.unwrap();
+    down.await.unwrap();
+    let took = t0.elapsed();
+    eprintln!("200 MiB in {took:?} ({:.1} MiB/s)", 200.0 / took.as_secs_f64());
+    assert_eq!((a, b), (TOTAL, TOTAL));
+    let g = tokio::task::block_in_place(|| p.g.wait_state("the guest's counters", |v| v["ports"][0]["conns"] == 0));
+    assert_eq!(
+        (g["ports"][0]["bytes_sent"].as_u64(), g["ports"][0]["bytes_received"].as_u64()),
+        (Some(TOTAL as u64 + 4), Some(TOTAL as u64)),
+        "{g}"
+    );
+    assert_eq!(g["ports"][0]["last_error"], Value::Null, "{g}");
+    let h = tokio::task::block_in_place(|| p.h.wait_state("the host's counters", |v| v["ports"][0]["open"] == 0));
+    assert_eq!(
+        (h["ports"][0]["bytes_in"].as_u64(), h["ports"][0]["bytes_out"].as_u64()),
+        (Some(TOTAL as u64 + 4), Some(TOTAL as u64)),
+        "{h}"
+    );
+    p.stop();
+}
+
+/// An HTTP/1.0 server without keep-alive on the host's loopback: one
+/// connection per request, `GET /asset/<n>` answered with a small body,
+/// then closed. Connections that send nothing (the guest daemon's probes)
+/// are dropped. `served` counts answers.
+struct Http10 {
+    port: u16,
+    served: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Http10 {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn asset_body(n: usize) -> String {
+    format!("asset {n} ").repeat(50)
+}
+
+impl Http10 {
+    async fn start() -> Http10 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tokio::time::timeout(T, s.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 && req.len() < 8192 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&req);
+                    let Some(n) = line.strip_prefix("GET /asset/").and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<usize>().ok()) else {
+                        let _ = s.write_all(b"HTTP/1.0 404 Not Found\r\n\r\n").await;
+                        return;
+                    };
+                    let body = asset_body(n);
+                    let head = format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if s.write_all(head.as_bytes()).await.is_ok() && s.write_all(body.as_bytes()).await.is_ok() {
+                        let _ = s.shutdown().await;
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        Http10 { port, served, task }
+    }
+}
+
+/// A page of 300 small assets from a server without keep-alive (one
+/// connection each, six at a time as a browser does per origin) loads in
+/// full through the guest's port: no connection reset or refused on
+/// either side, and the host's backstop rate never answers `FWD_RATE` (the
+/// guest's own pacing keeps under it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_page_of_300_assets_without_keep_alive_loads() {
+    const ASSETS: usize = 300;
+    let henv = Env::named("hana", &[]);
+    let (h, _) = henv.start("h", &[]);
+    let keep_h = Keeper::new(&h);
+    let ticket = tokio::task::block_in_place(|| h.share());
+    let web = Http10::start().await;
+    tokio::task::block_in_place(|| h.forward_ok(web.port));
+    let genv = Env::named("gus", &[]);
+    let g = tokio::task::block_in_place(|| join_admit_with(&h, &ticket, &genv, "g", json!({ "join_key": JOIN_KEY })));
+    let keep_g = Keeper::new(&g);
+    tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![web.port as u64]));
+    let local = tokio::task::block_in_place(|| g.open_port_ok(web.port))["local"].as_u64().unwrap() as u16;
+
+    let next = Arc::new(AtomicUsize::new(0));
+    let t0 = Instant::now();
+    let workers: Vec<_> = (0..6)
+        .map(|_| {
+            let next = next.clone();
+            tokio::spawn(async move {
+                let mut failed = Vec::new();
+                loop {
+                    let n = next.fetch_add(1, Ordering::SeqCst);
+                    if n >= ASSETS {
+                        return failed;
+                    }
+                    let fetched = async {
+                        let mut c = TcpStream::connect(("127.0.0.1", local)).await.map_err(|e| format!("connect: {e}"))?;
+                        c.write_all(format!("GET /asset/{n} HTTP/1.0\r\nHost: localhost:{local}\r\n\r\n").as_bytes())
+                            .await
+                            .map_err(|e| format!("write: {e}"))?;
+                        let mut got = Vec::new();
+                        match tokio::time::timeout(T, c.read_to_end(&mut got)).await {
+                            Err(_) => return Err("no answer in time".to_string()),
+                            Ok(Err(e)) => return Err(format!("read after {} bytes: {e}", got.len())),
+                            Ok(Ok(_)) => {}
+                        }
+                        let text = String::from_utf8_lossy(&got);
+                        if !text.starts_with("HTTP/1.0 200 OK\r\n") || !text.ends_with(&format!("\r\n\r\n{}", asset_body(n))) {
+                            return Err(format!("{} bytes: {:?}", got.len(), &text[..text.len().min(60)]));
+                        }
+                        Ok(())
+                    };
+                    let began = Instant::now();
+                    if let Err(e) = fetched.await {
+                        failed.push(format!("asset {n}: {e} after {:?} at {:?}", began.elapsed(), t0.elapsed()));
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut failed = Vec::new();
+    for w in workers {
+        failed.extend(w.await.unwrap());
+    }
+    eprintln!("{ASSETS} assets in {:?}", t0.elapsed());
+    let st = tokio::task::block_in_place(|| g.wait_state("all closed", |v| v["ports"][0]["conns"] == 0));
+    assert!(failed.is_empty(), "{} of {ASSETS} failed: {failed:?}\nthe guest's port: {}", failed.len(), st["ports"][0]);
+    assert_eq!(web.served.load(Ordering::SeqCst), ASSETS);
+    let st = tokio::task::block_in_place(|| g.wait_state("all closed", |v| v["ports"][0]["conns"] == 0));
+    assert_eq!(st["ports"][0]["last_error"], Value::Null, "{st}");
+    let log = tracing_log(&henv);
+    assert!(log.contains("daemon up"), "not the host's log: {log}");
+    assert!(!log.contains("over the backstop rate"), "the host answered FWD_RATE");
+    assert!(!log.contains("past the guest's, its instances' or the room's cap"), "the host answered FWD_BUSY");
+    drop((keep_h, keep_g));
+    tokio::task::block_in_place(|| stop_all(&[(&genv, &g), (&henv, &h)]));
+}
+
+/// Which way the 32 forwarded connections are stalled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stall {
+    /// Paused downloads: the host's server writes, the guest's local
+    /// clients read nothing.
+    Downloads,
+    /// Uploads to a server that reads nothing.
+    Uploads,
+}
+
+/// 32 forwarded connections stalled one way, every stream's window full;
+/// then a chat line each way, a `Ports` frame and a `Kicked` frame each
+/// arrive within 1 s, SYNC still answers, and the kick closes all 32 on
+/// both machines.
+async fn stalled_end_to_end(stall: Stall) {
+    let fx = have_git().then(Fx::new);
+    let mut p = ported_with(&[], &[], fx.as_ref().map(|f| f.root.as_path())).await;
+    if fx.is_some() {
+        tokio::task::block_in_place(|| p.h.grant_ok(json!({ "uncommitted": true })));
+        tokio::task::block_in_place(|| p.g.wait_state("the grant", |v| v["code"]["grant"] == grant_of(false, true)));
+    }
+    let local = p.local;
+    // The host's server: each connection that sends `d` gets bytes until
+    // it fails; an upload's connection is held and never read.
+    let mut held = Vec::new();
+    let mut held_w = Vec::new();
+    let mut clients = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        let (cr, mut cw) = c.into_split();
+        match stall {
+            Stall::Downloads => {
+                cw.write_all(b"d").await.unwrap();
+                let (s, _) = p.srv.next_with(1).await;
+                let (sr, mut sw) = s.into_split();
+                tasks.push(tokio::spawn(async move {
+                    let chunk = vec![7u8; 64 * 1024];
+                    while sw.write_all(&chunk).await.is_ok() {}
+                }));
+                held.push(sr);
+                clients.push((cr, Some(cw)));
+            }
+            Stall::Uploads => {
+                cw.write_all(b"u").await.unwrap();
+                let (s, _) = p.srv.next_with(1).await;
+                // The write half is kept: dropping it would shut the
+                // server's side and end every local client early.
+                let (sr, sw) = s.into_split();
+                held.push(sr);
+                held_w.push(sw);
+                tasks.push(tokio::spawn(async move {
+                    let chunk = vec![9u8; 64 * 1024];
+                    while cw.write_all(&chunk).await.is_ok() {}
+                }));
+                clients.push((cr, None));
+            }
+        }
+    }
+    let counter = if stall == Stall::Downloads { "bytes_received" } else { "bytes_sent" };
+    tokio::task::block_in_place(|| p.g.wait_state("32 connections", |v| v["ports"][0]["conns"] == 32));
+    tokio::task::block_in_place(|| p.h.wait_state("32 at the host", |v| v["ports"][0]["open"] == 32));
+    // Every window full: the guest's counter stops growing.
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = tokio::task::block_in_place(|| p.g.get("/v1/state").json())["ports"][0][counter].as_u64().unwrap();
+        if now > 32 * 256 * 1024 && now == last {
+            break;
+        }
+        last = now;
+    }
+    eprintln!("{stall:?}: stalled at {last} bytes");
+
+    // Chat, each way.
+    let mut ha = tokio::task::block_in_place(|| p.h.cursor());
+    let mut ga = tokio::task::block_in_place(|| p.g.cursor());
+    let t0 = Instant::now();
+    assert_eq!(tokio::task::block_in_place(|| p.h.post("/v1/say", json!({ "text": "host line" }))).status, 200);
+    tokio::task::block_in_place(|| p.g.wait_event(&mut ga, "the host's line", |e| e["t"] == "chat" && e["text"] == "host line"));
+    assert!(t0.elapsed() < CUT, "the host's line took {:?}", t0.elapsed());
+    let t0 = Instant::now();
+    assert_eq!(tokio::task::block_in_place(|| p.g.post("/v1/say", json!({ "text": "guest line" }))).status, 200);
+    tokio::task::block_in_place(|| p.h.wait_event(&mut ha, "the guest's line", |e| e["t"] == "chat" && e["text"] == "guest line"));
+    assert!(t0.elapsed() < CUT, "the guest's line took {:?}", t0.elapsed());
+
+    // A `Ports` frame.
+    let mut more = DevServer::v4().await;
+    let more_port = more.port;
+    let pre = tokio::task::block_in_place(|| p.h.preview(more_port));
+    assert_eq!(pre.status, 200, "{}", pre.text());
+    let address = pre.json()["address"].as_str().unwrap().to_string();
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| p.h.forward(more_port, &address));
+    assert_eq!(r.status, 200, "{}", r.text());
+    tokio::task::block_in_place(|| state_within(&p.g, CUT, "the new list", |v| offered(v).len() == 2));
+    assert!(t0.elapsed() < CUT, "the Ports frame took {:?}", t0.elapsed());
+    more.probed().await;
+
+    // SYNC.
+    if fx.is_some() {
+        let t0 = Instant::now();
+        let files = tokio::task::block_in_place(|| p.g.get("/v1/sync/files"));
+        assert_eq!(files.status, 200, "{}", files.text());
+        assert_eq!(files.json()["entries"].as_array().unwrap().len(), 2, "{}", files.text());
+        eprintln!("{stall:?}: SYNC answered in {:?}", t0.elapsed());
+    } else {
+        eprintln!("skipped: no git, so no SYNC check");
+    }
+    let st = tokio::task::block_in_place(|| p.g.get("/v1/state").json());
+    assert_eq!(st["state"], "joined", "{st}");
+
+    // Before the kick no local client has reached its end.
+    for (cr, _) in &mut clients {
+        let mut b = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(20), cr.read(&mut b)).await {
+            Err(_) => {}
+            Ok(Ok(n)) if n > 0 => {}
+            other => panic!("{stall:?}: a local client ended before the kick: {other:?}"),
+        }
+    }
+
+    // `Kicked`, and every connection closed on both machines.
+    let peer = tokio::task::block_in_place(|| guest_peer(&p.h));
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| p.h.post("/v1/kick", json!({ "peer": peer })));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let st = tokio::task::block_in_place(|| state_within(&p.g, CUT, "kicked", |v| v["state"] == "ended"));
+    assert!(t0.elapsed() < CUT, "the kick took {:?}", t0.elapsed());
+    assert_eq!(st["ended"]["reason"], "kicked", "{st}");
+    refused_by(local, p.v6, t0, CUT).await;
+    for (cr, _) in &mut clients {
+        closed_within(cr, CUT * 3, "a guest's local client").await;
+    }
+    for sr in &mut held {
+        closed_within(sr, CUT * 3, "the host's server's connection").await;
+    }
+    for t in tasks {
+        t.abort();
+    }
+    drop((clients, held_w));
+    p.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn paused_downloads_do_not_stall_the_room() {
+    stalled_end_to_end(Stall::Downloads).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn stalled_uploads_do_not_stall_the_room() {
+    stalled_end_to_end(Stall::Uploads).await;
+}
+
+/// The scripted host answering every forward stream for `port`: the
+/// request checked, the open answer written, bytes echoed.
+fn echo_host(host: Arc<FakeHost>, port: u16) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(mut s) = host.ep.accept_fwd().await {
+            tokio::spawn(async move {
+                let want = codec::encode(&coroh_proto::FwdReq { port }).unwrap();
+                let mut req = vec![0u8; want.len()];
+                if s.recv.read_exact(&mut req).await.is_err() || req != want {
+                    s.refuse(coroh_proto::forward::FWD_NOT_SHARED);
+                    return;
+                }
+                let _ = s.send.write_all(&[coroh_proto::forward::FWD_OPEN]).await;
+                let mut buf = [0u8; 4096];
+                while let Ok(Some(n)) = s.recv.read(&mut buf).await {
+                    if s.send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = s.send.finish();
+            });
+        }
+    })
+}
+
+/// An echo through the guest's `local` port.
+async fn echoes(local: u16) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    c.write_all(b"echo?").await.unwrap();
+    let mut back = [0u8; 5];
+    tokio::time::timeout(T, c.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"echo?");
+    c
+}
+
+/// Re-opening after each cut (a `Ports` frame without the port, the
+/// guest's own close) takes the host's number when the probe and both
+/// binds succeed and another number otherwise (a connection the cut closed
+/// can hold the number in TIME_WAIT); whichever it is, the answer, state
+/// and links show the number that takes connections, and a number given
+/// up refuses. A kick refuses at once and nothing opens after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_after_a_cut_shows_the_number_it_took() {
+    let env = Env::named("gus", &[]);
+    let host = Arc::new(FakeHost::new().await);
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    let keep = Keeper::new(&g);
+    let want = free_port();
+    let echo = echo_host(host.clone(), want);
+    c.tx.send(&HostMsg::Ports { ports: vec![want] }).await.unwrap();
+    tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![want as u64]));
+
+    let open = |g: &Daemon| -> (u16, bool) {
+        let answer = g.open_port_ok(want);
+        (shows_number(g, want, &answer), answer["loopback"] == "both")
+    };
+    let (first, v6) = tokio::task::block_in_place(|| open(&g));
+    eprintln!("first open: {first} (the host's number {want})");
+    let mut conn = echoes(first).await;
+
+    // Cut by a `Ports` frame without the port; offered again; re-opened.
+    let t0 = Instant::now();
+    c.tx.send(&HostMsg::Ports { ports: vec![] }).await.unwrap();
+    refused_by(first, v6, t0, CUT).await;
+    closed_within(&mut conn, CUT, "the local client").await;
+    c.tx.send(&HostMsg::Ports { ports: vec![want] }).await.unwrap();
+    tokio::task::block_in_place(|| g.wait_state("offered again", |v| guest_port(v, want).is_some_and(|p| p["opened"] == false)));
+    let (second, v6) = tokio::task::block_in_place(|| open(&g));
+    eprintln!("after the Ports cut: {second} ({})", if second == want { "the same number" } else { "another number" });
+    if second != first {
+        refused_by(first, v6, Instant::now(), CUT).await;
+    }
+    let mut conn = echoes(second).await;
+
+    // Cut by the guest's own close; re-opened.
+    let t0 = Instant::now();
+    let r = tokio::task::block_in_place(|| g.post("/v1/forward/close", json!({ "port": want })));
+    assert_eq!(r.status, 200, "{}", r.text());
+    refused_by(second, v6, t0, CUT).await;
+    closed_within(&mut conn, CUT, "the local client").await;
+    let (third, v6) = tokio::task::block_in_place(|| open(&g));
+    eprintln!("after the close: {third} ({})", if third == want { "the same number" } else { "another number" });
+    if third != second {
+        refused_by(second, v6, Instant::now(), CUT).await;
+    }
+    let mut conn = echoes(third).await;
+
+    // A kick: refused at once, and nothing opens after it.
+    let t0 = Instant::now();
+    c.tx.send(&HostMsg::Kicked { reason: "bye".into() }).await.unwrap();
+    refused_by(third, v6, t0, CUT).await;
+    closed_within(&mut conn, CUT, "the local client").await;
+    let st = tokio::task::block_in_place(|| g.wait_state("ended", |v| v["state"] == "ended"));
+    assert_eq!(st["ports"], json!([]), "{st}");
+    let r = tokio::task::block_in_place(|| g.open_port(want, Some(JOIN_KEY)));
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(!env.log().contains("panicked"), "{}", env.log());
+    drop(keep);
+    let _ = tokio::task::block_in_place(|| g.post("/v1/stop", json!({})));
+    tokio::task::block_in_place(|| wait_gone(g.pid, T));
+    echo.abort();
+    host.ep.close().await;
+}
+
+// ---------------------------------------------------------------- the guest's press (P4-8 review)
+
+/// A join the host let in without a press (an identity it had admitted
+/// before, dialing again after its daemon died without a word) can close
+/// ports but never open one, whatever key it was made with: the guest's
+/// own Claude, holding only the token, can't rejoin with a key of its own
+/// choosing and open. Leaving politely makes the host forget the
+/// admission, so joining again asks the host person, and that join opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_the_host_did_not_press_for_never_opens() {
+    let (henv, h, ticket) = tokio::task::block_in_place(|| hosting(&[]));
+    let mut srv = DevServer::v4().await;
+    let port = srv.port;
+    tokio::task::block_in_place(|| h.forward_ok(port));
+    srv.probed().await;
+    let genv = Env::named("gus", &[]);
+    let g = tokio::task::block_in_place(|| join_admit_with(&h, &ticket, &genv, "g", json!({ "join_key": JOIN_KEY })));
+    let st = tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![port as u64]));
+    assert_eq!(st["can_open_ports"], true, "{st}");
+
+    // The daemon dies with no Bye; another of the same identity joins with
+    // a key of its own.
+    tokio::task::block_in_place(|| drop_daemon(&genv, &g));
+    let own = "c1aude0wn0key0000000000000000000";
+    let (g2, _) = genv.start("g2", &[]);
+    let r = g2.post("/v1/join", json!({ "ticket": ticket, "no_relay": true, "join_key": own }));
+    assert_eq!(r.status, 202, "{}", r.text());
+    let st = tokio::task::block_in_place(|| {
+        g2.wait_state("joined with no press", |v| v["state"] == "joined" && offered(v) == vec![port as u64])
+    });
+    assert_eq!(st["can_open_ports"], false, "{st}");
+    assert!(g2.all_events().iter().all(|e| !(e["t"] == "join" && e["state"] == "pending")), "no press was asked for");
+    for local in [Value::Null, json!(port)] {
+        let r = g2.open_port_as(port, Some(own), local);
+        assert_eq!(r.status, 403, "{}", r.text());
+        assert_eq!(r.json()["error"]["code"], "rejoin", "{}", r.text());
+    }
+    assert_eq!(g2.get("/v1/state").json()["ports"][0]["opened"], false);
+    // Closing needs the token only and is never refused.
+    assert_eq!(g2.post("/v1/forward/close", json!({})).status, 200);
+
+    // A polite leave: the host forgets the admission, so the next join
+    // waits for the host person's press, and opens.
+    assert_eq!(g2.post("/v1/stop", json!({})).status, 200);
+    tokio::task::block_in_place(|| wait_gone(g2.pid, T));
+    let g3 = tokio::task::block_in_place(|| join_admit_with(&h, &ticket, &genv, "g3", json!({ "join_key": JOIN_KEY })));
+    let st = tokio::task::block_in_place(|| g3.wait_state("offered", |v| offered(v) == vec![port as u64]));
+    assert_eq!(st["can_open_ports"], true, "{st}");
+    let opened = tokio::task::block_in_place(|| g3.open_port_ok(port));
+    assert_eq!(opened["opened"], true, "{opened}");
+    assert!(!genv.log().contains("panicked"), "{}", genv.log());
+    tokio::task::block_in_place(|| stop_all(&[(&genv, &g3), (&henv, &h)]));
+}
+
+/// A join made without a join key can never open a port, whatever key an
+/// open names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_without_a_key_never_opens() {
+    let env = Env::named("gus", &[]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake_with(&host, &env, "g", Value::Null).await;
+    c.tx.send(&HostMsg::Ports { ports: vec![3011] }).await.unwrap();
+    let st = tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![3011]));
+    assert_eq!(st["can_open_ports"], false, "{st}");
+    for key in [json!(""), Value::Null, json!(JOIN_KEY), json!(7), json!([])] {
+        let r = g.post("/v1/forward/open", json!({ "port": 3011, "join_key": key, "local": null }));
+        assert_eq!(r.status, 403, "{key}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "join_key", "{key}");
+    }
+    let r = g.post("/v1/forward/open", json!({ "port": 3011, "local": null }));
+    assert_eq!((r.status, r.json()["error"]["code"].clone()), (403, json!("join_key")), "{}", r.text());
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+/// The same port list again changes nothing: 300 identical `Ports`
+/// frames make one probe round of the guest's own server at most, and one
+/// `ports` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_port_lists_probe_and_tell_once() {
+    let env = Env::named("gus", &[]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    // A server of the guest's own on the number the host offers, counting
+    // the connections it gets.
+    let own = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = own.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = own.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(s);
+            }
+        })
+    };
+    let events = |g: &Daemon| g.all_events().into_iter().filter(|e| e["t"] == "ports").count();
+    let before = events(&g);
+    for _ in 0..300 {
+        c.tx.send(&HostMsg::Ports { ports: vec![port] }).await.unwrap();
+    }
+    tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![port as u64]));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (connects, told) = (seen.load(Ordering::SeqCst), events(&g) - before);
+    eprintln!("300 identical frames: {connects} probe connections, {told} ports events");
+    assert!(connects <= 2, "{connects} probe connections to the guest's own server");
+    assert_eq!(told, 1, "ports events");
+    counter.abort();
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+/// The press takes the number the Open button named and no other: a
+/// button that said another number gets another number even when the
+/// host's number has come free since; a button that named the host's
+/// number gets `409 changed` with the fresh number when a server of the
+/// guest's own took it meanwhile, and nothing opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_press_takes_the_number_the_button_named() {
+    let env = Env::named("gus", &[]);
+    let host = FakeHost::new().await;
+    let (g, mut c) = join_fake(&host, &env, "g").await;
+    let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = own.local_addr().unwrap().port();
+    c.tx.send(&HostMsg::Ports { ports: vec![p] }).await.unwrap();
+    let st = tokio::task::block_in_place(|| g.wait_state("offered", |v| offered(v) == vec![p as u64]));
+    assert_eq!(st["ports"][0]["local"], Value::Null, "the guest's own server holds {p}: {st}");
+    // The guest's server stops; the button still says another number.
+    drop(own);
+    let r = g.open_port_as(p, Some(JOIN_KEY), Value::Null);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let local = r.json()["port"]["local"].as_u64().unwrap() as u16;
+    assert_ne!(local, p, "the button said another number");
+    assert_eq!(g.post("/v1/forward/close", json!({ "port": p })).status, 200);
+    // Closing asks for a fresh prediction: the host's number is free now.
+    tokio::task::block_in_place(|| g.wait_state("the host's number predicted", |v| v["ports"][0]["local"] == p));
+    // A server of the guest's own takes it before the press.
+    let own = std::net::TcpListener::bind(("127.0.0.1", p)).unwrap();
+    let r = g.open_port_as(p, Some(JOIN_KEY), json!(p));
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "changed", "{}", r.text());
+    assert_eq!(r.json()["error"]["local"], Value::Null, "{}", r.text());
+    let st = g.get("/v1/state").json();
+    assert_eq!((st["ports"][0]["opened"].clone(), st["ports"][0]["local"].clone()), (json!(false), Value::Null), "{st}");
+    // The open must name the button's number.
+    assert_eq!(g.status_code("POST", "/v1/forward/open", json!({ "port": p, "join_key": JOIN_KEY })), (400, "bad_request".into()));
+    drop(own);
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(g.pid, T);
+    host.ep.close().await;
+}
+
+/// SIGTERM to the guest daemon (what `coroh daemon stop` and a logout
+/// send) refuses its port and closes the host's server's connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_on_the_guest_cuts_ports_on_both_machines() {
+    let mut p = ported(&[], &[]).await;
+    let mut conns = vec![through(&mut p.srv, p.local).await];
+    p.keep_g.take();
+    let t0 = Instant::now();
+    let out = Command::new("kill").args(["-TERM", &p.g.pid.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    cut_on_both(p.local, p.v6, t0, &mut conns, CUT).await;
+    tokio::task::block_in_place(|| wait_gone(p.g.pid, T));
+    tokio::task::block_in_place(|| p.h.wait_state("the guest gone", |v| v["members"].as_array().unwrap().len() == 1));
+    tokio::task::block_in_place(|| p.h.wait_state("nothing open", |v| v["ports"][0]["open"] == 0));
+    p.stop();
+}
+
+/// SIGTERM to the host daemon ends the room: the guest's port refuses and
+/// the host's server's connections close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_on_the_host_cuts_ports_on_both_machines() {
+    let mut p = ported(&[], &[]).await;
+    let mut conns = vec![through(&mut p.srv, p.local).await];
+    p.keep_h.take();
+    let t0 = Instant::now();
+    let out = Command::new("kill").args(["-TERM", &p.h.pid.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    cut_on_both(p.local, p.v6, t0, &mut conns, CUT).await;
+    let st = tokio::task::block_in_place(|| p.g.wait_state("ended", |v| v["state"] == "ended"));
+    assert_eq!((st["ended"]["reason"].clone(), st["ports"].clone()), (json!("host_closed"), json!([])), "{st}");
+    tokio::task::block_in_place(|| wait_gone(p.h.pid, T));
+    p.stop();
 }

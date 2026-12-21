@@ -39,7 +39,7 @@
 //! | `GET /v1/hello` | | `{version, api, proto, pid, session, role}`; `role` is `none`, `starting` (a share is opening the room), `host` or `guest` |
 //! | `GET /v1/state` | | see "State" |
 //! | `POST /v1/share` | `{name?, no_relay?, anchor?, repo_root?, work_tree?, grant_key?}` | `{ticket, host: {id, identity, name}, code: {available, reason, root}}`: an approval room of kind `co_claude` with the default identity; 409 if a role is set or a share is starting; 400 `share_failed` if the room couldn't open; 400 `bad_request` for a bad `anchor`, or a `repo_root`/`work_tree` that is not a string or null, or a `grant_key` that is not 32 to 128 of `[A-Za-z0-9_-]` (no role taken) |
-//! | `POST /v1/join` | `{ticket, name?, no_relay?, repo_root?, work_tree?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 400 `bad_request` for a `repo_root`/`work_tree` that is not a string or null (no role taken); 409 if a role is set or a share is starting |
+//! | `POST /v1/join` | `{ticket, name?, no_relay?, repo_root?, work_tree?, join_key?}` | 202 `{state: "connecting"}`: become a guest of that room with the default identity (`name` defaults to its display name); 400 `bad_ticket`; 400 `bad_request` for a `repo_root`/`work_tree` that is not a string or null, or a `join_key` that is not 32 to 128 of `[A-Za-z0-9_-]` (no role taken); 409 if a role is set or a share is starting |
 //! | `POST /v1/code` | `{code}` | `{ok}`: the join code a `need_code` room asked for; 409 unless the state is `need_code`; 400 `bad_code` |
 //! | `POST /v1/say` | `{text}` | `{ok}`; host or guest; cleaned like any chat line; 400 `command_not_allowed` for a line starting with `/`, `too_long`, `empty`; a guest's 409 unless `joined` |
 //! | `POST /v1/admit` | `{code}` | `{ok}`, or 404 `no_such_request` |
@@ -65,6 +65,8 @@
 //! | `GET /v1/forward/preview` | `?port=<n>` | `{port, listening, address, shared, guests}`; host; 400 `bad_port` below 1024, `bad_query` |
 //! | `POST /v1/forward` | `{port, address, grant_key}` | `{ok, ports}`; host; 403 `grant_key` without the share's key; 400 `bad_port`, `bad_request`; 409 `port_unavailable` with a `reason` |
 //! | `POST /v1/forward/stop` | `{port?}` | `{ok, ports}`; host; every port when `port` is absent or null |
+//! | `POST /v1/forward/open` | `{port, join_key, local}` | `{ok, port: <guest port>}`; guest; 403 `join_key` without the join's key; 403 `rejoin` for a join the host let in without its press; 409 `wrong_state` until let in; 409 `changed` with `local` when the press would take another number than `local` named; 404 `not_offered`; 503 `bind_failed`; 400 `bad_port`, `bad_request` (also without `local`) |
+//! | `POST /v1/forward/close` | `{port?}` | `{ok, opened}`; guest; every open port when `port` is absent or null |
 //!
 //! Member: `{peer, identity, kind, name, role}`. Request:
 //! `{peer, identity, kind, name, known}`, and on a host `ports` (what
@@ -193,6 +195,48 @@
 //!   daemon's HTTP side, a feed event or state: only port numbers, counts
 //!   and fixed codes do. Forward streams and their TCP connections count
 //!   as nothing for the lease.
+//!
+//! **The guest's ports** (guest; [`forward_guest`]). A `Ports` frame opens
+//! nothing: the host's ports are offered (state's `ports`, the `ports`
+//! event) until the guest person opens one.
+//! - `POST /v1/forward/open`: widens, so it needs `join_key` equal to the
+//!   one `POST /v1/join` was given (constant-time; 403 `join_key` otherwise,
+//!   and always for a join made without one: the token is in the info
+//!   file, the key in the joining session's memory only, in no answer,
+//!   state, file or log). The port must be offered now (404
+//!   `not_offered`) and the guest let in (409 `wrong_state`), and let in by
+//!   the host person's press: a join the host let in straight away (an
+//!   identity it admitted before, dialing again; such a join can be made
+//!   with any key) gets 403 `rejoin` and may only close ports (state's
+//!   `can_open_ports`). A polite leave makes the host forget the
+//!   admission, so leaving and joining again asks the host. `local` is the
+//!   number the Open button named (state's `local` for the port; `null`:
+//!   another number), required. The daemon takes the host's number only
+//!   when `local` names it, a connect to it on `127.0.0.1` and on `::1`
+//!   are both refused and both binds succeed (`SO_REUSEADDR` off);
+//!   otherwise 409 `changed` with the fresh `local` and nothing opened.
+//!   With `local` null, one OS-assigned number bound on both families,
+//!   never the host's; never below 1024, never a wildcard address; only
+//!   `127.0.0.1` on a machine without IPv6 loopback. 503 `bind_failed`
+//!   when no number could be bound. An open port is no change. The answer
+//!   is the port as state shows it.
+//! - `POST /v1/forward/close`: narrows, the token alone; never refused. The
+//!   listener goes at once and the port's connections are cut. `opened`
+//!   is the ports open after it.
+//! - Each local connection is one forward stream to the host. At most 32
+//!   are open at once (past that the listener accepts and closes at once);
+//!   the daemon paces its own opens (a burst of 64, 32 a second; a
+//!   connection waits up to 2 s for a token, else it is closed); the host
+//!   has 10 s to answer; `FWD_BUSY` and `FWD_RATE` are tried again after
+//!   0.1, 0.25 and 0.5 s. How the last connection of a port failed is kept
+//!   as a fixed code and sentence (`last_error`), never the host's text: a
+//!   host's reset code maps to `refused`, `not_shared`, `busy`, `rate`,
+//!   `revoked`, `bad_request`, `timeout`, `host_connect` or `other` (code
+//!   0 is an ordinary close); and `connection`, `bad_answer`, `no_answer`,
+//!   `paced`, `full`. A `Ports` frame without the port, the role's end and
+//!   the daemon's exit close it as `close` does. Forwarded bytes go socket
+//!   to stream; they reach no answer, event or state, and count as nothing
+//!   for the lease.
 //!
 //! **The guest's code reads** (guest; [`sync_guest`]): what the host
 //! shares, asked on a SYNC stream of the guest daemon's own; no repository
@@ -352,8 +396,26 @@
 //!   host: {id, identity, name} | null, join: {code, host_name} | null,
 //!   members[], requests: [], cursor, chat_seq, exposure: [], session,
 //!   row_first, row_seq, last_row: null, ended: {reason, detail?} | null,
-//!   code: {grant: {commits, uncommitted}, host_head, host_branch, fetched:
-//!   {head, wip, ts} | null, same_repo, repo, job}}`. `code` is the host's last
+//!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
+//!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
+//!   repo, job}}`. A guest port is `{port, local, opened, loopback, links,
+//!   conns, bytes_sent, bytes_received, last_error}`, one per port the
+//!   host offers now, ascending (`[]` until a `Ports` frame and once the
+//!   role ended; a host's `ports` entries have `address` and `listening`
+//!   instead): `port` the host's number; `local` the number it takes here,
+//!   the bound one once `opened`, before that the one it would take now
+//!   (probed off the request path when the list changes, after a close,
+//!   and on a state read when no probe ran for 10 s, one round at a time
+//!   and at least 2 s apart; `null`: another number, chosen when opened);
+//!   `loopback` `both` or `127.0.0.1` once opened; `links` once opened `{named, plain}`:
+//!   `http://<port>.<host8>.coroh.localhost:<local>/` (`host8` the first 8
+//!   hex digits of the host's proven identity) and `http://localhost:<local>/`
+//!   (`http://127.0.0.1:<local>/` when only that family is bound), display
+//!   only; `conns` the local connections open; `bytes_sent` to the host and
+//!   `bytes_received` from it; `last_error` `{code, message}` or `null`.
+//!   `can_open_ports` whether this join may open a port: made with a
+//!   `join_key` and let in after the host asked it to wait (its person's
+//!   press). `code` is the host's last
 //!   `Code` frame (`host_head` hex and the cleaned `host_branch` only while
 //!   `commits` is on; all off until one arrives and once the role ended);
 //!   `repo` is `ok`, `none` (no `repo_root` on join) or why the guest's
@@ -400,8 +462,8 @@
 //! - host daemons: `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}`
 //!   each time the room's grant changes, or HEAD while `commits` is on
 //!   (`head` hex or null; the host's own values), and
-//!   `{"n","t":"ports","ports":[…]}` each time the shared ports change
-//!   (the list after the change, ascending),
+//!   `{"n","t":"ports","role":"host","ports":[…]}` each time the shared
+//!   ports change (the list after the change, ascending),
 //! - `{"n","t":"ended","reason"}`: a host's reason is the `/v1/stop`
 //!   reason, `room_closed`, `lease`, `no_role`, `claude_exited` or
 //!   `signal`; a guest's is `denied`, `kicked`, `host_closed`, `left` (its
@@ -419,7 +481,10 @@
 //!   finished: `done` with `head`, `wip`, `commits`, `settings`, or
 //!   `failed` with `code`), `{"n","t":"same_repo","same"}` (state's
 //!   `same_repo` got a new answer: the check at join, or a fetch's), and
-//!   `{"n","t":"kicked","reason"}` (before its `ended`).
+//!   `{"n","t":"ports","role":"guest","ports":[<guest port>]}` (when what
+//!   it shows changed: the offered list, an open port, or a prediction;
+//!   the entries as state has them; a frame repeating the list pushes
+//!   nothing), and `{"n","t":"kicked","reason"}` (before its `ended`).
 //!
 //! The host feed carries no `row` and no `session` events: the host's
 //! client is their source, `/v1/rows` and `/v1/session` answer them, and
@@ -437,7 +502,7 @@
 //! guest daemon repeats host text; rows never touch disk, and nothing in
 //! them is run or followed. The only routes that reach the host are `say`,
 //! `code`, the code reads (`/v1/sync/files`, `/v1/sync/diff`), the fetch
-//! and leaving.
+//! and leaving; and, once a port is opened, each local connection to it.
 //!
 //! **Stream** (`?after=<n>`, chunked NDJSON): first, at once,
 //! `{"t":"open","cursor":<newest n>}`; then `{"t":"reset"}` if `after` is
@@ -509,10 +574,15 @@
 //! guest's fetch reads), `COROH_NO_RELAY=1` (every `share` and `join`
 //! as if it asked `no_relay: true`: direct and loopback addresses only, so
 //! a test can run the mod, which never asks for it, on loopback; it can
-//! only make a room harder to reach), and the feed's (see [`feed`]).
+//! only make a room harder to reach), `COROH_FWD_OPEN_WAIT_MS` (lowers a
+//! guest's wait for the host's answer on a forward stream; never raises
+//! it), `COROH_FWD_NO_V6=1` (a guest's ports bind as on a machine without
+//! IPv6 loopback; `::1` is still probed where it exists), `COROH_FWD_IDLE_MS` (lowers a host's idle bound on a
+//! forwarded connection; never raises it), and the feed's (see [`feed`]).
 
 mod feed;
 mod fetch_guest;
+mod forward_guest;
 mod forward_host;
 mod guest_role;
 mod host_role;
@@ -751,6 +821,8 @@ struct Config {
     sync_delay: Duration,
     sync_idle: Duration,
     fetch: fetch_guest::FetchConfig,
+    fwd_guest: forward_guest::PortsConfig,
+    fwd_host: crate::host::FwdLimits,
 }
 
 impl Config {
@@ -803,6 +875,23 @@ impl Config {
                     .and_then(|v| v.parse().ok())
                     .map_or(Duration::ZERO, Duration::from_millis);
                 f
+            },
+            fwd_guest: {
+                let mut p = forward_guest::PortsConfig::default();
+                // Test overrides: the open wait can only be lowered.
+                if let Some(ms) = std::env::var("COROH_FWD_OPEN_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0) {
+                    p.open_wait = p.open_wait.min(Duration::from_millis(ms));
+                }
+                p.no_v6 = std::env::var("COROH_FWD_NO_V6").is_ok_and(|v| v == "1");
+                p
+            },
+            fwd_host: {
+                let mut l = crate::host::FwdLimits::DEFAULT;
+                // Test override: the idle bound can only be lowered.
+                if let Some(ms) = std::env::var("COROH_FWD_IDLE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0) {
+                    l.idle = l.idle.min(Duration::from_millis(ms));
+                }
+                l
             },
         }
     }
@@ -966,6 +1055,12 @@ pub(crate) struct Daemon {
     pub sync_timing: sync_guest::Timing,
     /// A guest's fetch bounds (test overrides can only lower them).
     pub fetch_cfg: fetch_guest::FetchConfig,
+    /// A guest's bounds on its forwarded connections (test overrides:
+    /// `COROH_FWD_OPEN_WAIT_MS`, `COROH_FWD_NO_V6`).
+    pub fwd_guest: forward_guest::PortsConfig,
+    /// A host's time bounds on each forward stream (test override:
+    /// `COROH_FWD_IDLE_MS`).
+    pub fwd_host: crate::host::FwdLimits,
     /// The lock file this daemon holds for its whole life (a snapshot
     /// ref's ledger entry names it, for the stale sweep).
     pub lock_path: std::path::PathBuf,
@@ -998,6 +1093,8 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
         sync_delay: cfg.sync_delay,
         sync_timing: sync_guest::Timing::new(cfg.sync_idle),
         fetch_cfg: cfg.fetch.clone(),
+        fwd_guest: cfg.fwd_guest,
+        fwd_host: cfg.fwd_host,
         lock_path: paths.lock.clone(),
     });
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;

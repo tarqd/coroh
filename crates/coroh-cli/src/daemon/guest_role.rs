@@ -18,7 +18,21 @@
 //!   with its HEAD and cleaned branch and goes on the feed as a `code`
 //!   event, so the mod can register the code tools by level; what the host
 //!   answers on the guest's own SYNC streams is checked and framed by
-//!   [`super::sync_guest`].
+//!   [`super::sync_guest`];
+//! - the host's port list (`HostMsg::Ports`, checked by the connection:
+//!   a list breaking a bound offers nothing) opens nothing: the ports are
+//!   only offered, in state and on the feed (`ports`, with `role:
+//!   "guest"`), until the guest person opens one with the join's key
+//!   ([`super::forward_guest`]); the role's end closes every one. A frame
+//!   that changes nothing does nothing (no probe, no event); a changed list
+//!   asks for one bounded probe round, and an event goes on the feed only
+//!   when what it shows changed. Only a join the host let in after asking
+//!   it to wait (`Pending`, then the host person's press) may open a port:
+//!   one let in straight away (an identity the host admitted before,
+//!   dialing again) may close ports but never open one. The links
+//!   shown for an open port are built here from host-owned values only:
+//!   the host's port number and `host8`, the first 8 hex digits of the
+//!   identity the host proved, never a host-written string.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -34,6 +48,7 @@ use tokio::sync::mpsc;
 
 use super::feed::{Feed, event};
 use super::fetch_guest::{self, Fetcher};
+use super::forward_guest::{GuestPorts, PortView, PortsConfig};
 use super::host_role::{grant_json, member_json};
 use super::http::session_json;
 use super::store::{ChatStore, RowStore, row_json};
@@ -96,6 +111,11 @@ pub(crate) struct GuestMirror {
     /// Whether the guest's repository shares the host's history (the
     /// last `Info` answered; `None` until one was).
     pub same_repo: Option<bool>,
+    /// The host asked this join to wait (`Pending`).
+    pub asked: bool,
+    /// Let in after waiting, so by the host person's press: only then may
+    /// a port be opened.
+    pub pressed: bool,
     /// What the room's refs name: the host commit, its snapshot, and when
     /// this role fetched them (`None`: left by an earlier session).
     pub fetched: Option<(Oid, Option<Oid>, Option<u64>)>,
@@ -170,11 +190,26 @@ pub(crate) struct GuestCtl {
     pub repo: Arc<GuestRepo>,
     /// The fetch job and the room's refs ([`fetch_guest`]).
     pub fetch: Arc<Fetcher>,
+    /// The ports the host offers and those open here
+    /// ([`super::forward_guest`]).
+    pub ports: Arc<GuestPorts>,
+    /// The key the join was made with (`join_key`): opening a port needs
+    /// it. In memory only; in no answer, state, file or log.
+    pub join_key: Option<Arc<str>>,
+    /// The last `ports` event's body: an event that would show the same
+    /// is not pushed again.
+    last_ports: Arc<Mutex<Option<Value>>>,
 }
 
 impl GuestCtl {
     pub fn state(&self) -> GuestState {
         self.mirror.lock().unwrap().state
+    }
+
+    /// Whether this join may open a port: let in by the host person's
+    /// press, and made with a join key.
+    pub fn can_open_ports(&self) -> bool {
+        self.join_key.is_some() && self.mirror.lock().unwrap().pressed
     }
 
     /// Hand the connection a command; `false` if it is gone.
@@ -211,6 +246,8 @@ impl GuestCtl {
             "row_first": row_first,
             "row_seq": row_seq,
             "last_row": null,
+            "ports": ports_json(&self.ports.view(), m.host_identity),
+            "can_open_ports": self.join_key.is_some() && m.pressed,
             "code": {
                 "grant": grant_json(m.code.grant),
                 "host_head": m.code.head.map(hex::encode),
@@ -253,19 +290,24 @@ pub(crate) fn start(
     no_relay: bool,
     repo: GuestRepo,
     fetch: Fetcher,
+    (join_key, ports): (Option<String>, PortsConfig),
     on_end: impl FnOnce() + Send + 'static,
 ) -> GuestRole {
+    let conn: Arc<Mutex<Option<iroh::endpoint::Connection>>> = Default::default();
     let ctl = GuestCtl {
         room: EndpointId(*ticket.addr.id.as_bytes()),
         mirror: Default::default(),
         chat: Default::default(),
         rows: Default::default(),
         cmd: Default::default(),
-        conn: Default::default(),
+        ports: Arc::new(GuestPorts::new(ports, conn.clone())),
+        conn,
         sync_lock: Default::default(),
         fetch_running: Default::default(),
         repo: Arc::new(repo),
         fetch: Arc::new(fetch),
+        join_key: join_key.map(Arc::from),
+        last_ports: Default::default(),
     };
     let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
@@ -312,6 +354,10 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<String>) -> 
         m.members.clear();
         m.code = HostCode::default();
         m.same_repo = None;
+        // Every listener closed and every forwarded connection cut, under
+        // the same lock: a state that says `ended` never has a port still
+        // listening. (Mirror, then ports: the order state reads take.)
+        ctl.ports.end();
     }
     ctl.cmd.lock().unwrap().take();
     ctl.conn.lock().unwrap().take();
@@ -377,7 +423,7 @@ async fn run(
 
 struct Pump<'a> {
     ctl: &'a GuestCtl,
-    feed: &'a Feed,
+    feed: &'a Arc<Feed>,
 }
 
 impl Pump<'_> {
@@ -399,6 +445,7 @@ impl Pump<'_> {
                 {
                     let mut m = self.ctl.mirror.lock().unwrap();
                     m.state = GuestState::Pending;
+                    m.asked = true;
                     m.join = Some((code.clone(), host_name.clone()));
                     m.host_name = Some(host_name.clone());
                 }
@@ -419,6 +466,7 @@ impl Pump<'_> {
                 {
                     let mut m = self.ctl.mirror.lock().unwrap();
                     m.state = GuestState::Joined;
+                    m.pressed = m.asked;
                     m.join = None;
                     m.kind = Some(kind);
                     m.me = Some(you);
@@ -491,6 +539,16 @@ impl Pump<'_> {
                     fetch_guest::check_at_join(self.ctl);
                 }
             }
+            // Already checked by the connection. Offers only; a port no
+            // longer listed is closed here. The same list again changes
+            // nothing. The numbers each would take are probed off the
+            // pump, one bounded round at a time.
+            GuestEvent::Ports(list) => {
+                if self.ctl.ports.offer(list) {
+                    push_ports(self.ctl, self.feed);
+                    predict_soon(self.ctl, self.feed);
+                }
+            }
             GuestEvent::Kicked(reason) => {
                 let reason = short(&reason, SHORT_MAX_CHARS);
                 self.feed.push(event("kicked", json!({ "reason": reason })));
@@ -546,6 +604,84 @@ pub(crate) fn short(raw: &str, max: usize) -> String {
         Some((at, _)) => clean_line(&line[..at]),
         None => line,
     }
+}
+
+/// The 8 lowercase hex digits a guest's links name the host by: the start
+/// of the identity it proved (host-owned, never host-written text).
+pub(crate) fn host8(identity: IdentityId) -> String {
+    hex::encode(&identity.0[..4])
+}
+
+/// The links an open port is shown with (display only): the per-host name
+/// first (its own host name, so its own origin, in browsers that map
+/// `*.localhost` to loopback; not a cookie jar of its own: a page there
+/// can set a cookie for `coroh.localhost` that every other host's port
+/// receives, and `host8` is 32 bits), the plain one second, `127.0.0.1`
+/// when only that family is bound.
+pub(crate) fn port_links(port: u16, local: u16, v6: bool, host8: &str) -> (String, String) {
+    let named = format!("http://{port}.{host8}.coroh.localhost:{local}/");
+    let plain = if v6 { format!("http://localhost:{local}/") } else { format!("http://127.0.0.1:{local}/") };
+    (named, plain)
+}
+
+/// One offered port as state and the feed show it.
+pub(crate) fn port_json(p: &PortView, host: Option<IdentityId>) -> Value {
+    let links = match (p.opened, p.local, host) {
+        (true, Some(local), Some(h)) => {
+            let (named, plain) = port_links(p.port, local, p.v6, &host8(h));
+            json!({ "named": named, "plain": plain })
+        }
+        _ => Value::Null,
+    };
+    json!({
+        "port": p.port,
+        "local": p.local,
+        "opened": p.opened,
+        "loopback": p.opened.then_some(if p.v6 { "both" } else { "127.0.0.1" }),
+        "links": links,
+        "conns": p.conns,
+        "bytes_sent": p.sent,
+        "bytes_received": p.received,
+        "last_error": p.last.map(|r| json!({ "code": r.code(), "message": r.message() })),
+    })
+}
+
+pub(crate) fn ports_json(ports: &[PortView], host: Option<IdentityId>) -> Value {
+    json!(ports.iter().map(|p| port_json(p, host)).collect::<Vec<_>>())
+}
+
+/// The guest's `ports` event: every offered port as state shows it now,
+/// unless the last one showed the same.
+pub(crate) fn push_ports(ctl: &GuestCtl, feed: &Feed) {
+    let host = {
+        let m = ctl.mirror.lock().unwrap();
+        if m.ended.is_some() {
+            return;
+        }
+        m.host_identity
+    };
+    let body = json!({ "role": "guest", "ports": ports_json(&ctl.ports.view(), host) });
+    {
+        let mut last = ctl.last_ports.lock().unwrap();
+        if last.as_ref() == Some(&body) {
+            return;
+        }
+        *last = Some(body.clone());
+    }
+    feed.push(event("ports", body));
+}
+
+/// Ask for a probe round of the offered ports
+/// ([`GuestPorts::predict_soon`]); a changed prediction goes on the feed.
+pub(crate) fn predict_soon(ctl: &GuestCtl, feed: &Arc<Feed>) {
+    let (c, f) = (ctl.clone(), feed.clone());
+    ctl.ports.predict_soon(move || push_ports(&c, &f));
+}
+
+/// From a state read ([`GuestPorts::refresh_soon`]): never waits.
+pub(crate) fn refresh_soon(ctl: &GuestCtl, feed: &Arc<Feed>) {
+    let (c, f) = (ctl.clone(), feed.clone());
+    ctl.ports.refresh_soon(move || push_ports(&c, &f));
 }
 
 pub(crate) fn kind_str(k: RoomKind) -> &'static str {
