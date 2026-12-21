@@ -614,6 +614,16 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 
+/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+async function roomTab($: Engine, surface: 'terminal' | 'desktop') {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: 'tab:room' })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: 'tab:room' })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+
 test('a row whose id is not a uuid is dropped, counted in the pane, and the rest of the batch goes out', async ($, on) => {
   const g = gated()
   const w = world(on, { rows: g.rows })
@@ -1253,7 +1263,7 @@ test('a result whose id was never captured (a subagent call, a call from before 
   await append($, responseRow(OLD, [toolA('toolu_OLD')]))
   await w.clock.settle()
   // The host's two presses.
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'tool-results' })
   await ui.press({ key: 'tool-results' })
   await ui.unmount()
@@ -1287,7 +1297,7 @@ test('switching off forgets the ids: no read after it', { options: { tool_result
   await shared($, w)
   await append($, responseRow(RESP, [toolA()]))
   await w.clock.settle()
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'tool-results' })
   await ui.unmount()
   expect(w.calls.filter(c => c.path === '/v1/session').map(c => c.body)).toEqual([{ tool_results: true }, { tool_results: false }])

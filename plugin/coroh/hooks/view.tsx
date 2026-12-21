@@ -3,53 +3,66 @@
 // never sent to a model, so names and chat text may be shown here (never in
 // a command answer). The actions behind its buttons are in host.ts.
 //
-// Host, top to bottom: the state and binary lines; the identity line (the
-// name of this person's own identity the room runs as); the standing exposure
-// notices; capture health (rows not sent, and the standing line while
-// capture has stopped); the invite (the ticket in full and `Copy invite`);
-// waiting requests, each with `Reject`, above the pairing-code Input;
-// people, each guest with `Kick`, and `Lock`/`Unlock`; the tool results
-// switch; the Code section (`drawCode`: the folder shared, branch and head,
-// a two-press switch per level, a refused level's reason with `Check
-// again`, the lock sentence, the newest activity lines); the Ports section
-// (`drawPorts`: each shared port with the loopback address it keeps to,
-// whether something listens, connections and bytes, and a one-press Stop;
-// the newest activity lines); the chat lines, each guest's line with `to
-// Claude`; the chat Input and `Stop sharing`. While ports are shared, each
-// waiting request says what admitting also gives, from that request's own
-// list (the daemon's latest). Every Button's key carries the id it acts on
+// Regions, top to bottom on the terminal: the header (state, the primary
+// buttons, a summary of fixed words and numbers: `hostSummary`,
+// `guestSummary`), the attention block (only when it holds something), the
+// tabs, the body (the pane's one `overflowY="scroll"` Box) and the chat
+// Input. On the terminal everything but the body stays put. Every other
+// surface scrolls the whole tree, so there the chat Input comes before the
+// tabs and the transcript is drawn newest first (`layout`). A short
+// terminal pane (`isShort`: under SHORT_ROWS body rows, as an inline pane
+// on an 80-column terminal is) cuts the pinned regions down and leads with
+// the join requests, so what waits for the person is not what is cut off.
+//
+// The tab (`tab:chat`, `tab:room`) is the person's own choice: the `pane`
+// atom, written by their press only, no daemon route, no answer. Both tabs
+// are always Buttons, the shown one's label marked, so a press never takes
+// away the control that holds the focus. A new
+// room starts on Chat. `scrollPane` moves the body to its end on the
+// terminal only (on open, the guest's first rows, the person's own sent
+// line, the Chat press) or to its start (the Room press), never from a
+// render hook; a scroll that fails changes nothing.
+//
+// Host attention: capture stopped, rows not sent, the standing exposure
+// notices, the last notice (not dim: it says what a press did, and a
+// second press's confirmation lands here), then while hosting the
+// pairing-code Input, inside a bordered `Join requests: N waiting` box
+// while anyone waits (the first REQUESTS_SHOWN with `Reject` and what
+// admitting also gives, the rest counted). The Input stays drawn while
+// hosting so the focus never falls through to the chat Input. Host Chat:
+// the chat lines, each guest's with `to Claude` (timeline.tsx
+// `drawChatLine`). Host Room, each a titled section: People (each guest
+// with `Kick`, `Lock`/`Unlock`), Sharing (the tool results switch), Code
+// (`drawCode`), Ports (`drawPorts`), Invite (the ticket and its sentence),
+// Details (binary, identity). Every Button's key carries the id it acts on
 // (`kick:<peer>`, `reject:<peer>`, `fwd:<seq>`, `port-stop:<port>`), never
 // a name; `fwd:` is only ever a chat line's `to Claude`.
 //
-// Guest (`drawGuest`), top to bottom: the state, binary and identity lines; the fixed
-// notice of whose session this is, once the host's name is known; by state:
-// `asking to join`, the pairing code to read to the host, the join-code
-// Input, the host session's status and whether tool results are shared
-// (then, while the host shares code, the Code section, `drawGuestCode`: the
-// host's checkout, what is shared, the staleness line or how the last fetch
-// stands, and the project-settings warning of the last fetch; then the copy
-// `/coroh clone` asked for, `drawClone`, at the path this session expects
-// only: running, done with its `cd` line and `Copy cd command`
-// (`copy-clone-cd`), or failed with its fixed sentence; then, while
-// the host offers ports, the Ports section, `drawGuestPorts`: each port with
-// an Open naming the local port it will take, `port-open:<port>`, or once
-// open its counts, both links (named first, plain second) each with Copy,
-// and Close, `port-close:<port>`), or
-// the sentence for why the room ended (a denial's chosen by the daemon's
-// code; the daemon's fixed detail beside it for `failed` only);
-// once `/coroh worktree` moved the session, where it works now (after the
-// room ended too: the session stays there), that the person's own shell and
-// the Changes panel may not have followed, the `cd` command with `Copy cd
-// command`, and how to go back (`/coroh worktree leave`) or remove it;
-// people; the timeline (the daemon's rows and the chat, merged by time, a
-// row's text drawn up to 40 lines or 4000 characters); the chat Input while
-// joined and `Leave`.
+// Guest (`drawGuest`): the header holds `Leave` while live and, joined, the
+// host session's status. Attention: the last notice; `asking to join`; the
+// fixed notice of whose session this is; the pairing code to read to the
+// host, in a bordered box; the join-code Input; the sentence for why the
+// room ended (a denial's chosen by the daemon's code; the daemon's fixed
+// detail for `failed` only); the worktree's stays-after-end line; before
+// the person is let in, the identity this join runs as. Before joining, and
+// in a room that ended before they were let in, only the header and
+// attention are drawn. Guest Chat: the
+// timeline (timeline.tsx: the daemon's rows and the chat, merged by time,
+// a row's text cut to 40 lines or 4000 characters first; the host's prompt
+// under `› <host>`, a reply under `● Claude`, read as markdown into Box,
+// Text and Code only, rich.ts: a link or image is text, never an element;
+// a tool call one dim line; its output one dim `⎿` line until `Show tool
+// output`, `tl-results`, on the tabs row of Chat only). Guest Room: People,
+// Code (`drawGuestCode`), Copy (`drawClone`, `copy-clone-cd`), Ports
+// (`drawGuestPorts`: `port-open:<port>`, both links with Copy,
+// `port-close:<port>`), Worktree (where the session works now, the `cd`
+// line with `Copy cd command`, how to go back), Details.
 //
 // The Inputs are the only way chat or a code leaves this mod: text typed
 // after `/coroh` reaches the model (DESIGN.md §12), text typed here does
 // not. Each sends exactly what was typed to its route.
 
-import type { RenderInput } from 'claude-code'
+import type { RenderChildren, RenderInput } from 'claude-code'
 
 import { cloneLine, cloneRunningLine, cloneSentence, copyCloneCd, paneClonePath } from './clone'
 import { LOCK_NOTE, activityText, codePress, codeRecheck, headPhrase, reasonText } from './code'
@@ -72,8 +85,9 @@ import {
 } from './guestports'
 import { admit, copyInvite, forward, kick, reject, say, setLock, stop, toolResultsPress } from './host'
 import { PORTS_EMPTY, PORTS_TITLE, admitLine, portActivityText, portLine, portStopPress } from './ports'
-import { ROW_DRAW_CHARS, S, getChat, getRoom, getRows, getWorkspace, staleText } from './shared'
+import { PANE_UI, S, getChat, getPaneUi, getRoom, getRows, getWorkspace, scrollPane, setPaneUi, staleText } from './shared'
 import type { $T } from './shared'
+import { drawResultsToggle, drawTimeline } from './timeline'
 import { cdCommand, copyCd } from './workspace'
 import type {
   CorohChatLine,
@@ -82,6 +96,7 @@ import type {
   CorohGuestCodeView,
   CorohGuestPortView,
   CorohMember,
+  CorohPaneUi,
   CorohPortsView,
   CorohRoomView,
   CorohRowView,
@@ -89,6 +104,7 @@ import type {
 } from '../types'
 
 export { admit, say }
+export { MORE, ROW_DRAW_LINES, clip } from './timeline'
 
 /** The standing line while capture has stopped and the room is still open. */
 export const CAPTURE_STOPPED =
@@ -102,10 +118,6 @@ export function lostLine(c: { badIds: number; lost: number } | undefined): strin
   const bad = c.badIds > 0 ? ` (${c.badIds} with an id that is not a uuid)` : ''
   return `${n} row${n === 1 ? ' was' : 's were'} not sent to guests${bad}`
 }
-
-/** Most lines of a row's text the pane draws. */
-export const ROW_DRAW_LINES = 40
-export const MORE = '… (more: ask your Claude to search the session)'
 
 /** Why a guest's room ended, as the pane says it (a fixed sentence per reason). */
 export const ENDED_SENTENCES: Readonly<Record<string, string>> = {
@@ -161,25 +173,160 @@ export function watching(host: string): string {
   return `You are watching ${host}'s Claude Code session. Chat goes to people, not to Claude. Only ${host} can send to their Claude.`
 }
 
-/** A row's text as drawn: at most ROW_DRAW_LINES lines and ROW_DRAW_CHARS characters. */
-export function clip(text: string): { text: string; more: boolean } {
-  let out = text
-  let more = false
-  const cps = Array.from(out)
-  if (cps.length > ROW_DRAW_CHARS) {
-    out = cps.slice(0, ROW_DRAW_CHARS).join('')
-    more = true
+/** The tabs' keys: the person's own view choice only (no daemon route, no consent). */
+export const TAB_CHAT = 'tab:chat'
+export const TAB_ROOM = 'tab:room'
+/** What leads the shown tab's label. */
+export const TAB_SHOWN = '• '
+/** Join requests drawn in full in the requests box; the rest are counted. */
+export const REQUESTS_SHOWN = 3
+/**
+ * Below this many body rows the terminal's pane is short (an inline pane on
+ * an 80-column terminal gets 6 at 24 rows, 11 at 40), and what is pinned
+ * would take every row: `isShort`.
+ */
+export const SHORT_ROWS = 16
+/** Join requests drawn in full in a short pane. */
+export const REQUESTS_SHOWN_SHORT = 1
+
+/**
+ * A short terminal pane: the pinned regions are cut down so the body keeps
+ * rows. Each exposure notice one row (cut at its end), the notice at most
+ * two, the header's summary and the guest's session line left to the Room
+ * tab (the summary stays while it warns), and the requests box first in the
+ * attention block, unbordered, with one request in full. Other surfaces
+ * scroll the whole tree and are never short.
+ */
+export function isShort(e: RenderInput<'Pane'>): boolean {
+  return e.surface === 'terminal' && typeof e.props.scroll?.bodyRows === 'number' && e.props.scroll.bodyRows < SHORT_ROWS
+}
+/** The Chat tab with nothing in it yet. */
+export const GUEST_EMPTY = "Nothing here yet. What the host's Claude says and does shows here."
+export const HOST_EMPTY = 'No chat yet.'
+/** What a guest's summary line ends with while the Room tab holds a warning. */
+export const SEE_ROOM = '! see Room'
+
+type Surface = RenderInput<'Pane'>['surface']
+
+/** A tab press: the person's choice, then (terminal) the body's edge it opens at. */
+async function pickTab($: $T, tab: CorohPaneUi['tab'], surface: Surface): Promise<void> {
+  await setPaneUi($, v => ({ ...v, tab }))
+  await scrollPane($, tab === 'chat' ? 'end' : 'start', surface)
+}
+
+/** The chat Input (unchanged props); after the person's own line is taken, the terminal's body follows the end. */
+function drawComposer($: $T, e: RenderInput<'Pane'>) {
+  const { Input } = $.ui.resolve(e)
+  return (
+    <Input
+      key="say"
+      label="chat"
+      placeholder="to people, not to Claude"
+      submitLabel="send"
+      onSubmit={(value, ie) =>
+        say($, value).then(async sent => {
+          if (sent) await scrollPane($, 'end', ie?.surface)
+        })
+      }
+    />
+  )
+}
+
+/**
+ * The tabs row: both tabs are always Buttons under their own keys, the shown
+ * one's label marked (`TAB_SHOWN`), so the control the person just pressed is
+ * still there after the press and keeps the focus (a control that vanished
+ * would hand it to the next one, in the body). `extra` (Chat only) pushed right.
+ */
+function drawTabs($: $T, e: RenderInput<'Pane'>, ui: CorohPaneUi, extra?: RenderChildren) {
+  const { Box, Button } = $.ui.resolve(e)
+  const tab = (which: CorohPaneUi['tab'], label: string) => (
+    <Button
+      key={which === 'chat' ? TAB_CHAT : TAB_ROOM}
+      label={ui.tab === which ? `${TAB_SHOWN}${label}` : label}
+      onPress={press => pickTab($, which, press.surface)}
+    />
+  )
+  return (
+    <Box flexDirection="row" justifyContent="space-between">
+      <Box flexDirection="row" gap={2}>
+        {tab('chat', 'Chat')}
+        {tab('room', 'Room')}
+      </Box>
+      {extra ?? null}
+    </Box>
+  )
+}
+
+/** One Room section: its title, then its lines indented. */
+function section($: $T, e: RenderInput<'Pane'>, title: string, children: RenderChildren) {
+  const { Box, Text } = $.ui.resolve(e)
+  return (
+    <Box flexDirection="column">
+      <Text bold>{title}</Text>
+      <Box flexDirection="column" paddingLeft={2}>
+        {children}
+      </Box>
+    </Box>
+  )
+}
+
+/** The binary and identity lines, adjacent, binary first (the Room tab's Details). */
+function drawDetails($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lead?: string) {
+  const { Text } = $.ui.resolve(e)
+  return section($, e, 'Details', [
+    lead ? <Text dimColor>{lead}</Text> : null,
+    <Text dimColor wrap="truncate-middle">
+      binary {view.bin}
+    </Text>,
+    view.identity ? <Text dimColor>identity {view.identity}</Text> : null,
+  ])
+}
+
+/**
+ * The pane's regions in each surface's order. The terminal pins what is
+ * stacked around its one scroll Box: header, attention, tabs, the body, the
+ * chat Input. Elsewhere the whole tree scrolls, so the chat Input comes
+ * before the tabs (and the transcript is drawn newest first).
+ */
+function layout(
+  $: $T,
+  e: RenderInput<'Pane'>,
+  parts: { header: RenderChildren; attention: RenderChildren[]; tabs?: RenderChildren; body?: RenderChildren; composer?: RenderChildren },
+) {
+  const { Box } = $.ui.resolve(e)
+  const attention = parts.attention.filter(x => x !== null && x !== undefined && x !== false)
+  const att = attention.length ? <Box flexDirection="column">{attention}</Box> : null
+  const body =
+    parts.body !== undefined ? (
+      <Box flexDirection="column" overflowY="scroll">
+        {parts.body}
+      </Box>
+    ) : null
+  if (e.surface === 'terminal') {
+    return (
+      <Box flexDirection="column">
+        {parts.header}
+        {att}
+        {parts.tabs ?? null}
+        {body}
+        {parts.composer ?? null}
+      </Box>
+    )
   }
-  const lines = out.split('\n')
-  if (lines.length > ROW_DRAW_LINES) {
-    out = lines.slice(0, ROW_DRAW_LINES).join('\n')
-    more = true
-  }
-  return { text: out, more }
+  return (
+    <Box flexDirection="column" gap={1}>
+      {parts.header}
+      {att}
+      {parts.composer ?? null}
+      {parts.tabs ?? null}
+      {body}
+    </Box>
+  )
 }
 
 export async function drawPane($: $T, e: RenderInput<'Pane'>) {
-  const { Box, Text, Input, Button } = $.ui.resolve(e)
+  const { Box, Text } = $.ui.resolve(e)
   const view = await getRoom($)
   const lines = await getChat($)
   if (!view) {
@@ -189,12 +336,29 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
       </Box>
     )
   }
+  const ui = await getPaneUi($).catch(() => PANE_UI)
   if (view.role === 'guest') {
     // The copy's path, only if it is the one this session expects (clone.ts).
     const clone = view.state === 'joined' ? view.guestCode?.clone : undefined
     const clonePath = clone ? await paneClonePath($, clone).catch(() => undefined) : undefined
-    return drawGuest($, e, view, lines, await getRows($), await getWorkspace($).catch(() => null), clone && clonePath ? { clone, path: clonePath } : undefined)
+    return drawGuest($, e, view, lines, await getRows($), await getWorkspace($).catch(() => null), clone && clonePath ? { clone, path: clonePath } : undefined, ui)
   }
+  return drawHost($, e, view, lines, ui)
+}
+
+/** The host's summary line: fixed words and numbers only. */
+export function hostSummary(view: CorohRoomView): string {
+  const guests = view.members.filter(m => m.role === 'guest').length
+  const parts = [guests === 0 ? 'No guests yet' : `${guests} guest${guests === 1 ? '' : 's'}`, `tool results ${view.session.tool_results ? 'shared' : 'not shared'}`]
+  const grant = view.code?.available ? view.code.grant : undefined
+  if (grant?.commits || grant?.uncommitted) parts.push(`Code: ${[grant.commits ? 'commits' : '', grant.uncommitted ? 'uncommitted' : ''].filter(Boolean).join(', ')}`)
+  if (view.ports?.list.length) parts.push(`Ports: ${view.ports.list.length}`)
+  return parts.join(' · ')
+}
+
+/** A host's pane (plan §4 "Host pane"). */
+function drawHost($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, lines: readonly CorohChatLine[], ui: CorohPaneUi) {
+  const { Box, Text, Input, Button } = $.ui.resolve(e)
   const live = view.state !== 'ended'
   const host = view.role === 'host'
   const hosting = host && view.state === 'hosting'
@@ -202,105 +366,131 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
   const lost = host ? lostLine(view.capture) : undefined
   const ticket = hosting ? S.ticket : undefined
   const guests = view.members.filter(m => m.role === 'guest')
-  return (
+  const terminal = e.surface === 'terminal'
+  const short = isShort(e)
+  const shown = short ? REQUESTS_SHOWN_SHORT : REQUESTS_SHOWN
+  const n = view.requests.length
+  // One instance, keyed as always. It stays drawn while hosting, in the box
+  // while a request waits and alone otherwise: an Input that vanished under
+  // the person's typing would hand the focus to the next one in the pane,
+  // the chat Input, so their next keys would go to the guests.
+  const admitInput = (
+    <Input key="admit" label="pairing code" placeholder="the code they read to you" submitLabel="let in" onSubmit={value => admit($, value)} />
+  )
+  const header = (
     <Box flexDirection="column">
-      <Text bold>coroh · {status}</Text>
-      <Text dimColor>binary {view.bin}</Text>
-      {view.identity ? <Text dimColor>identity {view.identity}</Text> : null}
-      {view.exposure.map(x => (
-        <Text color="warning">! {x.text}</Text>
-      ))}
-      {lost ? <Text color="warning">{lost}</Text> : null}
-      {hosting && view.capture?.stopped ? <Text color="error">{CAPTURE_STOPPED}</Text> : null}
-      {view.notice ? <Text dimColor>{view.notice}</Text> : null}
-      {ticket ? (
-        <Box flexDirection="column">
-          <Text>Invite (people ask with this ticket; you let each one in)</Text>
-          <Text>{ticket}</Text>
-          <Button key="copy" label="Copy invite" onPress={press => copyInvite($, press.surface)} />
-        </Box>
-      ) : null}
-      {hosting ? (
-        <Box flexDirection="column">
-          {view.requests.length === 0 ? (
-            <Text dimColor>No one is waiting.</Text>
-          ) : (
-            view.requests.map(r => {
-              const gives = admitLine(r.ports)
-              return (
-                <Box flexDirection="column">
-                  <Box flexDirection="row">
-                    <Text>
-                      waiting: {r.name} ({r.kind}, {r.known ? 'known' : 'unknown'})
-                    </Text>
-                    <Text> </Text>
-                    <Button key={`reject:${r.peer}`} label="Reject" onPress={() => reject($, r.peer)} />
-                  </Box>
-                  {gives ? <Text color="warning">{gives}</Text> : null}
-                </Box>
-              )
-            })
-          )}
-          <Input
-            key="admit"
-            label="pairing code"
-            placeholder="the code they read to you"
-            submitLabel="let in"
-            onSubmit={value => admit($, value)}
-          />
-          {guests.length === 0 ? <Text dimColor>No guests yet.</Text> : null}
-          {guests.map(m => (
-            <Box flexDirection="row">
-              <Text>
-                guest: {m.name} ({m.kind})
-              </Text>
-              <Text> </Text>
-              <Button key={`kick:${m.peer}`} label="Kick" onPress={() => kick($, m.peer)} />
-            </Box>
-          ))}
-          <Box flexDirection="row">
-            <Text>{view.locked ? 'Locked: no one new can ask to join.' : 'Unlocked: anyone with the ticket can ask.'}</Text>
-            <Text> </Text>
-            <Button key="lock" label={view.locked ? 'Unlock' : 'Lock'} onPress={() => setLock($, !view.locked)} />
+      <Box flexDirection="row" justifyContent="space-between">
+        <Text bold>coroh · {status}</Text>
+        {hosting ? (
+          <Box flexDirection="row" gap={1}>
+            {ticket ? <Button key="copy" label="Copy invite" onPress={press => copyInvite($, press.surface)} /> : null}
+            <Button key="stop" label="Stop sharing" onPress={() => stop($).then(() => undefined)} />
           </Box>
-          <Box flexDirection="row">
-            <Text>{view.session.tool_results ? 'Tool results: shared' : 'Tool results: not shared'}</Text>
-            <Text> </Text>
-            <Button
-              key="tool-results"
-              label={view.session.tool_results ? 'Stop sharing tool results' : 'Share tool results'}
-              onPress={() => toolResultsPress($)}
-            />
-          </Box>
-          {view.code ? drawCode($, e, view.code, view.members) : null}
-          {view.ports ? drawPorts($, e, view.ports, view.members) : null}
-        </Box>
-      ) : null}
-      <Box flexDirection="column" overflowY="scroll">
-        {lines.map(l =>
-          l.kind === 'system' ? (
-            <Text dimColor>· {l.text}</Text>
-          ) : hosting && l.from && l.from !== view.me ? (
-            <Box flexDirection="row">
-              <Text>
-                {l.who}: {l.text}
-                {l.verified ? '' : ' (unverified)'}
-              </Text>
-              <Text> </Text>
-              <Button key={`fwd:${l.seq}`} label="to Claude" onPress={() => forward($, l.seq)} />
-            </Box>
-          ) : (
-            <Text>
-              {l.who}: {l.text}
-              {l.verified ? '' : ' (unverified)'}
-            </Text>
-          ),
-        )}
+        ) : null}
       </Box>
-      {live ? <Input key="say" label="chat" placeholder="to people, not to Claude" submitLabel="send" onSubmit={value => say($, value)} /> : null}
-      {hosting ? <Button key="stop" label="Stop sharing" onPress={() => stop($).then(() => undefined)} /> : null}
+      {hosting && !short ? <Text dimColor>{hostSummary(view)}</Text> : null}
     </Box>
   )
+  const requests =
+    hosting && n > 0 ? (
+      <Box flexDirection="column" {...(short ? {} : { borderStyle: 'round' as const, borderColor: 'warning', paddingX: 1 })}>
+        <Text bold color="warning" {...(short ? { inverse: true } : {})}>
+          Join requests: {n} waiting
+        </Text>
+        {view.requests.slice(0, shown).map(r => {
+          const gives = admitLine(r.ports)
+          return (
+            <Box flexDirection="column">
+              <Box flexDirection="row">
+                <Text>
+                  waiting: {r.name} ({r.kind}, {r.known ? 'known' : 'unknown'})
+                </Text>
+                <Text> </Text>
+                <Button key={`reject:${r.peer}`} label="Reject" onPress={() => reject($, r.peer)} />
+              </Box>
+              {gives ? (
+                <Text color="warning">{gives}</Text>
+              ) : null}
+            </Box>
+          )
+        })}
+        {n > shown ? <Text dimColor>and {n - shown} more waiting</Text> : null}
+        {admitInput}
+      </Box>
+    ) : hosting ? (
+      admitInput
+    ) : null
+  const cut = short ? { wrap: 'truncate-end' as const } : {}
+  const notice = view.notice ? <Text {...(short ? { maxLines: 2 } : {})}>{view.notice}</Text> : null
+  const standing = [
+    hosting && view.capture?.stopped ? <Text color="error">{CAPTURE_STOPPED}</Text> : null,
+    lost ? <Text color="warning">{lost}</Text> : null,
+    ...view.exposure.map(x => (
+      <Text color="warning" {...cut}>
+        ! {x.text}
+      </Text>
+    )),
+  ]
+  // A short pane leads with what waits for the person, so it is not the part cut off.
+  const attention = short ? [requests, notice, ...standing] : [...standing, notice, requests]
+  // The chat through the timeline, for its bounds: the newest lines that fit, the older ones counted.
+  const chatBody = lines.length ? (
+    drawTimeline($, e, [], lines, { results: ui.results, newestFirst: !terminal, ...(hosting ? { forward: (seq: number) => forward($, seq), me: view.me } : {}) })
+  ) : (
+    <Text dimColor>{HOST_EMPTY}</Text>
+  )
+  if (!hosting) {
+    return layout($, e, { header, attention, body: chatBody, composer: live ? drawComposer($, e) : undefined })
+  }
+  const room = (
+    <Box flexDirection="column" gap={1}>
+      {section($, e, 'People', [
+        guests.length === 0 ? <Text dimColor>No guests yet.</Text> : null,
+        ...guests.map(m => (
+          <Box flexDirection="row">
+            <Text>
+              guest: {m.name} ({m.kind})
+            </Text>
+            <Text> </Text>
+            <Button key={`kick:${m.peer}`} label="Kick" onPress={() => kick($, m.peer)} />
+          </Box>
+        )),
+        <Box flexDirection="row">
+          <Text>{view.locked ? 'Locked: no one new can ask to join.' : 'Unlocked: anyone with the ticket can ask.'}</Text>
+          <Text> </Text>
+          <Button key="lock" label={view.locked ? 'Unlock' : 'Lock'} onPress={() => setLock($, !view.locked)} />
+        </Box>,
+        n === 0 ? <Text dimColor>No one is waiting.</Text> : null,
+      ])}
+      {section(
+        $,
+        e,
+        'Sharing',
+        <Box flexDirection="row">
+          <Text>{view.session.tool_results ? 'Tool results: shared' : 'Tool results: not shared'}</Text>
+          <Text> </Text>
+          <Button
+            key="tool-results"
+            label={view.session.tool_results ? 'Stop sharing tool results' : 'Share tool results'}
+            onPress={() => toolResultsPress($)}
+          />
+        </Box>,
+      )}
+      {view.code ? section($, e, CODE_TITLE, drawCode($, e, view.code, view.members)) : null}
+      {view.ports ? section($, e, PORTS_TITLE, drawPorts($, e, view.ports, view.members)) : null}
+      {ticket
+        ? section($, e, 'Invite', [<Text>Invite (people ask with this ticket; you let each one in)</Text>, <Text>{ticket}</Text>])
+        : null}
+      {drawDetails($, e, view)}
+    </Box>
+  )
+  return layout($, e, {
+    header,
+    attention,
+    tabs: drawTabs($, e, ui),
+    body: ui.tab === 'room' ? room : chatBody,
+    composer: drawComposer($, e),
+  })
 }
 
 /** Lines of the Code section, for tests and the pane alike. */
@@ -320,7 +510,6 @@ function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: r
   if (!code.available) {
     return (
       <Box flexDirection="column">
-        <Text bold>{CODE_TITLE}</Text>
         <Text dimColor>Code sharing is not available: {reasonText(code.reason)}.</Text>
       </Box>
     )
@@ -330,7 +519,6 @@ function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: r
   const who = (identity: string) => members.find(m => m.role === 'guest' && identity && m.identity === identity)?.name || 'a guest'
   return (
     <Box flexDirection="column">
-      <Text bold>{CODE_TITLE}</Text>
       <Text>Folder: {code.root ?? ''}</Text>
       <Text dimColor>Checkout: {headPhrase(code.head, code.branch)}</Text>
       <Box flexDirection="row">
@@ -376,7 +564,6 @@ function drawPorts($: $T, e: RenderInput<'Pane'>, ports: CorohPortsView, members
   const who = (identity: string) => members.find(m => m.role === 'guest' && identity && m.identity === identity)?.name || 'a guest'
   return (
     <Box flexDirection="column">
-      <Text bold>{PORTS_TITLE}</Text>
       {ports.list.length === 0 ? <Text dimColor>{PORTS_EMPTY}</Text> : null}
       {ports.list.map(p => (
         <Box flexDirection="row">
@@ -441,7 +628,6 @@ function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
   const more = gc.settings ? gc.settings.total - gc.settings.paths.length : 0
   return (
     <Box flexDirection="column">
-      <Text bold>{CODE_TITLE}</Text>
       {commits ? <Text dimColor>Host's checkout: {guestHead(gc)}</Text> : null}
       <Text>{commits ? GUEST_COMMITS_ON : COMMITS_OFF}</Text>
       <Text>{uncommitted ? GUEST_UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text>
@@ -460,6 +646,11 @@ function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
   )
 }
 
+/** Why no Open is offered here, or undefined: the daemon said this join can't, or this load lost the join key. */
+function portsBlocked(canOpen: boolean | undefined): string | undefined {
+  return canOpen === false ? PORTS_REJOIN : !S.joinKey ? NO_JOIN_KEY : undefined
+}
+
 /**
  * A guest's Ports section: fixed sentences, port numbers, local numbers,
  * counts and `<host8>` only (guestports.ts); the links are rebuilt from them.
@@ -468,11 +659,10 @@ function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
  */
 function drawGuestPorts($: $T, e: RenderInput<'Pane'>, ports: readonly CorohGuestPortView[], canOpen: boolean | undefined) {
   const { Box, Text, Button } = $.ui.resolve(e)
-  const blocked = canOpen === false ? PORTS_REJOIN : !S.joinKey ? NO_JOIN_KEY : undefined
+  const blocked = portsBlocked(canOpen)
   const offered = ports.some(p => !p.opened)
   return (
     <Box flexDirection="column">
-      <Text bold>{PORTS_TITLE}</Text>
       <Text dimColor>{GUEST_PORTS_NOTE}</Text>
       {blocked && offered ? <Text color="warning">{blocked}</Text> : null}
       {ports.map(p => {
@@ -536,11 +726,10 @@ export function leaveHint(m: NonNullable<CorohWorkspace['moved']>): string {
 }
 
 /** Where `/coroh worktree` moved the session: the guest's own folder and branch, the `cd` line, and how to go back. */
-function drawWorktree($: $T, e: RenderInput<'Pane'>, moved: NonNullable<CorohWorkspace['moved']>, ended: boolean) {
+function drawWorktree($: $T, e: RenderInput<'Pane'>, moved: NonNullable<CorohWorkspace['moved']>) {
   const { Box, Text, Button } = $.ui.resolve(e)
   return (
     <Box flexDirection="column">
-      {ended ? <Text color="warning">{STAYS_AFTER_END}</Text> : null}
       <Text>{worktreeLine(moved)}</Text>
       <Text dimColor>{SHELL_NOTE}</Text>
       <Box flexDirection="row">
@@ -575,6 +764,24 @@ function drawClone($: $T, e: RenderInput<'Pane'>, c: { clone: CorohCloneView; pa
   )
 }
 
+/** A guest's summary line: fixed words and numbers only, and whether the Room tab holds a warning. */
+export function guestSummary(view: CorohRoomView, clone: { clone: CorohCloneView } | undefined): { text: string; warn: boolean } {
+  const parts: string[] = []
+  const gc = view.guestCode
+  const grant = gc?.grant
+  if (grant?.commits || grant?.uncommitted) parts.push(`Code: ${[grant.commits ? 'commits' : '', grant.uncommitted ? 'uncommitted' : ''].filter(Boolean).join(', ')}`)
+  const ports = view.guestPorts ?? []
+  const open = ports.filter(p => p.opened).length
+  if (ports.length) parts.push(`Ports: ${ports.length} offered${open ? `, ${open} open` : ''}`)
+  const shown = !!(grant?.commits || grant?.uncommitted)
+  const warn =
+    (shown && !!gc?.settings && (gc.settings.total > 0 || gc.settings.incomplete === true)) ||
+    (ports.length > 0 && ports.some(p => !p.opened) && portsBlocked(view.canOpenPorts) !== undefined) ||
+    clone?.clone.state === 'failed'
+  if (warn) parts.push(SEE_ROOM)
+  return { text: parts.join(' · '), warn }
+}
+
 /** A guest's pane (plan §4 "Guest pane"). */
 function drawGuest(
   $: $T,
@@ -584,6 +791,7 @@ function drawGuest(
   rows: readonly CorohRowView[],
   ws: CorohWorkspace | null,
   clone: { clone: CorohCloneView; path: string } | undefined,
+  ui: CorohPaneUi,
 ) {
   const { Box, Text, Input, Button } = $.ui.resolve(e)
   const status = ['guest', view.state].join(' · ')
@@ -591,110 +799,77 @@ function drawGuest(
   const joined = view.state === 'joined'
   const live = view.state !== 'ended'
   const ended = view.state === 'ended' ? view.ended : undefined
-  // Rows and chat merged by time (a row before a chat line of the same ms).
-  const items: { ts: number; order: number; row?: CorohRowView; line?: CorohChatLine }[] = [
-    ...rows.map((row, i) => ({ ts: row.ts, order: i, row })),
-    ...lines.map((line, i) => ({ ts: line.ts, order: rows.length + i, line })),
-  ].sort((a, b) => a.ts - b.ts || a.order - b.order)
-  const drawRow = (r: CorohRowView) => {
-    const { text, more } = clip(r.text)
-    const cut = r.truncated ? ' (cut before it was sent)' : ''
-    const tail = more ? `\n${MORE}` : ''
-    switch (r.kind) {
-      case 'prompt':
-        return (
-          <Text>
-            {host ?? 'host'}: {text}
-            {cut}
-            {tail}
-          </Text>
-        )
-      case 'reply':
-        return (
-          <Text>
-            Claude: {text}
-            {cut}
-            {tail}
-          </Text>
-        )
-      case 'tool':
-        return (
-          <Text>
-            tool {r.name ?? ''}: {text}
-            {cut}
-            {tail}
-          </Text>
-        )
-      default:
-        return (
-          <Text dimColor>
-            {'  '}result of {r.name ?? 'a tool'}
-            {r.isError ? ' (error)' : ''}: {text}
-            {cut}
-            {tail}
-          </Text>
-        )
-    }
-  }
-  return (
+  const terminal = e.surface === 'terminal'
+  const short = isShort(e)
+  const summary = joined ? guestSummary(view, clone) : undefined
+  // Tabs and a body only once the person was let in (told of the join, or
+  // rows held): a room that ended before that has no transcript to promise.
+  const inRoom = joined || (!live && (view.told?.join === true || rows.length > 0))
+  const header = (
     <Box flexDirection="column">
-      <Text bold>coroh · {status}</Text>
-      <Text dimColor>binary {view.bin}</Text>
-      {view.identity ? <Text dimColor>identity {view.identity}</Text> : null}
-      {host ? <Text>{watching(host)}</Text> : null}
-      {view.notice ? <Text dimColor>{view.notice}</Text> : null}
-      {view.state === 'connecting' ? <Text>asking to join</Text> : null}
-      {view.state === 'pending' && view.join ? (
-        <Text bold>
-          pairing code {view.join.code}: read this code to the host
-        </Text>
-      ) : null}
-      {view.state === 'need_code' ? (
-        <Input key="code" label="join code" placeholder="the code the host gave you" submitLabel="send" onSubmit={value => sendCode($, value)} />
-      ) : null}
-      {joined ? (
-        <Text>
+      <Box flexDirection="row" justifyContent="space-between">
+        <Text bold>coroh · {status}</Text>
+        {live ? <Button key="leave" label="Leave" onPress={() => stop($).then(() => undefined)} /> : null}
+      </Box>
+      {joined && !short ? (
+        <Text dimColor>
           {host ?? 'The host'}'s session: {view.session.status} · tool results {view.session.tool_results ? 'shared' : 'not shared'}
         </Text>
       ) : null}
-      {joined && view.guestCode && (view.guestCode.grant.commits || view.guestCode.grant.uncommitted)
-        ? drawGuestCode($, e, view.guestCode)
-        : null}
-      {joined && clone ? drawClone($, e, clone) : null}
-      {joined && view.guestPorts?.length ? drawGuestPorts($, e, view.guestPorts, view.canOpenPorts) : null}
-      {ws?.moved ? drawWorktree($, e, ws.moved, view.state === 'ended') : null}
-      {view.state === 'ended' ? (
-        <Box flexDirection="column">
-          <Text color="warning">{endedSentence(ended)}</Text>
-          {ended?.reason === 'failed' && ended.detail ? <Text dimColor>{ended.detail}</Text> : null}
-        </Box>
-      ) : null}
-      {view.members.length ? (
-        view.members.map(m => (
-          <Text dimColor>
-            {m.role}: {m.name}
-            {m.peer === view.me ? ' (you)' : ''}
-          </Text>
-        ))
-      ) : host ? (
-        <Text dimColor>host: {host}</Text>
-      ) : null}
-      <Box flexDirection="column" overflowY="scroll">
-        {items.map(it =>
-          it.row ? (
-            drawRow(it.row)
-          ) : it.line!.kind === 'system' ? (
-            <Text dimColor>· {it.line!.text}</Text>
-          ) : (
-            <Text>
-              {it.line!.who}: {it.line!.text}
-              {it.line!.verified ? '' : ' (unverified)'}
-            </Text>
-          ),
-        )}
-      </Box>
-      {joined ? <Input key="say" label="chat" placeholder="to people, not to Claude" submitLabel="send" onSubmit={value => say($, value)} /> : null}
-      {live ? <Button key="leave" label="Leave" onPress={() => stop($).then(() => undefined)} /> : null}
+      {summary?.text && (summary.warn || !short) ? summary.warn ? <Text color="warning">{summary.text}</Text> : <Text dimColor>{summary.text}</Text> : null}
     </Box>
   )
+  const attention = [
+    view.notice ? <Text {...(short ? { maxLines: 2 } : {})}>{view.notice}</Text> : null,
+    view.state === 'connecting' ? <Text>asking to join</Text> : null,
+    host && !joined && live ? <Text>{watching(host)}</Text> : null,
+    view.state === 'pending' && view.join ? (
+      <Box borderStyle="round" borderColor="warning" paddingX={1}>
+        <Text bold>
+          pairing code {view.join.code}: read this code to the host
+        </Text>
+      </Box>
+    ) : null,
+    view.state === 'need_code' ? (
+      <Input key="code" label="join code" placeholder="the code the host gave you" submitLabel="send" onSubmit={value => sendCode($, value)} />
+    ) : null,
+    view.state === 'ended' ? <Text color="warning">{endedSentence(ended)}</Text> : null,
+    view.state === 'ended' && ended?.reason === 'failed' && ended.detail ? <Text dimColor>{ended.detail}</Text> : null,
+    view.state === 'ended' && ws?.moved ? <Text color="warning">{STAYS_AFTER_END}</Text> : null,
+    // Which of the person's own identities this join runs as, while there is no Room tab to show it in.
+    !inRoom && view.identity ? <Text dimColor>identity {view.identity}</Text> : null,
+  ]
+  if (!inRoom) return layout($, e, { header, attention })
+  const items = rows.length + lines.length
+  const chat = items ? drawTimeline($, e, rows, lines, { host, results: ui.results, newestFirst: !terminal }) : <Text dimColor>{GUEST_EMPTY}</Text>
+  const people = view.members.length
+    ? view.members.map(m => (
+        <Text dimColor>
+          {m.role}: {m.name}
+          {m.peer === view.me ? ' (you)' : ''}
+        </Text>
+      ))
+    : host
+      ? [<Text dimColor>host: {host}</Text>]
+      : []
+  const room = (
+    <Box flexDirection="column" gap={1}>
+      {people.length ? section($, e, 'People', people) : null}
+      {joined && view.guestCode && (view.guestCode.grant.commits || view.guestCode.grant.uncommitted)
+        ? section($, e, CODE_TITLE, drawGuestCode($, e, view.guestCode))
+        : null}
+      {joined && clone ? section($, e, 'Copy', drawClone($, e, clone)) : null}
+      {joined && view.guestPorts?.length ? section($, e, PORTS_TITLE, drawGuestPorts($, e, view.guestPorts, view.canOpenPorts)) : null}
+      {ws?.moved ? section($, e, 'Worktree', drawWorktree($, e, ws.moved)) : null}
+      {drawDetails($, e, view, host ? watching(host) : undefined)}
+    </Box>
+  )
+  const toggle = ui.tab === 'chat' && rows.some(r => r.kind === 'tool_result') ? drawResultsToggle($, e, ui) : undefined
+  return layout($, e, {
+    header,
+    attention,
+    tabs: drawTabs($, e, ui, toggle),
+    body: ui.tab === 'room' ? room : chat,
+    composer: joined ? drawComposer($, e) : undefined,
+  })
 }

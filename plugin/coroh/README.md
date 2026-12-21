@@ -49,7 +49,9 @@ yours. Identities are made in a terminal, `coroh id new <name>`; `coroh id
 ls` lists yours and `coroh id default <name>` picks the default. The mod
 never makes one: a name you have no identity for (names are exact, case
 included), or no default at all, is refused and nothing is shared or joined. The pane's `identity` line, under
-`binary`, names the identity in use.
+`binary` in the Room tab's Details, names the identity in use; a guest sees it
+under the pairing code while waiting, and under the reason when the host did
+not let them in.
 
 The host's room refuses the identity that hosts it. To share and join on one
 machine (say, a terminal session hosting and a desktop session joining),
@@ -82,6 +84,40 @@ shown):
 - this identity is a bot, and bots cannot join a shared Claude session;
 - the host could not verify your coroh identity;
 - anything else: the host did not let you in.
+
+## The pane
+
+The top of the pane is its header: the room's state with the main buttons
+beside it (`Copy invite` and `Stop sharing` for the host, `Leave` for a
+guest) and a one-line summary of what is shared. Under it is whatever needs
+you now: the standing warnings, the answer to your last press, and, for the
+host, a bordered `Join requests` box with each person waiting, a `Reject`
+for each (the first three; the rest are counted) and the pairing-code input.
+When someone new asks to join, a short toast says so and the pane opens
+again if you had closed it; their name is shown in the pane only.
+
+Then two tabs, which change only when you press them (the one shown is
+marked `•`): `Chat` (the host's
+prompts, Claude's replies and the chat) and `Room` (people and the lock,
+the tool results switch, Code, Ports, the worktree or copy, the invite, and
+Details: the binary and the identity). The chat input is on both tabs. In a
+terminal the header, the warnings, the tabs and the chat input stay put
+while the transcript scrolls under them, and it follows its newest rows. In
+the desktop app the whole pane scrolls, so the chat input comes before the
+tabs and the transcript is shown newest first.
+
+A short terminal pane (an 80-column terminal puts it under the chat, a few
+rows tall) puts the join requests first, one in full and the rest counted,
+gives each standing warning one row, and leaves the summary to the `Room`
+tab. On a 24-row terminal even that fills the pane, so the warnings, the
+tabs and the chat input are below its last row; a taller or wider terminal
+shows them.
+
+Not verified: none of this layout was looked at in the desktop app. The
+desktop order, the tabs, the formatted replies and the join-request toast
+and reopen were checked only through the test kit's drawn tree, and the
+terminal on a real terminal. Where the keyboard focus lands after a tab
+press is unverified on both.
 
 ## Chat and codes go through the pane
 
@@ -117,6 +153,16 @@ A guest's own Claude gets three read-only tools over the rows the guest
 already holds (search, recent rows, a summary on the guest's own model),
 only while the guest is in a room.
 
+In the guest pane, the host's prompts and Claude's replies sit under a
+speaker line, and replies are drawn formatted (bold, code, lists, code
+blocks). Links and images in them are shown as text, `label (target)`, and
+are never clickable elements. A tool call is one line, and a tool's output
+is one line until you press `Show tool output`. Nothing in a reply is drawn
+in colour, so the speaker lines are never what a reply can draw. A very
+long or heavily formatted reply is drawn plain past its first part, and when
+the transcript would be more than the pane can hold, the oldest items are
+counted on one line instead of drawn (your Claude's tools still read them).
+
 ## Sharing code
 
 Off until you turn it on, for one room. `/coroh code` first answers what
@@ -126,7 +172,7 @@ you have changed and how many of those are new. Nothing is on until you
 type `/coroh code` again in the same room, at least a second and at most
 five minutes later; if your checkout changed in between (another branch or
 commit, other file counts), it shows the new answer instead and waits for
-one more `/coroh code`. The coroh pane's Code section
+one more `/coroh code`. The coroh pane's Code section (Room tab)
 shows the folder and has one switch per level (two presses on, one press
 off):
 
@@ -187,7 +233,7 @@ this session is in a git repository: a full clone of the same project, not
 shallow or partial). That ref is private to coroh but stays after the room
 ends; like the host's, `git push --mirror` would send it, and `git
 update-ref -d` removes it. Nothing is merged or checked out. The pane's Code
-section shows the host's checkout, whether your last fetch is behind it,
+section (Room tab) shows the host's checkout, whether your last fetch is behind it,
 and which project settings the fetched commits change.
 
 `/coroh worktree` moves a guest's session, while in a room, into a new
@@ -200,7 +246,7 @@ the original folder. A session in a linked worktree moves too, starting
 from that worktree's HEAD. A session that is already in a worktree session
 of Claude Code's own is not moved. After the move, your own shell (`!`
 commands) and the desktop app's Changes panel may still be in the old
-folder: the answer and the pane give the `cd` command. Here `<room8>` is the
+folder: the answer and the pane's Room tab give the `cd` command. Here `<room8>` is the
 first 8 characters of `<room>`, the room's 16-character id in
 `refs/coroh/<room>/…`: for `refs/coroh/0123456789abcdef/host` the worktree
 is `coroh-01234567` on branch `coroh/01234567`.
@@ -282,7 +328,7 @@ are ordinary files.
 Opening the folder in Claude Code, an editor or a shell, or running anything
 in it, is like doing that in any repository someone else wrote.
 
-**How to work in the copy.** When it is made, the answer and the pane show a
+**How to work in the copy.** When it is made, the answer and the pane's Room tab show a
 `cd` command (the pane has a "Copy cd command" button). Start a new Claude
 Code session in that folder. To follow the host there, join the room again
 from that session: its repository now shares the host's history, so the
@@ -366,7 +412,7 @@ is shared until you type `/coroh forward 3000` again in the same room, at
 least a second and at most five minutes later, and neither the port nor the
 number of people let in has changed (if either has, you are asked again). A port nothing listens on, a
 port below 1024 and a ninth port are refused. The coroh pane's Ports section
-lists each shared port with the address in use, whether something is
+(Room tab) lists each shared port with the address in use, whether something is
 listening, the open connections, the bytes each way and a Stop button;
 `/coroh forward off <port>` does the same from anywhere.
 
@@ -391,7 +437,7 @@ end and the room's lease (a room no mod is attached to for 2 minutes ends)
 cut every forwarded connection on both machines. Open connections do not keep
 a room alive.
 
-As a guest, the pane's Ports section lists the ports the host offers. Nothing
+As a guest, the pane's Ports section (Room tab) lists the ports the host offers. Nothing
 listens on your machine until you press Open, which names the local port it
 will take: the host's number when that is free on both `127.0.0.1` and `::1`,
 otherwise another one (the button says "another port"). Your own Claude gets no

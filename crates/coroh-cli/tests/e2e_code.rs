@@ -226,8 +226,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
         v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true })
     });
     assert_eq!(st["code"]["host_head"], host_head.as_str(), "{st}");
+    // The Code section is on the Room tab; the header says what is shared on both.
+    gt.wait_text("Code: commits, uncommitted", T);
+    click_text(&mut gt, "[ Room ]");
     let s = gt.wait_text("Uncommitted changes: shared by the host", T);
     snap("2-guest-code-section", &s);
+    // Back to Chat: the chat below is read from the transcript.
+    click_text(&mut gt, "[ Chat ]");
     ht.send(b"\x1b");
     ht.pump(Duration::from_millis(300));
 
@@ -394,9 +399,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     gt.wait_text(HOST_CLOSED, T);
     wait_gone(&mut ht, h.pid);
     assert_eq!(repos.git(&repos.guest, &["rev-parse", &host_ref]), host_head, "{host_ref} after the room ended");
-    let s = gt.wait_until("the pane's line after the room ended", T, |s| squeezed(s).contains(&squeeze(STAYS)));
+    gt.wait_until("the pane's line after the room ended", T, |s| squeezed(s).contains(&squeeze(STAYS)));
+    // The stays line is in the attention block; the way back is in the
+    // Room tab's Worktree section.
+    click_text(&mut gt, "[ Room ]");
+    let s = gt.wait_until("the leave line in the pane", T, |s| squeezed(s).contains(&squeeze("/coroh worktree leave goes back to")));
     snap("3c-guest-room-ended-in-copy", &s);
-    assert!(squeezed(&s).contains(&squeeze("/coroh worktree leave goes back to")), "no leave line in the pane:\n{}", s.text());
+    assert!(squeezed(&s).contains(&squeeze(STAYS)), "no stays line in the pane:\n{}", s.text());
     assert!(copy.join(".git").is_file(), "the copy went at the room's end");
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
     // A new thread after the end: no coroh code tool.
@@ -1439,6 +1448,18 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
+}
+
+/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
+/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
+/// wait for the other tab's Button, which says the press took.
+#[track_caller]
+fn click_text(t: &mut Term, label: &str) {
+    let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(other, T);
 }
 
 /// Give the keys back to the composer: Escape, then a click on its line.

@@ -29,7 +29,7 @@ import { guestEnded, guestJoined } from './guest'
 import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
-import { DENY_CODES, KEEP, S, codeOff, dropPending, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import { DENY_CODES, KEEP, PANE, S, codeOff, dropPending, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
 import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
 
@@ -452,6 +452,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let portsNow: number[] | undefined
   // A guest's `ports` event came (guestports.ts).
   let guestPortsSeen = false
+  // A host's join requests now hold a peer they did not (set as the batch is written).
+  let asked = false
   for (const e of fresh) {
     F.cursor = e.n
     switch (e.t) {
@@ -479,8 +481,12 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         break
       case 'requests':
         if (Array.isArray(e.requests)) {
-          const requests = e.requests.map(request)
-          edits.push(v => ({ ...v, requests }))
+          const requests: CorohRequest[] = e.requests.map(request)
+          edits.push(v => {
+            // A peer the held list did not have: someone new is asking (toast after the write).
+            if (S.mode === 'host' && requests.some(r => !v.requests.some(h => h.peer === r.peer))) asked = true
+            return { ...v, requests }
+          })
         }
         break
       case 'room': {
@@ -590,7 +596,13 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   const firstCode = codeSeen && !before?.guestCode
   // A change to the port list ends a pending first step of `/coroh forward`.
   if (portsNow && portsChanged(before, portsNow)) S.pendingPort = undefined
-  if (edits.length) await setRoom($, v => (v ? edits.reduce((acc, f) => f(acc), v) : v))
+  if (edits.length) {
+    await setRoom($, v => {
+      asked = false
+      return v ? edits.reduce((acc, f) => f(acc), v) : v
+    })
+  }
+  if (asked && !endedWith) await askedToJoin($)
   if (firstCode && !endedWith) await refreshGuestCode($).catch(() => undefined)
   if (portsNow && !endedWith) await refreshPorts($).catch(() => undefined)
   // Whether this join may open a port: read once per room, with the first ports.
@@ -607,6 +619,27 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   if (jobDone || cloneSeen) await refreshGuestCode($).catch(() => undefined)
   await saveLink($)
   return 'ok'
+}
+
+/** The toast a new join request raises: fixed words only (no name, nothing a peer wrote). */
+export const REQUEST_TOAST = 'coroh: someone is asking to join. Their request is in the coroh pane.'
+
+/**
+ * Someone new is asking to join: a fixed-text toast, and the pane opened
+ * again (it may have been closed) without taking the focus. The request
+ * itself is drawn in the pane only.
+ */
+async function askedToJoin($: $T): Promise<void> {
+  try {
+    await $.ui.toast(REQUEST_TOAST)
+  } catch {
+    // No toast here: the pane still holds the request.
+  }
+  try {
+    await $.ui.open({ id: PANE, title: 'coroh' })
+  } catch {
+    // Another surface or plugin holds it.
+  }
 }
 
 /**

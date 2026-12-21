@@ -433,6 +433,8 @@ fn host_shares_and_people_chat() {
     // 7c. The pane's Kick: the guest's daemon ends `kicked`, and the host's
     // members no longer list it.
     let mut ga = 0;
+    // The guests and the lock are on the Room tab.
+    click_text(&mut t, "[ Room ]");
     let s = t.wait_text("[ Kick ]", T);
     click_on_row(&mut t, &s, "guest: gus", "[ Kick ]");
     let kicked = g.wait_event(&mut t, &mut ga, |e| e["t"] == "ended");
@@ -696,7 +698,8 @@ fn tool_results_switch_in_the_pane() {
     assert!(!rows.iter().any(|r| r["kind"] == "tool_result"), "a result row while off: {rows:#?}");
     assert!(rows_holding(&rows, &fa).is_empty(), "{fa} in a row: {rows:#?}");
 
-    // Two presses of the pane's switch.
+    // Two presses of the pane's switch, on the Room tab.
+    click_text(&mut t, "[ Room ]");
     for press in 0..2 {
         let s = t.wait_text("Share tool results", T);
         if press == 1 {
@@ -1017,6 +1020,18 @@ fn type_line(t: &mut Term, line: &str) {
     t.pump(Duration::from_millis(300));
     t.send(b"\r");
     t.pump(Duration::from_millis(200));
+}
+
+/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
+/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
+/// wait for the other tab's Button, which says the press took.
+#[track_caller]
+fn click_text(t: &mut Term, label: &str) {
+    let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(other, T);
 }
 
 /// Click `label` on the first screen row that holds `row_needle` (a pane

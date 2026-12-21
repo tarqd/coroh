@@ -29,7 +29,7 @@
 
 import { call, errorCode } from './daemon'
 import { syncCodeTools } from './guestcode'
-import { KEEP, S, getRoom, mergeRows, rowView, setRoom, setRows } from './shared'
+import { KEEP, S, getRoom, mergeRows, rowView, scrollPane, setRoom, setRows } from './shared'
 import type { $T } from './shared'
 import type { CorohRoomView } from '../types'
 
@@ -278,7 +278,10 @@ async function loadTail($: $T): Promise<void> {
     const r = await call($, conn, 'GET', `/v1/rows?tail=${KEEP}`)
     if (!r.ok || !Array.isArray(r.json?.rows)) return
     const got = (r.json.rows as unknown[]).map(rowView).filter(x => x !== undefined)
-    if (got.length && S.mode === 'guest') await setRows($, list => mergeRows(list, got))
+    if (got.length && S.mode === 'guest') {
+      await setRows($, list => mergeRows(list, got))
+      await scrollPane($, 'end')
+    }
   } catch {
     // The feed's row events still fill the pane.
   }

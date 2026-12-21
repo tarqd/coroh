@@ -156,6 +156,8 @@ fn guest_watches_asks_its_claude_and_is_told_of_the_end() {
     // The host types the code into its pane.
     ht.wait_text(&format!("waiting: {}", guest.name), T);
     let s = ht.wait_text("the code they read to you", T);
+    snap("1b-host-request", &s);
+    assert!(s.contains("Join requests: 1 waiting"), "no requests box:\n{s}");
     let at = s.locate("the code they read to you").unwrap();
     ht.click((at.0, at.1 + 2));
     ht.type_text(&code);
@@ -174,18 +176,28 @@ fn guest_watches_asks_its_claude_and_is_told_of_the_end() {
     type_line(&mut ht, &format!("please answer {row_marker}"));
     host_mock
         .wait_for(T, |r| r.has_tools() && r.last_user_text().contains(&row_marker))
-        .expect("the host's prompt reached its mock");
+        .unwrap_or_else(|| ht.fail("the host's prompt never reached its mock"));
     ht.settle(Duration::from_secs(1), Duration::from_secs(6));
     wait_rows(&g, &mut gt, &row_marker);
-    // The guest's pane: the Prompt row, then the host Claude's Reply row
-    // under it (the guest's own transcript writes no `Claude: `).
-    let prompt_row = format!("{}: ", host.name);
+    // The guest's pane: the host's speaker line, the Prompt row under it,
+    // then the host Claude's speaker line and its Reply under that (the
+    // guest's own transcript draws no `● Claude` in the pane's column).
+    let speaker = format!("› {}", host.name);
     let s = gt.wait_until("the Prompt and Reply rows in the guest's pane", T, |s| {
-        let (p, r) = (pane_row(s, &row_marker), pane_row(s, &format!("Claude: {MOCK_REPLY}")));
-        matches!((p, r), (Some(p), Some(r)) if p < r)
+        let Some(p) = pane_row(s, &row_marker) else { return false };
+        let who = (0..p).rev().find(|&r| pane_text(s, r).contains(&speaker));
+        let claude = (p + 1..s.rows.len()).find(|&r| pane_text(s, r).contains("● Claude"));
+        let reply = claude.and_then(|c| (c + 1..s.rows.len()).find(|&r| pane_text(s, r).contains(MOCK_REPLY)));
+        who.is_some() && reply.is_some()
     });
-    let p = pane_row(&s, &row_marker).unwrap();
-    assert!(pane_text(&s, p).contains(&prompt_row), "the Prompt row is not the host's:\n{s}");
+    snap("2b-guest-rows", &s);
+    // The Room tab: people and the details; then back to the transcript.
+    click_text(&mut gt, "[ Room ]");
+    let s = gt.wait_text(&format!("guest: {}", guest.name), T);
+    snap("2c-guest-room", &s);
+    assert!(s.contains("binary "), "no binary line on the Room tab:\n{s}");
+    click_text(&mut gt, "[ Chat ]");
+    gt.wait_text(MOCK_REPLY, T);
 
     // 4. Chat both ways through the panes.
     let s = ht.wait_text("to people, not to Claude", T);
@@ -709,6 +721,18 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
+}
+
+/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
+/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
+/// wait for the other tab's Button, which says the press took.
+#[track_caller]
+fn click_text(t: &mut Term, label: &str) {
+    let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(other, T);
 }
 
 /// Give the keys back to the composer: Escape, then a click on its line

@@ -73,16 +73,18 @@ export async function admit($: $T, code: string): Promise<void> {
   }
 }
 
-/** The chat Input: POST /v1/say with the text as typed. */
-export async function say($: $T, text: string): Promise<void> {
+/** The chat Input: POST /v1/say with the text as typed; whether the daemon took it. */
+export async function say($: $T, text: string): Promise<boolean> {
   await cancelPending($)
   const conn = S.conn
-  if (!conn || !isLive()) return
+  if (!conn || !isLive()) return false
   try {
     const r = await call($, conn, 'POST', '/v1/say', { text })
     if (!r.ok) await note($, `not sent (${errorCode(r)})`)
+    return r.ok
   } catch {
     await note($, 'not sent (the daemon did not answer)')
+    return false
   }
 }
 

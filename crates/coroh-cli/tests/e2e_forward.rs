@@ -152,7 +152,9 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     assert!(admitted.ends_with(&format!("and your local port {port}")), "the admitted notice: {admitted:?}");
 
     // 3. The guest's pane offers P with an Open naming the port it takes:
-    // another number, since the host's server holds P on this machine.
+    // another number, since the host's server holds P on this machine. The
+    // Ports section is on the Room tab.
+    click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the guest's Ports section", T, |s| {
         squeezed(s).contains(&squeeze(&format!("{port}: offered by the host, not open here"))) && s.contains("[ Open on")
     });
@@ -255,7 +257,9 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     let st = g2.wait_state(&mut gt, "joined again with P offered", |v| v["state"] == "joined" && offered(v) == vec![port]);
     assert_eq!(st["can_open_ports"], false, "a join the host let in without its press: {st}");
     assert!(g2.all_events().iter().all(|e| !(e["t"] == "join" && e["state"] == "pending")), "no press was asked for");
-    let s = gt.wait_until("the rejoin line in the guest's pane", T, |s| squeezed(s).contains(&squeeze(PORTS_REJOIN)));
+    // A new room opens on the Chat tab again.
+    click_text(&mut gt, "[ Room ]");
+    let s = gt.wait_until("the rejoin line in the guest's pane", T, |s| pane_squeezed(s).contains(&squeeze(PORTS_REJOIN)));
     snap("5-guest-rejoined", &s);
     assert!(!s.contains("[ Open on"), "an Open for a join that can't open a port:\n{s}");
     // The token alone (what any process of the guest's user holds).
@@ -959,6 +963,18 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     (h, ticket)
 }
 
+/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
+/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
+/// wait for the other tab's Button, which says the press took.
+#[track_caller]
+fn click_text(t: &mut Term, label: &str) {
+    let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(other, T);
+}
+
 /// Give the keys back to the composer: Escape, then a click on its line.
 fn to_composer(t: &mut Term) {
     t.send(b"\x1b");
@@ -983,6 +999,15 @@ fn squeeze(s: &str) -> String {
 
 fn squeezed(s: &Screen) -> String {
     squeeze(&s.text())
+}
+
+/// The pane's column alone, squeezed: each row from the column the pane's
+/// header starts at, so a sentence the pane wraps over rows is read whole,
+/// not interleaved with the transcript beside it.
+fn pane_squeezed(s: &Screen) -> String {
+    let Some((_, col)) = s.locate("coroh · ") else { return String::new() };
+    let rows: Vec<String> = s.rows.iter().map(|r| r.chars().skip(col as usize).collect()).collect();
+    squeeze(&rows.join("\n"))
 }
 
 #[track_caller]

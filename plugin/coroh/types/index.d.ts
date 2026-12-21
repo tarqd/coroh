@@ -298,6 +298,16 @@ export type CorohWorkspace = {
   }
 }
 
+/**
+ * The person's own choices of how the pane draws (no peer text): which tab
+ * is shown and whether tool output is drawn in full. Changed only by their
+ * own press on the pane; a fresh room starts from the default.
+ */
+export type CorohPaneUi = {
+  tab: 'chat' | 'room'
+  results: 'compact' | 'full'
+}
+
 /** How this session reaches its daemon; non-null exactly while it shares or is a guest. */
 export type CorohLink = {
   socket: string
@@ -317,6 +327,7 @@ declare module 'claude-code' {
       rows: Shaped<CorohRowView[]>
       link: Shaped<CorohLink | null>
       workspace: Shaped<CorohWorkspace | null>
+      pane: Shaped<CorohPaneUi>
     }
   }
 }

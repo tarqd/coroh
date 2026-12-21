@@ -12,7 +12,24 @@ import { runCodeTool } from './guestcode'
 import { clearLink, kickByName, stop } from './host'
 import { install } from './install'
 import { forwardCommand } from './ports'
-import { IDENTITY_NAME, PANE, S, dropPending, getLink, getRoom, isIdentityName, isLive, newGrantKey, setChat, setLink, setRoom, setRows } from './shared'
+import {
+  IDENTITY_NAME,
+  PANE,
+  PANE_UI,
+  S,
+  dropPending,
+  getLink,
+  getRoom,
+  isIdentityName,
+  isLive,
+  newGrantKey,
+  scrollPane,
+  setChat,
+  setLink,
+  setPaneUi,
+  setRoom,
+  setRows,
+} from './shared'
 import type { $T, Conn } from './shared'
 import { drawPane } from './view'
 import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, tellKept, worktreeCommand } from './workspace'
@@ -320,6 +337,7 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   await setRoom($, () => view)
   await setChat($, () => [])
   await setRows($, () => [])
+  await setPaneUi($, () => PANE_UI)
   const sid = await $.session.id()
   await setLink($, () => ({ socket: conn.socket, session: sid, cursor: 0, transport: 'stream' as const }))
   try {
@@ -327,6 +345,8 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   } catch {
     // Another surface or plugin holds it; /coroh share can be typed again.
   }
+  // The terminal's scroll Box opens at its oldest row; once at the end it follows the end.
+  await scrollPane($, 'end')
   await startFeed($, 0)
   if (role === 'guest') await guestJoined($).catch(() => undefined)
 }
@@ -352,6 +372,7 @@ async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: a
   } catch {
     // As above.
   }
+  await scrollPane($, 'end')
   await startFeed($, cursor, held?.transport ?? 'stream')
   if (role === 'guest') await guestJoined($).catch(() => undefined)
 }

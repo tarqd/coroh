@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { finishEnded } from '../hooks/feed'
+import { REQUEST_TOAST, finishEnded } from '../hooks/feed'
 import { clearLink } from '../hooks/host'
 import { forwardCommand } from '../hooks/ports'
 import { S } from '../hooks/shared'
@@ -136,7 +136,17 @@ function world(on: On, opts: Opts = {}) {
   }
   on('session.redact', (_, e) => ({ value: e.text }))
   on('session.messages', () => ({ value: [] as any }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  /** $.ui.open calls and $.ui.toast texts, as raised. */
+  const opens: any[] = []
+  const toasts: string[] = []
+  on('ui.open', (_, e) => {
+    opens.push(e)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
   on('ui.close', (_, e) => {
     closed.push(e.id)
     return { value: undefined }
@@ -250,9 +260,11 @@ function world(on: On, opts: Opts = {}) {
       .filter(c => c.method === 'POST' && c.path === path)
       .map(c => (d.grantKey && c.body?.grant_key === d.grantKey ? { ...c.body, grant_key: SHARE_KEY } : c.body))
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
+  /** The `pane` atom as stored, shape and all (undefined: never written). */
+  const paneStored = (): any => kv.get('coroh.pane')?.value
   /** Every $.state value, as JSON. */
   const stateText = () => JSON.stringify([...kv.values()].map(v => v.value))
-  return { detected, clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, stateText }
+  return { detected, clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, paneStored, stateText, opens, toasts }
 }
 
 type W = ReturnType<typeof world>
@@ -271,6 +283,18 @@ const PANE = {
   requestId: 'coroh',
   props: { title: 'coroh', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
 } as const
+
+/** The pane with tab `tab` shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+async function onTab($: Engine, surface: (typeof SURFACES)[number], tab: 'chat' | 'room') {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: `tab:${tab}` })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: `tab:${tab}` })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+const roomTab = ($: Engine, surface: (typeof SURFACES)[number]) => onTab($, surface, 'room')
+const chatTab = ($: Engine, surface: (typeof SURFACES)[number]) => onTab($, surface, 'chat')
 
 async function shared($: Engine, w: W) {
   await $.session.start(START)
@@ -294,7 +318,7 @@ for (const surface of SURFACES) {
     test(`pane (${surface}): the host's identity line for ${name.slice(0, 8)}: ${shown ? 'under the binary line' : 'none'}`, async ($, on) => {
       const w = world(on, { shareState: { ...HOSTING, identity_name: name } })
       await shared($, w)
-      const ui = await $.ui.mount({ ...PANE, surface })
+      const ui = await roomTab($, surface)
       const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
       await ui.unmount()
       if (shown) expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe(`identity ${name}`)
@@ -307,7 +331,7 @@ for (const surface of SURFACES) {
 test('no identity_name in state: no identity line', async ($, on) => {
   const w = world(on)
   await shared($, w)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
   await ui.unmount()
   expect(t.some(x => x.startsWith('identity '))).toBe(false)
@@ -319,9 +343,9 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): Copy invite hands $.ui.copy exactly the ticket; the ticket is in no state value and no other answer`, async ($, on) => {
     const w = world(on)
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: TICKET }))?.text).toBe(TICKET)
-    expect((await ui.find({ type: 'Text', text: /^Invite/ }))?.text).toBe('Invite (people ask with this ticket; you let each one in)')
+    expect((await ui.find({ type: 'Text', text: /^Invite \(/ }))?.text).toBe('Invite (people ask with this ticket; you let each one in)')
     await ui.press({ key: 'copy' })
     expect(w.copies).toEqual([{ text: TICKET, surface }])
     const again = await redraw($, ui, surface)
@@ -337,7 +361,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a copy that did not take says to select the ticket`, async ($, on) => {
     const w = world(on, { copy: { isCopied: false, reason: 'no-clipboard' } })
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'copy' })
     const again = await redraw($, ui, surface)
     expect((await again.find({ type: 'Text', text: COPIED_RE }))?.text).toBe('could not copy here: select the ticket above')
@@ -349,7 +373,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): Reject and Kick post the peer id of the row pressed; keys carry ids, never names`, async ($, on) => {
     const w = world(on)
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
     expect(keys).toContain(`reject:${BO}`)
     expect(keys).toContain(`kick:${ANA}`)
@@ -367,7 +391,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a failed Kick shows the daemon's code`, async ($, on) => {
     const w = world(on, { routes: { 'POST /v1/kick': () => ({ status: 404, body: { error: { code: 'no_such_peer', message: 'x' } } }) } })
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: `kick:${ANA}` })
     expect(w.room().notice).toBe('not removed (no_such_peer)')
     await ui.unmount()
@@ -376,7 +400,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): Lock, and Unlock on a locked room`, async ($, on) => {
     const w = world(on)
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Button', key: 'lock' }))?.text).toBe('Lock')
     await ui.press({ key: 'lock' })
     expect(w.posts('/v1/lock')).toEqual([{ locked: true }])
@@ -386,7 +410,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): Unlock posts locked false`, async ($, on) => {
     const w = world(on, { shareState: { ...HOSTING, room: { ...HOSTING.room, locked: true } } })
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Button', key: 'lock' }))?.text).toBe('Unlock')
     await ui.press({ key: 'lock' })
     expect(w.posts('/v1/lock')).toEqual([{ locked: false }])
@@ -414,8 +438,11 @@ for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^! sharing this session/ }))?.text).toBe(`! ${HOSTING.exposure[0]!.text}`)
     expect((await ui.findAll({ type: 'Text', text: /^Ana: line / })).length).toBe(300)
-    expect((await ui.find({ type: 'Text', text: TICKET }))?.text).toBe(TICKET)
     await ui.unmount()
+    const room = await roomTab($, surface)
+    expect((await room.find({ type: 'Text', text: /^! sharing this session/ }))?.text).toBe(`! ${HOSTING.exposure[0]!.text}`)
+    expect((await room.find({ type: 'Text', text: TICKET }))?.text).toBe(TICKET)
+    await room.unmount()
   })
 
   // ---- The tool results switch -----------------------------------------------------------
@@ -423,7 +450,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): tool results: the first press posts nothing and says what it exposes; the second posts once`, async ($, on) => {
     const w = world(on)
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^Tool results/ }))?.text).toBe('Tool results: not shared')
     await ui.press({ key: 'tool-results' })
     expect(w.posts('/v1/session')).toEqual([])
@@ -442,7 +469,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): tool results: any other press in between cancels the first`, async ($, on) => {
     const w = world(on)
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'tool-results' })
     await ui.press({ key: 'lock' })
     expect(w.room().notice).not.toBe('Guests will also read what tools return (file contents, command output) from now on. Press again to share.')
@@ -458,7 +485,7 @@ for (const surface of SURFACES) {
     const gate = new Promise<void>(res => (open = res))
     const w = world(on, { gate, events: [{ n: 1, t: 'ended', reason: 'lease' }] })
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'tool-results' })
     expect(w.room().notice).toBe(CONFIRM)
     await ui.unmount()
@@ -470,7 +497,7 @@ for (const surface of SURFACES) {
     // A new room in the same load: one press only shows the notice again.
     expect(await w.run($, 'share')).toContain(TICKET)
     await w.clock.settle()
-    const next = await $.ui.mount({ ...PANE, surface })
+    const next = await roomTab($, surface)
     await next.press({ key: 'tool-results' })
     expect(w.posts('/v1/session')).toEqual([])
     expect(w.room().notice).toBe(CONFIRM)
@@ -579,7 +606,7 @@ test('status row while hosting: counts and fixed words only, never a name', asyn
   await shared($, w)
   expect(w.statuses.at(-1)).toBe('coroh: sharing · 2 guests · 1 waiting · unlocked')
   for (const s of w.statuses) for (const name of [GUEST_MARK, 'Ana', 'Bo', 'Hana']) expect((s ?? '').includes(name)).toBe(false)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'tool-results' })
   await ui.press({ key: 'tool-results' })
   await ui.unmount()
@@ -1004,7 +1031,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a second press less than a second after the first does nothing; the consent stays up`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-commits' })
     const consent = w.room().notice as string
     expect(consent.endsWith('Press again to share.')).toBe(true)
@@ -1023,12 +1050,12 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a first press expires after five minutes; the next press asks again`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
-    const first = await $.ui.mount({ ...PANE, surface })
+    const first = await roomTab($, surface)
     await first.press({ key: 'code-uncommitted' })
     const consent = w.room().notice as string
     await first.unmount()
     await w.clock.advance(5 * 60_000 + 1)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-uncommitted' })
     expect(grants(w)).toEqual([])
     expect(w.room().notice).toBe(consent)
@@ -1039,7 +1066,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a preview that changed since the first press asks again`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-uncommitted' })
     // Two more changed files since that press.
     w.d.preview = { ...PREVIEW, changed: 14 }
@@ -1108,7 +1135,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): the Code section shows the folder, the checkout, both switches off and the lock sentence`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^Folder: / }))?.text).toBe(`Folder: ${ROOT}`)
     expect((await ui.find({ type: 'Text', text: /^Checkout: / }))?.text).toBe('Checkout: main at abcdef1')
     expect((await ui.find({ type: 'Text', text: /^Commits: / }))?.text).toBe('Commits: not shared')
@@ -1124,7 +1151,7 @@ for (const surface of SURFACES) {
     test(`pane (${surface}): ${level}: the first press posts nothing and says what it exposes; the second posts once; off is one press`, async ($, on) => {
       const w = world(on, { shareState: HOSTING_CODE })
       await codeShared($, w)
-      const ui = await $.ui.mount({ ...PANE, surface })
+      const ui = await roomTab($, surface)
       await ui.press({ key: `code-${level}` })
       expect(grants(w)).toEqual([])
       const first = w.room().notice as string
@@ -1163,7 +1190,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a press elsewhere between the two cancels the first; the other switch is elsewhere too`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     for (const between of ['lock', 'tool-results', 'code-uncommitted']) {
       await ui.press({ key: 'code-commits' })
       await ui.press({ key: between })
@@ -1180,7 +1207,7 @@ for (const surface of SURFACES) {
     const w = world(on, { shareState: CODE_ON_STATE({ commits: true, uncommitted: false }) })
     w.d.grant = { commits: true, uncommitted: false }
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-uncommitted' })
     expect(w.room().notice).toContain(
       'When a guest copies your uncommitted work, coroh saves a snapshot commit under refs/coroh/ in this repository and removes it when the room ends.',
@@ -1194,7 +1221,7 @@ for (const surface of SURFACES) {
       preview: { ...PREVIEW, changed: null, new_files: null, uncommitted_reason: 'unmerged' },
     })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^Uncommitted changes: / }))?.text).toBe(
       "Uncommitted changes: not shared: uncommitted changes can't be shared now: the index has unmerged files",
     )
@@ -1209,11 +1236,11 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a level that became refused by the first press says why and posts nothing`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE, preview: { ...PREVIEW, changed: null, new_files: null, uncommitted_reason: 'sparse' } })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-uncommitted' })
     expect(w.room().notice).toBe("uncommitted changes not shared: uncommitted changes can't be shared here: the index is sparse")
     await ui.unmount()
-    const again = await $.ui.mount({ ...PANE, surface })
+    const again = await roomTab($, surface)
     expect(await again.find({ type: 'Button', key: 'code-uncommitted' })).toBe(undefined)
     await again.unmount()
     expect(grants(w)).toEqual([])
@@ -1222,7 +1249,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a refused second press shows the fixed sentence, never the daemon's message`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE, grantRefuse: 'open_room' })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     await ui.press({ key: 'code-commits' })
     await read(w)
     await ui.press({ key: 'code-commits' })
@@ -1234,7 +1261,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): code unavailable: the reason and no switches`, async ($, on) => {
     const w = world(on, { shareState: { ...HOSTING, code: { ...CODE_STATE, available: false, reason: 'shallow', root: null } } })
     await codeShared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^Code sharing is not available/ }))?.text).toBe(
       "Code sharing is not available: the repository is a shallow clone, so its history can't be shared.",
     )
@@ -1254,7 +1281,7 @@ for (const surface of SURFACES) {
     })
     await codeShared($, w)
     await w.clock.settle()
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^! guests can copy/ }))?.text).toBe(`! ${EXPOSE_COMMITS}`)
     expect((await ui.find({ type: 'Text', text: /^! guests can list/ }))?.text).toBe(`! ${EXPOSE_UNCOMMITTED}`)
     expect((await ui.find({ type: 'Text', text: /^Commits: / }))?.text).toBe('Commits: shared')
@@ -1271,7 +1298,7 @@ for (const surface of SURFACES) {
     const w = world(on, { shareState: HOSTING_CODE, events: [ACT_FETCH, ACT_READ, ACT_WIP] })
     await codeShared($, w)
     await w.clock.settle()
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const lines = (await ui.findAll({ type: 'Text', text: /^· / })).map(t => t.text)
     expect(lines).toEqual(['· Ana copied 12 commits', '· a guest read your uncommitted changes', `· ${GUEST_MARK} copied your uncommitted changes`])
     expect(w.room().notice).toBe(undefined)
@@ -1312,7 +1339,7 @@ const END_PATHS: [string, ($: Engine, w: W) => Promise<void>][] = [
   [
     'the pane\'s Stop sharing',
     async $ => {
-      const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      const ui = await roomTab($, 'terminal')
       await ui.press({ key: 'stop' })
       await ui.unmount()
     },
@@ -1325,7 +1352,7 @@ for (const [what, end] of END_PATHS) {
     const w = world(on, { shareState: CODE_ON_STATE({ commits: false, uncommitted: true }) })
     await codeShared($, w)
     expect(await w.run($, 'code')).toBe(CONSENT)
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const ui = await roomTab($, 'terminal')
     await ui.press({ key: 'code-commits' })
     await ui.unmount()
     await end($, w)
@@ -1341,7 +1368,7 @@ for (const [what, end] of END_PATHS) {
     expect(await w.run($, 'code')).toBe(CONSENT)
     await w.run($, 'code nothing')
     // And a single press only asks.
-    const next = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const next = await roomTab($, 'terminal')
     await next.press({ key: 'code-commits' })
     await next.unmount()
     expect(grants(w)).toEqual([])
@@ -1356,7 +1383,7 @@ test('the room ending under the pane: the Code section goes and no switch is lef
   expect(w.room().state).toBe('ended')
   expect(w.room().code).toBe(undefined)
   expect(w.room().exposure).toEqual([])
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   expect(await ui.find({ type: 'Text', text: /^Folder: / })).toBe(undefined)
   expect(await ui.find({ type: 'Button', key: 'code-commits' })).toBe(undefined)
   await ui.unmount()
@@ -1389,7 +1416,7 @@ test('a reload into a live room: code sharing goes off but never on (the share k
   expect(await w.run($, 'code')).toBe(NO_KEY)
   expect(grants(w)).toEqual([])
   // Nor does a switch.
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'code-uncommitted' })
   expect(w.room().notice).toBe(NO_KEY)
   await ui.press({ key: 'code-uncommitted' })
@@ -1958,7 +1985,7 @@ test('a reload into a live room: ports stop but are never added (the share key l
   expect(await w.run($, 'forward 5173')).toBe(NO_PORT_KEY)
   expect(portShares(w)).toEqual([])
   // Stop still works, from the pane and by command.
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'port-stop:3000' })
   await ui.unmount()
   expect(portStops(w)).toEqual([{ port: 3000 }])
@@ -2013,8 +2040,8 @@ for (const surface of SURFACES) {
     const { w, m } = portsWorld(on)
     m.shared = [portRow(3000, '127.0.0.1', { open: 2, bytes_in: 1536, bytes_out: 3 * 1024 * 1024 }), portRow(5173, '::1', { listening: false })]
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: 'Ports' }))?.text).toBe('Ports')
+    const ui = await roomTab($, surface)
+    expect((await ui.find({ type: 'Text', text: /^Ports$/ }))?.text).toBe('Ports')
     expect((await ui.find({ type: 'Text', text: /^3000 / }))?.text).toBe('3000 at 127.0.0.1:3000 · listening · 2 open · 1.5 KiB from guests · 3.0 MiB to guests')
     expect((await ui.find({ type: 'Text', text: /^5173 / }))?.text).toBe('5173 at [::1]:5173 · nothing is listening · 0 open · 0 B from guests · 0 B to guests')
     expect((await ui.find({ type: 'Text', text: /^! guests can reach/ }))?.text).toBe(`! ${EXPOSE_PORTS([3000, 5173])}`)
@@ -2038,13 +2065,17 @@ for (const surface of SURFACES) {
     const { w, m } = portsWorld(on, { events: [chat(1, 1, ANA, 'Ana', 'hi'), chat(2, 2, ME, 'Hana', 'mine')] })
     await shared($, w)
     await w.clock.settle()
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^No port is shared/ }))?.text).toBe('No port is shared. /coroh forward <port> shares one.')
     m.shared = [portRow(3000, '127.0.0.1'), portRow(5173, '::1')]
     await w.run($, 'forward')
     await w.run($, 'forward off 9999')
     ui = await redraw($, ui, surface)
     const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+    await ui.unmount()
+    // The chat lines (and their `to Claude`) are on the Chat tab.
+    ui = await chatTab($, surface)
+    keys.push(...(await ui.findAll({ type: 'Button' })).map(b => b.key ?? ''))
     expect(keys).toContain('fwd:1')
     expect(keys).toContain('port-stop:3000')
     expect(keys).toContain('port-stop:5173')
@@ -2069,6 +2100,7 @@ for (const surface of SURFACES) {
     let ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^waiting: Bo/ }))?.text).toBe('waiting: Bo (person, unknown)')
     expect((await ui.find({ type: 'Text', text: /^admitting also gives/ }))?.text).toBe('admitting also gives them your ports 3000, 5173')
+    expect((await ui.find({ type: 'Text', text: /^admitting also gives/ }))?.props.color).toBe('warning')
     await ui.unmount()
     // The latest requests event is what the line draws from.
     open()
@@ -2104,7 +2136,7 @@ for (const surface of SURFACES) {
     m.shared = [portRow(3000, '127.0.0.1')]
     await shared($, w)
     await w.clock.settle()
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /^· Ana opened/ }))?.text).toBe('· Ana opened port 3000')
     expect((await ui.find({ type: 'Text', text: /^· a guest opened/ }))?.text).toBe('· a guest opened port 3000')
     expect(w.room().notice).toBe(undefined)
@@ -2142,3 +2174,364 @@ test('stopping the room: no Ports section, no ports exposure line and no pending
   expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173'))
   expect(portShares(w)).toEqual([])
 })
+
+// ---- The layout: header, attention, tabs, body, chat Input (UX-2) -------------------------------
+
+type El = { type: string; key?: string; props?: Record<string, unknown>; children?: unknown[] }
+/** Every element under `n`, in document order. */
+function walk(n: unknown, fn: (el: El) => void): void {
+  if (Array.isArray(n)) n.forEach(x => walk(x, fn))
+  else if (n && typeof n === 'object' && typeof (n as El).type === 'string') {
+    fn(n as El)
+    walk((n as El).children ?? [], fn)
+  }
+}
+/** What an element shows: its string children, nested Texts' included. */
+const shownText = (n: unknown): string =>
+  typeof n === 'string' ? n : typeof n === 'number' ? String(n) : Array.isArray(n) ? n.map(shownText).join('') : n && typeof n === 'object' ? shownText((n as El).children ?? []) : ''
+/** Each child of the pane's root, named by what it holds. */
+async function regions(ui: any): Promise<string[]> {
+  const root = (await ui.drawn()) as El
+  return (root.children ?? []).map(c => {
+    const el = c as El
+    if (el.type === 'Input') return `input:${el.key ?? el.props?.key ?? ''}`
+    let name = 'body'
+    walk(el, x => {
+      if (x.type === 'Text' && /^coroh · /.test(shownText(x)) && name === 'body') name = 'header'
+    })
+    if (name !== 'body') return name
+    walk(el, x => {
+      if (x.type === 'Button' && /^tab:/.test(String(x.key ?? x.props?.key ?? ''))) name = 'tabs'
+    })
+    if (name !== 'body') return name
+    if (el.props?.overflowY === 'scroll') return 'scroll'
+    walk(el, x => {
+      if (x.type === 'Text' && /^! |^Join requests/.test(shownText(x))) name = 'attention'
+    })
+    return name
+  })
+}
+const texts = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map((t: any) => t.text)
+const keysOf = async (ui: any): Promise<string[]> => [...(await ui.findAll({ type: 'Button' })), ...(await ui.findAll({ type: 'Input' }))].map((b: any) => b.key ?? '')
+const requestOf = (peer: string, name: string) => ({ peer, identity: peer, kind: 'person', name, known: false })
+const CONSENT_KEYS = [
+  'admit', 'code', 'code-commits', 'code-uncommitted', 'code-recheck', 'tool-results', 'lock', 'kick:', 'reject:', 'fwd:',
+  'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'copy-cd', 'copy-clone-cd', 'say', 'stop', 'leave',
+]
+
+test('the tab keys are no consent key and share no consent key\'s family', () => {
+  for (const key of ['tab:chat', 'tab:room', 'tl-results']) {
+    for (const k of CONSENT_KEYS) {
+      expect(key.startsWith(k)).toBe(false)
+      expect(k.startsWith(key)).toBe(false)
+      expect(key.split(':')[0]).not.toBe(k.split(':')[0])
+    }
+  }
+})
+
+for (const surface of SURFACES) {
+  test(`layout (${surface}): the header holds the state, Copy invite and Stop sharing; every key is drawn once on each tab`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      const root = (await ui.drawn()) as El
+      const header = (root.children ?? [])[0] as El
+      const inHeader: string[] = []
+      walk(header, x => {
+        if (x.type === 'Button') inHeader.push(String(x.key ?? x.props?.key))
+      })
+      expect(inHeader).toEqual(['copy', 'stop'])
+      expect((await texts(ui))[0]).toBe('coroh · host · hosting')
+      const keys = await keysOf(ui)
+      expect(keys.length).toBe(new Set(keys).size)
+      expect(keys).toContain('say')
+      // No new control is given a hotkey or the focus.
+      for (const b of [...(await ui.findAll({ type: 'Button' })), ...(await ui.findAll({ type: 'Input' }))]) {
+        expect((b as any).props.hotkey).toBe(undefined)
+        expect((b as any).props.autoFocus).toBe(undefined)
+      }
+      await ui.unmount()
+    }
+  })
+
+  test(`layout (${surface}): the regions in this surface's order; the chat newest first off the terminal`, async ($, on) => {
+    const w = world(on, { events: [chat(1, 1, ANA, 'Ana', 'one'), chat(2, 2, ANA, 'Ana', 'two')] })
+    await shared($, w)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const want = surface === 'terminal' ? ['header', 'attention', 'tabs', 'scroll', 'input:say'] : ['header', 'attention', 'input:say', 'tabs', 'body']
+    expect(await regions(ui)).toEqual(want)
+    const t = await texts(ui)
+    const [one, two] = [t.indexOf('Ana: one'), t.indexOf('Ana: two')]
+    expect(one >= 0 && two >= 0).toBe(true)
+    expect(surface === 'terminal' ? one < two : two < one).toBe(true)
+    await ui.unmount()
+  })
+
+  test(`tabs (${surface}): Chat is shown first; Room shows the sections and not the chat; a tab press calls no route and answers nothing`, async ($, on) => {
+    const w = world(on, { events: [chat(1, 1, ANA, 'Ana', 'hello MARKER-TAB-C1')] })
+    await shared($, w)
+    await w.clock.settle()
+    let ui = await $.ui.mount({ ...PANE, surface })
+    // Both tabs are Buttons on either tab, under their own keys; the shown one's label is marked.
+    expect((await ui.find({ type: 'Button', key: 'tab:chat' }))?.text).toBe('• Chat')
+    expect((await ui.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('Room')
+    expect((await texts(ui)).some(x => x.includes('MARKER-TAB-C1'))).toBe(true)
+    expect(await ui.find({ type: 'Text', text: exactlyText('People') })).toBe(undefined)
+    const calls = w.calls.length
+    const answers = w.answers.length
+    await ui.press({ key: 'tab:room' })
+    ui = await redraw($, ui, surface)
+    expect(w.room()).toBeDefined()
+    const t = await texts(ui)
+    for (const title of ['People', 'Sharing', 'Invite', 'Details']) expect(t).toContain(title)
+    expect(t.some(x => x.includes('MARKER-TAB-C1'))).toBe(false)
+    expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
+    expect((await ui.find({ type: 'Button', key: 'tab:chat' }))?.text).toBe('Chat')
+    // The pressed tab is still there under its key: the control that held the focus did not vanish.
+    expect((await ui.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('• Room')
+    // The view choice is the two enums and nothing else.
+    expect(w.paneStored()).toEqual({ shape: 'pane-1', value: { tab: 'room', results: 'compact' } })
+    await ui.press({ key: 'tab:chat' })
+    ui = await redraw($, ui, surface)
+    expect((await texts(ui)).some(x => x.includes('MARKER-TAB-C1'))).toBe(true)
+    await ui.unmount()
+    expect(w.calls.length).toBe(calls)
+    expect(w.answers.length).toBe(answers)
+    expect(w.stateText().includes('MARKER-TAB-C1')).toBe(true)
+    // The view choice holds no peer text.
+    expect(w.paneStored()).toEqual({ shape: 'pane-1', value: { tab: 'chat', results: 'compact' } })
+    expect(JSON.stringify(w.paneStored()).includes('MARKER')).toBe(false)
+  })
+
+  test(`requests (${surface}): none: no box; the pairing-code Input stays, outside the body; No one is waiting. in Room`, async ($, on) => {
+    const w = world(on, { shareState: { ...HOSTING, requests: [] } })
+    await shared($, w)
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      expect(await ui.find({ type: 'Text', text: /^Join requests/ })).toBe(undefined)
+      // Still drawn, so a person typing in it when the last request goes keeps the focus there (not on the chat Input).
+      expect((await ui.findAll({ type: 'Input', key: 'admit' })).length).toBe(1)
+      let boxed = false
+      walk(await ui.drawn(), x => {
+        if (x.type === 'Box' && x.props?.borderStyle) boxed = true
+      })
+      expect(boxed).toBe(false)
+      const r = await regions(ui)
+      expect(r.indexOf('input:admit') >= 0 || r.indexOf('attention') >= 0).toBe(true)
+      expect(r.indexOf('tabs')).toBeGreaterThan(Math.max(r.indexOf('input:admit'), r.indexOf('attention')))
+      expect((await texts(ui)).includes('No one is waiting.')).toBe(tab === 'room')
+      await ui.unmount()
+    }
+  })
+
+  test(`requests (${surface}): one waiting: the box on both tabs, its count, the waiting line, Reject and the pairing-code Input`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      const title = await ui.find({ type: 'Text', text: /^Join requests/ })
+      expect(title?.text).toBe('Join requests: 1 waiting')
+      expect(title?.props).toMatchObject({ bold: true, color: 'warning' })
+      expect((await ui.find({ type: 'Text', text: /^waiting: / }))?.text).toBe('waiting: Bo (person, unknown)')
+      expect((await ui.find({ type: 'Button', key: `reject:${BO}` }))?.text).toBe('Reject')
+      expect((await ui.find({ type: 'Input', key: 'admit' }))?.props).toMatchObject({ label: 'pairing code', placeholder: 'the code they read to you', submitLabel: 'let in' })
+      expect((await texts(ui)).includes('No one is waiting.')).toBe(false)
+      // The box is outside the body: above the tabs.
+      const r = await regions(ui)
+      expect(r.indexOf('attention')).toBeLessThan(r.indexOf('tabs'))
+      let box: El | undefined
+      walk(await ui.drawn(), x => {
+        if (!box && x.type === 'Box' && x.props?.borderStyle === 'round') box = x
+      })
+      expect(box?.props).toMatchObject({ borderStyle: 'round', borderColor: 'warning' })
+      const inBox: string[] = []
+      walk(box, x => {
+        if (x.type === 'Input' || x.type === 'Button') inBox.push(String(x.key ?? x.props?.key))
+      })
+      expect(inBox).toEqual([`reject:${BO}`, 'admit'])
+      await ui.unmount()
+    }
+  })
+
+  test(`requests (${surface}): five waiting: three drawn, the rest counted`, async ($, on) => {
+    const peers = ['01', '02', '03', '04', '05'].map(x => x.repeat(32))
+    const w = world(on, { shareState: { ...HOSTING, requests: peers.map((p, i) => requestOf(p, `R${i + 1}`)) } })
+    await shared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^Join requests/ }))?.text).toBe('Join requests: 5 waiting')
+    expect((await ui.findAll({ type: 'Text', text: /^waiting: / })).map(x => x.text)).toEqual(['waiting: R1 (person, unknown)', 'waiting: R2 (person, unknown)', 'waiting: R3 (person, unknown)'])
+    expect((await ui.find({ type: 'Text', text: /more waiting$/ }))?.text).toBe('and 2 more waiting')
+    expect((await ui.findAll({ type: 'Button', text: 'Reject' })).length).toBe(3)
+    expect((await ui.findAll({ type: 'Input', key: 'admit' })).length).toBe(1)
+    await ui.unmount()
+  })
+
+  // The engine draws a Pane's first 100,000 characters only: 300 guest lines
+  // of 2,000 characters each would leave the terminal's newest ones undrawn.
+  test(`budget (${surface}): 300 long chat lines: the newest drawn, the older counted on one line`, async ($, on) => {
+    const events = Array.from({ length: 300 }, (_, i) => chat(i + 1, i + 1, ANA, 'Ana', `${i + 1} ${'x'.repeat(1990)}`))
+    const w = world(on, { events })
+    await shared($, w)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    expect(t.some(x => x.startsWith('Ana: 300 x'))).toBe(true)
+    expect(t.some(x => x.startsWith('Ana: 1 x'))).toBe(false)
+    const older = t.find(x => /^\d+ older items are not drawn here$/.test(x))
+    expect(older).toBeDefined()
+    expect(t.join('').length).toBeLessThan(100_000)
+    // Each drawn guest line still has its `to Claude`.
+    expect((await ui.findAll({ type: 'Button', text: 'to Claude' })).length).toBe(300 - Number(older!.split(' ')[0]))
+    await ui.unmount()
+  })
+
+  // An inline pane on an 80-column terminal gets 6 body rows at 24 rows and
+  // 11 at 40 (a real terminal, measured): what is pinned must not take them all.
+  for (const rows of [6, 40]) {
+    test(`short (${surface}, ${rows} rows): three requests and three notices; ${surface === 'terminal' && rows < 16 ? 'the requests first, unbordered, one in full; each notice one row' : 'drawn in full'}`, async ($, on) => {
+      const peers = ['01', '02', '03'].map(x => x.repeat(32))
+      const exposure = [
+        { code: 'shared', text: 'sharing this session: anyone you admit can read this conversation from this point on', ts: 1 },
+        { code: 'ports', text: 'guests can reach your local ports 3000 and 5173 as if they were on this machine', ts: 2 },
+        { code: 'code_commits', text: 'guests can copy the commits your checkout is on, with their history, each time they ask', ts: 3 },
+      ]
+      const w = world(on, { shareState: { ...HOSTING, exposure, requests: peers.map((p, i) => ({ ...requestOf(p, `R${i + 1}`), ports: [3000] })) } })
+      await shared($, w)
+      const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, scroll: { offset: 0, bodyRows: rows } } })
+      const short = surface === 'terminal' && rows < 16
+      const t = await texts(ui)
+      const title = t.indexOf('Join requests: 3 waiting')
+      const firstNotice = t.findIndex(x => x.startsWith('! '))
+      expect(title >= 0 && firstNotice >= 0).toBe(true)
+      expect(title < firstNotice).toBe(short)
+      // Every notice is still drawn, word for word; a short pane gives each one row.
+      for (const x of exposure) {
+        const el = await ui.find({ type: 'Text', text: `! ${x.text}` })
+        expect(el?.text).toBe(`! ${x.text}`)
+        expect(el?.props.wrap).toBe(short ? 'truncate-end' : undefined)
+      }
+      // What admitting gives is a consent sentence: never cut short, in any pane.
+      const gives = await ui.find({ type: 'Text', text: /^admitting also gives/ })
+      expect(gives?.text).toBe('admitting also gives them your port 3000')
+      expect(gives?.props.wrap).toBe(undefined)
+      expect(t.includes('2 guests · tool results not shared')).toBe(!short)
+      let bordered = false
+      walk(await ui.drawn(), x => {
+        if (x.type === 'Box' && x.props?.borderStyle) bordered = true
+      })
+      expect(bordered).toBe(!short)
+      expect((await ui.find({ type: 'Text', text: /^Join requests/ }))?.props.inverse).toBe(short ? true : undefined)
+      expect((await ui.findAll({ type: 'Button', text: 'Reject' })).length).toBe(short ? 1 : 3)
+      expect((await ui.find({ type: 'Text', text: /more waiting$/ }))?.text).toBe(short ? 'and 2 more waiting' : undefined)
+      // The pairing-code Input, the tabs and the chat Input are all still there.
+      expect((await ui.findAll({ type: 'Input', key: 'admit' })).length).toBe(1)
+      expect((await ui.findAll({ type: 'Input', key: 'say' })).length).toBe(1)
+      expect((await ui.findAll({ type: 'Button', key: 'tab:room' })).length).toBe(1)
+      await ui.unmount()
+    })
+  }
+
+  test(`details (${surface}): binary cut in the middle, the identity line right after it, in Room`, async ($, on) => {
+    const w = world(on, { shareState: { ...HOSTING, identity_name: 'hana' } })
+    await shared($, w)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /^binary / })).toBe(undefined)
+    await ui.unmount()
+    ui = await roomTab($, surface)
+    const t = await texts(ui)
+    expect(t[t.indexOf('Details') + 1]).toBe('binary /opt/coroh')
+    expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe('identity hana')
+    expect((await ui.find({ type: 'Text', text: /^binary / }))?.props).toMatchObject({ dimColor: true, wrap: 'truncate-middle' })
+    await ui.unmount()
+  })
+
+  test(`summary (${surface}): counts and fixed words only, never a name or the ticket`, async ($, on) => {
+    const w = world(on, { shareState: { ...HOSTING_CODE, code: { ...CODE_STATE, grant: { commits: true, uncommitted: false } } } })
+    await codeShared($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const line = (await texts(ui))[1] ?? ''
+    expect(line).toBe('2 guests · tool results not shared · Code: commits')
+    expect((await ui.find({ type: 'Text', text: line }))?.props.dimColor).toBe(true)
+    await ui.unmount()
+    for (const x of ['MARKER', TICKET, 'Ana', 'Hana', 'Bo']) expect(line.includes(x)).toBe(false)
+  })
+
+  test(`notice (${surface}): a first press's notice is drawn above the tabs, not dim; the second press still shares`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE })
+    await codeShared($, w)
+    let ui = await roomTab($, surface)
+    await ui.press({ key: 'code-commits' })
+    ui = await redraw($, ui, surface)
+    const notice = w.room().notice as string
+    const el = await ui.find({ type: 'Text', text: notice })
+    expect(el?.text).toBe(notice)
+    expect(el?.props.dimColor).toBe(undefined)
+    const r = await regions(ui)
+    expect(r.indexOf('attention')).toBeLessThan(r.indexOf('tabs'))
+    let inAttention = false
+    const root = (await ui.drawn()) as El
+    walk((root.children ?? [])[r.indexOf('attention')], x => {
+      if (x.type === 'Text' && shownText(x) === notice) inAttention = true
+    })
+    expect(inAttention).toBe(true)
+    await read(w)
+    await ui.press({ key: 'code-commits' })
+    await ui.unmount()
+    expect(grants(w)).toEqual([{ commits: true, grant_key: SHARE_KEY }])
+  })
+
+  // The kit has no ui.scroll beneath the plugins: every $.ui.scroll the mod
+  // makes rejects here ("no implementation"), so what this checks is that a
+  // failed move breaks no press. Where it lands is checked on a real terminal
+  // by crates/coroh-cli/tests/e2e_*.rs.
+  test(`scroll (${surface}): a $.ui.scroll that fails breaks no send and no tab press`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    await ui.input({ key: 'say', text: 'hi' })
+    await ui.press({ key: 'tab:room' })
+    ui = await redraw($, ui, surface)
+    expect((await texts(ui)).includes('People')).toBe(true)
+    await ui.unmount()
+    expect(w.posts('/v1/say')).toEqual([{ text: 'hi' }])
+  })
+}
+
+test('a new join request raises one fixed toast and opens the pane again; a list it already held raises none', async ($, on) => {
+  const MARK = 'MARKER-REQ-NAME-7'
+  const NEW = '0f'.repeat(32)
+  const w = world(on, {
+    events: [
+      // The held list again (the share's state already has Bo): nothing.
+      { n: 1, t: 'requests', requests: [requestOf(BO, 'Bo')] },
+      { n: 2, t: 'requests', requests: [requestOf(BO, 'Bo'), requestOf(NEW, MARK)] },
+      { n: 3, t: 'requests', requests: [requestOf(BO, 'Bo'), requestOf(NEW, MARK)] },
+      // One leaves: nothing.
+      { n: 4, t: 'requests', requests: [requestOf(NEW, MARK)] },
+    ],
+  })
+  await shared($, w)
+  await w.clock.settle()
+  expect(w.room().requests.map((r: any) => r.peer)).toEqual([NEW])
+  expect(w.toasts).toEqual([REQUEST_TOAST])
+  expect(REQUEST_TOAST).toBe('coroh: someone is asking to join. Their request is in the coroh pane.')
+  // The share's own open, then the one the new request made (no focus asked).
+  expect(w.opens).toEqual([
+    { id: 'coroh', title: 'coroh' },
+    { id: 'coroh', title: 'coroh' },
+  ])
+  for (const t of w.toasts) expect(t.includes(MARK) || t.includes(NEW)).toBe(false)
+  for (const a of w.answers) expect(a.includes(MARK)).toBe(false)
+})
+
+test('no toast for the requests a room already holds when it opens', async ($, on) => {
+  const w = world(on, { events: [{ n: 1, t: 'requests', requests: [requestOf(BO, 'Bo')] }] })
+  await shared($, w)
+  await w.clock.settle()
+  expect(w.toasts).toEqual([])
+  expect(w.opens.length).toBe(1)
+})
+
+const exactlyText = (text: string) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)

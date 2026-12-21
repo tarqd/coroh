@@ -337,6 +337,16 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 } as const
 
+/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: 'tab:room' })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: 'tab:room' })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+
 const joinEvents = () => [
   { n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST },
   { n: 2, t: 'presence', members: STATE.joined().members },
@@ -706,11 +716,11 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): where the session works, the shell note, and Copy cd command`, async ($, on) => {
     const t = world($, on)
     await joined($, t)
-    const before = await $.ui.mount({ ...PANE, surface })
+    const before = await roomTab($, surface)
     expect(await before.findAll({ type: 'Text', text: 'This session works in' })).toEqual([])
     await before.unmount()
     await t.run('worktree')
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.findAll({ type: 'Text', text: `This session works in ${COPY} on branch ${BRANCH}.` })).length).toBe(1)
     expect((await ui.findAll({ type: 'Text', text: 'Your own shell (! commands) and the Changes panel may still be in the old folder:' })).length).toBe(1)
     expect((await ui.findAll({ type: 'Text', text: `cd '${COPY}'` })).length).toBe(1)
@@ -784,7 +794,7 @@ test('quit inside a clean copy: status reads clean (no dialog), release removes 
   expect(t.engineRelease).toEqual([])
   // The record no longer holds the move, so the pane stops naming it.
   expect(t.workspace()).toEqual({ session: 'sess-1', repoRoot: ROOT })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   expect(await ui.findAll({ type: 'Text', text: 'This session works in' })).toEqual([])
   await ui.unmount()
 })
@@ -1063,7 +1073,7 @@ for (const surface of SURFACES) {
   test(`room end (${surface}): the session stays in the copy, and the pane says so and how to go back`, async ($, on) => {
     const t = world($, on)
     await moved($, t)
-    const ui0 = await $.ui.mount({ ...PANE, surface })
+    const ui0 = await roomTab($, surface)
     expect((await ui0.findAll({ type: 'Text', text: LEAVE_HINT })).length).toBe(1)
     expect(await ui0.findAll({ type: 'Text', text: STAYS })).toEqual([])
     await ui0.unmount()
@@ -1077,7 +1087,7 @@ for (const surface of SURFACES) {
     expect(t.cwd).toBe(COPY)
     expect(runsOf(t, 'release')).toEqual([])
     expect(t.workspace()?.moved?.path).toBe(COPY)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.findAll({ type: 'Text', text: STAYS })).length).toBe(1)
     expect((await ui.findAll({ type: 'Text', text: `This session works in ${COPY} on branch ${BRANCH}.` })).length).toBe(1)
     expect((await ui.findAll({ type: 'Text', text: LEAVE_HINT })).length).toBe(1)
@@ -1256,7 +1266,7 @@ for (const mode of ['throw', 'deny'] as const) {
     expect(t.workspace()?.moved?.path).toBe(COPY)
     expect(t.runs.length).toBe(runs)
     // The pane still names the worktree.
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const ui = await roomTab($, 'terminal')
     expect((await ui.findAll({ type: 'Text', text: `This session works in ${COPY} on branch ${BRANCH}.` })).length).toBe(1)
     await ui.unmount()
   })
@@ -1298,7 +1308,7 @@ test('Copy cd command where the surface could not copy: CD_NOT_COPIED in the pan
   await joined($, t)
   await t.run('worktree')
   t.copyOk = false
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await roomTab($, 'desktop')
   await ui.press({ key: 'copy-cd' })
   await ui.unmount()
   expect(t.copies).toEqual([`cd '${COPY}'`])

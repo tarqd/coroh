@@ -99,6 +99,28 @@ host's Claude Code                         guest's Claude Code
   transcript rows into wire rows (host), and the guest's tools (guest). It
   is only an HTTP client of its own local daemon; nothing it does is on the
   wire.
+- The **pane** has fixed regions: a header (the room's state, the primary
+  buttons, a summary built from fixed words and numbers), an attention
+  block (exposure lines, the last notice, the host's join-requests box with
+  the pairing-code input, a guest's pairing code or end sentence), two tabs,
+  `Chat` (the transcript and chat) and `Room` (people, the switches, Code,
+  Ports, the worktree or copy, the invite, the binary and identity), and the
+  chat input. The tab is the person's own choice, changed only by their
+  press; both tabs are always Buttons (the shown one's label marked), so
+  a press never removes the control that holds the focus; the tab keys
+  (`tab:chat`, `tab:room`) and the tool-output toggle
+  (`tl-results`) write that choice alone, call no daemon route, and share no
+  prefix with a consent key. On the terminal everything but the body stays
+  put around its one scroll Box, which the mod moves to its end (on open,
+  the guest's first rows, the person's own sent line, the `Chat` press) or
+  start (`Room`), never from a render hook; elsewhere the whole tree
+  scrolls, so the chat input comes before the tabs and the transcript is
+  drawn newest first. A new join request raises a toast of fixed words (no
+  name) and opens the pane again without taking the focus. The host's
+  pairing-code input stays drawn while hosting (inside the box while a
+  request waits): on the terminal, when the input that holds the keys is no
+  longer drawn the focus moves on to the chat input, so the host's next
+  typed prompt went to the guests (seen in e2e_guest.rs).
 - The **daemon** runs detached (a mod reload doesn't end the room), owns the
   iroh endpoint and the [`Room`](crates/coroh-room/src/lib.rs) state
   machine (host) or the guest's connection and row store (guest), and
@@ -780,7 +802,23 @@ no protocol change and no change on the host:
   consent is shown again.
 - Peer text is untrusted everywhere it is shown: the room sanitizes names
   and lines, the CLI strips control characters before printing, guests
-  verify every signed line, and the pane is never sent to a model.
+  verify every signed line, and the pane is never sent to a model. The
+  pane draws peer text with Box, Text and Code only, never with a
+  Markdown, Link or image element: those can open a link on a click or
+  fetch what the text names, so a host's reply is read by the mod's own
+  small markdown reader (`plugin/coroh/hooks/rich.ts`), its links and
+  images shown as text, and a code block's Code element gets its source
+  and an allow-listed language, never a path. Nothing in a reply is
+  coloured (the speaker lines are bold in a fixed colour), and how much the
+  peer can make the pane draw is bounded: the engine refuses a Pane of more
+  than 20,000 elements (and draws only its first 100,000 characters), so
+  each reply makes at most 150 (the rest of it one plain Text) and the
+  timeline at most 12,000 and 80,000 characters, newest first, the older
+  items counted on one line (`plugin/coroh/hooks/timeline.tsx`).
+  Not verified: the desktop app. The pane's layout, tabs, formatted
+  replies, and the toast and reopen on a join request were checked through
+  the test kit's tree for the desktop surface and on a real terminal only;
+  where focus lands after a tab press is unverified on both.
 - **The daemon socket: same-uid socket trust plus the token.** Its
   directory is 0700 (checked with `lstat`: a real directory, ours, mode
   exactly 0700), the socket and info file are 0600, and the daemon drops

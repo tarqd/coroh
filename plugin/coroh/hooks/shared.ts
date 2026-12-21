@@ -5,7 +5,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohGuestCodeView, CorohLink, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
+import type { CorohChatLine, CorohGuestCodeView, CorohLink, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
 
 export type $T = EngineInterface
 
@@ -16,6 +16,9 @@ const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine
 const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-1' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
 const workspace = atom({ plugin: 'coroh', key: 'workspace' } as const, null as CorohWorkspace | null, { shape: 'workspace-1' })
+/** The default of the person's own view choices (`CorohPaneUi`). */
+export const PANE_UI: CorohPaneUi = { tab: 'chat', results: 'compact' }
+const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-1' })
 
 // Every read and write of them goes through these (the validator reads a
 // state reference only in the file that makes it). A read while a render
@@ -54,9 +57,35 @@ export function getWorkspace($: $T) {
 export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorkspace | null) {
   return update($, workspace, fn)
 }
+/** The person's own view choices as fixed enums, whatever was stored. */
+function paneUi(v: Partial<CorohPaneUi> | null | undefined): CorohPaneUi {
+  return { tab: v?.tab === 'room' ? 'room' : 'chat', results: v?.results === 'full' ? 'full' : 'compact' }
+}
+export async function getPaneUi($: $T): Promise<CorohPaneUi> {
+  return paneUi(await read($, pane))
+}
+export function setPaneUi($: $T, fn: (v: CorohPaneUi) => CorohPaneUi) {
+  return update($, pane, v => paneUi(fn(paneUi(v))))
+}
 
 /** The pane's id. */
 export const PANE = 'coroh'
+
+/**
+ * Moves the pane's scroll Box to its first or last row, on the terminal only
+ * (the one surface that keeps the Box; elsewhere the transcript is drawn
+ * newest first and the whole tree scrolls). `surface`: the one a press or an
+ * input came from; absent, the session's own surfaces decide. A refusal or a
+ * failure changes nothing. Never called from a render hook.
+ */
+export async function scrollPane($: $T, to: 'start' | 'end', surface?: string): Promise<void> {
+  try {
+    const terminal = surface !== undefined ? surface === 'terminal' : (await $.session.surfaces()).includes('terminal')
+    if (terminal) await $.ui.scroll({ in: PANE, to })
+  } catch {
+    // Nothing to move, or no pane to move it in.
+  }
+}
 /**
  * What a guest's own daemon may say about a refused join (`ended.code`): a
  * closed set; any other value is `other`.

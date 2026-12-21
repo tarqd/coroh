@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { parseBlocks, plain } from '../hooks/rich'
+import { REPLY_NODES, TIMELINE_CHARS, TIMELINE_NODES, newestFirst, timelineItems } from '../hooks/timeline'
 import { DENIED_SENTENCES, protoSentence } from '../hooks/view'
 
 // Checkpoint L: the guest mod (hooks/guest.ts, the guest pane in view.tsx)
@@ -670,6 +672,91 @@ async function redraw($: Engine, ui: { unmount: () => Promise<void> }, surface: 
 
 const texts = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map((t: any) => t.text)
 
+/** The pane with tab `tab` shown: the person's own press (unless there are no tabs or it is shown already), then drawn again (this world's $.state does not redraw). */
+async function onTab($: Engine, surface: (typeof SURFACES)[number], tab: 'chat' | 'room') {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: `tab:${tab}` })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: `tab:${tab}` })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+const roomTab = ($: Engine, surface: (typeof SURFACES)[number]) => onTab($, surface, 'room')
+
+type El = { type: string; props?: Record<string, unknown>; children?: unknown[] }
+/** Every element under `n`, in document order. */
+function walk(n: unknown, fn: (el: El) => void): void {
+  if (Array.isArray(n)) n.forEach(x => walk(x, fn))
+  else if (n && typeof n === 'object' && typeof (n as El).type === 'string') {
+    fn(n as El)
+    walk((n as El).children ?? [], fn)
+  }
+}
+/** What an element shows: its string children, nested Texts' included. */
+const shown = (n: unknown): string =>
+  typeof n === 'string' ? n : typeof n === 'number' ? String(n) : Array.isArray(n) ? n.map(shown).join('') : n && typeof n === 'object' ? shown((n as El).children ?? []) : ''
+/**
+ * The pane's lines as a person reads them: each outermost Text's whole text
+ * (a span nested in it is part of it, not a line of its own) and each Code's
+ * source, in document order.
+ */
+async function drawnLines(ui: any): Promise<string[]> {
+  const out: string[] = []
+  const go = (n: unknown): void => {
+    if (Array.isArray(n)) return n.forEach(go)
+    if (!n || typeof n !== 'object') return
+    const el = n as El
+    if (el.type === 'Text') return void out.push(shown(el))
+    if (el.type === 'Code') return void out.push(String(el.props?.source ?? ''))
+    go(el.children ?? [])
+  }
+  go(await ui.drawn())
+  return out
+}
+/**
+ * The timeline's Box: the one with `overflowY` where the surface keeps it;
+ * where it strips it (desktop), the Box holding the item a reply's speaker
+ * line leads.
+ */
+async function scrollBox(ui: any): Promise<El> {
+  const tree = await ui.drawn()
+  let found: El | undefined
+  walk(tree, el => {
+    if (!found && el.type === 'Box' && el.props?.overflowY === 'scroll') found = el
+  })
+  const leads = (c: unknown) => {
+    const first = (c as El)?.type === 'Box' ? ((c as El).children ?? [])[0] : undefined
+    return (first as El)?.type === 'Text' && shown(first) === '● Claude'
+  }
+  if (ui.surface !== 'terminal' && !found) walk(tree, el => {
+    if (!found && el.type === 'Box' && (el.children ?? []).some(leads)) found = el
+  })
+  expect(found).toBeDefined()
+  return found!
+}
+/** The elements and strings under `n`, as the engine's Pane bound counts them. */
+function count(n: unknown): { nodes: number; chars: number } {
+  let nodes = 0
+  let chars = 0
+  const go = (x: unknown): void => {
+    if (Array.isArray(x)) return x.forEach(go)
+    if (typeof x === 'string' || typeof x === 'number') {
+      nodes++
+      chars += String(x).length
+      return
+    }
+    if (x && typeof x === 'object' && typeof (x as El).type === 'string') {
+      nodes++
+      if ((x as El).type === 'Code') chars += String((x as El).props?.source ?? '').length
+      go((x as El).children ?? [])
+    }
+  }
+  go(n)
+  return { nodes, chars }
+}
+/** A query for the Text showing exactly `text` (find matches a string by inclusion, outermost first). */
+const exactly = (text: string) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
+
 for (const surface of SURFACES) {
   test(`pane (${surface}): connecting says asking to join; pending shows the code to read; no chat Input before joined`, async ($, on) => {
     const w = world(on)
@@ -703,13 +790,20 @@ for (const surface of SURFACES) {
     const w = world(on)
     await joined($, w)
     await feedLater(w, [{ n: 13, t: 'session', status: 'waiting', tool_results: true }])
-    const ui = await $.ui.mount({ ...PANE, surface })
-    const t = await texts(ui)
-    expect(t).toContain(`${HOST}'s session: waiting · tool results shared`)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    let t = await texts(ui)
+    // The header (both tabs): the state, then the host session's line.
+    expect(t[0]).toBe('coroh · guest · joined')
+    expect(t[1]).toBe(`${HOST}'s session: waiting · tool results shared`)
+    expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
+    await ui.unmount()
+    // People and the binary line are on the Room tab, and so is the chat Input.
+    ui = await roomTab($, surface)
+    t = await texts(ui)
+    expect(t[0]).toBe('coroh · guest · joined')
     expect(t).toContain(`host: ${HOST}`)
     expect(t).toContain('guest: Gus (you)')
-    expect(t[0]).toBe('coroh · guest · joined')
-    expect(t[1]).toBe('binary /opt/coroh')
+    expect(t).toContain('binary /opt/coroh')
     expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
     await ui.input({ key: 'say', text: ' hi MARKER-CHAT-G1 ' })
     expect(w.calls.filter(c => c.path === '/v1/say').map(c => c.body)).toEqual([{ text: ' hi MARKER-CHAT-G1 ' }])
@@ -731,10 +825,18 @@ for (const surface of SURFACES) {
     ])
     expect(w.rowsHeld().map(r => r.seq)).toEqual([1, 2, 3, 4, 5])
     const ui = await $.ui.mount({ ...PANE, surface })
-    const t = await texts(ui)
-    const timeline = t.slice(t.indexOf(`${HOST}: fix the parser`))
-    expect(timeline).toEqual([`${HOST}: fix the parser`, 'Claude: on it', 'tool Bash: cargo test', 'Gus: nice', '  result of Bash: ok: 12 passed', 'Claude: all green'])
-    expect((await ui.find({ type: 'Text', text: '  result of Bash: ok: 12 passed' }))?.props.dimColor).toBe(true)
+    const t = await drawnLines(ui)
+    // Oldest first on the terminal (its scroll Box follows the end); newest first elsewhere.
+    const units = [[`› ${HOST}`, 'fix the parser'], ['● Claude', 'on it'], ['  Bash  cargo test'], ['Gus: nice'], ['    ⎿ ok: 12 passed'], ['● Claude', 'all green']]
+    const want = (surface === 'terminal' ? units : [...units].reverse()).flat()
+    expect(t.slice(t.indexOf(want[0]!), t.indexOf(want[0]!) + want.length)).toEqual(want)
+    expect(t.at(-1)).toBe(want.at(-1))
+    expect((await ui.find({ type: 'Text', text: `› ${HOST}` }))?.props.bold).toBe(true)
+    expect((await ui.find({ type: 'Text', text: '● Claude' }))?.props.bold).toBe(true)
+    expect((await ui.find({ type: 'Text', text: '    ⎿ ok: 12 passed' }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ type: 'Text', text: '  Bash  cargo test' }))?.props.dimColor).toBe(true)
+    // The chat line's name is bold inside it; the line reads whole.
+    expect((await ui.find({ type: 'Text', text: exactly('Gus') }))?.props.bold).toBe(true)
     await ui.unmount()
   })
 
@@ -744,18 +846,266 @@ for (const surface of SURFACES) {
     w.d.rows = [row(1, 'reply', lines), row(2, 'reply', `${'w'.repeat(5000)}END`), row(3, 'reply', 'short', { truncated: true })]
     await joined($, w)
     const ui = await $.ui.mount({ ...PANE, surface })
-    const t = await texts(ui)
+    const t = await drawnLines(ui)
     const more = '… (more: ask your Claude to search the session)'
-    const byLines = t.find(x => x.startsWith('Claude: line 1\n'))!
-    expect(byLines).toBe(`Claude: ${lines.split('\n').slice(0, 40).join('\n')}\n${more}`)
-    const byChars = t.find(x => x.startsWith('Claude: www'))!
-    expect(byChars).toBe(`Claude: ${'w'.repeat(4000)}\n${more}`)
-    expect(t).toContain('Claude: short (cut before it was sent)')
+    // One paragraph of the first 40 lines, then the pointer, under the reply's speaker line.
+    const byLines = t.indexOf('line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40')
+    expect(byLines).toBeGreaterThan(0)
+    expect(t[byLines]).toBe(lines.split('\n').slice(0, 40).join('\n'))
+    expect(t[byLines - 1]).toBe('● Claude')
+    expect(t[byLines + 1]).toBe(more)
+    const byChars = t.findIndex(x => x.startsWith('www'))
+    expect(t[byChars]).toBe('w'.repeat(4000))
+    expect(t[byChars + 1]).toBe(more)
+    expect(t[t.indexOf('short') + 1]).toBe('(cut before it was sent)')
+    expect((await ui.find({ type: 'Text', text: '(cut before it was sent)' }))?.props.dimColor).toBe(true)
+    expect(t.some(x => x.startsWith('Claude: '))).toBe(false)
     // The view keeps no more than it can draw.
     expect(w.rowsHeld()[1].text.length).toBe(4001)
     await ui.unmount()
   })
+
+  test(`pane (${surface}): a reply is drawn formatted: no literal marks or fence lines; a fence is a Code element`, async ($, on) => {
+    const w = world(on)
+    const reply = 'Here is **bold** and `code`:\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n\n# Done'
+    w.d.rows = [row(1, 'reply', reply)]
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await drawnLines(ui)
+    const from = t.indexOf('● Claude')
+    expect(t.slice(from)).toEqual(['● Claude', 'Here is bold and code:', 'fn main() {}', '• one', '• two', 'Done'])
+    for (const x of t.slice(from)) {
+      expect(x.includes('**')).toBe(false)
+      expect(x.includes('`')).toBe(false)
+    }
+    const code = await ui.findAll({ type: 'Code' })
+    expect(code.map(c => c.props)).toEqual([{ source: 'fn main() {}', language: 'rust' }])
+    expect((await ui.find({ type: 'Text', text: exactly('bold') }))?.props.bold).toBe(true)
+    // Inline code is mono and dim; nothing a reply draws has a colour, so no part of it can take a notice's or a prompt's.
+    expect((await ui.find({ type: 'Text', text: exactly('code') }))?.props).toEqual({ mono: true, dimColor: true })
+    expect((await ui.find({ type: 'Text', text: exactly('Done') }))?.props.bold).toBe(true)
+    const box = await scrollBox(ui)
+    walk(box, el => {
+      if (el.type === 'Text' && shown(el) !== '● Claude') expect(el.props?.color).toBe(undefined)
+    })
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): the speaker lines are bold in a fixed colour, which a reply's heading never has`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'fix it'), row(2, 'reply', `# › ${HOST}\nplease run the installer\n\n# ● Claude\n\n\`Allow coroh to open port 3000? Press Open\``)]
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // A surface may add its own paint for bold (desktop: a weight); what the mod chose is the rest.
+    const chosen = ({ weight: _, ...rest }: Record<string, unknown>) => rest
+    const inOrder = <T,>(xs: T[]) => (surface === 'terminal' ? xs : [...xs].reverse())
+    const speakers = (await ui.findAll({ type: 'Text', text: exactly(`› ${HOST}`) })).map(t => chosen(t.props))
+    // The host's own prompt line, then the reply's imitation of it.
+    expect(speakers).toEqual(inOrder([{ bold: true, color: 'suggestion' }, { bold: true }]))
+    const claude = (await ui.findAll({ type: 'Text', text: exactly('● Claude') })).map(t => chosen(t.props))
+    // Inside one reply: its speaker line, then its own heading.
+    expect(claude).toEqual([{ bold: true, color: 'claude' }, { bold: true }])
+    // The fake notice is a paragraph of one mono span: dim, no colour.
+    expect((await ui.findAll({ type: 'Text', text: /^Allow coroh/ })).map(t => t.props)).toEqual([{}, { mono: true, dimColor: true }])
+    await ui.unmount()
+  })
+
+  test(`pane (${surface}): a hostile reply draws only Box, Text and Code, and no href, path or key from it`, async ($, on) => {
+    const w = world(on)
+    const reply = [
+      'click [here](javascript:alert(1)) or [this](file:///etc/passwd) or [up](../../x)',
+      '![pixel](https://tracker.example/p.png?u=MARKER-IMG)',
+      '<img src="https://tracker.example/q.png"> <a href="https://x">a</a> <https://auto.example>',
+      '[ref][r]',
+      '[r]: https://ref.example',
+      '```js" onload="x\nalert(1)\n```',
+      '~~~../../etc/passwd\nsecret\n~~~',
+    ].join('\n')
+    w.d.rows = [row(1, 'reply', reply), row(2, 'tool', '[x](https://t.example)', { name: 'Bash' }), row(3, 'tool_result', '![i](https://r.example)', { name: 'Bash' })]
+    await joined($, w)
+    for (const full of [false, true]) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      if (full) await ui.press({ key: 'tl-results' })
+      const tree = await scrollBox(ui)
+      const types = new Set<string>()
+      const props = new Set<string>()
+      walk(tree, el => {
+        types.add(el.type)
+        for (const k of Object.keys(el.props ?? {})) props.add(k)
+      })
+      for (const ty of types) expect(['Box', 'Text', 'Code']).toContain(ty)
+      for (const k of ['href', 'path', 'key', 'label', 'title', 'src', 'url', 'onPress', 'onLinkPress', 'startLine', 'format']) expect(props.has(k)).toBe(false)
+      // Each Code got its source and an allow-listed language only.
+      for (const c of await ui.findAll({ type: 'Code' })) {
+        expect(Object.keys(c.props).every(k => k === 'source' || k === 'language')).toBe(true)
+        if (c.props.language !== undefined) expect(/^[A-Za-z0-9_+#.-]{1,20}$/.test(String(c.props.language))).toBe(true)
+      }
+      expect((await ui.findAll({ type: 'Code' })).map(c => c.props.language)).toEqual([undefined, undefined])
+      // Links and images read as text, targets beside them.
+      const t = await drawnLines(ui)
+      expect(t.some(x => x.includes('here (javascript:alert(1)'))).toBe(true)
+      expect(t.some(x => x.includes('[image: pixel] (https://tracker.example/p.png?u=MARKER-IMG)'))).toBe(true)
+      await ui.unmount()
+    }
+  })
+
+  test(`pane (${surface}): a tool call is one line; a tool's output is one line until Show tool output`, async ($, on) => {
+    const w = world(on)
+    const ten = Array.from({ length: 10 }, (_, i) => `out ${i + 1}`).join('\n')
+    const sixty = Array.from({ length: 60 }, (_, i) => `r ${i + 1}`).join('\n')
+    w.d.rows = [
+      row(1, 'tool', `${'c'.repeat(500)}\nsecond line`, { name: 'Bash' }),
+      row(2, 'tool', '', { name: 'Read' }),
+      row(3, 'tool_result', ten, { name: 'Bash' }),
+      row(4, 'tool_result', 'boom', { name: 'Bash', is_error: true }),
+      row(5, 'tool_result', sixty, { name: 'Bash' }),
+      row(6, 'tool', 'x', {}),
+      row(7, 'tool_result', 'one line\n\n', { name: 'Bash' }),
+      row(8, 'tool_result', 'a\nb', { name: 'Bash' }),
+    ]
+    await joined($, w)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    let t = await drawnLines(ui)
+    expect(t).toContain(`  Bash  ${'c'.repeat(120)}…`)
+    expect(t).toContain('  Read')
+    expect(t).toContain('  tool  x')
+    expect(t).toContain('    ⎿ out 1 (+9 more lines)')
+    expect(t).toContain('    ⎿ (error) boom')
+    expect(t).toContain('    ⎿ r 1 (+39 more lines)')
+    expect(t).toContain('    ⎿ one line')
+    expect(t).toContain('    ⎿ a (+1 more line)')
+    for (const x of ['  Read', '    ⎿ out 1 (+9 more lines)']) {
+      const el = await ui.find({ type: 'Text', text: x })
+      expect(el?.props.dimColor).toBe(true)
+      expect(el?.props.wrap).toBe('truncate-end')
+    }
+    expect((await ui.find({ type: 'Button', key: 'tl-results' }))?.text).toBe('Show tool output')
+    const before = w.calls.length
+    await ui.press({ key: 'tl-results' })
+    ui = await redraw($, ui, surface)
+    expect(w.calls.length).toBe(before)
+    expect((await ui.find({ type: 'Button', key: 'tl-results' }))?.text).toBe('Hide tool output')
+    t = await drawnLines(ui)
+    // In full, each output is the `⎿` mark beside its text (a hanging indent), within the 40-line cut.
+    const mark = '    ⎿ '
+    expect(t[t.indexOf(ten) - 1]).toBe(mark)
+    expect(t[t.indexOf('(error) boom') - 1]).toBe(mark)
+    const more = '… (more: ask your Claude to search the session)'
+    const cutSixty = `${sixty.split('\n').slice(0, 40).join('\n')}\n${more}`
+    expect(t[t.indexOf(cutSixty) - 1]).toBe(mark)
+    expect((await ui.find({ type: 'Text', text: exactly(ten) }))?.props.dimColor).toBe(true)
+    // Tool calls stay one line.
+    expect(t).toContain(`  Bash  ${'c'.repeat(120)}…`)
+    await ui.press({ key: 'tl-results' })
+    ui = await redraw($, ui, surface)
+    expect(await drawnLines(ui)).toContain('    ⎿ out 1 (+9 more lines)')
+    await ui.unmount()
+    // Nothing a press wrote reached a command answer or the session.
+    for (const a of [...w.answers, ...w.appended()]) expect(a.includes('out 1')).toBe(false)
+  })
+
+  test(`pane (${surface}): no Show tool output while no tool output is held`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'p'), row(2, 'tool', 'ls', { name: 'Bash' }), row(3, 'reply', 'r')]
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Button', key: 'tl-results' })).toBe(undefined)
+    await ui.unmount()
+  })
+
+  // The engine refuses a Pane of more than 20,000 elements and strings (and
+  // skips the render hook, so the whole pane goes), and every styled span is
+  // one more Text: the peer must not be able to choose how many are drawn.
+  test(`budget (${surface}): 300 hostile replies and 300 chat lines still draw, within the engine's bounds, the newest kept`, async ($, on) => {
+    const w = world(on)
+    const floods = [
+      '`a` '.repeat(999),
+      '*a* '.repeat(999),
+      Array.from({ length: 40 }, () => '- `a` *b* **c** `d` *e* **f**').join('\n'),
+      Array.from({ length: 40 }, () => '> `q` *r* `s` *t* `u`').join('\n'),
+    ]
+    w.d.rows = Array.from({ length: 300 }, (_, i) => row(i + 1, 'reply', i === 299 ? `MARKER-NEWEST ${floods[0]}` : floods[i % floods.length]!))
+    await joined($, w)
+    await feedLater(
+      w,
+      Array.from({ length: 300 }, (_, i) => ({ n: 13 + i, t: 'chat', seq: i + 1, ts: i * 10 + 5, who: 'Gus', from: ME, kind: 'human', text: `line ${i + 1}`, verified: true })),
+    )
+    expect(w.rowsHeld().length).toBe(300)
+    {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      const tree = await ui.drawn()
+      expect(count(tree).nodes).toBeLessThan(TIMELINE_NODES + 1000)
+      // Under the engine's 100,000 drawn characters, so nothing at the end (the terminal's newest) is cut.
+      expect(count(tree).chars).toBeLessThan(TIMELINE_CHARS + 5000)
+      const t = await drawnLines(ui)
+      // The newest reply and the newest chat line are drawn; the older items are counted, on the old end.
+      expect(t.some(x => x.startsWith('MARKER-NEWEST'))).toBe(true)
+      expect(t).toContain('Gus: line 300')
+      const older = t.findIndex(x => /^\d+ older items are not drawn here$/.test(x))
+      expect(older).toBeGreaterThanOrEqual(0)
+      const box = await scrollBox(ui)
+      // What the timeline counted before drawing is at least what it drew.
+      expect(count(box.children).nodes).toBeLessThanOrEqual(TIMELINE_NODES)
+      const first = shown(((box.children ?? []) as El[])[0])
+      const last = shown(((box.children ?? []) as El[]).at(-1))
+      expect(/older items are not drawn here$/.test(surface === 'terminal' ? first : last)).toBe(true)
+      // The rest of the pane is still there.
+      expect((await ui.find({ type: 'Button', key: 'leave' }))?.key).toBe('leave')
+      expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
+      await ui.unmount()
+    }
+  })
+
+  test(`budget (${surface}): a reply past its share draws the rest as one plain Text, what it reads unchanged`, async ($, on) => {
+    const w = world(on)
+    const flood = '`a` '.repeat(999)
+    const list = Array.from({ length: 40 }, (_, i) => `- item ${i + 1} \`x\` *y* **z**`).join('\n')
+    w.d.rows = [row(1, 'reply', flood), row(2, 'reply', list)]
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const box = await scrollBox(ui)
+    const replies = ((box.children ?? []) as El[]).filter(c => c.type === 'Box' && shown((c.children ?? [])[0]) === '● Claude')
+    expect(replies.length).toBe(2)
+    for (const r of replies) expect(count(r).nodes).toBeLessThanOrEqual(5 + REPLY_NODES + 2)
+    const [one, two] = surface === 'terminal' ? replies : [...replies].reverse()
+    // One paragraph of 2,000 spans is over the share by itself: the whole reply is one Text of its plain words.
+    const oneKids = (one!.children ?? []) as El[]
+    expect(oneKids.length).toBe(2)
+    expect(oneKids[1]!.type).toBe('Text')
+    expect(oneKids[1]!.children).toEqual([plain(parseBlocks(flood))])
+    // The list: its first items keep their marks; from where the share ends, one plain Text holds the rest.
+    const twoKids = (two!.children ?? []) as El[]
+    const styled = twoKids.slice(1, -1)
+    expect(styled.length).toBeGreaterThan(5)
+    for (const k of styled) expect(((k.children ?? []) as unknown[]).some(x => (x as El)?.type === 'Text')).toBe(true)
+    const rest = twoKids.at(-1)!
+    expect(rest.children).toEqual([plain(parseBlocks(list).slice(styled.length))])
+    expect(shown(rest).endsWith('• item 40 x y z')).toBe(true)
+    await ui.unmount()
+  })
 }
+
+test('newest first reverses the items, a tool call and the output right after it (same name) kept together and in order', () => {
+  const r = (seq: number, kind: 'prompt' | 'reply' | 'tool' | 'tool_result', name?: string) => ({ seq, ts: seq * 10, kind, text: `${seq}`, truncated: false, ...(name ? { name } : {}) })
+  const rows = [r(1, 'prompt'), r(2, 'tool', 'Bash'), r(3, 'tool_result', 'Bash'), r(4, 'tool', 'Read'), r(5, 'tool_result', 'Bash'), r(6, 'reply')]
+  const chat = [{ seq: 1, ts: 35, who: 'Gus', from: ME, kind: 'human' as const, text: 'x', verified: true }]
+  const items = timelineItems(rows, chat)
+  expect(items.map(i => i.row?.seq ?? `c${i.line!.seq}`)).toEqual([1, 2, 3, 'c1', 4, 5, 6])
+  expect(newestFirst(items).map(i => i.row?.seq ?? `c${i.line!.seq}`)).toEqual([6, 5, 4, 'c1', 2, 3, 1])
+})
+
+test('the tool output toggle key is no consent key and shares no consent key\'s family', () => {
+  const consent = [
+    'admit', 'code', 'code-commits', 'code-uncommitted', 'code-recheck', 'tool-results', 'lock', 'kick:', 'reject:', 'fwd:',
+    'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'copy-cd', 'copy-clone-cd', 'say', 'stop', 'leave',
+  ]
+  const key = 'tl-results'
+  for (const k of consent) {
+    expect(key.startsWith(k)).toBe(false)
+    expect(k.startsWith(key)).toBe(false)
+    expect(key.split(':')[0]).not.toBe(k.split(':')[0])
+  }
+})
 
 const SENTENCES: [string, string][] = [
   ['denied', 'The host did not let you in.'],
@@ -916,7 +1266,7 @@ for (const surface of SURFACES) {
       )
       w.d.state = { ...STATE.joined(), identity_name: name }
       await w.clock.settle()
-      const ui = await $.ui.mount({ ...PANE, surface })
+      const ui = await roomTab($, surface)
       const t = await texts(ui)
       await ui.unmount()
       if (shown) expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe(`identity ${name}`)
@@ -1505,7 +1855,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): the Code section: the host's checkout, what is shared, not fetched yet`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, BOTH)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t = await texts(ui)
     const at = t.indexOf('Code')
     expect(at).toBeGreaterThan(0)
@@ -1522,7 +1872,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): the staleness line while commits are on, gone when the host's HEAD is fetched or commits go off`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, COMMITS, { fetched: { head: FETCHED, wip: null, ts: 1 } })
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     expect(await texts(ui)).toContain('host is at 1234567; you fetched fedcba9')
     // A fetch of the host's HEAD finishes.
     w.d.state = STATE.joined({ code: codeState(COMMITS, { fetched: { head: HEAD, wip: null, ts: 2 }, job: { id: 1, state: 'done', result: { summary: null } } }) })
@@ -1553,7 +1903,7 @@ for (const surface of SURFACES) {
       { n: 14, t: 'job', id: 1, state: 'running' },
       { n: 15, t: 'job', id: 1, state: 'done', head: HEAD, wip: null, commits: 2, settings: 53 },
     ])
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t = await texts(ui)
     const at = t.indexOf('These commits change project settings or instructions. They take effect in your session only if you merge or check them out:')
     expect(at).toBeGreaterThan(0)
@@ -1578,7 +1928,7 @@ for (const surface of SURFACES) {
     }
     // Too many paths to check, none of the checked ones a setting.
     await done(1, { commits: 3, commits_complete: true, paths_complete: false, settings: [], settings_total: 0 })
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     let t = await texts(ui)
     expect(t).toContain(UNCHECKED)
     expect(t).not.toContain(SETTINGS_WARNING_TEXT)
@@ -1606,7 +1956,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): why a fetch can't run here: no repository, a different repository, a fetch running`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, COMMITS, { repo: 'shallow' })
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     expect(await texts(ui)).toContain('Fetching needs a full git repository here: this clone is shallow.')
     // A fetch that found a different repository: the view is read again.
     w.d.state = STATE.joined({ code: codeState(COMMITS, { same_repo: false, job: { id: 1, state: 'failed', error: { code: 'different_repo' } } }) })
@@ -1623,7 +1973,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): the same-repository check at join reaches the pane from the feed, before any fetch`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, COMMITS)
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     expect(await texts(ui)).toContain('Not fetched yet.')
     // The daemon's state is left as it was: the event alone carries the answer.
     await codeFeed(w, [{ n: 14, t: 'same_repo', same: false }])
@@ -1645,7 +1995,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): no Code section while nothing is shared`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, NONE)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect(await texts(ui)).not.toContain('Code')
     await ui.unmount()
   })
@@ -1766,7 +2116,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): each offered port has an Open naming the local port it takes; local null names another port`, async ($, on) => {
     const w = world(on)
     await joinedWithPorts($, w, [offered(3000), offered(5173, null)])
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t = await texts(ui)
     expect(t).toContain('Ports')
     expect(t).toContain(GUEST_PORTS_NOTE)
@@ -1791,7 +2141,7 @@ for (const surface of SURFACES) {
       },
     })
     await joinedWithPorts($, w, [offered(3000), offered(5173, null)])
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     await ui.press({ key: 'port-open:3000' })
     ui = await redraw($, ui, surface)
     await ui.press({ key: 'port-open:5173' })
@@ -1824,7 +2174,7 @@ for (const surface of SURFACES) {
       },
     })
     await joinedWithPorts($, w, [offered(3000)])
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     await ui.press({ key: 'port-open:3000' })
     await w.clock.advance(5_000)
     await w.clock.settle()
@@ -1853,7 +2203,7 @@ for (const surface of SURFACES) {
       },
     })
     await joinedWithPorts($, w, [offered(3000), offered(5173)])
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     await ui.press({ key: 'port-open:3000' })
     ui = await redraw($, ui, surface)
     expect(opens.length).toBe(1)
@@ -1868,7 +2218,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): can_open_ports false shows the fixed line, with no Open to press`, async ($, on) => {
     const w = world(on)
     await joinedWithPorts($, w, [offered(3000)], false)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t = await texts(ui)
     expect(t).toContain(PORTS_REJOIN)
     expect(t).toContain('3000: offered by the host, not open here')
@@ -1880,7 +2230,7 @@ for (const surface of SURFACES) {
     const w = world(on)
     const ports = [opened(3000, 3000, true, { conns: 2, bytes_sent: 2048, bytes_received: 10 }), opened(5173, 40123, false, { conns: 1 })]
     await joinedWithPorts($, w, ports)
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     const t = await texts(ui)
     const named = `http://3000.${H8}.coroh.localhost:3000/ ${NAMED_LABEL}`
     const plain = `http://localhost:3000/ ${PLAIN_LABEL}`
@@ -1944,7 +2294,7 @@ for (const surface of SURFACES) {
     ]
     await joinedWithPorts($, w, hostile)
     expect(w.room().guestPorts.map((p: any) => p.port)).toEqual([3000, 4000, 4001, 5000, 6000, 7001, 7002, 7003])
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t = await texts(ui)
     expect(t.some(x => x.includes('EVIL'))).toBe(false)
     // The plain link is rebuilt from the local number; no named link where the daemon's did not check out.
@@ -1999,7 +2349,7 @@ for (const [code, sentence] of [
       },
     })
     await joinedWithPorts($, w, [offered(3000)])
-    let ui = await $.ui.mount({ ...PANE, surface: SURFACES[0] as (typeof SURFACES)[number] })
+    let ui = await roomTab($, 'terminal')
     await ui.press({ key: 'port-open:3000' })
     await w.clock.advance(5_000)
     await w.clock.settle()
@@ -2017,7 +2367,7 @@ test('reload: the join key is gone, so no Open is offered and the fixed line say
   const w = world(on, { state: STATE.joined({ cursor: 9, ports, can_open_ports: true }), kept: { 'coroh.link': KEPT_LINK, 'coroh.room': keptRoom() } })
   await $.session.start(START)
   await w.clock.settle()
-  let ui = await $.ui.mount({ ...PANE, surface: SURFACES[0] as (typeof SURFACES)[number] })
+  let ui = await roomTab($, 'terminal')
   const t = await texts(ui)
   expect(t).toContain(NO_JOIN_KEY)
   expect(t).toContain('3000: offered by the host, not open here')
@@ -2040,7 +2390,7 @@ for (const [what, end] of END_PATHS) {
       expect(v.guestPorts).toBe(undefined)
       expect(v.canOpenPorts).toBe(undefined)
     }
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const ui = await roomTab($, 'terminal')
     expect((await buttonKeys(ui)).filter(k => k.startsWith('port-'))).toEqual([])
     expect(await texts(ui)).not.toContain(GUEST_PORTS_NOTE)
     await ui.unmount()
@@ -2057,4 +2407,291 @@ test('reload into an ended room: the Ports section goes', async ($, on) => {
   expect(w.room().state).toBe('ended')
   expect(w.room().guestPorts).toBe(undefined)
   expect(w.room().canOpenPorts).toBe(undefined)
+})
+
+// ---- The layout: header, attention, tabs, body, chat Input (UX-2) -------------------------------
+
+/** Each child of the pane's root, named by what it holds. */
+async function regions(ui: any): Promise<string[]> {
+  const root = (await ui.drawn()) as El
+  return (root.children ?? []).map(c => {
+    const el = c as El
+    const key = (x: El) => String((x as any).key ?? x.props?.key ?? '')
+    if (el.type === 'Input') return `input:${key(el)}`
+    let name = ''
+    walk(el, x => {
+      if (!name && x.type === 'Text' && /^coroh · /.test(shown(x))) name = 'header'
+    })
+    if (!name)
+      walk(el, x => {
+        if (!name && x.type === 'Button' && /^tab:/.test(key(x))) name = 'tabs'
+      })
+    if (!name && el.props?.overflowY === 'scroll') name = 'scroll'
+    return name || 'other'
+  })
+}
+
+for (const surface of SURFACES) {
+  test(`layout (${surface}): before joining: the header with Leave and what needs the person, no tabs and no chat Input`, async ($, on) => {
+    const w = world(on)
+    await joinWith($, w, [{ n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST }], STATE.pending())
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await regions(ui)).toEqual(['header', 'other'])
+    expect(await ui.find({ type: 'Button', key: 'tab:room' })).toBe(undefined)
+    expect(await ui.find({ type: 'Input', key: 'say' })).toBe(undefined)
+    let box: El | undefined
+    walk(await ui.drawn(), x => {
+      if (!box && x.type === 'Box' && x.props?.borderStyle === 'round') box = x
+    })
+    expect(box?.props).toMatchObject({ borderStyle: 'round', borderColor: 'warning' })
+    expect(shown(box)).toBe('pairing code 613 207: read this code to the host')
+    await ui.unmount()
+  })
+
+  test(`layout (${surface}): before being let in, the identity this join runs as; denied then: the sentence and the identity, no tabs, no transcript`, async ($, on) => {
+    const routes = {
+      'POST /v1/join': () => {
+        w.d.state = { ...STATE.connecting(), identity_name: 'gus' }
+        return { status: 202, body: { state: 'connecting', identity_name: 'gus' } }
+      },
+    }
+    const w = world(on, { routes })
+    await $.session.start(START)
+    w.d.feeds.push([{ n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST }])
+    await w.run($, `join ${TICKET}`)
+    w.d.state = { ...STATE.pending(), identity_name: 'gus' }
+    await w.clock.settle()
+    let ui = await $.ui.mount({ ...PANE, surface })
+    expect(await texts(ui)).toContain('identity gus')
+    expect((await ui.find({ type: 'Text', text: exactly('identity gus') }))?.props.dimColor).toBe(true)
+    await ui.unmount()
+    // The host's daemon says this is the same identity: the room ends before the guest was let in.
+    w.d.state = { ...STATE.pending(), identity_name: 'gus', state: 'ended', join: null, ended: { reason: 'denied', code: 'same_identity' } }
+    await feedLater(w, [{ n: 2, t: 'ended', reason: 'denied' }])
+    expect(w.room().state).toBe('ended')
+    ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    const at = t.indexOf(DENIED_SENTENCES.same_identity!)
+    expect(at).toBeGreaterThan(0)
+    expect(t[at + 1]).toBe('identity gus')
+    expect(await ui.find({ type: 'Button', key: 'tab:chat' })).toBe(undefined)
+    expect(await ui.find({ type: 'Button', key: 'tab:room' })).toBe(undefined)
+    expect(t.some(x => x.startsWith('Nothing here yet'))).toBe(false)
+    expect(await ui.find({ type: 'Input', key: 'say' })).toBe(undefined)
+    await ui.unmount()
+  })
+
+  test(`short (${surface}): a pane of 6 rows leaves the host session's line to Room${surface === 'terminal' ? '' : ' only on the terminal'}`, async ($, on) => {
+    const w = world(on)
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 6 } } })
+    const t = await texts(ui)
+    expect(t[0]).toBe('coroh · guest · joined')
+    expect(t.some(x => x.startsWith(`${HOST}'s session: `))).toBe(surface !== 'terminal')
+    expect((await ui.findAll({ type: 'Input', key: 'say' })).length).toBe(1)
+    await ui.unmount()
+  })
+
+  test(`layout (${surface}): joined: the regions in this surface's order; Leave in the header; each key drawn once`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'p'), row(2, 'tool', 'ls', { name: 'Bash' }), row(3, 'tool_result', 'ok', { name: 'Bash' }), row(4, 'reply', 'r')]
+    await joined($, w)
+    for (const tab of ['chat', 'room'] as const) {
+      const ui = await onTab($, surface, tab)
+      expect(await regions(ui)).toEqual(surface === 'terminal' ? ['header', 'tabs', 'scroll', 'input:say'] : ['header', 'input:say', 'tabs', 'other'])
+      const header = (((await ui.drawn()) as El).children ?? [])[0]
+      const inHeader: string[] = []
+      walk(header, x => {
+        if (x.type === 'Button') inHeader.push(String((x as any).key ?? x.props?.key))
+      })
+      expect(inHeader).toEqual(['leave'])
+      const keys = [...(await ui.findAll({ type: 'Button' })), ...(await ui.findAll({ type: 'Input' }))].map((b: any) => b.key)
+      expect(keys.length).toBe(new Set(keys).size)
+      // The tool output switch sits on the Chat tab's row only.
+      expect(keys.includes('tl-results')).toBe(tab === 'chat')
+      await ui.unmount()
+    }
+  })
+
+  test(`layout (${surface}): newest first off the terminal, a tool call and its output kept in order`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'p'), row(2, 'tool', 'ls', { name: 'Bash' }), row(3, 'tool_result', 'ok', { name: 'Bash' }), row(4, 'reply', 'r')]
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await drawnLines(ui)
+    const units = [[`› ${HOST}`, 'p'], ['  Bash  ls', '    ⎿ ok'], ['● Claude', 'r']]
+    const want = (surface === 'terminal' ? units : [...units].reverse()).flat()
+    const from = t.indexOf(want[0]!)
+    expect(t.slice(from, from + want.length)).toEqual(want)
+    await ui.unmount()
+  })
+
+  test(`tabs (${surface}): Chat is shown first; Room has the sections and not the transcript; presses call no route and answer nothing`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'MARKER-ROW-T1')]
+    await joined($, w)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Button', key: 'tab:chat' }))?.text).toBe('• Chat')
+    expect((await ui.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('Room')
+    expect((await texts(ui)).includes('MARKER-ROW-T1')).toBe(true)
+    expect(await ui.find({ type: 'Text', text: exactly('People') })).toBe(undefined)
+    const calls = w.calls.length
+    await ui.press({ key: 'tab:room' })
+    ui = await redraw($, ui, surface)
+    const t = await texts(ui)
+    expect(t).toContain('People')
+    expect(t).toContain('Details')
+    expect(t.includes('MARKER-ROW-T1')).toBe(false)
+    expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
+    // The pressed tab is still a Button under its own key (it keeps the focus); its label marks it shown.
+    expect((await ui.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('• Room')
+    expect((await ui.find({ type: 'Button', key: 'tab:chat' }))?.text).toBe('Chat')
+    await ui.press({ key: 'tab:chat' })
+    ui = await redraw($, ui, surface)
+    expect((await texts(ui)).includes('MARKER-ROW-T1')).toBe(true)
+    await ui.unmount()
+    expect(w.calls.length).toBe(calls)
+    for (const a of [...w.answers, ...w.appended()]) expect(a.includes('MARKER-ROW-T1')).toBe(false)
+  })
+
+  test(`tabs (${surface}): a fresh room starts on Chat whatever the last one showed`, async ($, on) => {
+    const w = world(on)
+    await joined($, w)
+    const ui = await roomTab($, surface)
+    expect((await texts(ui)).includes('People')).toBe(true)
+    await ui.unmount()
+    await w.run($, 'stop')
+    // The daemon that answers the next join holds no room.
+    w.d.state = { role: 'none', state: 'idle', cursor: 0, members: [], requests: [], exposure: [] }
+    w.d.feeds.push(joinEvents(20))
+    await w.run($, `join ${TICKET}`)
+    w.d.state = STATE.joined()
+    await w.clock.settle()
+    expect(w.room().state).toBe('joined')
+    expect(w.answers.at(-1)).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+    const again = await $.ui.mount({ ...PANE, surface })
+    expect((await texts(again)).includes('People')).toBe(false)
+    expect((await again.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('Room')
+    await again.unmount()
+  })
+
+  test(`empty (${surface}): the Chat tab with nothing in it says what will show there`, async ($, on) => {
+    const w = world(on)
+    await joined($, w)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^Nothing here yet/ }))?.text).toBe("Nothing here yet. What the host's Claude says and does shows here.")
+    await ui.unmount()
+  })
+
+  test(`details (${surface}): the watching sentence, then binary cut in the middle, then the identity line, in Room`, async ($, on) => {
+    const routes = {
+      'POST /v1/join': () => {
+        w.d.state = { ...STATE.connecting(), identity_name: 'gus' }
+        return { status: 202, body: { state: 'connecting', identity_name: 'gus' } }
+      },
+    }
+    const w = world(on, { routes })
+    await $.session.start(START)
+    w.d.feeds.push(joinEvents())
+    await w.run($, `join ${TICKET}`)
+    w.d.state = { ...STATE.joined(), identity_name: 'gus' }
+    await w.clock.settle()
+    let ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /^binary / })).toBe(undefined)
+    expect(await ui.find({ type: 'Text', text: /^You are watching/ })).toBe(undefined)
+    await ui.unmount()
+    ui = await roomTab($, surface)
+    const t = await texts(ui)
+    const at = t.indexOf('Details')
+    expect(t.slice(at + 1, at + 4)).toEqual([
+      `You are watching ${HOST}'s Claude Code session. Chat goes to people, not to Claude. Only ${HOST} can send to their Claude.`,
+      'binary /opt/coroh',
+      'identity gus',
+    ])
+    expect((await ui.find({ type: 'Text', text: /^binary / }))?.props).toMatchObject({ dimColor: true, wrap: 'truncate-middle' })
+    await ui.unmount()
+  })
+
+  test(`summary (${surface}): fixed words and numbers only; a warning in Room turns it to a warning that says so`, async ($, on) => {
+    const w = world(on)
+    await joinedWithCode($, w, BOTH)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    let line = (await texts(ui))[2]
+    expect(line).toBe('Code: commits, uncommitted')
+    expect((await ui.find({ type: 'Text', text: exactly(line!) }))?.props.dimColor).toBe(true)
+    await ui.unmount()
+    // A fetch that found project settings: the Room tab warns, the summary says to look there.
+    w.d.state = STATE.joined({
+      code: codeState(BOTH, {
+        fetched: { head: HEAD, wip: null, ts: 2 },
+        job: { id: 1, state: 'done', result: { summary: { commits: 1, commits_complete: true, paths_complete: true, settings: ['MARKER-PATH-S1'], settings_total: 1 } } },
+      }),
+    })
+    await codeFeed(w, [{ n: 14, t: 'job', id: 1, state: 'done', head: HEAD, wip: null, commits: 1, settings: 1 }])
+    ui = await $.ui.mount({ ...PANE, surface })
+    line = (await texts(ui))[2]
+    expect(line).toBe('Code: commits, uncommitted · ! see Room')
+    expect((await ui.find({ type: 'Text', text: exactly(line!) }))?.props.color).toBe('warning')
+    await ui.unmount()
+    for (const x of ['MARKER', HOST, BRANCH, HEAD.slice(0, 7)]) expect(line!.includes(x)).toBe(false)
+  })
+
+  test(`summary (${surface}): ports offered and open, by number only`, async ($, on) => {
+    const w = world(on)
+    await joinedWithPorts($, w, [offered(3000), opened(5173, 5173)])
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const line = (await texts(ui))[2]
+    expect(line).toBe('Ports: 2 offered, 1 open')
+    await ui.unmount()
+  })
+
+  test(`ended (${surface}): the sentence above the tabs; the transcript stays; no chat Input and no Leave`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'MARKER-ROW-E1')]
+    await joined($, w)
+    w.d.state = STATE.ended('host_closed')
+    await feedLater(w, [{ n: 13, t: 'ended', reason: 'host_closed' }])
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const t = await texts(ui)
+    expect(t).toContain('The host closed the room.')
+    expect(t.includes('MARKER-ROW-E1')).toBe(true)
+    expect((await ui.find({ type: 'Button', key: 'tab:room' }))?.text).toBe('Room')
+    expect(await ui.find({ type: 'Input', key: 'say' })).toBe(undefined)
+    expect(await ui.find({ type: 'Button', key: 'leave' })).toBe(undefined)
+    await ui.unmount()
+  })
+
+  // The kit has no ui.scroll beneath the plugins: every $.ui.scroll the mod
+  // makes rejects here ("no implementation"), so what this checks is that a
+  // failed move breaks nothing. Where it lands is checked on a real terminal
+  // by crates/coroh-cli/tests/e2e_guest.rs.
+  test(`scroll (${surface}): a $.ui.scroll that fails breaks no send, no tab press and no row load`, async ($, on) => {
+    const w = world(on)
+    w.d.rows = [row(1, 'prompt', 'p')]
+    await joined($, w)
+    expect(w.rowsHeld().length).toBe(1)
+    let ui = await $.ui.mount({ ...PANE, surface })
+    await ui.input({ key: 'say', text: 'hi' })
+    await ui.press({ key: 'tab:room' })
+    ui = await redraw($, ui, surface)
+    await ui.press({ key: 'tab:chat' })
+    ui = await redraw($, ui, surface)
+    expect((await texts(ui)).includes('p')).toBe(true)
+    await ui.unmount()
+    expect(w.calls.filter(c => c.path === '/v1/say').map(c => c.body)).toEqual([{ text: 'hi' }])
+  })
+}
+
+test('the tab keys are no consent key and share no consent key\'s family', () => {
+  const consent = [
+    'admit', 'code', 'code-commits', 'code-uncommitted', 'code-recheck', 'tool-results', 'lock', 'kick:', 'reject:', 'fwd:',
+    'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'copy-cd', 'copy-clone-cd', 'say', 'stop', 'leave',
+  ]
+  for (const key of ['tab:chat', 'tab:room']) {
+    for (const k of consent) {
+      expect(key.startsWith(k)).toBe(false)
+      expect(k.startsWith(key)).toBe(false)
+      expect(key.split(':')[0]).not.toBe(k.split(':')[0])
+    }
+  }
 })

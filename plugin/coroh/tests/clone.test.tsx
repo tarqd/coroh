@@ -350,6 +350,16 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 } as const
 
+/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+async function roomTab($: Engine, surface: 'terminal' | 'desktop') {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: 'tab:room' })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: 'tab:room' })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+
 const joinEvents = () => [
   { n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST },
   { n: 2, t: 'presence', members: STATE.joined().members },
@@ -803,7 +813,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a running copy, then a done one with its cd line and Copy cd command`, async ($, on) => {
     const w = world($, on)
     await withClone($, w, job('running'))
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     expect(await texts(ui)).toContain(RUNNING_LINE(PATH))
     expect(await buttonKeys(ui)).not.toContain('copy-clone-cd')
     await ui.unmount()
@@ -823,7 +833,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): a failed copy shows its sentence until the next one starts`, async ($, on) => {
     const w = world($, on)
     await withClone($, w, job('failed', { error: { code: 'collision', message: DAEMON_MSG } }))
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     const all = await texts(ui)
     expect(all).toContain(SENTENCES.find(([c]) => c === 'collision')![1])
     expect(all.some(t => t.includes(DAEMON_MSG))).toBe(false)
@@ -840,7 +850,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): no line for a path that is not the expected one, or with no data folder`, async ($, on) => {
     const w = world($, on)
     await withClone($, w, job('done', { path: '/elsewhere/clone/coroh-bbbbbbbb' }))
-    let ui = await $.ui.mount({ ...PANE, surface })
+    let ui = await roomTab($, surface)
     let all = await texts(ui)
     expect(all.some(t => t.includes('/elsewhere') || t.startsWith("coroh's copy") || t.startsWith('Copying'))).toBe(false)
     expect(await buttonKeys(ui)).not.toContain('copy-clone-cd')
@@ -861,7 +871,7 @@ test('the room end takes the copy\'s lines off the pane', async ($, on) => {
   const w = world($, on)
   await withClone($, w, job('done'))
   await feedLater(w, [{ n: 5, t: 'ended', reason: 'host_closed' }])
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await roomTab($, 'terminal')
   expect((await texts(ui)).some(t => t.includes(PATH))).toBe(false)
   await ui.unmount()
 })

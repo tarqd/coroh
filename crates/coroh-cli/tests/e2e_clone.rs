@@ -234,6 +234,8 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     assert_eq!(st["code"]["clone"]["withheld"], 6, "{st}");
     assert!(st["code"]["job"].is_null(), "a copy is not a fetch job: {st}");
     assert!(st["code"]["fetched"].is_null(), "a copy is not a fetch: {st}");
+    // The copy's lines are on the Room tab.
+    click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the pane's line for the copy", T, |s| squeezed(s).contains(&squeeze(PANE_LINE)));
     snap("1-guest-copied", &s);
 
@@ -603,6 +605,18 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
+}
+
+/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
+/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
+/// wait for the other tab's Button, which says the press took.
+#[track_caller]
+fn click_text(t: &mut Term, label: &str) {
+    let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(other, T);
 }
 
 /// Give the keys back to the composer: Escape, then a click on its line.

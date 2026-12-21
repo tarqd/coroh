@@ -905,7 +905,7 @@ test('share --as work: the body names it; the answer and the pane name the daemo
   expect(text.endsWith('\nYou are sharing as the coroh identity work.')).toBe(true)
   expect(w.value('room')?.identity).toBe('work')
   for (const surface of SURFACES) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
     expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe('identity work')
     await ui.unmount()
@@ -1278,6 +1278,16 @@ const PANE = {
 
 const SURFACES = ['terminal', 'desktop'] as const
 
+/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const button = await ui.find({ type: 'Button', key: 'tab:room' })
+  if (!button || button.text.startsWith('• ')) return ui
+  await ui.press({ key: 'tab:room' })
+  await ui.unmount()
+  return $.ui.mount({ ...PANE, surface })
+}
+
 for (const surface of SURFACES) {
   test(`pane (${surface}): the pairing code goes to /v1/admit exactly as typed, never into an answer`, async ($, on) => {
     const w = world(on, TRUSTED)
@@ -1286,7 +1296,7 @@ for (const surface of SURFACES) {
       body: { ...HOSTING, requests: [{ peer: 'ee55ff66', identity: 'ee55ff66', kind: 'person', name: 'Bo', known: false }] },
     })
     await shared($, w)
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await roomTab($, surface)
     expect((await ui.find({ type: 'Text', text: /waiting: Bo/ }))?.text).toContain('Bo')
     expect((await ui.find({ type: 'Text', text: /binary/ }))?.text).toBe('binary /opt/coroh')
     await ui.input({ key: 'admit', text: ' 48 39 21 MARKER-A1 ' })
