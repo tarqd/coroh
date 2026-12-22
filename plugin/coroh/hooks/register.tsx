@@ -1,8 +1,8 @@
 import type { Register } from 'claude-code'
 
-import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, setCaptureOptions, startCapture, stopCapture } from './capture'
+import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, startCapture, stopCapture } from './capture'
 import { cloneCommand } from './clone'
-import { CODE_USAGE, codeGesture, codeOffCommand } from './code'
+import { codeCommand, reasonText } from './code'
 import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
 import type { Bin } from './daemon'
 import { roomFromState, startFeed } from './feed'
@@ -44,8 +44,10 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh join <ticket> [--as <identity>]  ask to join someone's room (the pane shows the code)
 //   /coroh lock | unlock    host: refuse or allow new requests
 //   /coroh kick <name>      host: remove the one guest of that name
-//   /coroh code             host: share code with guests (asks first, then a second run turns it on)
-//   /coroh code off         host: stop sharing code
+//   /coroh code off | on    host: stop sharing code (it is shared from the start), or share it again
+//   /coroh code uncommitted off | on   host: the same for the uncommitted changes alone
+//   /coroh code allow <name>  host: let a guest who is not in this repository take a full copy (asks first, then a second run allows it)
+//   /coroh code deny <name>   host: refuse that, or take it back
 //   /coroh forward <port>   host: share a port on this machine's loopback (asks first, then a second run shares it)
 //   /coroh forward off [<port>]  host: stop sharing one port, or every port
 //   /coroh forward          host: list the ports shared
@@ -54,10 +56,10 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //   /coroh worktree discard remove coroh's worktree and its branch (asks first, then a second run removes)
 //   /coroh clone            guest: copy the host's committed code into a folder of coroh's (asks first, then a second run copies)
 //   /coroh clone cancel     stop a copy being made
-//   /coroh take             host: take work from guests (asks first, then a second run turns it on; then lists offers)
-//   /coroh take <n> | take drop <n>|all | take off   host: copy one offer as a ref, drop offers, turn it off
-//   /coroh offer            guest: offer work to the host (asks first, then a second run turns it on; then lists offers)
-//   /coroh offer send [<commit>] | offer withdraw <n>|all | offer off   guest: offer a commit, withdraw, turn it off
+//   /coroh take             host: list the commits guests offered (they can offer while code is shared)
+//   /coroh take <n> | take drop <n>|all   host: copy one offer as a ref, drop offers
+//   /coroh offer            guest: list the commits this session offered
+//   /coroh offer send [<commit>] | offer withdraw <n>|all   guest: offer a commit to the host, withdraw
 //   /coroh stop             end this session's room, or leave one
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
@@ -74,17 +76,18 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
-// install, unlock, code (except `code off`), forward (except `forward`
-// and `forward off [<port>]`), worktree (except `worktree leave`), clone
-// (except `clone cancel`), take (except `take off`) and offer (except
-// `offer off` and `offer withdraw <n>|all`) run only from the person's own
+// install, unlock, code (except `code off`, `code uncommitted off` and
+// `code deny <name>`), forward (except `forward` and `forward off [<port>]`), worktree (except `worktree leave`), clone
+// (except `clone cancel`), take and offer (except `offer withdraw
+// <n>|all`) run only from the person's own
 // Enter or Remote Control (`e.origin`), never from a channel, a peer, a
 // schedule or a plugin.
 //
-// Code sharing (code.ts): `/coroh code` turns it on in two runs, both the
-// person's own, in one room; what is typed after it never turns anything
-// on (the only forms are bare and `off`). `/coroh code off` and the pane's
-// switches going off only narrow.
+// Code sharing (code.ts): guests in the same repository get the host's
+// commits and uncommitted changes from the start, with no step on either
+// side. The host's two switches only narrow that; turning one back on is one
+// step of the person's own, with the share's key. A guest who is not in the
+// repository gets a full copy only after the person's two steps for them.
 //
 // Shared ports (ports.ts): `/coroh forward <port>` shares one in two runs,
 // both the person's own, in one room, with the share's key; the pane's
@@ -95,14 +98,14 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // Capture (capture.ts) hears doors `prompt` and `response` only, after the
 // rest of the hook chain has stored the row; the door `tool-result` is never
 // hooked. The pane (view.tsx, actions in host.ts) is the only route for
-// chat, pairing codes, the invite, moderation and the tool results switch.
+// chat, pairing codes, the invite and moderation.
 //
 // A guest's own Claude reads the shared session through three read-only
 // tools over the guest daemon's row store (guest.ts), registered only while
 // joined and taken off on every end path; it is told of the join and of the
-// end by one fixed appended row each, never by a prompt section. While the
-// host shares code, up to three more (guestcode.ts) read the host's
-// uncommitted changes and fetch its commits, by the host's grant, with one
+// end by one fixed appended row each, never by a prompt section. In the
+// host's repository up to three more (guestcode.ts) read the host's
+// uncommitted changes and fetch its commits while it shares them, with one
 // fixed row once per room; the join names the session's own repository
 // (`$.session.repo()`) for the fetch.
 //
@@ -133,13 +136,12 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 //
 // Offering work back (offers.ts, guestoffer.ts; DESIGN.md §10): a guest's
 // Claude may offer the host commits, and the host's Claude may copy one in as
-// a ref under refs/coroh/, nothing merged or checked out. Each side turns it
-// on with the person's own two-step gesture and that load's key (`/coroh
-// take` with the share's, `/coroh offer` with the join's, or two presses of
-// the pane's switch); off only narrows. The tools exist only while both are
-// on, each with one fixed row once per room; the host's model reads a guest's
-// offer only inside the daemon's `<coroh-offer>` blocks, and capture never
-// sends those tools' results to guests.
+// a ref under refs/coroh/, nothing merged or checked out, each when its user
+// asks. Nothing turns it on: the host takes offers while it shares its code,
+// and a guest offers from the same repository (or its copy). The tools exist
+// only while they can work, each set with one fixed row once per room; the
+// host's model reads a guest's offer only inside the daemon's `<coroh-offer>`
+// blocks.
 
 /**
  * Whether text typed as `/coroh say <text>` stays out of every model request,
@@ -165,7 +167,7 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
 export const USAGE =
-  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code [off] | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | take [<n> | drop <n>|all | off] | offer [send [<commit>] | withdraw <n>|all | off] | stop | trust | install'
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | code on|off | code uncommitted on|off | code allow|deny <name> | forward [<port> | off [<port>]] | worktree [leave | discard] | clone [cancel] | take [<n> | drop <n>|all] | offer [send [<commit>] | withdraw <n>|all] | stop | trust | install'
 export const SHARE_USAGE = 'usage: /coroh share [--as <identity>]'
 export const JOIN_USAGE = 'usage: /coroh join <ticket> [--as <identity>]'
 export const BAD_IDENTITY_NAME =
@@ -245,16 +247,17 @@ function attachPrefix(as: string | undefined, st: any): string {
 const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
 /**
  * The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a
- * room. `code` is one, save its exact form `code off`, which only narrows;
+ * room. `code` is one, save its forms `code off`, `code uncommitted off` and
+ * `code deny <name>`, which only narrow;
  * `worktree` moves the session or discards its worktree, save its exact form
  * `worktree leave`, which only goes back and keeps everything; `forward`
  * shares a port, save its forms bare (the list, which only reads) and `off`
  * with at most one word after it (which only narrows); `clone` copies the
  * host's code into a folder of coroh's, save its exact form `clone cancel`,
- * which only stops a copy; `take` turns taking work from guests on, copies
- * an offer and drops them, save its exact form `take off`; `offer` turns
- * offering work on and offers a commit, save its exact forms `offer off` and
- * `offer withdraw` with exactly one word after it (which only narrow).
+ * which only stops a copy; `take` copies an offer and drops them, save its
+ * bare form (the list, which only reads); `offer` offers a commit, save its
+ * bare form (the list) and `offer withdraw` with exactly one word after it
+ * (which only narrows).
  */
 const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'code', 'forward', 'worktree', 'clone', 'take', 'offer']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
@@ -342,7 +345,7 @@ async function reattach($: $T, cursor: number, transport: Transport, session: st
     await startFeed($, cursor, transport)
     if (S.mode === 'host') {
       await resumeCapture($, st)
-      // An earlier load may have held the offer tools the switch no longer gives.
+      // An earlier load may have held the offer tools; offers may be closed now.
       await syncHostOfferTools($, { reload: true })
     } else await guestJoined($, { reload: true })
   } catch {
@@ -373,6 +376,7 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   await scrollPane($, 'end')
   await startFeed($, 0)
   if (role === 'guest') await guestJoined($).catch(() => undefined)
+  else await syncHostOfferTools($)
 }
 
 /** Reattach to this session's live room after `ensureDaemon` found it. */
@@ -402,13 +406,28 @@ async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: a
   else await syncHostOfferTools($)
 }
 
+/** What code sharing adds to the share answer, by what the daemon shares (`code` of its share answer or state). */
+export function codeSentence(code: any): string {
+  if (code?.available !== true) return `\nNo code is shared: ${reasonText(typeof code?.reason === 'string' ? code.reason : undefined)}.`
+  if (code.grant?.commits !== true) return '\nNo code is shared.'
+  const off = 'Code sharing is on from the start: /coroh code off, or the Code section of the coroh pane, turns it off.'
+  if (code.grant.uncommitted === true) {
+    return (
+      '\nThose who are in this repository can also copy the commits your checkout is on, offer you commits, and read your uncommitted changes, ' +
+      `including new files that .gitignore does not exclude; they are not checked for secrets. ${off}`
+    )
+  }
+  const why = code.uncommitted_reason ? ` Your uncommitted changes are not shared: ${reasonText(code.uncommitted_reason)}.` : ''
+  return `\nThose who are in this repository can also copy the commits your checkout is on, and offer you commits.${why} ${off}`
+}
+
 function ticketAnswer(st: any): string {
   const ticket = typeof st?.room?.ticket === 'string' ? st.room.ticket : ''
   return (
     `this session is shared (an approval room). Ticket: ${ticket}\n` +
     'Whoever asks to join with it waits until you type the code they read to you into the coroh pane; ' +
-    'anyone you let in can read this conversation since you started sharing. ' +
-    'If Claude is in the middle of a turn, the rest of that turn is shared too.'
+    'anyone you let in can read this conversation from this point on, including the rest of a turn that is running now.' +
+    codeSentence(st?.code)
   )
 }
 
@@ -452,9 +471,9 @@ async function share($: $T, as?: string): Promise<string> {
   }
   // Capture is armed from here on (capture.ts): every row after the anchor
   // is queued, none before it is ever read for sending.
-  // The repository code sharing would use (read now, never turned on here).
+  // The repository whose code guests in it get (the daemon opens it).
   const folders = await repoFolders($)
-  // Only this load holds it (S.grantKey): turning code sharing on needs it.
+  // Only this load holds it (S.grantKey): turning code sharing back on needs it.
   const grantKey = newGrantKey()
   armCapture()
   let r
@@ -494,8 +513,8 @@ async function share($: $T, as?: string): Promise<string> {
     stopCapture()
     throw err
   }
-  await startCapture($, st).catch(() => undefined)
-  return ticketAnswer({ room: { ticket: r.json?.ticket } }) + sharingAs(identityOf(r.json) ?? identityOf(read))
+  await startCapture($).catch(() => undefined)
+  return ticketAnswer({ room: { ticket: r.json?.ticket }, code: r.json?.code }) + sharingAs(identityOf(r.json) ?? identityOf(read))
 }
 
 async function join($: $T, ticket: string, as?: string): Promise<string> {
@@ -548,7 +567,7 @@ async function join($: $T, ticket: string, as?: string): Promise<string> {
 
 export const LOCKED = 'the room is locked: no one new can ask to join'
 /** Locking stops new joins only (plan §2.4 rule 3). */
-export const LOCKED_CODE = `${LOCKED}. Code sharing goes on for guests already in: /coroh code off stops it.`
+export const LOCKED_CODE = `${LOCKED}. Guests already in keep reading the code you share: /coroh code off stops that.`
 
 async function lock($: $T, locked: boolean): Promise<string> {
   if (S.mode !== 'host' || !S.conn) return 'not sharing'
@@ -563,18 +582,6 @@ async function lock($: $T, locked: boolean): Promise<string> {
   return grant?.commits || grant?.uncommitted ? LOCKED_CODE : LOCKED
 }
 
-/**
- * `/coroh code`: bare is the gesture, `off` narrows; any other words are
- * the usage line and end a pending first step, so nothing typed after it
- * can stand in for the person's second run.
- */
-function code($: $T, words: readonly string[]): Promise<string> | string {
-  if (words.length === 0) return codeGesture($)
-  if (words.length === 1 && words[0] === 'off') return codeOffCommand($)
-  S.pendingCode = undefined
-  return CODE_USAGE
-}
-
 async function run($: $T, args: string, origin: string): Promise<string> {
   const [verb = '', ...rest] = args.trim().split(/\s+/).filter(Boolean)
   // `kick` takes the rest of the line as the name (a name may hold spaces).
@@ -583,20 +590,19 @@ async function run($: $T, args: string, origin: string): Promise<string> {
     (rest.length === 1 &&
       ((verb === 'code' && rest[0] === 'off') ||
         (verb === 'worktree' && rest[0] === 'leave') ||
-        (verb === 'clone' && rest[0] === 'cancel') ||
-        (verb === 'take' && rest[0] === 'off') ||
-        (verb === 'offer' && rest[0] === 'off'))) ||
+        (verb === 'clone' && rest[0] === 'cancel'))) ||
+    (verb === 'code' && ((rest.length === 2 && rest[0] === 'uncommitted' && rest[1] === 'off') || (rest.length >= 2 && rest[0] === 'deny'))) ||
     (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2))) ||
+    (verb === 'take' && rest.length === 0) ||
+    (verb === 'offer' && rest.length === 0) ||
     (verb === 'offer' && rest.length === 2 && rest[0] === 'withdraw')
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
-  // The pending first step of `/coroh code` (and of `/coroh worktree
-  // discard`, and of `/coroh forward <port>`) is for the very next run.
-  if (verb !== 'code') S.pendingCode = undefined
+  // The pending first step of `/coroh code allow <name>` (and of `/coroh
+  // worktree discard`, and of `/coroh forward <port>`) is for the very next run.
+  if (verb !== 'code') S.pendingCopy = undefined
   if (verb !== 'worktree') S.pendingDiscard = undefined
   if (verb !== 'forward') S.pendingPort = undefined
   if (verb !== 'clone') S.pendingClone = undefined
-  if (verb !== 'take') S.pendingTake = undefined
-  if (verb !== 'offer') S.pendingOffer = undefined
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -619,7 +625,7 @@ async function run($: $T, args: string, origin: string): Promise<string> {
     case 'kick':
       return kickByName($, tail)
     case 'code':
-      return code($, rest)
+      return codeCommand($, rest)
     case 'forward':
       return forwardCommand($, rest)
     case 'worktree':
@@ -645,9 +651,6 @@ export const register: Register = (on, options) => {
   S.options = {
     bin_path: typeof options.bin_path === 'string' ? options.bin_path : '',
   }
-  // The default of a fresh share only (capture.ts); a room's own flag is
-  // switched in the pane.
-  setCaptureOptions({ toolResults: options.tool_results === true })
 
   on('session.start', async ($, e, next) => {
     // Always queued, never `immediate`, and no switch for it: the chat-leak
@@ -686,9 +689,7 @@ export const register: Register = (on, options) => {
   // capture uses, so no other door's row reaches this module. The door
   // `tool-result` is never hooked: a hook that may run there marks every
   // tool result of every session `screened_by_plugin` (reference.md,
-  // 2.1.353), and hooks cannot be added or removed after `session.start`;
-  // tool results are read from the transcript instead, per room. The
-  // `.catch` relays the row untouched (replaying `next`'s outcome), so a
+  // 2.1.353), and nothing a tool answered is ever sent. The `.catch` relays the row untouched (replaying `next`'s outcome), so a
   // fault in capture can neither block nor alter an append.
   on('session.append', { door: ['prompt', 'response'] }, async ($, e, next) => {
     if (S.mode === undefined) await init($)
@@ -721,9 +722,9 @@ export const register: Register = (on, options) => {
     return runTool($, e as { tool: string } & Record<string, unknown>)
   }).catch(() => ({ deny: 'the shared session could not be read just now; try again' }))
 
-  // The guest's three code tools (guestcode.ts), registered by the host's
-  // grant while joined. The second guard: unless this session is a joined
-  // guest whose view grants the tool's level, a call answers a fixed
+  // The guest's three code tools (guestcode.ts), registered while joined by
+  // what the host shares with this guest. The second guard: unless this
+  // session is a joined guest whose view lets the tool, a call answers a fixed
   // sentence and reads nothing. A fault answers a fixed error too.
   on('tool.run', { tool: ['mcp__coroh__code_changes', 'mcp__coroh__code_diff', 'mcp__coroh__code_fetch'] }, async ($, e) => {
     if (S.mode === undefined) await init($)
@@ -731,15 +732,15 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: "the host's code could not be read just now; try again" }))
 
   // The host's three offer tools (offers.ts), registered while this session
-  // hosts with taking work from guests on. The second guard: otherwise a call
+  // hosts and shares its code. The second guard: otherwise a call
   // answers a fixed sentence and reads nothing. A fault answers a fixed error.
   on('tool.run', { tool: ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop'] }, async ($, e) => {
     if (S.mode === undefined) await init($)
     return runHostOfferTool($, e as { tool: string } & Record<string, unknown>)
   }).catch(() => ({ deny: 'the offers could not be read just now; try again' }))
 
-  // The guest's two offer tools (guestoffer.ts), registered while joined
-  // with offering work on and the host taking offers. The same second guard.
+  // The guest's two offer tools (guestoffer.ts), registered while joined,
+  // the host takes offers and there is something to offer from. The same second guard.
   on('tool.run', { tool: ['mcp__coroh__code_offer', 'mcp__coroh__code_offer_status'] }, async ($, e) => {
     if (S.mode === undefined) await init($)
     return runGuestOfferTool($, e as { tool: string } & Record<string, unknown>)

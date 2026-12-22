@@ -23,17 +23,17 @@
 
 
 import { stopCapture } from './capture'
-import { activityOf, addActivity, applyCodeEvent, codeFromState } from './code'
+import { activityOf, addActivity, applyCodeEvent, codeFromState, refreshCode } from './code'
 import { call, helloOk, readState } from './daemon'
 import { guestEnded, guestJoined } from './guest'
 import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
-import { applyGuestOfferEvent, guestOfferFromState, syncGuestOfferTools } from './guestoffer'
+import { applyGuestOfferEvent, guestOfferFromState, setNoBase, syncGuestOfferTools } from './guestoffer'
 import { OFFER_NOTICE, applyOffersEvent, applyTakeEvent, offersFromState, syncHostOfferTools } from './offers'
-import { DENY_CODES, KEEP, PANE, S, codeOff, dropPending, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import { DENY_CODES, KEEP, PANE, S, codeOff, dropPending, exposureLine, exposureLines, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
-import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
+import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
 
 export type Transport = CorohLink['transport']
 
@@ -328,10 +328,6 @@ function request(v: any): CorohRequest {
   }
 }
 
-function exposure(v: any): CorohExposure {
-  return { code: str(v?.code, 32), text: str(v?.text, 300), ts: typeof v?.ts === 'number' ? v.ts : 0 }
-}
-
 function chatLine(v: any): CorohChatLine | undefined {
   if (typeof v?.seq !== 'number') return undefined
   return {
@@ -406,11 +402,8 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     locked: st?.room?.locked === true,
     members: Array.isArray(st?.members) ? st.members.map(member) : [],
     requests: Array.isArray(st?.requests) ? st.requests.map(request) : [],
-    session: {
-      status: str(st?.session?.status, 16) || 'idle',
-      tool_results: st?.session?.tool_results === true,
-    },
-    exposure: Array.isArray(st?.exposure) ? st.exposure.map(exposure) : [],
+    session: { status: str(st?.session?.status, 16) || 'idle' },
+    exposure: exposureLines(st?.exposure),
     bin,
     ...(identity ? { identity } : {}),
     ...(join ? { join } : {}),
@@ -454,6 +447,9 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let endedWith: string | undefined
   let joinSeen = false
   let codeSeen = false
+  // A host's own `code` event came.
+  let hostCode = false
+  let relationSeen = false
   let jobDone = false
   // A guest's copy of the host's code changed (clone.ts): its path is read from /v1/state.
   let cloneSeen = false
@@ -463,8 +459,12 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let guestPortsSeen = false
   // A host's join requests now hold a peer they did not (set as the batch is written).
   let asked = false
+  // A guest of a host's now waits for a full copy and did not (set the same way).
+  let copyAsked = false
   // A host's `offers` or a guest's `offer` event came: the offer tools follow.
   let offersSeen = false
+  // A fetch finished: a guest's no-base note is out of date.
+  let fetched = false
   for (const e of fresh) {
     F.cursor = e.n
     switch (e.t) {
@@ -506,7 +506,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         break
       }
       case 'notice': {
-        // A guest's use of the shared code: an activity line of the Code
+        // A guest's use of the shared code, or its asking for a copy: an activity line of the Code
         // section (counts and an identity), never the notice line.
         const activity = activityOf(e, Date.now())
         if (activity) {
@@ -527,7 +527,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           break
         }
         if (e.exposure === true && typeof e.code === 'string') {
-          const x = { code: str(e.code, 32), text: str(e.text, 300), ts: Date.now() }
+          const x = { ...exposureLine(e), ts: Date.now() }
           edits.push(v => ({ ...v, exposure: [...v.exposure.filter(y => y.code !== x.code), x] }))
         } else {
           const notice = str(e.text, 300)
@@ -536,13 +536,21 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         break
       }
       case 'code':
-        // The host's grant, HEAD and branch: a host's own (code.ts), or the
-        // host's as a guest hears it (guestcode.ts; the code tools follow).
+        // A host's own code sharing, whole (code.ts), or the host's grant,
+        // HEAD and branch as a guest hears them (guestcode.ts; the code
+        // tools follow).
         if (S.mode === 'guest') {
           codeSeen = true
           edits.push(applyGuestCodeEvent(e))
         } else {
-          edits.push(applyCodeEvent(e))
+          hostCode = true
+          const apply = applyCodeEvent(e)
+          edits.push(v => {
+            const next = apply(v)
+            const was = v.code?.guests ?? []
+            if (next.code?.guests.some(g => g.asked && !was.some(h => h.identity === g.identity && h.asked))) copyAsked = true
+            return next
+          })
         }
         break
       case 'ports': {
@@ -563,7 +571,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         break
       }
       case 'offers':
-        // A host's offers and its switch (offers.ts; the tools follow).
+        // A host's offers, and whether it takes them (offers.ts; the tools follow).
         if (S.mode === 'host') {
           offersSeen = true
           edits.push(applyOffersEvent(e))
@@ -574,7 +582,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         if (S.mode === 'host') edits.push(applyTakeEvent(e))
         break
       case 'offer':
-        // A guest's own offers and its switch (guestoffer.ts; the tools follow).
+        // A guest's own offers, and whether the host takes them (guestoffer.ts; the tools follow).
         if (S.mode === 'guest') {
           offersSeen = true
           edits.push(applyGuestOfferEvent(e))
@@ -584,6 +592,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         // A guest's fetch job: its state, and a finished one's HEAD.
         if (S.mode === 'guest') {
           if (e.state === 'done' || e.state === 'failed') jobDone = true
+          if (e.state === 'done') fetched = true
           edits.push(applyJobEvent(e))
         }
         break
@@ -596,12 +605,15 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         }
         break
       case 'same_repo':
-        // A guest's same-repository answer (the check at join): the pane
-        // says "different repository" before any fetch is tried.
-        if (S.mode === 'guest') edits.push(applySameRepoEvent(e))
+        // What this guest is to the host's repository now: the pane says it,
+        // and the code tools follow.
+        if (S.mode === 'guest') {
+          relationSeen = true
+          edits.push(applySameRepoEvent(e))
+        }
         break
       case 'session': {
-        const session = { status: str(e.status, 16) || 'idle', tool_results: e.tool_results === true }
+        const session = { status: str(e.status, 16) || 'idle' }
         edits.push(v => ({ ...v, session }))
         break
       }
@@ -627,17 +639,25 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   if (gen !== F.gen) return 'ok'
   // A guest's first `code` event with no code view yet (a state read before
   // the daemon had one): the rest of it (`repo`, `fetched`) is read from /v1/state.
-  const before = codeSeen || portsNow ? await getRoom($) : undefined
+  const before = codeSeen || hostCode || portsNow ? await getRoom($) : undefined
   const firstCode = codeSeen && !before?.guestCode
   // A change to the port list ends a pending first step of `/coroh forward`.
   if (portsNow && portsChanged(before, portsNow)) S.pendingPort = undefined
   if (edits.length) {
     await setRoom($, v => {
       asked = false
+      copyAsked = false
       return v ? edits.reduce((acc, f) => f(acc), v) : v
     })
   }
-  if (asked && !endedWith) await askedToJoin($)
+  if (asked && !endedWith) await callToPane($, REQUEST_TOAST)
+  if (copyAsked && !endedWith) await callToPane($, COPY_TOAST)
+  // A grant that changed changed the standing `shared` line too (one that narrowed has no notice).
+  if (hostCode && !endedWith) {
+    const now = (await getRoom($))?.code?.grant
+    const was = before?.code?.grant
+    if (now?.commits !== was?.commits || now?.uncommitted !== was?.uncommitted) await refreshCode($).catch(() => undefined)
+  }
   if (firstCode && !endedWith) await refreshGuestCode($).catch(() => undefined)
   if (portsNow && !endedWith) await refreshPorts($).catch(() => undefined)
   // Whether this join may open a port: read once per room, with the first ports.
@@ -649,25 +669,30 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
     return 'ended'
   }
   if (joinSeen) await guestJoined($).catch(() => undefined)
-  else if (codeSeen) await syncCodeTools($)
-  if (offersSeen) await (S.mode === 'host' ? syncHostOfferTools($) : syncGuestOfferTools($))
-  // A finished fetch: its settings warning, `fetched` and `same_repo` are read from /v1/state.
+  else if (codeSeen || relationSeen) await syncCodeTools($)
+  if (S.mode === 'host') {
+    if (offersSeen) await syncHostOfferTools($)
+  } else if (offersSeen || codeSeen || relationSeen || cloneSeen) await syncGuestOfferTools($)
+  // A finished fetch: its settings warning and `fetched` are read from /v1/state.
   if (jobDone || cloneSeen) await refreshGuestCode($).catch(() => undefined)
+  if (fetched) await setNoBase($, false)
   await saveLink($)
   return 'ok'
 }
 
 /** The toast a new join request raises: fixed words only (no name, nothing a peer wrote). */
 export const REQUEST_TOAST = 'coroh: someone is asking to join. Their request is in the coroh pane.'
+/** The toast a guest's asking for a full copy raises: fixed words only, too. */
+export const COPY_TOAST = 'coroh: a guest asked for a full copy of this repository. Answer in the coroh pane.'
 
 /**
- * Someone new is asking to join: a fixed-text toast, and the pane opened
+ * Someone is asking to join, or for a full copy: a fixed-text toast, and the pane opened
  * again (it may have been closed) without taking the focus. The request
  * itself is drawn in the pane only.
  */
-async function askedToJoin($: $T): Promise<void> {
+async function callToPane($: $T, toast: string): Promise<void> {
   try {
-    await $.ui.toast(REQUEST_TOAST)
+    await $.ui.toast(toast)
   } catch {
     // No toast here: the pane still holds the request.
   }

@@ -11,7 +11,8 @@ with the Claude Code version, the git version and the machine).
 
 Do the Phase 2 and 3 checklists' setup first (`docs/phase2-desktop-checklist.md`,
 `docs/phase3-desktop-checklist.md`): the plugin loaded, `COROH_BIN` set and
-trusted on both sides, a host sharing its commits by two `/coroh code` runs.
+trusted on both sides, a host sharing its session (its commits are shared
+with it).
 
 Placeholders: `<copy>` is the folder the first `/coroh clone` names
 (`.../plugins/data/<plugin>/clone/coroh-<room8>`), `<room8>` the 8 hex digits
@@ -34,11 +35,15 @@ at its end.
 ### 1. The two steps (desktop)
 
 - Do: on the guest, type `/coroh clone`; read it; type `/coroh clone` again
-  at once (two queued lines); then once more after a few seconds.
+  at once (two queued lines); then once more after a few seconds. When the
+  host's pane says that the guest asked for a full copy, press "Allow a full
+  copy" there twice, a second or more apart.
 - Expect: the first answer names `<copy>`, says what is left out, that the
   session does not move and that coroh runs nothing there, and ends
   "nothing was made"; no `clone` folder exists yet. The second, too soon,
-  makes nothing and says so. The third says the copy was made (objects,
+  makes nothing and says so. The third waits for the host and says so after
+  15 seconds if nobody has answered. Once the host allows it, that run or a
+  further `/coroh clone` says the copy was made (objects,
   branch `coroh/<room8>`, the tip), that 5 files (the five withheld files
   of the setup) were not written to disk, and gives a `cd` command; or says it is being made, after which a
   further `/coroh clone` reports it. Note whether the typed lines were taken

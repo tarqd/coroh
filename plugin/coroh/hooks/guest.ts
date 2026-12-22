@@ -268,7 +268,7 @@ export async function guestJoined($: $T, opts: { reload?: boolean } = {}): Promi
   if (flipped) tell($, JOIN_ROW)
   // After the join row: the code row (once per room) follows it.
   await syncCodeTools($, { reload: opts.reload === true })
-  // The offer tools follow this session's switch and the host's (guestoffer.ts).
+  // The offer tools: while the host takes offers and there is something to offer from (guestoffer.ts).
   await syncGuestOfferTools($, { reload: opts.reload === true })
   if (first) await loadTail($)
 }

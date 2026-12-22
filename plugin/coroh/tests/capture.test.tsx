@@ -43,7 +43,7 @@ const HOSTING = {
   room: { ticket: 'TICKET-ABC', locked: false },
   members: [],
   requests: [],
-  session: { status: 'idle', tool_results: false },
+  session: { status: 'idle' },
   exposure: [],
   cursor: 3,
   row_seq: 0,
@@ -83,7 +83,7 @@ function world(on: On, opts: Opts = {}) {
   const order: string[] = []
   const kv = new Map<string, { value: unknown; version: number }>()
   for (const [k, v] of Object.entries(opts.kept ?? {})) kv.set(k, { value: v, version: 1 })
-  const d = { state: opts.state ?? ({ role: 'none', state: 'idle', cursor: 0 } as any), rowCalls: 0, toolResults: undefined as boolean | undefined }
+  const d = { state: opts.state ?? ({ role: 'none', state: 'idle', cursor: 0 } as any), rowCalls: 0 }
 
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -161,11 +161,8 @@ function world(on: On, opts: Opts = {}) {
         const a = opts.rows ? await opts.rows(c, n) : { status: 200, body: { accepted: c.body.rows.length, duplicates: 0, refused: [] } }
         return a === 'deny' ? { deny: 'no answer' } : reply(a.status, a.body)
       }
-      case 'POST /v1/session': {
-        if (typeof c.body?.tool_results === 'boolean') d.toolResults = c.body.tool_results
-        const tr = d.toolResults ?? d.state?.session?.tool_results === true
-        return reply(200, { ok: true, session: { status: c.body?.status ?? 'idle', tool_results: tr } })
-      }
+      case 'POST /v1/session':
+        return reply(200, { ok: true, session: { status: c.body.status } })
       case 'GET /v1/feed':
         if (opts.feed !== undefined && !u.searchParams.has('wait')) {
           const body = opts.feed
@@ -240,12 +237,12 @@ async function control($: Engine, w: W, n = 0xfff) {
 
 // ---- The allow-list: forbidden doors ------------------------------------------
 
-// `tool-result` too: the door is never hooked (checkpoint PK); tool results
-// are read from the transcript, per room (below).
+// `tool-result` too: the door is never hooked (checkpoint PK), and what a
+// tool answered is never read from the transcript either (below).
 const FORBIDDEN_DOORS = ['tool-result', 'queue', 'command', 'delivery', 'attachment', 'hook-context', 'compaction', 'note', 'notice', 'tool-message'] as const
 
 for (const door of FORBIDDEN_DOORS) {
-  test(`door ${door}: no row, whatever its shape`, { options: { tool_results: true } }, async ($, on) => {
+  test(`door ${door}: no row, whatever its shape`, async ($, on) => {
     const w = world(on)
     await shared($, w)
     const m = `MARK-DOOR-${door}`
@@ -274,7 +271,7 @@ test('isMeta at door prompt: no row', async ($, on) => {
   expect(w.sent('MARK-META')).toBe(false)
 })
 
-test('a subagent row (agentId) at each allowed door: no row', { options: { tool_results: true } }, async ($, on) => {
+test('a subagent row (agentId) at each allowed door: no row', async ($, on) => {
   const w = world(on)
   await shared($, w)
   await append($, promptRow(uid(1), 'MARK-SUB-P', { agentId: 'agent-1' }))
@@ -320,7 +317,7 @@ for (const origin of NOT_PERSON) {
   })
 }
 
-test('door response from anything but the model, door tool-result from anything but a tool: no row', { options: { tool_results: true } }, async ($, on) => {
+test('door response from anything but the model, door tool-result from anything but a tool: no row', async ($, on) => {
   const w = world(on)
   await shared($, w)
   for (const [i, origin] of [{ kind: 'engine' }, { kind: 'composer' }, { kind: 'plugin', name: 'x' }, { kind: 'tool', tool: 'Bash' }].entries()) {
@@ -333,16 +330,6 @@ test('door response from anything but the model, door tool-result from anything 
   await control($, w)
   expect(w.sent('MARK-RESP-')).toBe(false)
   expect(w.sent('MARK-TR-')).toBe(false)
-})
-
-test('door tool-result while the tool_results option is off: no row, no session post', async ($, on) => {
-  const w = world(on)
-  await shared($, w)
-  await append($, toolResultRow(uid(1), 'Bash', [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'MARK-TR-OFF' }]))
-  await w.clock.settle()
-  await control($, w)
-  expect(w.sent('MARK-TR-OFF')).toBe(false)
-  expect(w.calls.some(c => c.path === '/v1/session')).toBe(false)
 })
 
 // ---- The allow-list: what allowed doors make ------------------------------------
@@ -711,8 +698,8 @@ test('share: a row appended while POST /v1/share runs is captured', async ($, on
 const KEPT = {
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-6',
-    value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: '/opt/coroh' },
+    shape: 'room-9',
+    value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: '/opt/coroh' },
   },
 }
 
@@ -864,14 +851,6 @@ test('a prompt then its reply during the backfill, the reply also backfilled: th
   ])
 })
 
-// ---- Tool results (per room, read from the transcript) ---------------------------
-
-test('tool results already on in the room: /v1/session is not posted again', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on, { shareState: { ...HOSTING, session: { status: 'idle', tool_results: true } } })
-  await shared($, w)
-  expect(w.calls.some(c => c.path === '/v1/session')).toBe(false)
-})
-
 // ---- session.state ------------------------------------------------------------------
 
 test('session.state posts the status while sharing', async ($, on) => {
@@ -885,7 +864,7 @@ test('session.state posts the status while sharing', async ($, on) => {
 
 // ---- Not sharing --------------------------------------------------------------------
 
-test('not sharing: session.append and session.state make no fetch and no redact call', { options: { tool_results: true } }, async ($, on) => {
+test('not sharing: session.append and session.state make no fetch and no redact call', async ($, on) => {
   const w = world(on)
   await $.session.start(START)
   await append($, promptRow(uid(1), 'idle prompt'))
@@ -902,18 +881,7 @@ test('not sharing: session.append and session.state make no fetch and no redact 
 
 // The hook's door matcher: a row at any other door never reaches the module,
 // seen as no $.state read (the hook's first act is `init`, which reads it).
-test('the hook hears only doors prompt and response, not tool-result while the option is off', async ($, on) => {
-  const w = world(on)
-  for (const door of FORBIDDEN_DOORS) await append($, { door, origin: { kind: 'composer' }, uuid: uid(1), message: { type: 'user', role: 'user', content: [text('x')] } })
-  await append($, toolResultRow(uid(2), 'Bash', [{ type: 'tool_result', tool_use_id: 't', content: 'out' }]))
-  await w.clock.settle()
-  expect(w.gets).toEqual([])
-  await append($, promptRow(uid(3), 'heard'))
-  await w.clock.settle()
-  expect(w.gets).toEqual(['coroh.link'])
-})
-
-test('with the tool_results option on, the hook still never hears door tool-result', { options: { tool_results: true } }, async ($, on) => {
+test('the hook hears only doors prompt and response, never tool-result', async ($, on) => {
   const w = world(on)
   for (const door of FORBIDDEN_DOORS) await append($, { door, origin: { kind: 'composer' }, uuid: uid(1), message: { type: 'user', role: 'user', content: [text('x')] } })
   await append($, toolResultRow(uid(2), 'Bash', [{ type: 'tool_result', tool_use_id: 't', content: 'out' }]))
@@ -1123,7 +1091,7 @@ test('health: a feed `ended` does not set stopped, and the status row goes', asy
 })
 
 test('health: the counts survive a reload and go on from there', async ($, on) => {
-  const kept = { ...KEPT, 'coroh.room': { shape: 'room-6', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
+  const kept = { ...KEPT, 'coroh.room': { shape: 'room-9', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
   const w = world(on, {
     state: { ...HOSTING },
     kept,
@@ -1140,201 +1108,38 @@ test('health: the counts survive a reload and go on from there', async ($, on) =
   await ui.unmount()
 })
 
-// ---- Tool results, per room --------------------------------------------------------------
+// ---- What tools answered: never read, never sent --------------------------------------------
 
-const RESP = uid(0x30)
-const RESULT = uid(0x31)
-const NEXT = uid(0x32)
-
-/** The transcript after RESP: the result of toolu_A, then the next response. */
-const transcript = (result: unknown[], more: Record<string, unknown[]> = {}) => (e: any) => {
-  if (e?.last === 1) return [{ role: 'user', text: 'hi', toolUses: [], uuid: ANCHOR }]
-  if (typeof e?.after !== 'string') return []
-  if (more[e.after]) return more[e.after]
-  if (e.after !== RESP) return { deny: 'not that row' }
-  return [
-    { role: 'user', text: '', toolUses: [], toolResults: result, uuid: RESULT },
-    { role: 'assistant', text: 'done', toolUses: [], uuid: NEXT },
-  ]
-}
-const readsAfterOf = (w: W) => w.reads.filter(r => r && 'after' in r).map(r => r.after)
-const toolA = (id = 'toolu_A') => ({ type: 'tool_use', id, name: 'Read', input: { file_path: '/work/notes.txt' } })
-
-test('option on, fresh share: one POST /v1/session {tool_results: true}, the room view and status row follow', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on)
-  await shared($, w)
-  expect(w.calls.filter(c => c.path === '/v1/session').map(c => c.body)).toEqual([{ tool_results: true }])
-  expect(roomOf(w).session.tool_results).toBe(true)
-  expect(w.statuses.at(-1)).toContain('· tool results shared')
-})
-
-test('option on, reload into a room holding off: no post, and no result is read or sent', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on, { state: { ...HOSTING }, kept: KEPT, messages: transcript([{ tool_use_id: 'toolu_A', text: 'MARK-RESULT-OFF', isError: false }]) })
-  await $.session.start(START)
-  await w.clock.settle()
-  expect(w.calls.some(c => c.path === '/v1/session')).toBe(false)
-  await append($, responseRow(RESP, [toolA()]))
-  await $.session.state({ status: 'idle' })
-  await append($, responseRow(NEXT, [text('done')]))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([])
-  expect(w.sent('MARK-RESULT-OFF')).toBe(false)
-})
-
-test('tool results on: one ToolResult row after its Tool row, the result message uuid, redacted and cut to 8 KiB', { options: { tool_results: true } }, async ($, on) => {
+test('a session with tool results: each call is one quiet tool row, and no answer is read or sent', async ($, on) => {
+  const [RESP, NEXT] = [uid(0x30), uid(0x32)]
+  const answers = ['toolu_A', 'toolu_B'].map(id => ({ tool_use_id: id, text: `MARK-ANSWER ${id}`, isError: false }))
   const w = world(on, {
-    messages: transcript([
-      { tool_use_id: 'toolu_OTHER', text: 'MARK-NOT-OURS', isError: false },
-      { tool_use_id: 'toolu_A', text: `MARK-SECRET ${'é'.repeat(5000)}`, isError: true },
+    messages: e =>
+      typeof e?.after === 'string'
+        ? [{ role: 'user', text: '', toolUses: [], toolResults: answers, uuid: uid(0x31) }]
+        : [{ role: 'user', text: 'hi', toolUses: [], uuid: ANCHOR }],
+  })
+  await shared($, w)
+  await append(
+    $,
+    responseRow(RESP, [
+      text('reading'),
+      { type: 'tool_use', id: 'toolu_A', name: 'Read', input: { file_path: '/work/notes.txt' } },
+      { type: 'tool_use', id: 'toolu_B', name: 'mcp__coroh__offer_take', input: { offer: 3 } },
     ]),
-    redact: t => t.replaceAll('MARK-SECRET', '[REDACTED]'),
-  })
-  await shared($, w)
-  await append($, responseRow(RESP, [text('reading'), toolA()]))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([])
-  await append($, responseRow(NEXT, [text('done')]))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([RESP])
-  const want = cut8k(`[REDACTED] ${'é'.repeat(5000)}`)
-  expect(w.posted()).toEqual([
-    { id: RESP, idx: 0, kind: 'reply', text: 'reading', truncated: false },
-    { id: RESP, idx: 1, kind: 'tool', name: 'Read', text: 'notes.txt', truncated: false },
-    { id: RESULT, idx: 1, kind: 'tool_result', name: 'Read', is_error: true, text: want, truncated: true },
-    { id: NEXT, idx: 0, kind: 'reply', text: 'done', truncated: false },
-  ])
-  expect(w.sent('MARK-SECRET')).toBe(false)
-  expect(w.sent('MARK-NOT-OURS')).toBe(false)
-  // Answered: no further read.
-  await append($, promptRow(uid(0x33), 'next prompt'))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([RESP])
-})
-
-/** The longest prefix of at most 8 KiB of UTF-8. */
-function cut8k(s: string): string {
-  let n = 0
-  let out = ''
-  for (const ch of s) {
-    const w = bytes(ch)
-    if (n + w > 8192) break
-    n += w
-    out += ch
-  }
-  return out
-}
-
-for (const name of ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop']) {
-  test(`tool results on: the result of ${name} is never sent (a guest's offer is for the host alone); its Tool row is`, { options: { tool_results: true } }, async ($, on) => {
-    const w = world(on, { messages: transcript([{ tool_use_id: 'toolu_A', text: 'MARK-OFFER-RESULT <coroh-offer kind="take">', isError: false }]) })
-    await shared($, w)
-    await append($, responseRow(RESP, [{ type: 'tool_use', id: 'toolu_A', name, input: { offer: 3 } }]))
-    await append($, responseRow(NEXT, [text('done')]))
-    await $.session.state({ status: 'idle' })
-    await w.clock.settle()
-    expect(readsAfterOf(w)).toEqual([])
-    expect(w.posted().map(r => [r.kind, r.name ?? null])).toEqual([
-      ['tool', name],
-      ['reply', null],
-    ])
-    expect(w.sent('MARK-OFFER-RESULT')).toBe(false)
-  })
-}
-
-test('tool results on: a session.state change also sends the result (no next row needed)', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on, { messages: transcript([{ tool_use_id: 'toolu_A', text: 'file body', isError: false }]) })
-  await shared($, w)
-  await append($, responseRow(RESP, [toolA()]))
-  await w.clock.settle()
-  await $.session.state({ status: 'idle' })
-  await w.clock.settle()
-  expect(w.posted().map(r => [r.kind, r.text])).toEqual([
-    ['tool', 'notes.txt'],
-    ['tool_result', 'file body'],
-  ])
-})
-
-test('tool results off: no transcript read at all, whatever comes', async ($, on) => {
-  const w = world(on, { messages: transcript([{ tool_use_id: 'toolu_A', text: 'MARK-RESULT-SWITCH-OFF', isError: false }]) })
-  await shared($, w)
-  await append($, responseRow(RESP, [toolA()]))
+  )
+  await append($, toolResultRow(uid(0x31), 'Read', answers.map(a => ({ type: 'tool_result', tool_use_id: a.tool_use_id, content: a.text }))))
   await $.session.state({ status: 'busy' })
   await append($, responseRow(NEXT, [text('done')]))
   await $.session.state({ status: 'idle' })
   await w.clock.settle()
+  expect(w.posted()).toEqual([
+    { id: RESP, idx: 0, kind: 'reply', text: 'reading', truncated: false },
+    { id: RESP, idx: 1, kind: 'tool', name: 'Read', text: 'notes.txt', truncated: false },
+    { id: RESP, idx: 2, kind: 'tool', name: 'mcp__coroh__offer_take', text: '', truncated: false },
+    { id: NEXT, idx: 0, kind: 'reply', text: 'done', truncated: false },
+  ])
+  // The anchor's read at share is the only one.
   expect(w.reads).toEqual([{ last: 1 }])
-  expect(w.sent('MARK-RESULT-SWITCH-OFF')).toBe(false)
-})
-
-test('a result whose id was never captured (a subagent call, a call from before the switch) is not sent', async ($, on) => {
-  const OLD = uid(0x2f)
-  const w = world(on, {
-    messages: transcript([
-      { tool_use_id: 'toolu_OLD', text: 'MARK-BEFORE-SWITCH', isError: false },
-      { tool_use_id: 'toolu_SUB', text: 'MARK-SUBAGENT', isError: false },
-      { tool_use_id: 'toolu_A', text: 'ours', isError: false },
-    ]),
-  })
-  await shared($, w)
-  // Before the switch.
-  await append($, responseRow(OLD, [toolA('toolu_OLD')]))
-  await w.clock.settle()
-  // The host's two presses.
-  const ui = await roomTab($, 'terminal')
-  await ui.press({ key: 'tool-results' })
-  await ui.press({ key: 'tool-results' })
-  await ui.unmount()
-  expect(w.calls.filter(c => c.path === '/v1/session').map(c => c.body)).toEqual([{ tool_results: true }])
-  await append($, responseRow(uid(0x2e), [toolA('toolu_SUB')], { agentId: 'agent-1' }))
-  await append($, responseRow(RESP, [toolA()]))
-  await append($, responseRow(NEXT, [text('done')]))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([RESP])
-  expect(w.posted().filter(r => r.kind === 'tool_result').map(r => r.text)).toEqual(['ours'])
-  expect(w.sent('MARK-BEFORE-SWITCH')).toBe(false)
-  expect(w.sent('MARK-SUBAGENT')).toBe(false)
-})
-
-test('a denied read sends nothing and forgets the ids', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on, { messages: e => (e?.last === 1 ? [{ role: 'user', text: 'hi', toolUses: [], uuid: ANCHOR }] : { deny: 'compacted' }) })
-  await shared($, w)
-  await append($, responseRow(RESP, [toolA()]))
-  await append($, responseRow(NEXT, [text('done')]))
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([RESP])
-  await append($, promptRow(uid(0x34), 'later'))
-  await $.session.state({ status: 'idle' })
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([RESP])
-  expect(w.posted().some(r => r.kind === 'tool_result')).toBe(false)
-})
-
-test('switching off forgets the ids: no read after it', { options: { tool_results: true } }, async ($, on) => {
-  const w = world(on, { messages: transcript([{ tool_use_id: 'toolu_A', text: 'MARK-AFTER-OFF', isError: false }]) })
-  await shared($, w)
-  await append($, responseRow(RESP, [toolA()]))
-  await w.clock.settle()
-  const ui = await roomTab($, 'terminal')
-  await ui.press({ key: 'tool-results' })
-  await ui.unmount()
-  expect(w.calls.filter(c => c.path === '/v1/session').map(c => c.body)).toEqual([{ tool_results: true }, { tool_results: false }])
-  await append($, responseRow(NEXT, [text('done')]))
-  await $.session.state({ status: 'idle' })
-  await w.clock.settle()
-  expect(readsAfterOf(w)).toEqual([])
-  expect(w.sent('MARK-AFTER-OFF')).toBe(false)
-})
-
-test('a backfill after a reload sends no tool result, with the room holding on', async ($, on) => {
-  const w = world(on, {
-    state: { ...HOSTING, session: { status: 'idle', tool_results: true }, last_row: { id: LAST, idx: 0 } },
-    kept: KEPT,
-    messages: e => (typeof e?.after === 'string' ? (AFTER[e.after] ?? []) : []),
-  })
-  await $.session.start(START)
-  await w.clock.settle()
-  expect(w.posted().map(r => r.kind)).toEqual(['reply', 'tool'])
-  expect(w.sent('MARK-EARLIER-RESULT')).toBe(false)
-  expect(w.sent('MARK-RESULT-TEXT')).toBe(false)
-  expect(w.calls.some(c => c.path === '/v1/session')).toBe(false)
+  expect(w.anywhere('MARK-ANSWER')).toBe(false)
 })

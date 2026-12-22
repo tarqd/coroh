@@ -31,7 +31,7 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   path. Do this on both machines or sessions.
 - Host: a Code session in `<host repo>`, with at least two commits, one
   changed tracked file, one new untracked file that `.gitignore` does not
-  exclude, and one ignored file (so the counts in step 2 are not zero).
+  exclude, and one ignored file.
 - Guest: a Code session in `<guest repo>`, one commit behind the host. Steps
   4 and 6 to 9 need the guest on the desktop app; step 10 needs two machines
   on different networks.
@@ -46,69 +46,62 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   Then repeat in a second session whose folder is not a git repository (or is
   a subfolder of one).
 - Expect: in the repository, the section shows "Folder: `<host repo>`" and the
-  checkout (branch and short commit id), and two switches reading "Commits:
-  not shared" with a "Share commits" button, and "Uncommitted changes: not
-  shared" with "Share uncommitted changes". It also shows the note "Lock
-  stops new joins. It does not stop code sharing; use the switches above." In
+  checkout (branch and short commit id), and two lines, "Code sharing: on" and
+  "Uncommitted changes: shared", each with a "Stop" button; nothing has to be
+  pressed. The answer to `/coroh share` says the same in words, and the warning
+  line at the top of the pane is readable to its end. In
   the plain folder: "Code sharing is not available:" and a reason. Note
   whether the section is easy to find in the docked tab, and whether the folder
   is the one you opened (a subfolder of a repository must not show the outer
   repository's folder: write down what it shows).
 - **Result:**
 
-### 2. `/coroh code`: the two steps
+### 2. Joining in the same repository, with no other gesture
 
-- Do: with a guest let in (Phase 2 step 2), type `/coroh code` in the desktop
-  composer. Read the answer, then type `/coroh code` again at once (within a
-  second, for example by sending both lines quickly), then once more after
-  a few seconds. Repeat, but this time make a commit between the first and
-  the second step.
-- Expect: the first answer is display only and names the folder, the branch
-  and commit, the number of changed files and of new files, that new files
-  that `.gitignore` does not exclude are sent whole (up to 8 MiB each, 64 MiB
-  together), that nothing is checked for secrets, and that guests you already
-  let in can come back unless you kick them or lock the room. A second
-  `/coroh code` less than a second later answers that code sharing was not
-  turned on because it came too soon. After a few seconds the second turns it
-  on and the answer says so. When a commit was made in between, the second
-  step shows the consent again, starting "Your checkout changed since you
-  were asked.", and a third `/coroh code` is needed. Nothing typed after
-  `/coroh code` turns anything on. Note whether the desktop composer sends two
-  lines typed in quick succession as two commands.
+- Do: on the guest, `/coroh join <ticket>` in `<guest repo>`; the host types
+  the pairing code. Touch nothing else on either side. Look at the join
+  request before admitting, then at the guest's Room tab.
+- Expect: the request box says "admitting lets them read this conversation
+  and, if they are in this repository, your code and uncommitted changes".
+  Within a few seconds of joining, the guest's Code section says "Same
+  repository as the host" and "Uncommitted changes: shared by the host", and
+  its Claude has the three tools of step 4. Nothing about code was asked of
+  either person.
 - **Result:**
 
-### 3. The pane's switches and the standing warnings
+### 3. The two switches, and a full copy for a guest outside the repository
 
-- Do: stop sharing code (`/coroh code off`). In the pane, press "Share
-  commits" once and read the notice, then once more. Do the same for "Share
-  uncommitted changes". Press "Lock" then look at the Code section. Press
-  each switch's stop button once.
-- Expect: the first press of each switch only says what it exposes (the same
-  words as the first `/coroh code`); the second press turns that level on and
-  a warning line stands at the top of the pane while it is on ("guests can
-  copy the commits your checkout is on, with their history, each time they
-  ask", "guests can list and read your uncommitted changes, including new
-  files that .gitignore does not exclude; they are not checked for
-  secrets"). Locking does not turn code sharing off (the note says so). A
-  stop button takes effect on the first press and removes its warning. A
-  guest's read of your uncommitted changes later shows as a line under the
-  Code section (at most one notice a minute per guest). Note whether two
-  quick presses count as two presses (they should not: a second press less
-  than a second after the first does nothing and the first press's notice
-  stays).
+- Do: press "Stop" beside "Uncommitted changes", then "Turn on"; the same
+  for "Code sharing"; then the same by `/coroh code uncommitted off` and
+  `on`, and `/coroh code off` and `on`. Lock the room while code is shared.
+  Then join a second guest from a folder in no repository and type `/coroh
+  clone` there twice, a few seconds apart. On the host press "Refuse"; more
+  than three minutes later ask again from the guest and press "Allow a full
+  copy" once, read the notice, and press again after a second. Press "Stop"
+  beside that guest at the end.
+- Expect: each switch takes one press either way, and the warning line at the
+  top of the pane always says what is shared now. Lock says that guests
+  already in keep reading. While the guest waits, its pane says "Waiting for
+  the host to allow a copy." and the host's pane shows "<name> asked for a
+  full copy" above the tabs; a toast says that a guest asked for a full
+  copy (no name), a closed pane opens again without taking the focus, and the
+  status row says "1 copy asked". Refusing ends the guest's copy within a few
+  seconds with "the host said no to a full copy; asking again within three
+  minutes does not reach them; nothing was made". One press of Allow only asks; two quick presses do not count as
+  two. After the second the copy is made with nothing more from the guest.
 - **Result:**
 
 ### 4. The guest's three tools
 
-- Do: with both levels on and the guest on the desktop app (default
+- Do: with everything shared and the guest on the desktop app (default
   permission mode, not auto), ask the guest's Claude: "what has the host
   changed but not committed?", then "show the diff of one of those files",
   then "fetch the host's commits". In the guest's terminal, run
   `git for-each-ref refs/coroh`, `git log --all --oneline -5` and `git
   status`.
 - Expect: the tools are `mcp__coroh__code_changes`, `code_diff` and
-  `code_fetch`; the fixed join row for code ("[coroh] The host of the shared
-  session lets guests see their code. ...") appears once. Note whether the
+  `code_fetch`; the fixed join row for code ("[coroh] The host shares this
+  repository's commits and uncommitted changes; ...") appears once. Note whether the
   first call of each asks for permission, and what the dialog says (the
   fetch is not read-only). The answers are framed (a `<coroh-code ...>`
   block); an ignored file is never listed; the fetch answers with counts,
@@ -125,15 +118,15 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   Have the guest fetch. Then: (a) commit a change to `.claude/settings.json`
   (or `CLAUDE.md`) on the host and fetch again; (b) join a second guest from
   a different repository (a folder that is not a clone of `<host repo>`) and
-  ask its Claude to fetch.
+  ask its Claude what the host changed.
 - Expect: before the fetch the pane shows the host's checkout against the last
   fetch ("host is at ... ; you fetched ..."). After (a) the Code section lists
   the changed settings paths under the warning "These commits change project
   settings or instructions. They take effect in your session only if you
   merge or check them out:" and the fetch's answer says the same. In (b) the
-  pane says the folder "is a different repository from the host's" at join
-  already, nothing is downloaded, and `code_changes` and `code_diff` still
-  work.
+  pane says "Not the host's repository: /coroh clone asks the host for a
+  copy", and that guest's Claude has no `code_*` tool. The host's Code
+  section lists that guest as "not in this repository".
 - **Result:**
 
 ### 6. `/coroh worktree` and the desktop's cd notice
@@ -164,7 +157,7 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 
 - Do: first, on the host with code sharing on, reload the mod (edit a file
   under the loaded `plugin/coroh` and save, or the app's own reload). Then try
-  to turn each level off and on from the pane and by `/coroh code`. Second, on
+  to turn each switch off and on from the pane and by `/coroh code off` and `on`. Second, on
   the guest, in the worktree of step 6, with a fetch behind it, reload the mod
   and ask the guest's Claude for `code_changes`, then try `/coroh worktree
   leave`.
@@ -241,32 +234,25 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 Built after the guest with no folder, in the same terminal-and-mock-API
 way (`DESIGN.md` §9 "Offering work back, results", §10 and §13; the
 end-to-end run is `crates/coroh-cli/tests/e2e_offer.rs`). These steps need
-the host and the guest on the desktop app, after steps 1 to 5 above (the
-guest has fetched the host's commits at least once). `<guest16>` is the
+the host and the guest on the desktop app, after steps 1 to 5 above (both
+in the same repository, the host sharing its code). `<guest16>` is the
 first 16 hex characters of the guest's identity (the host's
 `offers_list` answer and the pane's taken line show the ref whole).
 
-### 11. The two switches, by two presses each
+### 11. Offers are open with nothing to turn on
 
-- Do: host, Room tab, Offers section: press "Take work from guests" once,
-  read the line, press it again (more than a second later). Guest, Room
-  tab, Offer section: press "Offer work to the host" once, then again. Then
-  type `/coroh take` and `/coroh offer` once each, the switches already on.
-- Expect: each first press posts nothing and shows the consent (the host's
-  names the folder and how many guests are in, the guest's says commits go
-  as they are, `.env` files and `CLAUDE.md` included); each second press
-  turns it on. The host's pane shows the standing line "guests can offer
-  commits; taking an offer copies them into this repository under
-  refs/coroh/, nothing more" at the top and, in the desktop app, again
-  right above the chat input; there the first press's question is shown
-  again above the chat input too, and while someone asks to join, "Join
-  requests: N waiting, at the top of the pane" (the box itself stays at the
-  top). Note whether, with the pane at its end, the question is in view
-  without scrolling. The two commands list the offers ("no guest
-  has offered anything", "nothing is offered"). Also turn both off and on
-  again with the commands typed twice: note whether the app takes a typed
-  command as the person's own (if not, it answers "only you, typing it,
-  can run that /coroh command; nothing was done" and nothing changes).
+- Do: right after sharing and joining, look at the Offers section (host,
+  Room tab) and the Offer section (guest, Room tab), and type `/coroh take`
+  and `/coroh offer` once each. Then type `/coroh code off` on the host,
+  look again, and type `/coroh code on`.
+- Expect: neither section has a switch or a button. The host's says no
+  guest has offered anything; the guest's says "The host is taking offers."
+  The two commands answer that nothing is offered. The host's standing line
+  at the top (and, in the desktop app, again right above the chat input)
+  says guests can offer commits. After `/coroh code off` the host's section
+  says "Offers are closed while code sharing is off." and the guest's "The
+  host is not taking offers."; `/coroh code on` brings the first state
+  back.
 - **Result:**
 
 ### 12. The tools appear, and an offer reaches the pane
@@ -276,7 +262,7 @@ first 16 hex characters of the guest's identity (the host's
   then ask the guest's Claude to offer that commit to the host. On the
   host, ask Claude what the guests offered.
 - Expect: the guest's Claude has `code_offer` and `code_offer_status` (and
-  one row saying it may offer commits only when you ask); the app may ask
+  one row saying to use them only when you ask); the app may ask
   permission at its first use (note what it asks). The answer names the
   offer's number and commit count. The guest's Offer section shows
   `#1 <7 hex> · 1 commit on <7 hex> · offered` with a Withdraw button. The

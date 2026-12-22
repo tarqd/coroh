@@ -308,7 +308,7 @@ fn host_says(h: &HostHandle, text: &str) {
 async fn sync_info(c: &GuestConn) -> SyncResp {
     let (mut send, mut recv) = timed(c.conn.open_bi()).await.unwrap();
     send.write_all(&[STREAM_SYNC]).await.unwrap();
-    send.write_all(&coroh_proto::codec::encode(&SyncReq::Info).unwrap()).await.unwrap();
+    send.write_all(&coroh_proto::codec::encode(&SyncReq::Info { ids: vec![] }).unwrap()).await.unwrap();
     send.finish().unwrap();
     timed(coroh_proto::codec::read_frame(&mut recv)).await.unwrap().unwrap()
 }

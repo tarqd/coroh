@@ -14,6 +14,7 @@ use gix::refs::transaction::PreviousValue;
 
 use crate::open::{Scope, open_scoped};
 use crate::read::{self, Expect, Read};
+use crate::testing::rand_id;
 use crate::*;
 
 // ---- fixtures -----------------------------------------------------------
@@ -1485,6 +1486,57 @@ fn info_walk_is_bounded_cached_and_interruptible() {
     assert!(matches!(r.info(&stop), Err(Error::Interrupted)));
     stop.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r.info(&stop).unwrap().ancestors[0], c[9]);
+}
+
+/// Related: an ancestor, a descendant, a side branch. Not related: another
+/// history, even with every object of it in this store.
+#[test]
+fn related_needs_history_in_common_with_head() {
+    let fx = fixture();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(!op(&fx.root).related(&[rand_id(1)], &stop).unwrap(), "no HEAD yet");
+    let c = linear(&fx);
+    let other_root = bare_commit(&fx.root, &[], "another root\n");
+    let other = bare_commit(&fx.root, &[other_root], "another history\n");
+    let side = bare_commit(&fx.root, &[c[3]], "side\n");
+    let ahead = bare_commit(&fx.root, &[c[9]], "ahead\n");
+    let ahead = bare_commit(&fx.root, &[ahead], "further ahead\n");
+    let joins = bare_commit(&fx.root, &[other, c[0]], "merges both\n");
+    let r = op(&fx.root);
+    let related = |ids: &[ObjectId]| r.related(ids, &stop).unwrap();
+    // c[6] is HEAD~3: on no list `info` gives.
+    for id in [c[9], c[6], c[0], side, ahead, joins] {
+        assert!(related(&[id]), "{id}");
+        assert!(related(&[rand_id(2), other, id]), "{id} after ids that are not");
+    }
+    assert!(r.has_commit(other), "in the store all the same");
+    assert!(!related(&[other, other_root, rand_id(3)]));
+    assert!(!related(&[]));
+    // Past the bound: not found, so not related.
+    assert!(!r.related_within(&[ahead], &stop, 1).unwrap());
+    assert!(r.related_within(&[ahead], &stop, 2).unwrap());
+}
+
+/// A cut history names what it has: HEAD, the spaced ancestors that are
+/// here, and the first parent that is not.
+#[test]
+fn a_cut_history_names_what_is_here() {
+    if !git_available() {
+        return;
+    }
+    let fx = fixture();
+    let c = linear(&fx);
+    let url = format!("file://{}", fx.root.display());
+    for (depth, want) in [("1", vec![c[9], c[8]]), ("4", vec![c[9], c[8], c[7], c[5]]), ("7", vec![c[9], c[8], c[7], c[5], c[2]])] {
+        let to = fx.base.join(format!("cut{depth}"));
+        git(&fx, &["clone", "-q", "--depth", depth, &url, to.to_str().unwrap()], &[]);
+        assert_eq!(crate::open(&to, None).err(), Some(Unavailable::Shallow));
+        let r = crate::open_cut(&to, None).unwrap();
+        assert_eq!(r.cut_history().unwrap(), want, "depth {depth}");
+        assert!(!r.has_commit(*want.last().unwrap()));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(r.info(&stop), Err(Error::Unavailable(Unavailable::Shallow))));
+    }
 }
 
 #[test]

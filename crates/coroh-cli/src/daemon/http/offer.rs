@@ -1,7 +1,8 @@
-//! The offer routes (protocol v11): the host's `/v1/offers*` (the switch,
-//! the list, taking and dropping, [`offer_host`]) and the guest's
-//! `/v1/offer*` (the switch, a preview, an offer, withdrawing,
-//! [`offer_guest`]). The route table stays in [`super`].
+//! The offer routes (protocol v11): the host's `/v1/offers*` (the list,
+//! taking and dropping, [`offer_host`]) and the guest's `/v1/offer*` (an
+//! offer, withdrawing, [`offer_guest`]). Whether the host takes offers
+//! follows its code sharing (`/v1/sync/grant`), not a route here. The route
+//! table stays in [`super`].
 
 use std::time::Duration;
 
@@ -9,11 +10,10 @@ use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use super::sync::{data_dir_ok, framed_flag};
-use super::{Reply, Resp, bad_request, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state};
+use super::{Reply, Resp, bad_request, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs};
 use crate::daemon::Daemon;
-use crate::daemon::guest_role::GuestState;
 use crate::daemon::offer_guest::{self, OfferFail};
-use crate::daemon::offer_host::{self, AcceptRefused, TAKE_WAIT_MAX_S, TakeFailure};
+use crate::daemon::offer_host::{self, TAKE_WAIT_MAX_S, TakeFailure};
 
 fn take_failure(f: TakeFailure) -> Resp {
     let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
@@ -23,11 +23,6 @@ fn take_failure(f: TakeFailure) -> Resp {
 fn offer_failure(f: OfferFail) -> Resp {
     let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
     error(status, f.code(), f.message())
-}
-
-/// `{on: bool}` of a switch route.
-fn on_field(body: &Value) -> std::result::Result<bool, Resp> {
-    body.get("on").and_then(Value::as_bool).ok_or_else(|| bad_request("bad_request", "on: true or false"))
 }
 
 /// An offer number field: 1 to `u32::MAX`.
@@ -55,8 +50,8 @@ fn one_or_all(body: &Value, k: &str) -> std::result::Result<Option<u32>, Resp> {
 
 // ------------------------------------------------------------------ host
 
-/// `GET /v1/offers[?framed=1]` (host): the switch, the list, the room's
-/// budget; with `framed`, the `<coroh-offer kind="list">` block.
+/// `GET /v1/offers[?framed=1]` (host): whether offers are taken, the list,
+/// the room's budget; with `framed`, the `<coroh-offer kind="list">` block.
 pub(super) async fn offers_list(d: &Daemon, query: &str) -> Reply {
     let mut framed = false;
     for (k, v) in query_pairs(query)? {
@@ -83,38 +78,6 @@ pub(super) async fn offers_list(d: &Daemon, query: &str) -> Reply {
         v["framed"] = json!(o.list_frame(&members));
     }
     Ok(ok_json(v))
-}
-
-/// `POST /v1/offers/accept {on, grant_key?}` (host). On widens what the
-/// room accepts: the share's grant key (403 `grant_key`), a repository
-/// that can take commits and a room where the host admits every guest
-/// (409 `offers_unavailable` with the reason). Off needs the token only.
-pub(super) async fn offers_accept(d: &Daemon, body: Value) -> Reply {
-    let ctl = host_ctl(d).await?;
-    let on = on_field(&body)?;
-    if on {
-        let given = body.get("grant_key").and_then(Value::as_str).unwrap_or_default();
-        let held = ctl.grant_key.as_deref().unwrap_or_default();
-        if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "grant_key",
-                "taking work from guests needs the key the share was made with; only the session that shared holds it",
-            ));
-        }
-    }
-    match offer_host::set_accept(&ctl, on).await {
-        Ok(accept) => Ok(ok_json(json!({ "ok": true, "accept": accept }))),
-        Err(AcceptRefused::Ended) => Err(wrong_state("the room has ended")),
-        Err(AcceptRefused::Reason(reason)) => Err(json_resp(
-            StatusCode::CONFLICT,
-            &json!({ "error": {
-                "code": "offers_unavailable",
-                "reason": reason,
-                "message": "this session can't take work from guests here",
-            } }),
-        )),
-    }
 }
 
 /// `POST /v1/offers/take {id}` (host): 202 with the take (a running take
@@ -178,39 +141,7 @@ pub(super) async fn offers_drop(d: &Daemon, body: Value) -> Reply {
 
 // ----------------------------------------------------------------- guest
 
-/// `POST /v1/offer/allow {on, join_key?}` (guest). On widens what this
-/// machine exposes: the join's key (403 `join_key`), a joined room (409
-/// `wrong_state`), a join the host person pressed (403 `rejoin`). Off needs
-/// the token only and withdraws every open offer.
-pub(super) async fn offer_allow(d: &Daemon, body: Value) -> Reply {
-    let ctl = guest_ctl(d).await?;
-    let on = on_field(&body)?;
-    if on {
-        let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
-        let held = ctl.join_key.as_deref().unwrap_or_default();
-        if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "join_key",
-                "offering work needs the key the join was made with; only the session that joined holds it",
-            ));
-        }
-        if ctl.state() != GuestState::Joined {
-            return Err(wrong_state("not in the room"));
-        }
-        if !ctl.can_widen() {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "rejoin",
-                "this join was not let in by the host's own press; leave and join again to offer work",
-            ));
-        }
-    }
-    offer_guest::allow(&ctl, &d.feed, on).await;
-    Ok(ok_json(json!({ "ok": true, "allow": on })))
-}
-
-/// The commit and folders of an offer or a preview: `work_tree` is the
+/// The commit and folders of an offer: `work_tree` is the
 /// folder the session works in (it picks the checkout a missing commit is
 /// read from), `data_dir` coroh's data folder (for this room's copy).
 struct Pick {
@@ -238,57 +169,16 @@ fn pick(body: &Value) -> std::result::Result<Pick, Resp> {
     Ok(Pick { commit, work_tree: path("work_tree")?, data_dir: path("data_dir")? })
 }
 
-/// `POST /v1/offer/preview {commit?, work_tree?, data_dir?}` (guest): what
-/// an offer would send; sends nothing. A refusal about the commit (no base,
-/// nothing new, too many, unrelated, too big, not a commit, not on a
-/// branch) still names the
-/// source and its folder (`error.source`, `error.root`): this machine's own
-/// values, for the switch's consent.
-pub(super) async fn offer_preview(d: &Daemon, body: Value) -> Reply {
-    let ctl = guest_ctl(d).await?;
-    let p = pick(&body)?;
-    let plan = match offer_guest::preview(&ctl, p.commit, (p.work_tree.clone(), p.data_dir.clone())).await {
-        Ok(plan) => plan,
-        Err(
-            f @ (OfferFail::NoBase
-            | OfferFail::NothingNew
-            | OfferFail::TooMany
-            | OfferFail::Unrelated
-            | OfferFail::TooBig
-            | OfferFail::BadCommit
-            | OfferFail::NotOnBranch),
-        ) => {
-            let c = ctl.clone();
-            let (tree, dir) = (p.work_tree, p.data_dir);
-            let found = tokio::task::spawn_blocking(move || offer_guest::source_root(&c, tree.as_deref(), dir.as_deref()))
-                .await
-                .ok()
-                .flatten();
-            let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
-            let mut err = json!({ "code": f.code(), "message": f.message() });
-            if let Some((source, root)) = found {
-                err["source"] = json!(source);
-                err["root"] = json!(root);
-            }
-            return Err(json_resp(status, &json!({ "error": err })));
-        }
-        Err(f) => return Err(offer_failure(f)),
-    };
-    let mut v = plan.json();
-    let s = ctl.offers.json(ctl.can_widen());
-    v["allow"] = s["allow"].clone();
-    v["host_open"] = s["host_open"].clone();
-    Ok(ok_json(v))
-}
-
-/// `POST /v1/offer {commit?, work_tree?, data_dir?}` (guest): offer it.
+/// `POST /v1/offer {commit?, work_tree?, data_dir?}` (guest): offer it,
+/// after fetching the host's commits if none were yet.
 pub(super) async fn offer_make(d: &Daemon, body: Value) -> Reply {
     let ctl = guest_ctl(d).await?;
     let p = pick(&body)?;
+    let _attached = d.activity.waiting();
     let (n, plan, new) = offer_guest::offer(&ctl, &d.feed, p.commit, (p.work_tree, p.data_dir)).await.map_err(offer_failure)?;
     let mut mine = plan.json();
     mine["n"] = json!(n);
-    let list = ctl.offers.json(ctl.can_widen());
+    let list = ctl.offers.json();
     if let Some(row) = list["list"].as_array().and_then(|l| l.iter().find(|r| r["n"] == json!(n))) {
         mine["state"] = row["state"].clone();
     }

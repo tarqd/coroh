@@ -15,12 +15,24 @@
 //!   (no upward search, no `GIT_*` variables), with coroh-git's stale-ref
 //!   sweep first (non-fatal). A shallow or partial clone is refused (its
 //!   haves have no full history behind them), as is no repository at all.
-//! - **Same repository first.** Before any pack is asked for, the job asks
-//!   the host `Info` and needs this repository to have, as a commit, the
-//!   host's HEAD, one of its roots or one of its sparse first-parent
-//!   ancestors. Otherwise it answers `different_repo` and never opens a
-//!   `Fetch` stream. The same check runs once at join while `commits` is
-//!   granted, for `same_repo` in state.
+//! - **Same repository first** ([`relate`]). This guest shows its hand
+//!   first: `Info` names its own HEAD, roots and sparse first-parent
+//!   ancestors, and the host answers with its own only if it has one of
+//!   them (or a person there allowed this guest a copy); else the answer is
+//!   `not_same` and tells nothing. With the host's ids in hand this side
+//!   decides for itself: its HEAD must have history in common with one of
+//!   them (`coroh_git::Repo::related`; a commit merely in the object store
+//!   does not count). Otherwise a fetch answers
+//!   `different_repo` and never opens a `Fetch` stream. It runs at the
+//!   start of a job, and on every `Code` frame while `commits` is granted
+//!   ([`relate_soon`]), which is also how HEAD and branch in state follow
+//!   the host's: the frame only says that they moved. A guest with no
+//!   repository asks too, naming nothing but the copy it made in this room,
+//!   if it knows of one. A shallow or partial repository names the commits
+//!   it has (`coroh_git::Repo::cut_history`) and, too short to decide by,
+//!   takes the host's word that one of them counts: that gives it the reads
+//!   and nothing else (a fetch into it stays refused, `shallow` or
+//!   `partial`; a copy may still be made).
 //! - **Haves**: the room's last fetched host commit, HEAD and the local
 //!   branch tips (coroh-git, at most 256): a second fetch carries only what
 //!   is new.
@@ -83,14 +95,15 @@ use std::time::{Duration, Instant};
 
 use coroh_git::{IngestError, IngestLimits, ObjectId, Rejection, Repo, RoomId, Unavailable};
 use coroh_net::open_sync;
-use coroh_proto::sync::SyncRefusal;
+use coroh_proto::sync::{INFO_IDS_MAX, SyncRefusal};
 use coroh_proto::text::clean_line;
 use coroh_proto::{Oid, SyncReq, SyncResp};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use super::feed::{Feed, event};
-use super::guest_role::GuestCtl;
+use super::guest_role::{GuestCtl, GuestState};
+pub(crate) use super::sync_host::Relation;
 use super::sync_guest::{self, BACKOFF, FRAME_MAX_CHARS, Failure, Timing, bounded, cut_chars, fit, read_header, show_path};
 
 /// Most pack bytes the fetches of one room may keep, in all. Each accepted
@@ -121,6 +134,10 @@ pub(crate) struct FetchConfig {
     pub limits: IngestLimits,
     /// Pack bytes the room's fetches may keep in all ([`ROOM_FETCH_BYTES`]).
     pub room_bytes: u64,
+    /// How long a copy waits for the host's person to allow it, and how
+    /// often it asks meanwhile.
+    pub ask_wait: Duration,
+    pub ask_every: Duration,
     /// Test only: a pause after each chunk read (a slow link).
     pub read_delay: Duration,
     /// A guest's copy's own bounds (tests may lower them).
@@ -133,6 +150,8 @@ impl Default for FetchConfig {
             header_wait: HEADER_WAIT,
             limits: IngestLimits::default(),
             room_bytes: ROOM_FETCH_BYTES,
+            ask_wait: Duration::from_secs(120),
+            ask_every: Duration::from_secs(2),
             read_delay: Duration::ZERO,
             clone: coroh_git::clone::CloneLimits::default(),
         }
@@ -148,6 +167,10 @@ pub(crate) enum FetchFailure {
     Shallow,
     Partial,
     DifferentRepo,
+    /// To the host this guest is not in its repository.
+    NotSame,
+    /// And its person said no to a full copy a short while ago.
+    CopyDenied,
     Busy,
     Unavailable,
     TooBig,
@@ -174,6 +197,8 @@ impl FetchFailure {
             FetchFailure::Shallow => "shallow",
             FetchFailure::Partial => "partial",
             FetchFailure::DifferentRepo => "different_repo",
+            FetchFailure::NotSame => "not_same",
+            FetchFailure::CopyDenied => "copy_denied",
             FetchFailure::Busy => "busy",
             FetchFailure::Unavailable => "unavailable",
             FetchFailure::TooBig => "too_big",
@@ -204,13 +229,17 @@ impl FetchFailure {
             FetchFailure::DifferentRepo => {
                 "this folder is a different repository from the host's; nothing was fetched"
             }
+            FetchFailure::NotSame => {
+                "this folder is not the host's repository, and the host has not allowed a copy; nothing was fetched"
+            }
+            FetchFailure::CopyDenied => "the host said no to a full copy; nothing was fetched",
             FetchFailure::Busy => "the host is busy; try again shortly",
             FetchFailure::Unavailable => "the host's repository can't share its commits right now; nothing was fetched",
             FetchFailure::TooBig => "the host's history is over coroh's pack bounds; nothing was fetched",
             FetchFailure::RoomLimit => {
                 "this room's fetches have already kept as much on disk as coroh allows for one room; nothing was fetched"
             }
-            FetchFailure::Revoked => "the host turned code sharing off during the fetch; nothing was kept",
+            FetchFailure::Revoked => "the host stopped sharing its code during the fetch; nothing was kept",
             FetchFailure::Timeout => "the link to the host was too slow, or the fetch took too long; nothing was kept",
             FetchFailure::Connection => "the connection to the host failed during the fetch; nothing was kept",
             FetchFailure::BadAnswer => "the host sent an answer outside the protocol's bounds; nothing was kept",
@@ -240,6 +269,7 @@ impl From<Failure> for FetchFailure {
             Failure::NotJoined => FetchFailure::NotJoined,
             Failure::NotGranted => FetchFailure::NotGranted,
             Failure::FetchRunning | Failure::Busy => FetchFailure::Busy,
+            Failure::NotSame => FetchFailure::NotSame,
             Failure::Unavailable | Failure::Unmerged => FetchFailure::Unavailable,
             Failure::Revoked => FetchFailure::Revoked,
             Failure::Timeout => FetchFailure::Timeout,
@@ -268,8 +298,12 @@ pub(crate) struct Fetcher {
     pub(super) refs: Mutex<Refs>,
     /// Room end's deletion of `host-wip`, for the role's end to wait on.
     end_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The same-repository check at join is running.
+    /// [`relate_soon`]'s task is running.
     checking: AtomicBool,
+    /// The host said something moved and [`relate`] has not run since.
+    stale: AtomicBool,
+    /// The tip of this room's copy, once this role made or found one.
+    pub(super) copy_tip: Mutex<Option<Oid>>,
     /// The room ended: set by [`end_room`] before it stops the job, so a
     /// job woken by that stop reports `ended`.
     pub(super) room_ended: AtomicBool,
@@ -300,6 +334,8 @@ impl Fetcher {
             refs: Mutex::new(Refs::default()),
             end_task: Mutex::new(None),
             checking: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            copy_tip: Mutex::new(None),
             room_ended: AtomicBool::new(false),
             kept: AtomicU64::new(0),
         }
@@ -535,7 +571,7 @@ pub(crate) fn start(ctl: &GuestCtl, uncommitted: bool) -> Result<(Arc<Job>, bool
     }
     {
         let m = ctl.mirror.lock().unwrap();
-        if m.state != super::guest_role::GuestState::Joined {
+        if m.state != GuestState::Joined {
             return Err(FetchFailure::NotJoined);
         }
         if !m.code.grant.commits {
@@ -609,43 +645,107 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || work(&repo)).await.map_err(|_| FetchFailure::Local)
 }
 
-/// Whether this repository has, as a commit, the host's HEAD, a root or an
-/// ancestor `Info` named.
+/// Whether this repository's HEAD has history in common with the host's
+/// HEAD, a root or an ancestor `Info` named.
 fn shares_history(repo: &Repo, head: &Oid, roots: &[Oid], ancestors: &[Oid]) -> bool {
-    std::iter::once(head).chain(roots).chain(ancestors).any(|o| repo.has_commit(object_id(o)))
+    let ids: Vec<ObjectId> = std::iter::once(head).chain(roots).chain(ancestors).map(object_id).collect();
+    repo.related(&ids, &AtomicBool::new(false)).unwrap_or_else(|e| {
+        tracing::warn!("comparing this repository with the host's: {e}");
+        false
+    })
 }
 
-/// `Info`, then whether the guest's repository shares the host's history
-/// (set in state either way it is answered).
-pub(super) async fn same_repo(ctl: &GuestCtl, repo: &Arc<Repo>, t: Timing) -> Result<bool, FetchFailure> {
-    let resp = sync_guest::ask_held(ctl, &SyncReq::Info, t).await?;
-    let SyncResp::Info { head, roots, ancestors, .. } = resp else {
-        return Err(FetchFailure::BadAnswer);
-    };
-    let same = blocking(repo, move |r| shares_history(r, &head, &roots, &ancestors)).await?;
-    // The feed hears a new answer (pushed under the lock, so a reader that
-    // sees it in state finds the event too): the pane learns at join that
-    // this folder is a different repository, before any fetch.
-    let mut m = ctl.mirror.lock().unwrap();
-    if m.same_repo != Some(same) {
-        m.same_repo = Some(same);
-        ctl.fetch.feed.push(event("same_repo", json!({ "same": same })));
+/// What this guest names to prove it is in the host's repository: its
+/// room's copy's tip, if it knows of one, then its own repository's HEAD,
+/// roots and sparse ancestors (what a cut history has of them).
+async fn known_ids(ctl: &GuestCtl, repo: Option<&Arc<Repo>>) -> Vec<Oid> {
+    let mut ids: Vec<Oid> = ctl.fetch.copy_tip.lock().unwrap().iter().copied().collect();
+    if let Some(repo) = repo {
+        match blocking(repo, |r| r.info(&AtomicBool::new(false))).await {
+            Ok(Ok(i)) => ids.extend(std::iter::once(i.head).chain(i.roots).chain(i.ancestors).map(oid)),
+            // No commit yet, say: nothing to name.
+            Ok(Err(e)) => tracing::debug!("reading this repository's own commits: {e}"),
+            Err(_) => {}
+        }
     }
-    Ok(same)
+    if let (None, Some(cut)) = (repo, &ctl.repo.cut) {
+        match blocking(cut, |r| r.cut_history()).await {
+            Ok(Ok(have)) => ids.extend(have.into_iter().map(oid)),
+            Ok(Err(e)) => tracing::debug!("reading this repository's own commits: {e}"),
+            Err(_) => {}
+        }
+    }
+    ids.truncate(INFO_IDS_MAX);
+    ids
 }
 
-/// At join, while `commits` is granted: the same-repository check for
-/// state, and the room's refs as an earlier fetch left them. Once at a
-/// time; never while a fetch runs (which checks again anyway).
-pub(crate) fn check_at_join(ctl: &GuestCtl) {
-    let Ok(repo) = repo_of(ctl) else { return };
-    let f = ctl.fetch.clone();
-    if f.checking.swap(true, Ordering::SeqCst) {
+/// Ask the host `Info`, naming this side's commits, and decide what this
+/// guest is to the host's repository: `Other` when the host answers
+/// `not_same`; else, from this repository alone, `Same` when it shares the
+/// host's history and `Copy` when it does not (or there is none). A
+/// repository cut short can't tell: there it is `Same` when the host says
+/// one of its commits counts, unless a copy was named too and may be what
+/// counted. State
+/// gets the relation and the host's HEAD and branch. The caller holds
+/// `ctl.sync_lock`.
+pub(super) async fn relate(ctl: &GuestCtl, t: Timing) -> Result<Relation, FetchFailure> {
+    let repo = repo_of(ctl).ok();
+    let named_copy = ctl.fetch.copy_tip.lock().unwrap().is_some();
+    let ids = known_ids(ctl, repo.as_ref()).await;
+    ctl.fetch.stale.store(false, Ordering::SeqCst);
+    let (relation, head, branch) = match sync_guest::ask_held(ctl, &SyncReq::Info { ids }, t).await {
+        Ok(SyncResp::Info { head, branch, roots, ancestors, same }) => {
+            let same = match &repo {
+                Some(r) => blocking(r, move |r| shares_history(r, &head, &roots, &ancestors)).await?,
+                None => {
+                    let already = ctl.mirror.lock().unwrap().same_repo == Some(Relation::Same);
+                    ctl.repo.cut.is_some() && same && (already || !named_copy)
+                }
+            };
+            let relation = if same { Relation::Same } else { Relation::Copy };
+            (relation, Some(head), super::sync_host::clean_branch(&branch))
+        }
+        Ok(_) => return Err(FetchFailure::BadAnswer),
+        Err(Failure::NotSame) => (Relation::Other, None, String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    // The feed hears what is new (pushed under the lock, so a reader that
+    // sees it in state finds the event too): the pane learns at join that
+    // this folder is another repository, before any fetch.
+    let mut m = ctl.mirror.lock().unwrap();
+    if m.state != GuestState::Joined {
+        return Err(FetchFailure::NotJoined);
+    }
+    if m.code.grant.commits && (m.code.head != head || m.code.branch != branch) {
+        m.code.head = head;
+        m.code.branch = branch;
+        ctl.fetch.feed.push(event("code", m.code.json()));
+    }
+    if m.same_repo != Some(relation) {
+        m.same_repo = Some(relation);
+        ctl.fetch.feed.push(event("same_repo", json!({ "relation": relation.code() })));
+    }
+    Ok(relation)
+}
+
+/// How many times [`relate_soon`] asks again after a passing failure.
+const RELATE_AGAIN: u32 = 3;
+
+/// [`relate`] off the pump, once at a time, and again if the host said
+/// something moved meanwhile. Not while a job runs: the job calls this when
+/// it ends, if there is something new to ask. The first run also reads the
+/// room's refs as an earlier fetch left them.
+pub(crate) fn relate_soon(ctl: &GuestCtl) {
+    ctl.fetch.stale.store(true, Ordering::SeqCst);
+    if ctl.fetch_running.load(Ordering::SeqCst) || ctl.fetch.checking.swap(true, Ordering::SeqCst) {
         return;
     }
     let ctl = ctl.clone();
     tokio::spawn(async move {
-        if let Some(room) = room_id(&ctl)
+        let f = ctl.fetch.clone();
+        if let Ok(repo) = repo_of(&ctl)
+            && ctl.mirror.lock().unwrap().fetched.is_none()
+            && let Some(room) = room_id(&ctl)
             && let Ok(Ok(refs)) = blocking(&repo, move |r| r.fetched_refs(&room)).await
             && let Some(host) = refs.host
         {
@@ -654,16 +754,41 @@ pub(crate) fn check_at_join(ctl: &GuestCtl) {
                 m.fetched = Some((oid(host), refs.host_wip.map(oid), None));
             }
         }
-        {
-            let _one = ctl.sync_lock.lock().await;
-            if !ctl.fetch_running.load(Ordering::SeqCst)
-                && let Err(e) = same_repo(&ctl, &repo, f.timing).await
-            {
-                tracing::debug!(code = e.code(), "the same-repository check at join had no answer");
+        let mut again = RELATE_AGAIN;
+        loop {
+            while f.stale.load(Ordering::SeqCst) {
+                let one = ctl.sync_lock.lock().await;
+                if ctl.fetch_running.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err(e) = relate(&ctl, f.timing).await {
+                    tracing::debug!(code = e.code(), "asking the host what this guest is to its repository had no answer");
+                    // A slow link or a busy host, say: the frame that asked
+                    // for this comes once, so try again a few times.
+                    let passing = matches!(e, FetchFailure::Busy | FetchFailure::Timeout | FetchFailure::Connection);
+                    if passing && again > 0 {
+                        again -= 1;
+                        drop(one);
+                        tokio::time::sleep(f.cfg.ask_every).await;
+                        f.stale.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            f.checking.store(false, Ordering::SeqCst);
+            // Something moved between the last look and the store above.
+            let more = f.stale.load(Ordering::SeqCst) && !ctl.fetch_running.load(Ordering::SeqCst);
+            if !more || f.checking.swap(true, Ordering::SeqCst) {
+                return;
             }
         }
-        f.checking.store(false, Ordering::SeqCst);
     });
+}
+
+/// A job ended: ask what was put off while it ran.
+pub(super) fn after_job(ctl: &GuestCtl) {
+    if ctl.fetch.stale.load(Ordering::SeqCst) && ctl.mirror.lock().unwrap().code.grant.commits {
+        relate_soon(ctl);
+    }
 }
 
 /// How long a job the host reset as revoked waits for the room's end: a
@@ -687,6 +812,7 @@ async fn run(ctl: GuestCtl, job: Arc<Job>, repo: Arc<Repo>) {
         outcome
     };
     drive(job.clone(), ctl.fetch_running.clone(), f.feed.clone(), work).await;
+    after_job(&ctl);
 }
 
 /// Run a job's work and record how it ended: the outcome, the flag reads
@@ -765,8 +891,10 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, repo: &Arc<Repo>) -> Result<Done,
 
     // Same repository, before any pack is asked for.
     job.phase("checking");
-    if !or_cancel(&job.xfer, same_repo(ctl, repo, t)).await? {
-        return Err(FetchFailure::DifferentRepo);
+    match or_cancel(&job.xfer, relate(ctl, t)).await? {
+        Relation::Same => {}
+        Relation::Copy => return Err(FetchFailure::DifferentRepo),
+        Relation::Other => return Err(FetchFailure::NotSame),
     }
 
     let room2 = room.clone();
@@ -904,6 +1032,8 @@ async fn fetch_once(
             SyncRefusal::Busy => FetchFailure::Busy,
             SyncRefusal::TooBig => FetchFailure::TooBig,
             SyncRefusal::NotGranted => FetchFailure::NotGranted,
+            SyncRefusal::NotSame => FetchFailure::NotSame,
+            SyncRefusal::CopyDenied => FetchFailure::CopyDenied,
             SyncRefusal::Unavailable | SyncRefusal::Unmerged => FetchFailure::Unavailable,
             SyncRefusal::NotChanged => FetchFailure::BadAnswer,
         }),

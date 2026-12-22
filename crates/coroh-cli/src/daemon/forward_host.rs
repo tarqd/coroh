@@ -225,4 +225,4 @@ pub(crate) fn notifier(feed: Arc<Feed>) -> FwdNotify {
 
 #[cfg(test)]
 #[path = "forward_host_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -21,11 +21,16 @@
 //!   `fetch_running` is set (the code reads answer their fixed sentence)
 //!   and a fetch start answers `clone_running`. The job holds the SYNC lock
 //!   like a fetch.
-//! - **Steps.** `checking` (a guest whose own repository opened asks `Info`
-//!   once more: a folder that shares the host's history fetches instead,
-//!   `same_repo`), `preparing` (the staging repository, under the room's
+//! - **Steps.** `checking` (a guest whose own repository opened asks what
+//!   it is to the host's once more: a folder that shares the host's history
+//!   fetches instead, `same_repo`), `preparing` (the staging repository, under the room's
 //!   lock), `waiting` (one `Fetch` with no haves and never the uncommitted
-//!   snapshot: a header naming one is `bad_answer`), `receiving` (the
+//!   snapshot: a header naming one is `bad_answer`), `asking_host` (only when
+//!   the host answers `not_same`: that `Fetch` told its person this guest
+//!   asks for a copy, and it is sent again every [`FetchConfig::ask_every`]
+//!   until they allow it, they say no (`copy_denied`), a cancel, or [`FetchConfig::ask_wait`], which
+//!   fails as `not_same`; entering and leaving it is a `clone` feed event),
+//!   `receiving` (the
 //!   fetch's own receive, byte cap the smaller of the pack cap and what the
 //!   room may still keep), `storing` (refused once the room ended or on a
 //!   cancel, then the checkout and the one rename into place). An accepted
@@ -52,8 +57,11 @@ use tokio::sync::watch;
 
 use super::feed::{Feed, event};
 use super::fetch_guest::{
-    FetchFailure, Fetcher, REVOKED_SETTLE, Xfer, open_fetch, or_cancel, receive, repo_of, room_id, same_repo, stopped,
+    FetchFailure, Fetcher, REVOKED_SETTLE, Relation, Xfer, after_job, oid, open_fetch, or_cancel, receive, relate,
+    relate_soon, repo_of, room_id, stopped,
 };
+#[cfg(doc)]
+use super::fetch_guest::FetchConfig;
 use super::guest_role::{GuestCtl, GuestState};
 
 /// Why a copy was not made: a fixed code and sentence each, none carrying
@@ -67,6 +75,8 @@ pub(crate) enum CloneFailure {
     NotGranted,
     FetchRunning,
     SameRepo,
+    NotSame,
+    CopyDenied,
     ClonePlace,
     Exists,
     CloneBusy,
@@ -92,7 +102,7 @@ impl CloneFailure {
     /// Every failure, in the order the plan lists them (the mod's
     /// `CLONE_SENTENCES` holds the same codes).
     #[cfg(test)]
-    pub const ALL: [CloneFailure; 26] = [
+    pub const ALL: [CloneFailure; 28] = [
         CloneFailure::JoinKey,
         CloneFailure::Rejoin,
         CloneFailure::BadRequest,
@@ -100,6 +110,8 @@ impl CloneFailure {
         CloneFailure::NotGranted,
         CloneFailure::FetchRunning,
         CloneFailure::SameRepo,
+        CloneFailure::NotSame,
+        CloneFailure::CopyDenied,
         CloneFailure::ClonePlace,
         CloneFailure::Exists,
         CloneFailure::CloneBusy,
@@ -130,6 +142,8 @@ impl CloneFailure {
             CloneFailure::NotGranted => "not_granted",
             CloneFailure::FetchRunning => "fetch_running",
             CloneFailure::SameRepo => "same_repo",
+            CloneFailure::NotSame => "not_same",
+            CloneFailure::CopyDenied => "copy_denied",
             CloneFailure::ClonePlace => "clone_place",
             CloneFailure::Exists => "exists",
             CloneFailure::CloneBusy => "clone_busy",
@@ -169,6 +183,8 @@ impl CloneFailure {
             CloneFailure::SameRepo => {
                 "this session's folder already shares history with the host's, so its commits can be fetched into it; nothing was made"
             }
+            CloneFailure::NotSame => "the host has not allowed a full copy; nothing was made",
+            CloneFailure::CopyDenied => "the host said no to a full copy; nothing was made",
             CloneFailure::ClonePlace => {
                 "coroh's data folder is inside a git repository or is not a plain folder; nothing was made"
             }
@@ -189,7 +205,7 @@ impl CloneFailure {
                 "the host's code has files whose names imitate files Claude Code loads by itself; nothing was made"
             }
             CloneFailure::Collision => "the host's code has file names this file system cannot tell apart; nothing was made",
-            CloneFailure::Revoked => "the host turned code sharing off during the copy; nothing was made",
+            CloneFailure::Revoked => "the host stopped the copy; nothing was made",
             CloneFailure::Timeout => "the link to the host was too slow, or the copy took too long; nothing was made",
             CloneFailure::Connection => "the connection to the host failed during the copy; nothing was made",
             CloneFailure::BadAnswer => "the host sent an answer outside the protocol's bounds; nothing was made",
@@ -219,6 +235,8 @@ impl From<FetchFailure> for CloneFailure {
         match f {
             FetchFailure::NotJoined => CloneFailure::WrongState,
             FetchFailure::NotGranted => CloneFailure::NotGranted,
+            FetchFailure::NotSame => CloneFailure::NotSame,
+            FetchFailure::CopyDenied => CloneFailure::CopyDenied,
             FetchFailure::Busy => CloneFailure::Busy,
             FetchFailure::Unavailable => CloneFailure::Unavailable,
             FetchFailure::TooBig => CloneFailure::TooBig,
@@ -407,13 +425,21 @@ pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, dry: bool) -> Result<
     if fetch.as_ref().is_some_and(|j| j.running()) {
         return Err(CloneFailure::FetchRunning);
     }
-    if same == Some(true) {
+    // A shallow or partial folder can't be fetched into: it may copy.
+    if same == Some(Relation::Same) && repo_of(ctl).is_ok() {
         return Err(CloneFailure::SameRepo);
     }
     let (layout, look) = looked?;
     match look {
         Look::Free => {}
-        Look::Made(m) => return Ok(Started::Exists { path: layout.path, tip: m.tip, withheld: m.withheld }),
+        Look::Made(m) => {
+            // An earlier session's copy: its tip is something to name.
+            let known = f.copy_tip.lock().unwrap().replace(oid(m.tip));
+            if known.is_none() && same != Some(Relation::Copy) {
+                relate_soon(ctl);
+            }
+            return Ok(Started::Exists { path: layout.path, tip: m.tip, withheld: m.withheld });
+        }
         Look::Foreign => return Err(CloneFailure::Exists),
     }
     if f.room_left() == 0 {
@@ -464,6 +490,7 @@ async fn run(ctl: GuestCtl, job: Arc<CloneJob>, layout: CloneLayout) {
         }
     };
     drive(job.clone(), ctl.fetch_running.clone(), f.feed.clone(), work).await;
+    after_job(&ctl);
 }
 
 /// A cancel that raced a failure reports the cancel (or the room's end).
@@ -486,9 +513,7 @@ async fn steps(
     // A folder that shares the host's history fetches instead. Only a
     // repository that opened asks (no `Info` otherwise).
     job.phase("checking");
-    if let Ok(repo) = repo_of(ctl)
-        && or_cancel(&xfer, same_repo(ctl, &repo, t)).await?
-    {
+    if repo_of(ctl).is_ok() && or_cancel(&xfer, relate(ctl, t)).await? == Relation::Same {
         return Err(CloneFailure::SameRepo);
     }
 
@@ -512,7 +537,26 @@ async fn steps(
     // The host's HEAD with its whole history, never the snapshot.
     job.phase("waiting");
     let req = SyncReq::Fetch { haves: vec![], uncommitted: false };
-    let (call, tip, wip, objects) = or_cancel(&xfer, open_fetch(ctl, &f.cfg, t, &req, false)).await?;
+    let (call, tip, wip, objects) = or_cancel(&xfer, async {
+        let mut asking = false;
+        let until = tokio::time::Instant::now() + f.cfg.ask_wait;
+        loop {
+            let got = open_fetch(ctl, &f.cfg, t, &req, false).await;
+            if !matches!(got, Err(FetchFailure::NotSame)) || tokio::time::Instant::now() >= until {
+                if asking && got.is_ok() {
+                    say_phase(&f, job, "waiting");
+                }
+                return got;
+            }
+            // Not in the host's repository: its person was asked.
+            if !asking {
+                asking = true;
+                say_phase(&f, job, "asking_host");
+            }
+            tokio::time::sleep(f.cfg.ask_every).await;
+        }
+    })
+    .await?;
     if wip.is_some() {
         // `open_fetch` refuses a snapshot not asked for; never reached.
         drop(call);
@@ -546,7 +590,8 @@ async fn steps(
             return Err(r);
         }
         let made = m.try_finish(q, &x2.interrupt);
-        if made.is_ok() {
+        if let Ok(m) = &made {
+            *f2.copy_tip.lock().unwrap() = Some(oid(m.tip));
             f2.kept.fetch_add(x2.received(), Ordering::SeqCst);
         }
         drop(refs);
@@ -559,6 +604,12 @@ async fn steps(
     .await
     .map_err(|_| CloneFailure::Local)??;
     Ok(Done { path: made.path, tip: made.tip, objects: Some(made.objects), withheld: made.withheld })
+}
+
+/// Set the job's phase and say so on the feed.
+fn say_phase(f: &Fetcher, job: &CloneJob, phase: &'static str) {
+    job.phase(phase);
+    f.feed.push(event("clone", json!({ "id": job.id, "state": "running", "phase": phase })));
 }
 
 /// Run a copy's work and record how it ended: the outcome, the flag reads
@@ -673,11 +724,11 @@ mod tests {
                 assert!(m.ends_with("nothing was made"), "{}: {m}", f.code());
             }
         }
-        assert_eq!(seen.len(), 26);
+        assert_eq!(seen.len(), 28);
         // The codes of the mod's CLONE_SENTENCES (plan 1.6), but for
         // bad_request, which the mod never shows.
         let mod_codes = [
-            "join_key", "rejoin", "wrong_state", "not_granted", "fetch_running", "same_repo", "clone_place", "exists",
+            "join_key", "rejoin", "wrong_state", "not_granted", "fetch_running", "same_repo", "not_same", "copy_denied", "clone_place", "exists",
             "clone_busy", "room_limit", "busy", "unavailable", "too_big", "tree_too_big", "odd_names", "collision",
             "revoked", "timeout", "connection", "bad_answer", "bad_pack", "low_disk", "cancelled", "ended", "local",
         ];

@@ -1,9 +1,9 @@
 //! The host's side of offers (protocol v11): guests offer commits back,
 //! and the host's person (or the model, when the person asks) takes one.
 //!
-//! - **The switch** (`POST /v1/offers/accept`): on needs the share's
-//!   `grant_key` and a repository that can take commits; off needs the token
-//!   only. The room broadcasts it (`HostMsg::Offers`); its list of offers
+//! - **When offers are taken** follows code sharing: whenever the room's
+//!   grant has commits (`host_role::apply`), with no switch of its own. The
+//!   room broadcasts it (`HostMsg::Offers`); its list of offers
 //!   (`HostMsg::OfferList`, host only) is mirrored here.
 //! - **A take** ([`start`]) is a job of its own, one at a time: the room asks
 //!   the offering instance to push (`HostAction::TakeOffer`), the guest opens
@@ -21,9 +21,9 @@
 //!   (`set_offer_ref`); nothing else in the repository changes. The take is
 //!   listed as taken here, then the room is asked to settle it taken
 //!   (`Confirm::taken`): only its yes keeps the ref; a no (the offer was
-//!   withdrawn, dropped, switched off or the room ended meanwhile) or a
-//!   cancel before the ask deletes it again. A cancel, the switch going
-//!   off, a drop, a kick, the room's end before that: the interrupt flag,
+//!   withdrawn or dropped, code sharing went off or the room ended
+//!   meanwhile) or a cancel before the ask deletes it again. A cancel, code
+//!   sharing going off, a drop, a kick, the room's end before that: the interrupt flag,
 //!   the quarantine deleted, no ref. A take of an offer already taken here
 //!   answers the finished take again, so its frame can be read once more.
 //! - **What a model sees** is a `<coroh-offer>` block built here: our own
@@ -149,7 +149,7 @@ impl TakeFailure {
     /// A fixed sentence (no guest text), fit for a model.
     pub fn message(self) -> &'static str {
         match self {
-            TakeFailure::NotAccepting => "taking work from guests is off; nothing was copied",
+            TakeFailure::NotAccepting => "code sharing is off, so no offers are taken; nothing was copied",
             TakeFailure::NoSuchOffer => "there is no offer with that number",
             TakeFailure::NotOpen => "that offer was already taken",
             TakeFailure::Busy => "another offer is being copied; try again when it has finished",
@@ -169,7 +169,7 @@ impl TakeFailure {
             TakeFailure::NoBase => "the offer builds on commits this repository does not have; nothing was kept",
             TakeFailure::TooBig => "the offer is over coroh's bounds for one offer; nothing was kept",
             TakeFailure::LowDisk => "there is not enough free disk space; nothing was kept",
-            TakeFailure::Revoked => "the offer was withdrawn, dropped or turned off during the copy; nothing was kept",
+            TakeFailure::Revoked => "the offer was withdrawn or dropped, or code sharing went off, during the copy; nothing was kept",
             TakeFailure::Cancelled => "the copy was cancelled; nothing was kept",
             TakeFailure::Ended => "the room ended during the copy; nothing was kept",
             TakeFailure::Local => "the copy failed on this machine (its repository or disk); nothing was kept",
@@ -330,8 +330,8 @@ impl TakeJob {
     }
 }
 
-/// The host role's offers: the room's list as last told, the switch, the
-/// take job, the taken refs.
+/// The host role's offers: the room's list as last told, whether it
+/// takes offers, the take job, the taken refs.
 pub(crate) struct OfferHost {
     cfg: TakeConfig,
     feed: Arc<Feed>,
@@ -431,7 +431,7 @@ impl OfferHost {
         }
     }
 
-    /// The switch as the room broadcast it.
+    /// Whether offers are taken now, as the room has it.
     pub fn on_open(&self, open: bool) {
         self.accept.store(open, Ordering::SeqCst);
         self.push_offers();
@@ -732,7 +732,7 @@ impl OfferHost {
             tokio::time::sleep(self.cfg.store_delay).await;
         }
         // The room's word decides: the take is kept only if the room still
-        // had this offer being taken (not withdrawn, dropped, turned off or
+        // had this offer being taken (not withdrawn, dropped, closed or
         // ended meanwhile), and not after a cancel. Otherwise the ref goes.
         // Marked kept before asking, so a cancel from here on says no rather
         // than racing the room's answer.
@@ -926,40 +926,6 @@ async fn wait_for_push(ctl: HostCtl, job: Arc<TakeJob>) {
     }
     let _ = host_role::action(&ctl, coroh_room::HostAction::SettleOffer { id: job.offer, taken: false }).await;
     o.finish(&job, Err(failed));
-}
-
-/// Why the switch could not go on: a fixed code (`open_room`, an
-/// `Unavailable` code), or the room is gone.
-pub(crate) enum AcceptRefused {
-    Reason(&'static str),
-    Ended,
-}
-
-/// Turn taking offers on or off (the route has checked the key for on).
-/// On puts up the exposure notice; off takes it down.
-pub(crate) async fn set_accept(ctl: &HostCtl, on: bool) -> Result<bool, AcceptRefused> {
-    let o = ctl.offers.clone();
-    if on && let Some(why) = o.unavailable() {
-        return Err(AcceptRefused::Reason(why));
-    }
-    let was = o.accepting();
-    match host_role::action(ctl, coroh_room::HostAction::AcceptOffers(on)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(coroh_room::HostActionError::OpenRoom)) => return Err(AcceptRefused::Reason("open_room")),
-        Ok(Err(_)) => return Err(AcceptRefused::Reason("open_room")),
-        Err(_) => return Err(AcceptRefused::Ended),
-    }
-    o.accept.store(on, Ordering::SeqCst);
-    if on && !was {
-        ctl.expose(host_role::Exposure::Offers);
-    }
-    // Off: the room dropped every unsettled offer, so a running take is
-    // revoked by the room (its PUSH stream cut, or its wait ended).
-    if !on {
-        ctl.unexpose("offers");
-    }
-    o.push_offers();
-    Ok(on)
 }
 
 /// Cancel the running take; `false` if none was running, or the room has

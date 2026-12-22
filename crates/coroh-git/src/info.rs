@@ -1,9 +1,11 @@
 //! What a guest needs to tell "same repository" before any pack is sent:
 //! HEAD, its branch, the root commits of HEAD's history and a sparse list
-//! of HEAD's first-parent ancestors. Read only; bounded by
+//! of HEAD's first-parent ancestors ([`Repo::info`]), and whether commits a
+//! peer named have any history in common with HEAD ([`Repo::related`]). Read only; bounded by
 //! [`limits::INFO_WALK`] commits per walk; interruptible; the walk is
 //! cached per HEAD commit (the branch is read fresh every time).
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -45,6 +47,7 @@ pub(crate) struct Cached {
 
 #[derive(Debug)]
 pub(crate) struct Walked {
+    /// Every root found (what [`Info`] lists is cut to its bound).
     pub(crate) roots: Vec<ObjectId>,
     pub(crate) roots_complete: bool,
     pub(crate) ancestors: Vec<ObjectId>,
@@ -63,6 +66,18 @@ impl Repo {
         }
         let head = self.head()?.ok_or(Error::NoHead)?;
         let branch = self.branch()?;
+        let walk = self.walked(head, interrupt)?;
+        Ok(Info {
+            head,
+            branch,
+            roots: walk.roots.iter().take(limits::INFO_ROOTS).copied().collect(),
+            roots_complete: walk.roots_complete,
+            ancestors: walk.ancestors.clone(),
+        })
+    }
+
+    /// The walk of `head`'s history, from the cache if it was made.
+    fn walked(&self, head: ObjectId, interrupt: &AtomicBool) -> Result<Arc<Walked>> {
         let cached = self
             .info_cache
             .lock()
@@ -70,24 +85,98 @@ impl Repo {
             .as_ref()
             .filter(|c| c.head == head)
             .map(|c| c.walk.clone());
-        let walk = match cached {
-            Some(w) => w,
-            None => {
-                let w = Arc::new(self.walk_info(head, interrupt, limits::INFO_WALK)?);
-                *self.info_cache.lock().unwrap() = Some(Cached {
-                    head,
-                    walk: w.clone(),
-                });
-                w
-            }
-        };
-        Ok(Info {
+        if let Some(w) = cached {
+            return Ok(w);
+        }
+        let w = Arc::new(self.walk_info(head, interrupt, limits::INFO_WALK)?);
+        *self.info_cache.lock().unwrap() = Some(Cached {
             head,
-            branch,
-            roots: walk.roots.clone(),
-            roots_complete: walk.roots_complete,
-            ancestors: walk.ancestors.clone(),
-        })
+            walk: w.clone(),
+        });
+        Ok(w)
+    }
+
+    /// Whether one of `ids` names a commit here that has history in common
+    /// with HEAD: an ancestor, a descendant, or any commit that shares one.
+    /// A commit merely in the object store (another remote's, a deleted
+    /// branch's) does not count, nor does anything before the first commit.
+    /// Two histories meet exactly when they share a root, so the walk goes
+    /// back from `ids` until it meets a commit [`Repo::info`]'s walk of HEAD
+    /// kept. It visits at most [`limits::INFO_WALK`] commits; past that, and
+    /// where parents are missing, the answer is what was found: `false`.
+    pub fn related(&self, ids: &[ObjectId], interrupt: &AtomicBool) -> Result<bool> {
+        self.related_within(ids, interrupt, limits::INFO_WALK)
+    }
+
+    pub(crate) fn related_within(&self, ids: &[ObjectId], interrupt: &AtomicBool, max: u64) -> Result<bool> {
+        let mut queue: VecDeque<ObjectId> = ids.iter().copied().filter(|id| self.has_commit(*id)).collect();
+        if queue.is_empty() {
+            return Ok(false);
+        }
+        let Some(head) = self.head()? else {
+            return Ok(false);
+        };
+        let walk = self.walked(head, interrupt)?;
+        let known: HashSet<ObjectId> = std::iter::once(head)
+            .chain(walk.ancestors.iter().copied())
+            .chain(walk.roots.iter().copied())
+            .collect();
+        // Most often one of the ids is one of these itself.
+        if queue.iter().any(|id| known.contains(id)) {
+            return Ok(true);
+        }
+        let repo = self.local();
+        let mut seen: HashSet<ObjectId> = queue.iter().copied().collect();
+        let mut n = 0u64;
+        while let Some(id) = queue.pop_front() {
+            n += 1;
+            if n > max {
+                return Ok(false);
+            }
+            if n.is_multiple_of(CHECK_EVERY) && interrupt.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            // A shallow history ends here; what else was named goes on.
+            let Ok(commit) = repo.find_commit(id) else { continue };
+            for parent in commit.parent_ids() {
+                let parent = parent.detach();
+                if known.contains(&parent) {
+                    return Ok(true);
+                }
+                if seen.insert(parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Commits to name for a repository whose history is cut short (a
+    /// shallow or partial clone, which [`Repo::info`] refuses): HEAD, then
+    /// HEAD~1, ~2, ~4, ... along first parents, as far as commits are here,
+    /// and the first parent the last one names. At most
+    /// `1 + `[`limits::INFO_ANCESTORS`]; empty before the first commit.
+    /// Writes and fetches nothing.
+    pub fn cut_history(&self) -> Result<Vec<ObjectId>> {
+        let Some(head) = self.head()? else {
+            return Ok(Vec::new());
+        };
+        let repo = self.local();
+        let mut out = vec![head];
+        let mut at = head;
+        for n in 1..=limits::INFO_WALK {
+            let parent = repo.find_commit(at).ok().and_then(|c| c.parent_ids().next().map(|p| p.detach()));
+            let Some(parent) = parent else { break };
+            let here = self.has_commit(parent);
+            if (n.is_power_of_two() || !here) && out.len() <= limits::INFO_ANCESTORS {
+                out.push(parent);
+            }
+            if !here {
+                break;
+            }
+            at = parent;
+        }
+        Ok(out)
     }
 
     /// The two walks, each bounded by `max` commits.
@@ -119,7 +208,7 @@ impl Repo {
                 roots_complete = false;
                 break;
             }
-            if info.parent_ids.is_empty() && roots.len() < limits::INFO_ROOTS {
+            if info.parent_ids.is_empty() {
                 roots.push(info.id);
             }
         }

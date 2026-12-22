@@ -15,11 +15,11 @@ use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_block, clean_chat, clean_line, is_command};
 use coroh_proto::{
     EndpointId, Kind, PROTO_VERSION, ROW_BATCH_MAX, ROW_TEXT_MAX, RowError, RowKind, SessionInfo,
-    SessionStatus, TOOL_NAME_MAX, TOOL_RESULT_MAX, TOOL_SUMMARY_MAX,
+    SessionStatus, TOOL_NAME_MAX, TOOL_SUMMARY_MAX,
 };
 use coroh_room::delivery::SocketMessage;
 use coroh_room::{
-    HostAction, HostActionError, MAX_LINE_CHARS, MAX_LINES, RoomInput, RowDraft, RowRefusal,
+    HostAction, HostActionError, MAX_LINE_CHARS, MAX_LINES, RoomInput, RowDraft,
     RowsError,
 };
 use http_body_util::combinators::BoxBody;
@@ -141,7 +141,6 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/chat/framed") => chat_framed(d, &query).await,
         (Method::GET, "/v1/rows") => get_rows(d, &query).await,
         (Method::GET, "/v1/rows/search") => search(d, &query).await,
-        (Method::GET, "/v1/sync/preview") => sync::sync_preview(d).await,
         (Method::GET, "/v1/sync/files") => sync::sync_files(d, &query).await,
         (Method::GET, "/v1/sync/diff") => sync::sync_diff(d, &query).await,
         (Method::GET, "/v1/sync/job") => sync::sync_job(d, &query).await,
@@ -166,6 +165,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/lock" => lock(d, body).await,
                 "/v1/stop" => Ok(stop(d, body)),
                 "/v1/sync/grant" => sync::sync_grant(d, body).await,
+                "/v1/sync/copy" => sync::sync_copy(d, body).await,
                 "/v1/sync/fetch" => sync::sync_fetch(d, body).await,
                 "/v1/sync/cancel" => sync::sync_cancel(d).await,
                 "/v1/sync/clone" => sync::sync_clone(d, body).await,
@@ -174,12 +174,9 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/forward/stop" => forward::forward_stop(d, body).await,
                 "/v1/forward/open" => forward::forward_open(d, body).await,
                 "/v1/forward/close" => forward::forward_close(d, body).await,
-                "/v1/offers/accept" => offer::offers_accept(d, body).await,
                 "/v1/offers/take" => offer::offers_take(d, body).await,
                 "/v1/offers/take/cancel" => offer::offers_take_cancel(d).await,
                 "/v1/offers/drop" => offer::offers_drop(d, body).await,
-                "/v1/offer/allow" => offer::offer_allow(d, body).await,
-                "/v1/offer/preview" => offer::offer_preview(d, body).await,
                 "/v1/offer" => offer::offer_make(d, body).await,
                 "/v1/offer/withdraw" => offer::offer_withdraw(d, body).await,
                 _ => Err(not_found()),
@@ -260,32 +257,10 @@ async fn state(d: &Daemon) -> Resp {
         "row_seq": m.row_seq,
         "last_row": last_row_json(m.last_row),
         "anchor": ctl.anchor,
-        "code": code_json(&ctl.code, &m),
+        "code": host_role::code_json(&ctl.code, &m),
         "ports": ports,
         "offers": offers,
     }))
-}
-
-/// `code` in a host's `/v1/state`: whether code can be shared, the folder,
-/// the grant, why the uncommitted level is refused, HEAD and branch.
-fn code_json(code: &Code, m: &host_role::Mirror) -> Value {
-    let (unavailable, root, uncommitted) = match code {
-        Code::Available(h) => (
-            h.unavailable(),
-            Some(h.root().to_string_lossy().into_owned()),
-            h.uncommitted_reason(),
-        ),
-        Code::Unavailable(u) => (Some(*u), None, None),
-    };
-    json!({
-        "available": unavailable.is_none(),
-        "reason": unavailable.map(|u| u.code()),
-        "root": root,
-        "grant": host_role::grant_json(m.grant),
-        "uncommitted_reason": uncommitted.map(|r| r.code()),
-        "head": m.head.head.map(hex::encode),
-        "branch": m.head.branch,
-    })
 }
 
 /// A fixed sentence for each reason code sharing is refused.
@@ -620,6 +595,12 @@ async fn open_room(
         },
     )
     .await;
+    // Whatever code can be shared is, from the start (it reads the
+    // repository, so not under the role's lock).
+    let grant = match &started {
+        Ok(h) => host_role::share_code(&h.ctl).await,
+        Err(_) => coroh_proto::CodeGrant::NONE,
+    };
     let mut role = d.role.lock().await;
     let h = match started {
         Ok(h) => h,
@@ -642,13 +623,19 @@ async fn open_room(
     };
     let code = {
         let m = h.ctl.mirror.lock().unwrap();
-        code_json(&h.ctl.code, &m)
+        host_role::code_json(&h.ctl.code, &m)
     };
     let answer = json!({
         "ticket": h.ctl.ticket,
         "identity_name": &*h.ctl.identity_name,
         "host": { "id": hex::encode(h.ctl.me.0), "identity": hex::encode(h.ctl.identity.0), "name": host_name },
-        "code": { "available": code["available"], "reason": code["reason"], "root": code["root"] },
+        "code": {
+            "available": code["available"],
+            "reason": code["reason"],
+            "root": code["root"],
+            "grant": code["grant"],
+            "uncommitted_reason": code["uncommitted_reason"],
+        },
     });
     let ctl = h.ctl.clone();
     // Stored even while the daemon is ending: the shutdown ends it properly.
@@ -656,7 +643,7 @@ async fn open_room(
     if d.closing.load(Ordering::SeqCst) {
         return Err(wrong_state("the daemon is stopping"));
     }
-    ctl.expose(Exposure::Shared);
+    ctl.expose(Exposure::Shared(grant));
     Ok(ok_json(answer))
 }
 
@@ -702,7 +689,7 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
         guest_role::GuestRepo::open(repo_root.as_deref(), work_tree.as_deref())
     })
     .await
-    .unwrap_or(guest_role::GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None });
+    .unwrap_or(guest_role::GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None, cut: None });
     let mut role = d.role.lock().await;
     join_blocked(&role)?;
     if d.closing.load(Ordering::SeqCst) {
@@ -922,7 +909,7 @@ async fn admit(d: &Daemon, body: Value) -> Reply {
     match act(&ctl, HostAction::Admit { code }).await? {
         Ok(()) => {
             let code = !ctl.mirror.lock().unwrap().grant.is_empty();
-            ctl.expose(Exposure::Admitted { code, ports: ctl.ports(), offers: ctl.offers.accepting() });
+            ctl.expose(Exposure::Admitted { code, ports: ctl.ports() });
             Ok(ok_true())
         }
         Err(e) => Err(action_error(e)),
@@ -932,12 +919,19 @@ async fn admit(d: &Daemon, body: Value) -> Reply {
 async fn reject_or_kick(d: &Daemon, body: Value, kick: bool) -> Reply {
     let ctl = host_ctl(d).await?;
     let peer = parse_peer(str_field(&body, "peer")?)?;
+    // A kicked guest proves itself, or asks, again if it is let back in.
+    let kicked = kick
+        .then(|| ctl.mirror.lock().unwrap().members.iter().find(|m| m.peer == peer).map(|m| m.identity))
+        .flatten();
     let a = if kick {
         HostAction::Kick(peer)
     } else {
         HostAction::Reject(peer)
     };
     act(&ctl, a).await?.map_err(action_error)?;
+    if let Some(who) = kicked {
+        host_role::forget_guest(&ctl, &who);
+    }
     Ok(ok_true())
 }
 
@@ -1028,26 +1022,16 @@ fn rows_answer(
     })
 }
 
-/// `POST /v1/session`: merge `status` and `tool_results` into the room's
-/// session state.
+/// `POST /v1/session`: set the room's session status.
 async fn session(d: &Daemon, body: Value) -> Reply {
     let ctl = host_ctl(d).await?;
-    let status = match body.get("status") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(match s.as_str() {
-            "idle" => SessionStatus::Idle,
-            "busy" => SessionStatus::Busy,
-            "waiting" => SessionStatus::Waiting,
-            _ => return Err(bad_request("bad_request", "status: idle, busy or waiting")),
-        }),
-        Some(_) => return Err(bad_request("bad_request", "status: idle, busy or waiting")),
+    let status = match body.get("status").and_then(Value::as_str) {
+        Some("idle") => SessionStatus::Idle,
+        Some("busy") => SessionStatus::Busy,
+        Some("waiting") => SessionStatus::Waiting,
+        _ => return Err(bad_request("bad_request", "status: idle, busy or waiting")),
     };
-    let tool_results = match body.get("tool_results") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(bad_request("bad_request", "tool_results: true or false")),
-    };
-    let info = host_role::set_session(&ctl, status, tool_results)
+    let info = host_role::set_session(&ctl, status)
         .await
         .map_err(|_| wrong_state("the room has ended"))?;
     Ok(ok_json(json!({ "ok": true, "session": session_json(info) })))
@@ -1189,36 +1173,29 @@ fn parse_row(v: &Value, now: u64) -> std::result::Result<RowDraft, RowParse> {
         .get("text")
         .and_then(Value::as_str)
         .ok_or("text: a string is required")?;
-    let opt_bool = |k: &str| match o.get(k) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(()),
+    let truncated = match o.get("truncated") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("truncated: true or false".into()),
     };
-    let truncated = opt_bool("truncated").map_err(|()| "truncated: true or false")?;
-    let is_error = opt_bool("is_error").map_err(|()| "is_error: true or false")?;
     let ts_ms = match o.get("ts_ms") {
         None | Some(Value::Null) => now,
         Some(t) => t.as_u64().ok_or("ts_ms: a whole number is required")?,
     };
-    let name = || {
-        o.get("name")
-            .and_then(Value::as_str)
-            .map(cut_name)
-            .ok_or("name: a string is required for tool rows")
-    };
     let kind = match o.get("kind").and_then(Value::as_str) {
         Some("prompt") => RowKind::Prompt,
         Some("reply") => RowKind::Reply,
-        Some("tool") => RowKind::Tool { name: name()? },
-        Some("tool_result") => RowKind::ToolResult {
-            name: name()?,
-            is_error,
+        Some("tool") => RowKind::Tool {
+            name: o
+                .get("name")
+                .and_then(Value::as_str)
+                .map(cut_name)
+                .ok_or("name: a string is required for tool rows")?,
         },
-        _ => return Err("kind: prompt, reply, tool or tool_result".into()),
+        _ => return Err("kind: prompt, reply or tool".into()),
     };
     let (text, cut) = match &kind {
         RowKind::Prompt | RowKind::Reply => cut_bytes(clean_block(text), ROW_TEXT_MAX),
-        RowKind::ToolResult { .. } => cut_bytes(clean_block(text), TOOL_RESULT_MAX),
         RowKind::Tool { .. } => {
             let line = clean_line(text);
             match line.char_indices().nth(TOOL_SUMMARY_MAX) {
@@ -1302,15 +1279,14 @@ pub(crate) fn session_json(s: SessionInfo) -> Value {
         SessionStatus::Busy => "busy",
         SessionStatus::Waiting => "waiting",
     };
-    json!({ "status": status, "tool_results": s.tool_results })
+    json!({ "status": status })
 }
 
-fn refusal_code(r: RowRefusal) -> &'static str {
+fn refusal_code(r: RowError) -> &'static str {
     match r {
-        RowRefusal::ToolResultsOff => "tool_results_off",
-        RowRefusal::Check(RowError::BadName) => "bad_name",
-        RowRefusal::Check(RowError::TooLong | RowError::BadBatch) => "too_long",
-        RowRefusal::Check(RowError::NotClean) => "not_clean",
+        RowError::BadName => "bad_name",
+        RowError::TooLong | RowError::BadBatch => "too_long",
+        RowError::NotClean => "not_clean",
     }
 }
 
@@ -1655,11 +1631,11 @@ mod tests {
         assert_eq!(d.text, "x".repeat(TOOL_SUMMARY_MAX - 1), "cut, and the trailing space gone");
         assert!(d.truncated);
         let d = parse_row(
-            &json!({ "id": id, "idx": 0, "kind": "tool_result", "name": "Bash", "is_error": true, "text": "x", "truncated": true, "ts_ms": 5 }),
+            &json!({ "id": id, "idx": 0, "kind": "tool", "name": "Bash", "text": "x", "truncated": true, "ts_ms": 5 }),
             0,
         )
         .unwrap();
-        assert_eq!(d.kind, RowKind::ToolResult { name: "Bash".into(), is_error: true });
+        assert_eq!(d.kind, RowKind::Tool { name: "Bash".into() });
         assert!(d.truncated);
         // Long MCP names fit as they are; longer ones are cut with a `…`,
         // never refused, and the row's own `truncated` is about its text.
@@ -1673,8 +1649,8 @@ mod tests {
             ("é".repeat(TOOL_NAME_MAX + 1), format!("{}…", "é".repeat(TOOL_NAME_MAX - 1))),
             (format!("{} {}", "a".repeat(TOOL_NAME_MAX - 2), "b".repeat(9)), format!("{}…", "a".repeat(TOOL_NAME_MAX - 2))),
         ] {
-            let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "tool_result", "name": raw, "text": "x" }), 0).unwrap();
-            let RowKind::ToolResult { name, .. } = &d.kind else { panic!("{:?}", d.kind) };
+            let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "tool", "name": raw, "text": "x" }), 0).unwrap();
+            let RowKind::Tool { name } = &d.kind else { panic!("{:?}", d.kind) };
             assert_eq!(name, &want);
             assert!(name.chars().count() <= TOOL_NAME_MAX);
         }
@@ -1683,6 +1659,7 @@ mod tests {
             json!({ "id": id, "idx": 65536, "kind": "reply", "text": "x" }),
             json!({ "id": id, "idx": 0, "kind": "thinking", "text": "x" }),
             json!({ "id": id, "idx": 0, "kind": "tool", "text": "x" }),
+            json!({ "id": id, "idx": 0, "kind": "tool_result", "name": "Bash", "text": "x" }),
             json!({ "id": id, "idx": 0, "kind": "reply" }),
             json!({ "id": id, "idx": 0, "kind": "reply", "text": "x", "truncated": "yes" }),
             json!({ "id": id, "idx": 0, "kind": "reply", "text": "x", "ts_ms": -1 }),

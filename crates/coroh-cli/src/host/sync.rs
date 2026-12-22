@@ -27,6 +27,9 @@ use crate::body::BODY_CHUNK;
 /// An answer being made for one SYNC request.
 pub(crate) type SyncAnswer = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
+/// Completes when the server takes back what let a guest be answered.
+pub(crate) type TakenBack = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// What answers the SYNC requests a room lets through: called only for a
 /// request that passed its bounds (`SyncReq::check`) from a joined guest,
 /// while the grant covers it. `grant` follows the room's grant, for checks
@@ -37,6 +40,14 @@ pub(crate) type SyncAnswer = Pin<Box<dyn Future<Output = Answer> + Send>>;
 /// the guest gets `Refused(unavailable)` instead.
 pub(crate) trait SyncServer: Send + Sync + 'static {
     fn answer(self: Arc<Self>, guest: IdentityId, req: SyncReq, grant: watch::Receiver<CodeGrant>) -> SyncAnswer;
+
+    /// Called before [`SyncServer::answer`]: completes if, from now on, the
+    /// host takes back what this one guest may have. The answer is then cut
+    /// like one whose grant was narrowed. Never, for a server that lets
+    /// every guest have the same.
+    fn taken_back(&self, _guest: IdentityId) -> TakenBack {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// A SYNC answer: the response header and, for `SyncResp::Pack` only, the
@@ -254,10 +265,12 @@ pub(super) async fn left(joined: &mut watch::Receiver<Arc<HashSet<EndpointId>>>,
 }
 
 /// Returns once the answer may no longer go on: the grant stopped covering
-/// it, the guest left, or the room ended.
-async fn withdrawn(w: &mut Watch, peer: EndpointId, req: &SyncReq, resp: Option<&SyncResp>) {
+/// it, the server took back what this guest may have (`back`), the guest
+/// left, or the room ended.
+async fn withdrawn(w: &mut Watch, back: &mut TakenBack, peer: EndpointId, req: &SyncReq, resp: Option<&SyncResp>) {
     let Watch { grant, joined } = w;
     tokio::select! {
+        () = back => {}
         () = uncovered(grant, req, resp) => {}
         () = left(joined, peer) => {}
     }
@@ -354,6 +367,11 @@ pub(super) async fn serve_sync(
         return stream.refuse(SYNC_REVOKED);
     }
     let covered = now.allows(&req);
+    // Never polled again once it completed: the stream is refused then.
+    let mut back = match &server {
+        Some(server) => server.taken_back(guest),
+        None => Box::pin(std::future::pending()),
+    };
     let Answer { resp, body } = match (&server, covered) {
         (_, false) => SyncResp::Refused(SyncRefusal::NotGranted).into(),
         (None, true) => SyncResp::Refused(SyncRefusal::Unavailable).into(),
@@ -361,7 +379,7 @@ pub(super) async fn serve_sync(
             let made = server.clone().answer(guest, req.clone(), w.grant.clone());
             tokio::select! {
                 answer = made => answer,
-                () = withdrawn(&mut w, peer, &req, None) => return stream.refuse(SYNC_REVOKED),
+                () = withdrawn(&mut w, &mut back, peer, &req, None) => return stream.refuse(SYNC_REVOKED),
             }
         }
     };
@@ -382,7 +400,7 @@ pub(super) async fn serve_sync(
         if covered {
             tokio::select! {
                 biased;
-                () = withdrawn(&mut w, peer, &req, Some(&resp)) => None,
+                () = withdrawn(&mut w, &mut back, peer, &req, Some(&resp)) => None,
                 w = write => Some(w),
             }
         } else {
@@ -398,7 +416,7 @@ pub(super) async fn serve_sync(
     if let Some(mut body) = body {
         let pumped = tokio::select! {
             biased;
-            () = withdrawn(&mut w, peer, &req, Some(&resp)) => None,
+            () = withdrawn(&mut w, &mut back, peer, &req, Some(&resp)) => None,
             p = pump(&mut stream.send, &mut body, limits) => Some(p),
         };
         match pumped {
@@ -629,7 +647,7 @@ mod sync_tests {
 
     fn ops() -> [SyncReq; 4] {
         [
-            SyncReq::Info,
+            SyncReq::Info { ids: vec![[1; 20]] },
             SyncReq::Status,
             SyncReq::Diff { path: Some(b"../etc/passwd".to_vec()) },
             SyncReq::Fetch { haves: vec![[1; 20]], uncommitted: true },
@@ -660,9 +678,9 @@ mod sync_tests {
         assert!(start.elapsed() < sync::REQUEST_TIMEOUT / 2, "{:?}", start.elapsed());
         // Shared, then not: refused again.
         set_grant(&h, COMMITS).await.unwrap();
-        assert_eq!(ask_sync(&c, &SyncReq::Info).await, SyncResp::Refused(SyncRefusal::Unavailable));
+        assert_eq!(ask_sync(&c, &SyncReq::Info { ids: vec![] }).await, SyncResp::Refused(SyncRefusal::Unavailable));
         set_grant(&h, CodeGrant::NONE).await.unwrap();
-        refused(&c, &req(&SyncReq::Info), true, STREAM_REFUSED).await;
+        refused(&c, &req(&SyncReq::Info { ids: vec![] }), true, STREAM_REFUSED).await;
         h.shutdown().await;
     }
 
@@ -694,8 +712,8 @@ mod sync_tests {
         set_grant(&h, UNCOMMITTED).await.unwrap();
         loop {
             match timed(c.rx.recv()).await.unwrap().unwrap() {
-                HostMsg::Code { grant, head, branch } => {
-                    assert_eq!((grant, head, branch.as_str()), (UNCOMMITTED, None, ""));
+                HostMsg::Code { grant, rev } => {
+                    assert_eq!((grant, rev), (UNCOMMITTED, 0));
                     break;
                 }
                 _ => continue,
@@ -792,7 +810,7 @@ mod sync_tests {
         // Finished with no request at all.
         refused(&c, &[], true, SYNC_BAD_REQUEST).await;
         // The guest is still served.
-        assert_eq!(ask_sync(&c, &SyncReq::Info).await, SyncResp::Refused(SyncRefusal::Unavailable));
+        assert_eq!(ask_sync(&c, &SyncReq::Info { ids: vec![] }).await, SyncResp::Refused(SyncRefusal::Unavailable));
         h.shutdown().await;
     }
 
@@ -866,7 +884,7 @@ mod sync_tests {
         }
 
         fn plain(delay: Duration) -> Fake {
-            let info = SyncResp::Info { head: [1; 20], branch: "main".into(), roots: vec![], ancestors: vec![] };
+            let info = SyncResp::Info { head: [1; 20], branch: "main".into(), roots: vec![], ancestors: vec![], same: true };
             Fake {
                 delay,
                 calls: AtomicUsize::new(0),
@@ -938,7 +956,7 @@ mod sync_tests {
                 tokio::time::sleep(self.delay).await;
                 guard.1 = true;
                 match req {
-                    SyncReq::Info => self.info.clone().into(),
+                    SyncReq::Info { .. } => self.info.clone().into(),
                     SyncReq::Status => SyncResp::Status { entries: vec![], truncated: false }.into(),
                     SyncReq::Diff { .. } => {
                         SyncResp::Diff { text: "d".into(), truncated: false, binary: vec![], left_out: vec![] }.into()
@@ -998,7 +1016,7 @@ mod sync_tests {
         assert_reset_as(&mut send, &mut recv, SYNC_REVOKED, true).await;
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 1, "the answer was not dropped");
 
-        let (mut send, mut recv) = open_sync(&c, &req(&SyncReq::Info)).await;
+        let (mut send, mut recv) = open_sync(&c, &req(&SyncReq::Info { ids: vec![] })).await;
         send.finish().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         set_grant(&h, CodeGrant::ALL).await.unwrap();
@@ -1013,11 +1031,11 @@ mod sync_tests {
     async fn an_answer_out_of_bounds_is_not_sent() {
         let mut fake = Fake::new(Duration::ZERO);
         Arc::get_mut(&mut fake).unwrap().info =
-            SyncResp::Info { head: [1; 20], branch: "main".into(), roots: vec![[2; 20]; 9], ancestors: vec![] };
+            SyncResp::Info { head: [1; 20], branch: "main".into(), roots: vec![[2; 20]; 9], ancestors: vec![], same: true };
         let h = serving(&fake).await;
         let c = joined(&h, 1).await;
         set_grant(&h, COMMITS).await.unwrap();
-        assert_eq!(ask_sync(&c, &SyncReq::Info).await, SyncResp::Refused(SyncRefusal::Unavailable));
+        assert_eq!(ask_sync(&c, &SyncReq::Info { ids: vec![] }).await, SyncResp::Refused(SyncRefusal::Unavailable));
         h.shutdown().await;
     }
 

@@ -587,8 +587,6 @@ mod copy {
         let r = h.post("/v1/share", json!({ "no_relay": true, "repo_root": repo, "grant_key": GRANT_KEY }));
         assert_eq!(r.status, 200, "{}", r.text());
         let ticket = r.json()["ticket"].as_str().unwrap().to_string();
-        let r = h.post("/v1/sync/grant", json!({ "commits": true, "grant_key": GRANT_KEY }));
-        assert_eq!(r.status, 200, "{}", r.text());
 
         let gus = Person::new("gus");
         let g = gus.start("g");
@@ -597,6 +595,10 @@ mod copy {
         let code = g.wait_state("pending", |v| v["state"] == "pending")["join"]["code"].as_str().unwrap().to_string();
         assert_eq!(h.post("/v1/admit", json!({ "code": code })).status, 200);
         g.wait_state("commits granted", |v| v["state"] == "joined" && v["code"]["grant"]["commits"] == true);
+        // The guest has no folder: a person allows it the copy.
+        let who = h.get("/v1/state").json()["code"]["guests"][0]["identity"].clone();
+        let r = h.post("/v1/sync/copy", json!({ "identity": who, "allow": true, "grant_key": GRANT_KEY }));
+        assert_eq!(r.status, 200, "{}", r.text());
 
         let mut answers = Vec::new();
         let dry = g.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY, "dry": true }));

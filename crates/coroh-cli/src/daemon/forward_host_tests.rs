@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use coroh_proto::{IdentityId, Kind, RoomKind};
+use coroh_proto::{CodeGrant, IdentityId, Kind, RoomKind};
 
 use super::*;
 use crate::daemon::feed::{self, Feed};
@@ -18,10 +18,23 @@ use crate::identity;
 
 /// A host role around a room made with `join_code`, `allow` and `kind`.
 async fn role(join_code: bool, allow: HashSet<IdentityId>, kind: RoomKind) -> (Arc<Feed>, host_role::HostRole) {
+    let feed = Arc::new(Feed::new(feed::Limits::default()));
+    let code = Code::Unavailable(coroh_git::Unavailable::NoRepo);
+    let r = role_with(feed.clone(), code, join_code, allow, kind).await;
+    (feed, r)
+}
+
+/// [`role`] with a repository of the caller's, reporting on `feed`.
+pub(crate) async fn role_with(
+    feed: Arc<Feed>,
+    code: Code,
+    join_code: bool,
+    allow: HashSet<IdentityId>,
+    kind: RoomKind,
+) -> host_role::HostRole {
     let key = coroh_proto::crypto::SigningKey::from_bytes(&[0x22; 32]);
     let me_id = identity::Identity { name: "hana".into(), key, kind: Kind::Person, display: "hana".into() };
     let identity = me_id.id();
-    let feed = Arc::new(Feed::new(feed::Limits::default()));
     let handle = host::start(HostSetup {
         me_id,
         room_key: None,
@@ -35,7 +48,7 @@ async fn role(join_code: bool, allow: HashSet<IdentityId>, kind: RoomKind) -> (A
         kind,
         guest_queue_bytes: host::GUEST_QUEUE_BYTES,
         sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
-        sync_server: None,
+        sync_server: code.host().map(|h| h.clone() as Arc<dyn host::SyncServer>),
         sync_idle: coroh_proto::sync::IDLE,
         sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: host::SYNC_MIN_RATE,
@@ -46,11 +59,9 @@ async fn role(join_code: bool, allow: HashSet<IdentityId>, kind: RoomKind) -> (A
     })
     .await
     .unwrap();
-    let unavailable = Code::Unavailable(coroh_git::Unavailable::NoRepo);
-    let offers = crate::daemon::offer_host::OfferHost::new(Default::default(), feed.clone(), unavailable.clone());
-    let code = (unavailable, Some("k".repeat(32)), offers);
-    let r = host_role::attach(feed.clone(), handle, (identity, "hana".into()), None, code, || {}).await.unwrap();
-    (feed, r)
+    let offers = crate::daemon::offer_host::OfferHost::new(Default::default(), feed.clone(), code.clone());
+    let code = (code, Some("k".repeat(32)), offers);
+    host_role::attach(feed, handle, (identity, "hana".into()), None, code, || {}).await.unwrap()
 }
 
 /// Every event on `feed` so far.
@@ -104,7 +115,7 @@ async fn a_room_that_does_not_admit_every_guest_refuses_a_port() {
 /// the ones before ports existed.
 #[test]
 fn texts() {
-    let admitted = |code, ports: &[u16]| Exposure::Admitted { code, ports: ports.to_vec(), offers: false }.text();
+    let admitted = |code, ports: &[u16]| Exposure::Admitted { code, ports: ports.to_vec() }.text();
     assert_eq!(admitted(false, &[]), ADMITTED);
     assert_eq!(admitted(true, &[]), ADMITTED_CODE);
     assert_eq!(
@@ -124,16 +135,17 @@ fn texts() {
         "guests can reach your local ports 3000, 5173 as if they were on this machine"
     );
     assert_eq!(Exposure::Ports(vec![1]).code(), "ports");
-    assert_eq!(Exposure::Admitted { code: false, ports: vec![1], offers: false }.code(), "admitted");
+    assert_eq!(Exposure::Admitted { code: false, ports: vec![1] }.code(), "admitted");
+    let shared = |commits, uncommitted| Exposure::Shared(CodeGrant { commits, uncommitted }).text();
+    let talk = "sharing this session: anyone you admit can read this conversation from this point on, including the rest of a turn that is running now";
+    assert_eq!(shared(false, false), talk);
+    assert_eq!(shared(true, false), format!("{talk}, copy the commits your checkout is on, and offer you commits"));
     assert_eq!(
-        Exposure::Admitted { code: true, ports: vec![], offers: true }.text(),
-        "a guest was let in: they can read this conversation since you started sharing, and the code you share, and may offer you commits"
+        shared(true, true),
+        format!("{talk}, copy the commits your checkout is on, and offer you commits, and read your uncommitted changes, including new files that .gitignore does not exclude; they are not checked for secrets")
     );
-    assert_eq!(Exposure::Offers.code(), "offers");
-    assert_eq!(
-        Exposure::Offers.text(),
-        "guests can offer commits; taking an offer copies them into this repository under refs/coroh/, nothing more"
-    );
+    assert_eq!(Exposure::Copy.code(), "copy");
+    assert_eq!(Exposure::Copy.text(), "a guest outside this repository may take a full copy of it");
     assert!(Refused::TooMany.message().contains(&coroh_proto::forward::PORTS_MAX.to_string()));
     assert_eq!(PORT_MIN, 1024);
 }

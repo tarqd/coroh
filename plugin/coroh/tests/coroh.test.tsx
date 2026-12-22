@@ -99,7 +99,7 @@ const HOSTING = {
   room: { ticket: 'TICKET-ABC', locked: false },
   members: [],
   requests: [],
-  session: { status: 'idle', tool_results: false },
+  session: { status: 'idle' },
   exposure: [],
   cursor: 3,
   anchor: null,
@@ -1327,13 +1327,13 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): exposure is restored from /v1/state`, async ($, on) => {
     const w = world(on, {
       ...TRUSTED,
-      state: { ...HOSTING, exposure: [{ code: 'tool_results_on', text: 'Tool results are shared', ts: 5 }] },
+      state: { ...HOSTING, exposure: [{ code: 'unlocked', text: 'The room is unlocked', ts: 5 }] },
     })
     await $.session.start(START)
     await w.run($, 'share')
     await w.clock.settle()
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /Tool results are shared/ }))?.text).toBe('! Tool results are shared')
+    expect((await ui.find({ type: 'Text', text: /The room is unlocked/ }))?.text).toBe('! The room is unlocked')
     await ui.unmount()
   })
 
@@ -1357,8 +1357,8 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-6',
-  value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: '/opt/coroh' },
+  shape: 'room-9',
+  value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: '/opt/coroh' },
 })
 
 test('reload while hosting: daemon start again, state read, feed resumes at the kept cursor', async ($, on) => {

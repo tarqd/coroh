@@ -10,25 +10,20 @@
 //   prompt box byte for byte with `$.prompt.fill` and never submits: no
 //   `$.prompt.submit`, `$.command.run` or `$.session.append` on that path.
 //   The host reads it and presses Enter themselves.
-// - Tool results switch: on takes two presses (the first shows what it
-//   exposes); the pending first press is `S.pendingToolResults`, cancelled
-//   by any other action and dropped at every room boundary (begin, attach, a
-//   feed `ended`, clearLink); off is one press.
 // - The status row (shared.ts `showStatus`, so that every write of the
 //   room view rebuilds it): one `$.ui.status` line while sharing or a
 //   guest, from counts and fixed words only (no peer text), cleared when the
 //   room is left.
 
-import { setToolResults, stopCapture } from './capture'
+import { stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
 import { guestEnded } from './guest'
 import { syncHostOfferTools } from './offers'
 import { portsOff } from './ports'
-import { CONFIRM_TOOL_RESULTS, PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
+import { PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
-export { CONFIRM_TOOL_RESULTS }
 export const COPIED = 'invite copied'
 export const NOT_COPIED = 'could not copy here: select the ticket above'
 export const KICK_NO_MATCH = 'no single guest has that name: the Kick buttons in the coroh pane remove one by one'
@@ -122,47 +117,6 @@ export async function setLock($: $T, locked: boolean): Promise<void> {
 }
 
 /**
- * The tool results switch. Off → on: the first press only shows what it
- * exposes; the second posts `{ tool_results: true }`. On → off: one press.
- */
-export async function toolResultsPress($: $T): Promise<void> {
-  const conn = hostConn()
-  if (!conn) return
-  await cancelPending($, 'tool_results')
-  const view = await getRoom($)
-  const on = view?.session.tool_results === true
-  if (!on && !S.pendingToolResults) {
-    S.pendingToolResults = true
-    await note($, CONFIRM_TOOL_RESULTS)
-    return
-  }
-  S.pendingToolResults = false
-  const want = !on
-  try {
-    const r = await call($, conn, 'POST', '/v1/session', { tool_results: want })
-    if (!r.ok) {
-      await note($, `tool results did not change (${errorCode(r)})`)
-      return
-    }
-    const now = r.json?.session?.tool_results === true
-    setToolResults(now)
-    await setRoom($, v =>
-      v
-        ? {
-            ...v,
-            session: { ...v.session, tool_results: now },
-            // Turning off takes the standing notice down (the daemon's list does the same).
-            exposure: now ? v.exposure : v.exposure.filter(x => x.code !== 'tool_results'),
-            notice: now ? 'tool results are shared from now on' : 'tool results are no longer shared',
-          }
-        : v,
-    )
-  } catch {
-    await note($, 'tool results did not change (the daemon did not answer)')
-  }
-}
-
-/**
  * `to Claude` on a guest's chat line: the daemon's framed text into the
  * host's own prompt box, byte for byte, never submitted.
  */
@@ -251,7 +205,7 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
     if (!v) return v
     const n = v.code || v.guestCode ? codeOff(v) : v
     const p = n.ports || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
-    return p.offers || p.guestOffer || p.exposure.some(x => x.code === 'offers') ? offersOff(p) : p
+    return p.offers || p.guestOffer ? offersOff(p) : p
   }).catch(() => undefined)
 }
 

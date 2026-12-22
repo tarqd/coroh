@@ -18,6 +18,9 @@
 //!   decode, must pass `SyncResp::check`, must be the kind the request
 //!   asks for (`Refused(not_changed)` only for one path's diff), and must
 //!   be followed by the end of the stream and nothing else.
+//! - **Only a guest that proved itself, or was allowed, gets one.** The
+//!   host answers nobody else ([`Failure::NotSame`], see
+//!   [`super::fetch_guest::relate`]).
 //! - **Try again shortly.** `SYNC_BUSY`, `SYNC_RATE` and `Refused(busy)` are
 //!   retried after [`BACKOFF`] (under 4 s in all), then answered
 //!   [`Failure::Busy`].
@@ -95,6 +98,9 @@ pub(crate) enum Failure {
     FetchRunning,
     /// Still busy after [`BACKOFF`].
     Busy,
+    /// To the host this guest is not in its repository, and no person there
+    /// allowed it a copy.
+    NotSame,
     /// The host's repository can't share uncommitted changes now.
     Unavailable,
     /// The host's index has unmerged entries; it clears by itself.
@@ -119,6 +125,7 @@ impl Failure {
             Failure::NotGranted => "not_granted",
             Failure::FetchRunning => "fetch_running",
             Failure::Busy => "busy",
+            Failure::NotSame => "not_same",
             Failure::Unavailable => "unavailable",
             Failure::Unmerged => "unmerged",
             Failure::NotChanged => "not_changed",
@@ -136,6 +143,9 @@ impl Failure {
             Failure::NotGranted => "the host is not sharing its uncommitted changes",
             Failure::FetchRunning => "a fetch from the host is running; ask again when it has finished",
             Failure::Busy => "the host is busy; try again shortly",
+            Failure::NotSame => {
+                "this session is not in the host's repository, and the host has not allowed it a copy; nothing was read"
+            }
             Failure::Unavailable => "the host's repository can't share uncommitted changes right now",
             Failure::Unmerged => {
                 "the host is in the middle of a merge (its index has unmerged files); try again later"
@@ -155,6 +165,7 @@ impl Failure {
             Failure::NotJoined
             | Failure::NotGranted
             | Failure::FetchRunning
+            | Failure::NotSame
             | Failure::Unavailable
             | Failure::Unmerged
             | Failure::Revoked => 409,
@@ -187,8 +198,8 @@ pub(crate) async fn ask(ctl: &GuestCtl, req: &SyncReq, t: Timing) -> Result<Sync
     retrying(ctl, req, t, false).await
 }
 
-/// [`ask`] for a caller already holding `ctl.sync_lock` (the fetch job, and
-/// the same-repository check at join): `Info` gets an `Info`.
+/// [`ask`] for a caller already holding `ctl.sync_lock` (a job, and
+/// [`super::fetch_guest::relate`]): `Info` gets an `Info`.
 pub(crate) async fn ask_held(ctl: &GuestCtl, req: &SyncReq, t: Timing) -> Result<SyncResp, Failure> {
     retrying(ctl, req, t, true).await
 }
@@ -317,12 +328,13 @@ fn expect(req: &SyncReq, resp: SyncResp) -> Result<SyncResp, Failure> {
     match (req, resp) {
         (_, SyncResp::Refused(SyncRefusal::NotGranted)) => Err(Failure::NotGranted),
         (_, SyncResp::Refused(SyncRefusal::Busy)) => Err(Failure::Busy),
+        (_, SyncResp::Refused(SyncRefusal::NotSame | SyncRefusal::CopyDenied)) => Err(Failure::NotSame),
         (_, SyncResp::Refused(SyncRefusal::Unavailable)) => Err(Failure::Unavailable),
         (_, SyncResp::Refused(SyncRefusal::Unmerged)) => Err(Failure::Unmerged),
         (SyncReq::Diff { path: Some(_) }, SyncResp::Refused(SyncRefusal::NotChanged)) => Err(Failure::NotChanged),
         (SyncReq::Status, r @ SyncResp::Status { .. })
         | (SyncReq::Diff { .. }, r @ SyncResp::Diff { .. })
-        | (SyncReq::Info, r @ SyncResp::Info { .. }) => Ok(r),
+        | (SyncReq::Info { .. }, r @ SyncResp::Info { .. }) => Ok(r),
         _ => Err(Failure::BadAnswer),
     }
 }

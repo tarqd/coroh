@@ -58,10 +58,12 @@ pub const NEW_FILES_TOTAL_MAX: u64 = 64 * 1024 * 1024;
 pub const INFO_ROOTS_MAX: usize = 8;
 /// Most ids in [`SyncResp::Info`]'s `ancestors`.
 pub const INFO_ANCESTORS_MAX: usize = 64;
+/// Most ids in [`SyncReq::Info`]: a HEAD, its roots and its spaced
+/// ancestors, as [`SyncResp::Info`] carries them.
+pub const INFO_IDS_MAX: usize = 1 + INFO_ROOTS_MAX + INFO_ANCESTORS_MAX;
 /// Past this many commits the host stops looking for roots and sends none.
 pub const INFO_WALK_MAX: u64 = 200_000;
-/// Longest branch name in [`SyncResp::Info`] and [`crate::HostMsg::Code`],
-/// in bytes. The host cleans it ([`text::clean_line`]) and cuts it to this.
+/// Longest branch name in [`SyncResp::Info`], in bytes. The host cleans it ([`text::clean_line`]) and cuts it to this.
 pub const BRANCH_MAX: usize = 256;
 /// Most objects one pack may hold (its 12-byte header is checked first).
 pub const PACK_OBJECTS_MAX: u32 = 2_000_000;
@@ -147,7 +149,7 @@ impl CodeGrant {
     /// and answers `wip: None`.
     pub fn allows(self, req: &SyncReq) -> bool {
         match req {
-            SyncReq::Info | SyncReq::Fetch { .. } => self.commits,
+            SyncReq::Info { .. } | SyncReq::Fetch { .. } => self.commits,
             SyncReq::Status | SyncReq::Diff { .. } => self.uncommitted,
         }
     }
@@ -156,15 +158,6 @@ impl CodeGrant {
     pub fn widens(self, before: CodeGrant) -> bool {
         (self.commits && !before.commits) || (self.uncommitted && !before.uncommitted)
     }
-}
-
-/// Checks [`crate::HostMsg::Code`]'s fields: `head` and `branch` are blank
-/// unless `commits` is on, and `branch` is clean and within [`BRANCH_MAX`].
-pub fn check_code(grant: CodeGrant, head: Option<&Oid>, branch: &str) -> Result<(), OutOfBounds> {
-    if !grant.commits && (head.is_some() || !branch.is_empty()) {
-        return Err(OutOfBounds("head and branch without commits"));
-    }
-    check_branch(branch)
 }
 
 fn check_branch(branch: &str) -> Result<(), OutOfBounds> {
@@ -208,9 +201,14 @@ fn check_paths<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Result<(), OutOfBou
 /// The one request on a SYNC stream (guest to host).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncReq {
-    /// HEAD, its branch, and enough ids to tell "same repository" before
-    /// any pack is sent. Needs `commits`.
-    Info,
+    /// The guest proves it works in the host's repository, and asks where
+    /// the host's HEAD is. `ids`: commits the guest's own repository has
+    /// (its HEAD, roots and spaced ancestors), at most [`INFO_IDS_MAX`],
+    /// empty when it has none to show. The host answers with its own ids
+    /// only once one of these is related to its HEAD (or its person allowed this
+    /// guest a full copy); otherwise [`SyncRefusal::NotSame`], which names
+    /// nothing. Needs `commits`.
+    Info { ids: Vec<Oid> },
     /// The list of changed files. Needs `uncommitted`.
     Status,
     /// The uncommitted diff: of every changed file, or of the one whose
@@ -223,11 +221,12 @@ pub enum SyncReq {
 }
 
 impl SyncReq {
-    /// The bounds: at most [`HAVES_MAX`] haves; a `Diff` path passes
-    /// [`check_path`].
+    /// The bounds: at most [`INFO_IDS_MAX`] ids and [`HAVES_MAX`] haves; a
+    /// `Diff` path passes [`check_path`].
     pub fn check(&self) -> Result<(), OutOfBounds> {
         match self {
-            SyncReq::Info | SyncReq::Status => Ok(()),
+            SyncReq::Info { ids } if ids.len() > INFO_IDS_MAX => Err(OutOfBounds("ids")),
+            SyncReq::Info { .. } | SyncReq::Status => Ok(()),
             SyncReq::Diff { path: None } => Ok(()),
             SyncReq::Diff { path: Some(p) } => check_path(p),
             SyncReq::Fetch { haves, .. } if haves.len() > HAVES_MAX => Err(OutOfBounds("haves")),
@@ -299,6 +298,12 @@ pub enum SyncRefusal {
     /// unmerged entries (a merge or rebase in progress). It clears by
     /// itself; ask again later.
     Unmerged,
+    /// This guest has shown no commit of the host's repository, and the
+    /// host's person has not allowed it a full copy.
+    NotSame,
+    /// `Fetch` from a guest whose full copy the host's person said no to (or
+    /// took back) a short while ago: they are not asked again yet.
+    CopyDenied,
 }
 
 impl SyncRefusal {
@@ -311,6 +316,8 @@ impl SyncRefusal {
             SyncRefusal::TooBig => "too_big",
             SyncRefusal::Unavailable => "unavailable",
             SyncRefusal::Unmerged => "unmerged",
+            SyncRefusal::NotSame => "not_same",
+            SyncRefusal::CopyDenied => "copy_denied",
         }
     }
 }
@@ -321,7 +328,10 @@ pub enum SyncResp {
     /// `roots`: the root commits of HEAD's history, at most
     /// [`INFO_ROOTS_MAX`], empty when the walk passed [`INFO_WALK_MAX`].
     /// `ancestors`: HEAD~1, ~2, ~4, ~8, …, at most [`INFO_ANCESTORS_MAX`].
-    Info { head: Oid, branch: String, roots: Vec<Oid>, ancestors: Vec<Oid> },
+    /// `same`: the guest named a commit of the host's history; `false` when
+    /// only an allowed full copy got it this answer. A guest with its whole
+    /// history decides for itself; one whose history is cut short can't.
+    Info { head: Oid, branch: String, roots: Vec<Oid>, ancestors: Vec<Oid>, same: bool },
     /// `truncated`: more changed paths exist than are listed.
     Status { entries: Vec<StatusEntry>, truncated: bool },
     /// `text`: unified diff, at most [`DIFF_TEXT_MAX`] bytes; `truncated`:
@@ -375,7 +385,7 @@ mod tests {
     fn grant_covers_each_op() {
         let diff = SyncReq::Diff { path: None };
         let fetch = SyncReq::Fetch { haves: vec![], uncommitted: true };
-        let ops = [SyncReq::Info, SyncReq::Status, diff, fetch];
+        let ops = [SyncReq::Info { ids: vec![] }, SyncReq::Status, diff, fetch];
         let commits = CodeGrant { commits: true, uncommitted: false };
         let uncommitted = CodeGrant { commits: false, uncommitted: true };
         let allowed = |g: CodeGrant| ops.iter().map(|r| g.allows(r)).collect::<Vec<_>>();
@@ -392,11 +402,15 @@ mod tests {
     }
 
     /// Postcard writes a variant index as a varint, then the fields in
-    /// order; these bytes are the v9 wire format.
+    /// order; these bytes are the v12 wire format.
     #[test]
     fn sync_frames_are_pinned() {
         let id = [0xab; 20];
-        assert_eq!(enc(&SyncReq::Info), [0]);
+        assert_eq!(enc(&SyncReq::Info { ids: vec![] }), [0, 0]);
+        let mut want = vec![0, 2];
+        want.extend_from_slice(&id);
+        want.extend_from_slice(&[0xcd; 20]);
+        assert_eq!(enc(&SyncReq::Info { ids: vec![id, [0xcd; 20]] }), want);
         assert_eq!(enc(&SyncReq::Status), [1]);
         assert_eq!(enc(&SyncReq::Diff { path: None }), [2, 0]);
         assert_eq!(enc(&SyncReq::Diff { path: Some(b"a/\xff".to_vec()) }), [2, 1, 3, b'a', b'/', 0xff]);
@@ -409,8 +423,8 @@ mod tests {
         want.extend_from_slice(&id);
         want.extend_from_slice(&[4, b'm', b'a', b'i', b'n', 1]);
         want.extend_from_slice(&id);
-        want.push(0);
-        let info = SyncResp::Info { head: id, branch: "main".into(), roots: vec![id], ancestors: vec![] };
+        want.extend_from_slice(&[0, 1]);
+        let info = SyncResp::Info { head: id, branch: "main".into(), roots: vec![id], ancestors: vec![], same: true };
         assert_eq!(enc(&info), want);
         let status = SyncResp::Status {
             entries: vec![StatusEntry { state: ChangeState::Untracked, path: b"x".to_vec() }],
@@ -436,6 +450,8 @@ mod tests {
             SyncRefusal::TooBig,
             SyncRefusal::Unavailable,
             SyncRefusal::Unmerged,
+            SyncRefusal::NotSame,
+            SyncRefusal::CopyDenied,
         ];
         for (i, r) in refusals.into_iter().enumerate() {
             assert_eq!(enc(&SyncResp::Refused(r)), [4, i as u8], "{r:?}");
@@ -457,7 +473,8 @@ mod tests {
     fn roundtrip_every_message() {
         let id = [7; 20];
         let reqs = vec![
-            SyncReq::Info,
+            SyncReq::Info { ids: vec![] },
+            SyncReq::Info { ids: vec![id; INFO_IDS_MAX] },
             SyncReq::Status,
             SyncReq::Diff { path: None },
             SyncReq::Diff { path: Some(vec![0xff, b'/', b'x']) },
@@ -469,7 +486,7 @@ mod tests {
             assert_eq!(codec::decode::<SyncReq>(&b).unwrap().unwrap().0, r);
         }
         let resps = vec![
-            SyncResp::Info { head: id, branch: "feature/x".into(), roots: vec![id], ancestors: vec![id; 3] },
+            SyncResp::Info { head: id, branch: "feature/x".into(), roots: vec![id], ancestors: vec![id; 3], same: true },
             SyncResp::Status { entries: vec![], truncated: false },
             SyncResp::Diff { text: String::new(), truncated: true, binary: vec![], left_out: vec![] },
             SyncResp::Pack { tip: id, wip: Some([8; 20]), objects: PACK_OBJECTS_MAX },
@@ -484,6 +501,10 @@ mod tests {
 
     #[test]
     fn request_bounds() {
+        assert_eq!(INFO_IDS_MAX, 73);
+        assert_eq!(SyncReq::Info { ids: vec![] }.check(), Ok(()));
+        assert_eq!(SyncReq::Info { ids: vec![[1; 20]; INFO_IDS_MAX] }.check(), Ok(()));
+        assert_eq!(SyncReq::Info { ids: vec![[1; 20]; INFO_IDS_MAX + 1] }.check(), Err(OutOfBounds("ids")));
         assert_eq!(SyncReq::Fetch { haves: vec![[0; 20]; HAVES_MAX], uncommitted: true }.check(), Ok(()));
         assert_eq!(
             SyncReq::Fetch { haves: vec![[0; 20]; HAVES_MAX + 1], uncommitted: true }.check(),
@@ -511,6 +532,7 @@ mod tests {
             branch: branch.into(),
             roots: vec![id; roots],
             ancestors: vec![id; ancestors],
+            same: true,
         };
         assert_eq!(info(&"b".repeat(BRANCH_MAX), INFO_ROOTS_MAX, INFO_ANCESTORS_MAX).check(), Ok(()));
         assert_eq!(info(&"b".repeat(BRANCH_MAX + 1), 0, 0).check(), Err(OutOfBounds("branch")));
@@ -578,27 +600,13 @@ mod tests {
             branch: "é".repeat(BRANCH_MAX / 2),
             roots: vec![[0xff; 20]; INFO_ROOTS_MAX],
             ancestors: vec![[0xff; 20]; INFO_ANCESTORS_MAX],
+            same: true,
         };
         for r in [status, many, diff, info] {
             assert_eq!(r.check(), Ok(()));
             let len = codec::encode(&r).unwrap().len() - 4;
             assert!(len <= RESP_MAX, "{len} bytes");
         }
-    }
-
-    #[test]
-    fn code_fields_are_blank_without_commits() {
-        let commits = CodeGrant { commits: true, uncommitted: false };
-        let uncommitted = CodeGrant { commits: false, uncommitted: true };
-        assert_eq!(check_code(commits, Some(&[1; 20]), "main"), Ok(()));
-        assert_eq!(check_code(commits, None, ""), Ok(()), "a repository with no commits yet");
-        assert_eq!(check_code(CodeGrant::NONE, None, ""), Ok(()));
-        assert_eq!(check_code(uncommitted, None, ""), Ok(()));
-        assert!(check_code(uncommitted, Some(&[1; 20]), "").is_err());
-        assert!(check_code(uncommitted, None, "main").is_err());
-        assert!(check_code(CodeGrant::NONE, None, "main").is_err());
-        assert!(check_code(commits, None, &"b".repeat(BRANCH_MAX + 1)).is_err());
-        assert!(check_code(commits, None, "a\u{202E}b").is_err());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
+use coroh_proto::IdentityId;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -12,59 +13,35 @@ use crate::daemon::Daemon;
 use crate::daemon::clone_guest::{self, CloneFailure, Started};
 use crate::daemon::fetch_guest;
 use crate::daemon::guest_role::{GuestCtl, GuestState};
-use crate::daemon::host_role;
+use crate::daemon::host_role::{self, HostCtl};
 use crate::daemon::sync_guest;
-use crate::daemon::sync_host::Code;
-
-/// `GET /v1/sync/preview` (host): what the first step of `/coroh code`
-/// shows, all host-owned values.
-pub(super) async fn sync_preview(d: &Daemon) -> Reply {
-    let ctl = host_ctl(d).await?;
-    let h = match &ctl.code {
-        Code::Available(h) => h.clone(),
-        Code::Unavailable(u) => {
-            return Ok(ok_json(json!({
-                "available": false,
-                "reason": u.code(),
-                "root": null,
-                "head": null,
-                "branch": null,
-                "changed": null,
-                "new_files": null,
-                "uncommitted_reason": null,
-            })));
-        }
-    };
-    let root = h.root().to_string_lossy().into_owned();
-    let p = tokio::task::spawn_blocking(move || h.preview())
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "preview_failed", &format!("{e}")))?;
-    if p.unavailable.is_none() {
-        // Through the room too: a later grant only tells the room a HEAD
-        // that differs from the mirror's.
-        host_role::note_head(&ctl, p.head.clone());
-    }
-    Ok(ok_json(json!({
-        "available": p.unavailable.is_none(),
-        "reason": p.unavailable.map(|u| u.code()),
-        "root": root,
-        "head": p.head.head.map(hex::encode),
-        "branch": p.head.branch,
-        "changed": p.counts.map(|c| c.0),
-        "new_files": p.counts.map(|c| c.1),
-        "uncommitted_reason": p.uncommitted_reason.map(|r| r.code()),
-    })))
-}
 
 /// A share's `grant_key`: 32 to 128 of `[A-Za-z0-9_-]`.
 pub(super) fn grant_key_ok(k: &str) -> bool {
     (32..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// `POST /v1/sync/grant` (host): `{commits?, uncommitted?, grant_key?}`
-/// merged into the room's code grant. Turning a level on (any `true`) needs
-/// the share's `grant_key` (403 `grant_key` otherwise, and always for a
-/// share made without one); turning levels off needs the token only.
+/// The share's `grant_key` in the body, or 403: `what` says what needs it.
+fn need_grant_key(ctl: &HostCtl, body: &Value, what: &str) -> std::result::Result<(), Resp> {
+    let given = body.get("grant_key").and_then(Value::as_str).unwrap_or_default();
+    let held = ctl.grant_key.as_deref().unwrap_or_default();
+    if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "grant_key",
+            &format!("{what} needs the key the share was made with; only the session that shared holds it"),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/sync/grant` (host): `{commits?, uncommitted?, grant_key?}`,
+/// the person's two switches (`commits`: code sharing as a whole). Both are
+/// on from the share. Turning one back on (any `true`) needs the share's
+/// `grant_key` (403 `grant_key` otherwise, and always for a share made
+/// without one); turning one off needs the token only. Answers the grant
+/// that makes, and why the uncommitted level is not in it if the repository
+/// refuses it now.
 pub(super) async fn sync_grant(d: &Daemon, body: Value) -> Reply {
     let ctl = host_ctl(d).await?;
     let level = |k: &str| match body.get(k) {
@@ -75,21 +52,53 @@ pub(super) async fn sync_grant(d: &Daemon, body: Value) -> Reply {
     let commits = level("commits")?;
     let uncommitted = level("uncommitted")?;
     if commits == Some(true) || uncommitted == Some(true) {
-        let given = body.get("grant_key").and_then(Value::as_str).unwrap_or_default();
-        let held = ctl.grant_key.as_deref().unwrap_or_default();
-        if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "grant_key",
-                "turning code sharing on needs the key the share was made with; only the session that shared holds it",
-            ));
-        }
+        need_grant_key(&ctl, &body, "turning code sharing back on")?;
     }
     match host_role::set_grant(&ctl, commits, uncommitted)
         .await
         .map_err(|_| wrong_state("the room has ended"))?
     {
-        Ok(g) => Ok(ok_json(json!({ "ok": true, "grant": host_role::grant_json(g) }))),
+        Ok(g) => {
+            let why = ctl.code.host().and_then(|h| h.uncommitted_reason());
+            Ok(ok_json(json!({
+                "ok": true,
+                "grant": host_role::grant_json(g),
+                "uncommitted_reason": why.map(|r| r.code()),
+            })))
+        }
+        Err(reason) => Err(code_unavailable(reason)),
+    }
+}
+
+/// `POST /v1/sync/copy {identity, allow, grant_key?}` (host): let one guest
+/// outside this repository take a full copy of it (and read the
+/// uncommitted level, if shared), or take that back. Allowing needs the
+/// share's `grant_key` and a guest in the room (404 `no_such_guest`);
+/// taking back needs the token only.
+pub(super) async fn sync_copy(d: &Daemon, body: Value) -> Reply {
+    let ctl = host_ctl(d).await?;
+    let who = body
+        .get("identity")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64)
+        .and_then(|s| {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(s, &mut id).ok().map(|()| IdentityId(id))
+        })
+        .ok_or_else(|| bad_request("bad_request", "identity: 64 hex characters"))?;
+    let allow = match body.get("allow") {
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(bad_request("bad_request", "allow: true or false is required")),
+    };
+    if allow {
+        need_grant_key(&ctl, &body, "allowing a full copy")?;
+    }
+    match host_role::set_copy(&ctl, who, allow)
+        .await
+        .map_err(|_| wrong_state("the room has ended"))?
+    {
+        Ok(()) => Ok(ok_json(json!({ "ok": true }))),
+        Err("no_such_guest") => Err(error(StatusCode::NOT_FOUND, "no_such_guest", "no guest with that identity is in the room")),
         Err(reason) => Err(code_unavailable(reason)),
     }
 }

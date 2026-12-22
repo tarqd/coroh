@@ -28,16 +28,13 @@
 //! newest conversation row at share time, and the guest's search finds
 //! neither pre-share marker.
 //!
-//! Three more cases (checkpoint PK), each its own room:
+//! Two more cases (checkpoint PK), each its own room:
 //! - `prompt_typed_while_busy_is_captured_once`: prompt B entered while the
 //!   reply to A is held open (`Gate`) is one Prompt row, after Reply A.
 //! - `reload_while_sharing_resumes_capture`: the mod is loaded from a temp
 //!   copy; a fixed string changes on disk and `/coroh` answers the new one
 //!   (a hot reload); the room, daemon and guest are the same, nothing is sent
 //!   twice, and a new prompt and reply arrive.
-//! - `tool_results_switch_in_the_pane`: a Read while the switch is off gives
-//!   a Tool row and no result; two presses of the pane's switch turn it on
-//!   in the room; the next Read's result reaches the guest, the first never.
 //!
 //! Checkpoint M completes the first case: after the scan, `to Claude` on
 //! the guest's line puts the daemon's frame (`GET /v1/chat/framed`) in the
@@ -55,7 +52,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
@@ -446,8 +442,12 @@ fn host_shares_and_people_chat() {
     snap("7c-kicked", &t.screen());
 
     // The pane's Unlock (the room was locked in step 6), then a second
-    // guest, for the stop below.
-    let s = t.wait_text("[ Unlock ]", T);
+    // guest, for the stop below. The kick's notice adds a row above the
+    // button: a click placed before it is drawn would land one row off.
+    let s = t.wait_until("the kick drawn", T, |s| {
+        let s = squeezed(s);
+        s.contains("guestremoved") && s.contains("Noguestsyet") && s.contains("[Unlock]")
+    });
     click_on_row(&mut t, &s, "Locked:", "[ Unlock ]");
     // No Escape after a Button: the keys stay with the composer, where a
     // second Escape on an empty box would open Rewind over the pane.
@@ -633,124 +633,6 @@ fn reload_while_sharing_resumes_capture() {
     for needle in [pre.as_str(), pre_reply.as_str(), "/coroh", "usage"] {
         assert!(rows_holding(&rows, needle).is_empty(), "a row holds {needle:?}: {rows:#?}");
     }
-    stop_all(&mut t, &h, &g);
-    drop(t);
-}
-
-/// The tool results switch in the pane: off, a Read gives a Tool row and no
-/// result; two presses switch it on in the room; the next Read's result
-/// reaches the guest, the earlier one never does.
-#[test]
-fn tool_results_switch_in_the_pane() {
-    let Some(bin) = claude::require() else { return };
-    let host = Person::new("hana");
-    let guest = Person::new("gus");
-    let tag = format!("{:08X}", rand::random::<u32>());
-    let (pa, fa) = (format!("MARKER-ASK-A-{tag}"), format!("MARKER-FILE-A-{tag}"));
-    let (pb, fb) = (format!("MARKER-ASK-B-{tag}"), format!("MARKER-FILE-B-{tag}"));
-    let done = format!("REPLY-READ-{tag}");
-    // The files live in Claude's working dir, made with the home, after the
-    // mock: the script reads their paths once they are known.
-    let paths: Arc<OnceLock<(String, String)>> = Arc::default();
-    let mock = {
-        let (pa, fa, pb, fb, done, paths) = (pa.clone(), fa.clone(), pb.clone(), fb.clone(), done.clone(), paths.clone());
-        // By what the last user turn holds: Claude sends a new prompt in the
-        // same user turn as the previous tool result (the reply after it is
-        // moved before), so a file's marker means "read", a prompt's "ask".
-        MockApi::start(move |r| {
-            let last = r.last_user_text();
-            let (a, b) = paths.get().cloned().unwrap_or_default();
-            let read = |p: String| Reply::ToolUse { name: "Read".into(), input: json!({ "file_path": p }) };
-            if !r.has_tools() {
-                Reply::Text(MOCK_REPLY.into())
-            } else if last.contains(&fb) {
-                Reply::Text(format!("{MOCK_REPLY} {done}"))
-            } else if last.contains(&pb) {
-                read(b)
-            } else if last.contains(&fa) {
-                Reply::Text(format!("{MOCK_REPLY} {done}"))
-            } else if last.contains(&pa) {
-                read(a)
-            } else {
-                Reply::Text(MOCK_REPLY.into())
-            }
-        })
-    };
-    let home = ClaudeHome::new(mock.url());
-    let (file_a, file_b) = (home.workdir().join("a.txt"), home.workdir().join("b.txt"));
-    std::fs::write(&file_a, format!("{fa}\n")).unwrap();
-    std::fs::write(&file_b, format!("{fb}\n")).unwrap();
-    paths
-        .set((file_a.to_string_lossy().into_owned(), file_b.to_string_lossy().into_owned()))
-        .unwrap();
-    let mut t = launch(&bin, &home, &host, &repo_plugin());
-    let (h, _) = trust_and_share(&mut t, &host);
-    let g = admit(&mut t, &h, &guest);
-
-    // Off: a Tool row, no result row, the file's marker in no row.
-    type_line(&mut t, &format!("read a {pa}"));
-    mock.wait_for(T, |r| r.has_tool_result() && r.last_user_text().contains(&fa))
-        .expect("Claude read a.txt");
-    t.wait_text(&done, T);
-    t.settle(Duration::from_secs(2), Duration::from_secs(6));
-    let rows = g.wait_rows(&mut t, |rows| rows.iter().any(|r| r["kind"] == "reply" && text_of(r).contains(&done)));
-    assert!(rows.iter().any(|r| r["kind"] == "tool" && r["name"] == "Read"), "no Tool row: {rows:#?}");
-    assert!(!rows.iter().any(|r| r["kind"] == "tool_result"), "a result row while off: {rows:#?}");
-    assert!(rows_holding(&rows, &fa).is_empty(), "{fa} in a row: {rows:#?}");
-
-    // Two presses of the pane's switch, on the Room tab.
-    click_text(&mut t, "[ Room ]");
-    for press in 0..2 {
-        let s = t.wait_text("Share tool results", T);
-        if press == 1 {
-            assert!(squeezed(&s).contains("Pressagaintoshare"), "no confirmation line:\n{s}");
-        }
-        let at = s.locate("Share tool results").unwrap();
-        t.click((at.0, at.1 + 2));
-        t.pump(Duration::from_millis(500));
-    }
-    let st = h.wait_state(&mut t, "tool results on", |v| v["session"]["tool_results"] == true);
-    assert!(
-        st["exposure"].as_array().unwrap().iter().any(|x| x["code"] == "tool_results"),
-        "{st}"
-    );
-    snap("tools-1-on", &t.screen());
-    t.send(b"\x1b");
-    t.pump(Duration::from_millis(300));
-
-    // On: the next Read's result reaches the guest.
-    let before = mock.mark();
-    type_line(&mut t, &format!("read b {pb}"));
-    if mock
-        .wait_for(T, |r| r.index >= before && r.has_tool_result() && r.last_user_text().contains(&fb))
-        .is_none()
-    {
-        for r in mock.requests().iter().filter(|r| r.is_messages()) {
-            let last: String = r.last_user_text().chars().take(120).collect();
-            eprintln!(
-                "#{} tools={} result={} last={last:?}",
-                r.index,
-                r.has_tools(),
-                r.has_tool_result()
-            );
-        }
-        t.fail("Claude never read b.txt");
-    }
-    let rows = g.wait_rows(&mut t, |rows| {
-        rows.iter().any(|r| r["kind"] == "tool_result" && text_of(r).contains(&fb))
-    });
-    let results: Vec<&Value> = rows.iter().filter(|r| r["kind"] == "tool_result").collect();
-    assert_eq!(results.len(), 1, "{rows:#?}");
-    assert_eq!(results[0]["name"], "Read", "{rows:#?}");
-    // After the Tool row of the call it answers (the last Read).
-    let tool_seq = rows
-        .iter()
-        .filter(|r| r["kind"] == "tool" && r["name"] == "Read")
-        .filter_map(|r| r["seq"].as_u64())
-        .max()
-        .unwrap();
-    assert!(results[0]["seq"].as_u64().unwrap() > tool_seq, "{rows:#?}");
-    assert!(rows_holding(&rows, &fa).is_empty(), "{fa} in a row: {rows:#?}");
     assert!(!transcript_holds(&home, "screened_by_plugin"), "a row was screened");
     stop_all(&mut t, &h, &g);
     drop(t);

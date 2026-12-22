@@ -13,15 +13,8 @@
 //   else, no subagent row, no isMeta row. The door `tool-result` is never
 //   hooked (a hook there marks every tool result of every session
 //   `screened_by_plugin`).
-// - Tool results, only while the room has them on (the host's press in the
-//   pane; the `tool_results` option is only the default of a fresh share):
-//   the ids of the tool_use blocks of each captured main-loop response are
-//   remembered (`wanted`, at most 256), and before the next captured row is
-//   processed, and at each `session.state` change, the drain reads
-//   `$.session.messages({ after })` from the oldest such response row and
-//   sends the results of those ids only, from user-role messages only. A
-//   denied or failed read sends nothing and forgets the ids. Never
-//   retroactive: nothing is read for a call made before the switch.
+// - What a tool returned never leaves: a tool call is one row with the tool's
+//   name and a one-line summary, and no row kind holds an answer.
 // - Every text goes through `$.session.redact` (pieces of at most 100,000
 //   characters); a piece that rejects withholds the whole row's text.
 // - Cut before posting (the daemon's cut is a backstop), posted in order, one
@@ -30,7 +23,7 @@
 //   and before POST /v1/share, never reading existing rows; after a reload,
 //   a backfill of assistant rows after `last_row` (else the anchor), failing
 //   closed to "the newest row on" when there is no candidate or the read is
-//   denied. A backfill sends no tool results.
+//   denied.
 // - Health: rows that do not reach guests are counted in the room view
 //   (`capture: { badIds, lost, stopped }`, drawn by the pane and the status
 //   row): ids that are not uuids, rows the daemon refused, a batch dropped
@@ -49,8 +42,6 @@ import type { $T } from './shared'
 
 /** Prompt and Reply text: 128 KiB of UTF-8. */
 export const ROW_TEXT_MAX = 128 * 1024
-/** Tool result text: 8 KiB of UTF-8. */
-export const TOOL_RESULT_MAX = 8 * 1024
 /** A tool summary: one line of at most 200 characters. */
 export const TOOL_SUMMARY_MAX = 200
 /** A tool name: at most 128 characters. */
@@ -77,8 +68,6 @@ const BACKOFF_MAX_MS = 5000
 const BACKFILL_PAGES = 8
 /** Transcript rows held unsent at most (a daemon that stays away); later ones are lost, never kept. */
 export const QUEUE_MAX = 10_000
-/** Unanswered tool_use ids remembered at most while tool results are on; the oldest are dropped. */
-export const WANTED_MAX = 256
 
 // ---- Types --------------------------------------------------------------------
 
@@ -91,7 +80,7 @@ export type CaptureEntry = {
   message: { type?: unknown; isMeta?: unknown; content?: unknown }
 }
 
-export type RowKind = 'prompt' | 'reply' | 'tool' | 'tool_result'
+export type RowKind = 'prompt' | 'reply' | 'tool'
 
 /** A row before redaction and cutting. */
 export type RowDraft = {
@@ -99,7 +88,6 @@ export type RowDraft = {
   idx: number
   kind: RowKind
   name?: string
-  is_error?: boolean
   text: string
 }
 
@@ -165,8 +153,7 @@ function firstLine(s: string): string {
 
 /**
  * The allow-list: which wire rows one transcript row makes. Everything not
- * named here makes none (tool results are read from the transcript instead:
- * `readResults`). `id` is the row's uuid lowercased (checked later); `idx`
+ * named here makes none. `id` is the row's uuid lowercased (checked later); `idx`
  * is 0 for the text row, 1 + k for the k-th tool_use.
  */
 export function classify(entry: CaptureEntry, opts: { root: string | undefined }): RowDraft[] {
@@ -358,7 +345,7 @@ async function finish($: $T, d: RowDraft): Promise<WireRow> {
     const c = cutChars(firstLine(text), TOOL_SUMMARY_MAX)
     row.text = c.text
   } else {
-    const c = cutBytes(text, d.kind === 'tool_result' ? TOOL_RESULT_MAX : ROW_TEXT_MAX)
+    const c = cutBytes(text, ROW_TEXT_MAX)
     row.text = c.text
     row.truncated = c.cut || r.cut
   }
@@ -366,8 +353,6 @@ async function finish($: $T, d: RowDraft): Promise<WireRow> {
 }
 
 // ---- State of this load ------------------------------------------------------------
-
-type Wanted = { name: string; after: string }
 
 const C: {
   /** `starting`: queueing, not sending (a share or a backfill in progress); `live`: sending. */
@@ -381,14 +366,6 @@ const C: {
   badIds: number
   lost: number
   stopped: boolean
-  /** The `tool_results` option: the default of a fresh share only. */
-  defaultToolResults: boolean
-  /** Whether the room has tool results on (its own `session.tool_results`). */
-  toolResults: boolean
-  /** Unanswered tool_use ids of captured responses, oldest first: name and the response row's uuid. */
-  wanted: Map<string, Wanted>
-  /** A `session.state` change asked the drain to look for results. */
-  poke: boolean
   root: string | undefined
   /** The session.state posts, one at a time. */
   status: Promise<void>
@@ -401,32 +378,13 @@ const C: {
   badIds: 0,
   lost: 0,
   stopped: false,
-  defaultToolResults: false,
-  toolResults: false,
-  wanted: new Map(),
-  poke: false,
   root: undefined,
   status: Promise.resolve(),
 }
 
-/** The `tool_results` option (register): whether a fresh share turns tool results on. */
-export function setCaptureOptions(o: { toolResults: boolean }): void {
-  C.defaultToolResults = o.toolResults
-}
-
-/**
- * The room's tool results flag as the daemon now holds it (a fresh share's
- * default, the pane's switch, the state read at a reload or an attach).
- * Off forgets every remembered id.
- */
-export function setToolResults(on: boolean): void {
-  C.toolResults = on
-  if (!on) C.wanted.clear()
-}
-
 /** For tests and the pane: where capture stands. */
-export function captureStats(): { badIds: number; lost: number; stopped: boolean; phase: string; toolResults: boolean; wanted: number } {
-  return { badIds: C.badIds, lost: C.lost, stopped: C.stopped, phase: C.phase, toolResults: C.toolResults, wanted: C.wanted.size }
+export function captureStats(): { badIds: number; lost: number; stopped: boolean; phase: string } {
+  return { badIds: C.badIds, lost: C.lost, stopped: C.stopped, phase: C.phase }
 }
 
 function alive(gen: number): boolean {
@@ -439,22 +397,18 @@ export function stopCapture(): void {
   C.phase = 'off'
   C.queue = []
   C.sent = new Set()
-  C.wanted = new Map()
-  C.poke = false
 }
 
 /**
  * At share, after the anchor was read and before POST /v1/share: rows from
  * now on are queued (not sent until `goLive`). Nothing already in the
- * transcript is ever read for sending. A fresh room starts its counts at 0
- * and its tool results off.
+ * transcript is ever read for sending. A fresh room starts its counts at 0.
  */
 export function armCapture(): void {
   stopCapture()
   C.badIds = 0
   C.lost = 0
   C.stopped = false
-  C.toolResults = false
   C.phase = 'starting'
 }
 
@@ -518,16 +472,9 @@ export function captureAppend($: $T, e: CaptureEntry): void {
   if (C.phase === 'live') kick($)
 }
 
-/**
- * `session.state`: post the status while capture is live, and let the drain
- * look for the results of the tool calls it remembers.
- */
+/** `session.state`: post the status while capture is live. */
 export function captureStatus($: $T, status: unknown): void {
   if (C.phase !== 'live' || S.mode !== 'host') return
-  if (C.toolResults && C.wanted.size) {
-    C.poke = true
-    kick($)
-  }
   if (typeof status !== 'string') return
   const conn = S.conn
   if (!conn) return
@@ -539,31 +486,6 @@ export function captureStatus($: $T, status: unknown): void {
     )
 }
 
-/**
- * A fresh share with the `tool_results` option on: turn the room's flag on
- * (the daemon raises the exposure notice). Never consulted after a reload
- * or an attach: the room's own flag is the truth there.
- */
-async function defaultToolResults($: $T, st: any): Promise<void> {
-  const conn = S.conn
-  if (!conn) return
-  if (st?.session?.tool_results === true) {
-    setToolResults(true)
-    return
-  }
-  if (!C.defaultToolResults) return
-  let r
-  try {
-    r = await call($, conn, 'POST', '/v1/session', { tool_results: true })
-  } catch {
-    return
-  }
-  if (!r.ok) return
-  const on = r.json?.session?.tool_results === true
-  setToolResults(on)
-  await setRoom($, v => (v && v.role === 'host' ? { ...v, session: { ...v.session, tool_results: on } } : v)).catch(() => undefined)
-}
-
 async function readRoot($: $T): Promise<string | undefined> {
   try {
     const r = await $.session.root()
@@ -573,15 +495,14 @@ async function readRoot($: $T): Promise<string | undefined> {
   }
 }
 
-/** After a successful share (mode host): the default tool results, then live. */
-export async function startCapture($: $T, st: any): Promise<void> {
+/** After a successful share (mode host): live. */
+export async function startCapture($: $T): Promise<void> {
   if (C.phase !== 'starting') return
   const gen = C.gen
   // Rows lost while the share was answered (over the queue's cap) were
   // counted before the room view existed.
   if (C.lost || C.badIds) noteHealth($)
   try {
-    await defaultToolResults($, st)
     C.root = await readRoot($)
     if (gen !== C.gen || C.phase !== 'starting') return
     C.phase = 'live'
@@ -597,7 +518,7 @@ export async function startCapture($: $T, st: any): Promise<void> {
 
 /**
  * After a reload (or an attach to a live room this load did not start):
- * the counts the room view kept, the room's own tool results flag, then a
+ * the counts the room view kept, then a
  * backfill of assistant rows after `last_row`, else after the anchor; with
  * no candidate, or a denied read, restart at the newest row and backfill
  * nothing. Queue entries that came meanwhile go after, minus ids sent.
@@ -613,7 +534,6 @@ export async function resumeCapture($: $T, st: any): Promise<void> {
     C.badIds = typeof kept?.badIds === 'number' ? kept.badIds : 0
     C.lost = typeof kept?.lost === 'number' ? kept.lost : 0
     C.stopped = kept?.stopped === true
-    setToolResults(st?.session?.tool_results === true)
     await resume($, gen, st)
   } finally {
     if (gen === C.gen && C.phase === 'starting') {
@@ -680,65 +600,6 @@ async function finishAll($: $T, drafts: RowDraft[]): Promise<WireRow[]> {
   return out
 }
 
-// ---- Tool results, read from the transcript ------------------------------------------
-
-/**
- * The tools whose results are never sent to guests, tool results on or
- * not: the host's offer tools (offers.ts) answer with one guest's offer (its
- * subjects and paths), which no other guest is to read.
- */
-export const NEVER_RESULTS: readonly string[] = ['mcp__coroh__offers_list', 'mcp__coroh__offer_take', 'mcp__coroh__offer_drop']
-
-/** Remember the tool_use ids of a captured main-loop response row (tool results on). */
-function remember(entry: CaptureEntry, id: string): void {
-  for (const b of blocks(entry.message?.content)) {
-    if (b.type !== 'tool_use' || typeof b.id !== 'string' || !b.id) continue
-    const name = typeof b.name === 'string' && b.name ? b.name : 'tool'
-    if (NEVER_RESULTS.includes(name)) continue
-    C.wanted.delete(b.id)
-    C.wanted.set(b.id, { name, after: id })
-    while (C.wanted.size > WANTED_MAX) {
-      const oldest = C.wanted.keys().next().value
-      if (oldest === undefined) break
-      C.wanted.delete(oldest)
-    }
-  }
-}
-
-/**
- * One read of the transcript after the oldest response row with an
- * unanswered id: a ToolResult draft for each result, in a user-role
- * message, whose `tool_use_id` is remembered (the id is then forgotten).
- * A denied or failed read sends nothing and forgets every id.
- */
-async function readResults($: $T): Promise<RowDraft[]> {
-  const first = C.wanted.values().next().value
-  if (!first) return []
-  let got: unknown
-  try {
-    got = await $.session.messages({ after: first.after })
-  } catch {
-    got = undefined
-  }
-  if (!Array.isArray(got)) {
-    C.wanted.clear()
-    return []
-  }
-  const out: RowDraft[] = []
-  for (const m of got as any[]) {
-    if (m?.role !== 'user' || typeof m.uuid !== 'string' || !Array.isArray(m.toolResults)) continue
-    const id = m.uuid.toLowerCase()
-    m.toolResults.forEach((r: any, k: number) => {
-      const key = typeof r?.tool_use_id === 'string' ? r.tool_use_id : undefined
-      const w = key === undefined ? undefined : C.wanted.get(key)
-      if (!w || key === undefined) return
-      C.wanted.delete(key)
-      out.push({ id, idx: k, kind: 'tool_result', name: w.name, is_error: r.isError === true, text: typeof r.text === 'string' ? r.text : '' })
-    })
-  }
-  return out
-}
-
 // ---- Sending ------------------------------------------------------------------------
 
 function kick($: $T): void {
@@ -768,21 +629,6 @@ async function drain($: $T): Promise<void> {
       return true
     }
     while (alive(gen) && C.phase === 'live') {
-      // Tool results of remembered calls: before the next captured row, or
-      // when a session.state change asked.
-      if (C.toolResults && C.wanted.size && (C.queue.length || C.poke)) {
-        C.poke = false
-        const results = await readResults($)
-        if (!alive(gen)) return
-        for (const d of results) {
-          if (!isUuid(d.id)) {
-            noteBad($, 1)
-            continue
-          }
-          if (!(await add(d))) return
-        }
-      }
-      C.poke = false
       // The queue is empty: post what is pending, whatever the last entry
       // was (a skipped or bad id must not strand the rows before it), then
       // look again, since rows may have come during the post.
@@ -801,12 +647,11 @@ async function drain($: $T): Promise<void> {
         noteBad($, 1)
         continue
       }
-      if (drafts.length && entry.door === 'response' && C.toolResults) remember(entry, id)
       for (const d of drafts) if (!(await add(d))) return
     }
   } finally {
     C.draining = false
-    if (C.phase === 'live' && S.mode === 'host' && (C.queue.length || (C.poke && C.wanted.size))) kick($)
+    if (C.phase === 'live' && S.mode === 'host' && C.queue.length) kick($)
   }
 }
 

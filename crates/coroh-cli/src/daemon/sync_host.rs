@@ -23,7 +23,7 @@
 //!   unavailable.
 //! - **No peer path is opened.** `Diff.path` is only compared, byte for
 //!   byte, with the host's own list of changed paths (`coroh_git::Repo::diff`);
-//!   `Status` and `Info` take nothing. Nothing here writes to the
+//!   `Status` takes nothing and `Info` only commit ids. Nothing here writes to the
 //!   repository: status, diff and info are reads (coroh-git's tests pin
 //!   it, and `tests/daemon.rs` checks it end to end).
 //! - **Blocking work** runs in `spawn_blocking` with an interrupt flag that
@@ -36,6 +36,20 @@
 //!   for a diff the files it reads), else it is answered `Refused(busy)`:
 //!   guests together can't make the host walk the tree, or hold files in
 //!   memory, more than [`READS`] times at once.
+//! - **Who is answered** ([`Relation`]): the room's grant says what is
+//!   shared, this says with whom. A guest that named a commit with history
+//!   in common with HEAD (`Info { ids }`, `coroh_git::Repo::related`; one
+//!   merely in the object store, another remote's say, does not count) is
+//!   in the same repository for the room's life; one a person allowed a full copy ([`CodeHost::allow_copy`],
+//!   `POST /v1/sync/copy`) is answered too; anyone else gets
+//!   `Refused(not_same)` to everything, and learns no id. The proof is
+//!   knowledge of one commit id and no more than that: DESIGN.md section 10
+//!   says what it is worth. A guest refused a `Fetch` has asked for a copy:
+//!   the person is told once, and not again for [`QUIET_AFTER_DENY`] after
+//!   they said no: until then its `Fetch` is `Refused(copy_denied)`. An
+//!   allowance taken back stays taken back: ids no longer count for that
+//!   guest (the copy it made would prove them), and an answer to it still
+//!   being made or sent is cut ([`SyncServer::taken_back`]).
 //! - Reads put an activity notice on the feed (not an exposure): "a guest
 //!   read your uncommitted changes", at most once a minute per guest
 //!   identity.
@@ -65,7 +79,7 @@
 //!   guest copied 3 commits" (and "and your uncommitted changes" with a
 //!   snapshot). The snapshot commit is not counted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -76,12 +90,12 @@ use coroh_proto::sync::{
     self, ChangeState, LeftOut, LeftOutReason, StatusEntry, SyncRefusal, STATUS_BYTES_MAX, STATUS_ENTRIES_MAX,
 };
 use coroh_proto::text::clean_line;
-use coroh_proto::{CodeGrant, EndpointId, IdentityId, Oid, SyncReq, SyncResp};
-use serde_json::json;
+use coroh_proto::{CodeGrant, EndpointId, IdentityId, Member, Oid, Role, SyncReq, SyncResp};
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use super::feed::{Feed, event};
-use crate::host::{Answer, Body, BodyWriter, SyncAnswer, SyncServer};
+use crate::host::{Answer, Body, BodyWriter, SyncAnswer, SyncServer, TakenBack};
 
 /// Pack builds that may run at once in one room.
 pub(crate) const PACK_BUILDS: usize = 2;
@@ -93,6 +107,11 @@ const DIFF_CACHE: usize = 8;
 
 /// The feed notice a read puts up (activity, not exposure).
 pub(crate) const READ_NOTICE: &str = "a guest read your uncommitted changes";
+/// The feed notice a guest's first refused `Fetch` puts up.
+pub(crate) const ASK_NOTICE: &str = "a guest asked for a full copy of this repository";
+/// How long a guest's asking changes nothing after a person said no (longer
+/// than a guest's copy waits for an answer).
+pub(crate) const QUIET_AFTER_DENY: Duration = Duration::from_secs(180);
 /// At most one [`READ_NOTICE`] per guest identity in this long.
 const READ_NOTICE_EVERY: Duration = Duration::from_secs(60);
 /// How long a `Status` answer is reused for the same HEAD and index.
@@ -125,16 +144,55 @@ pub(crate) struct Head {
     pub branch: Option<String>,
 }
 
-/// What `GET /v1/sync/preview` answers.
-#[derive(Clone, Debug)]
-pub(crate) struct Preview {
-    pub unavailable: Option<Unavailable>,
-    pub head: Head,
-    pub uncommitted_reason: Option<Refusal>,
-    /// Changed paths and how many of them are new files, when the
-    /// uncommitted level can be shared.
-    pub counts: Option<(usize, usize)>,
+/// What one guest is to this repository, as the host decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relation {
+    /// It named a commit with history in common with this repository's HEAD.
+    Same,
+    /// A person allowed it a full copy.
+    Copy,
+    /// Neither: nothing is answered.
+    Other,
 }
+
+impl Relation {
+    pub fn code(self) -> &'static str {
+        match self {
+            Relation::Same => "same",
+            Relation::Copy => "copy",
+            Relation::Other => "other",
+        }
+    }
+}
+
+/// The room's guests as this repository knows them, by identity.
+#[derive(Default)]
+struct People {
+    same: HashSet<IdentityId>,
+    copy: HashSet<IdentityId>,
+    /// Refused a `Fetch`, with no answer from the person yet.
+    asked: HashSet<IdentityId>,
+    /// Had a copy allowed and taken back: ids don't count for them.
+    stopped: HashSet<IdentityId>,
+    /// Until when asking changes nothing (a person said no).
+    quiet: HashMap<IdentityId, Instant>,
+}
+
+impl People {
+    fn relation(&self, who: &IdentityId) -> Relation {
+        if self.same.contains(who) {
+            Relation::Same
+        } else if self.copy.contains(who) {
+            Relation::Copy
+        } else {
+            Relation::Other
+        }
+    }
+}
+
+/// Called (with no lock held) when what a guest is to the repository, or
+/// whether one asks for a copy, has changed.
+type OnChange = Box<dyn Fn(&CodeHost) + Send + Sync>;
 
 /// Open the folder the share named (blocking). Never fails the share.
 /// `lock` is the daemon's lock file, held for its whole life: the ledger
@@ -167,6 +225,9 @@ pub(crate) fn open(
         root: repo.work_tree().to_path_buf(),
         repo: Mutex::new(Slot { last: Arc::new(repo), now: Ok(()), tried: Instant::now() }),
         feed,
+        people: Mutex::default(),
+        stops: watch::Sender::default(),
+        on_change: OnceLock::new(),
         read_notices: Mutex::new(HashMap::new()),
         status_cache: Mutex::new(None),
         diff_cache: Mutex::new(Vec::new()),
@@ -187,6 +248,11 @@ pub(crate) struct CodeHost {
     /// Reopened when its configuration changes; unavailable if that fails.
     repo: Mutex<Slot>,
     feed: Arc<Feed>,
+    people: Mutex<People>,
+    /// How many times each guest had its copy taken back, for
+    /// [`SyncServer::taken_back`].
+    stops: watch::Sender<HashMap<IdentityId, u64>>,
+    on_change: OnceLock<OnChange>,
     read_notices: Mutex<HashMap<IdentityId, Instant>>,
     status_cache: Mutex<Option<CachedStatus>>,
     /// The newest last.
@@ -326,6 +392,7 @@ impl CodeHost {
     /// are still where they were). A failure is logged; the next share of
     /// this repository sweeps what is left.
     pub fn end_room(&self) {
+        *self.people.lock().unwrap() = People::default();
         let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         snaps.ended = true;
         let (Some(room), true) = (self.room.get(), snaps.set) else {
@@ -335,6 +402,117 @@ impl CodeHost {
         if let Err(e) = repo.delete_wip(room) {
             tracing::warn!("couldn't delete the room's snapshot ref (the next share sweeps it): {e}");
         }
+    }
+
+    /// Name what to call when a guest's standing changes (once).
+    pub fn on_change(&self, f: impl Fn(&CodeHost) + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(f));
+    }
+
+    fn changed(&self) {
+        if let Some(f) = self.on_change.get() {
+            f(self);
+        }
+    }
+
+    pub fn relation(&self, who: &IdentityId) -> Relation {
+        self.people.lock().unwrap().relation(who)
+    }
+
+    /// Whether any guest may take a full copy.
+    pub fn any_copy(&self) -> bool {
+        !self.people.lock().unwrap().copy.is_empty()
+    }
+
+    /// Allow `who` a full copy, or refuse it (an ask answered no, or an
+    /// allowance taken back). `false`: nothing changed, as for a guest that
+    /// is in the same repository, which needs none.
+    pub fn allow_copy(&self, who: IdentityId, allow: bool) -> bool {
+        let mut stopped = false;
+        let changed = {
+            let mut p = self.people.lock().unwrap();
+            let asked = p.asked.remove(&who);
+            if allow {
+                p.stopped.remove(&who);
+                p.quiet.remove(&who);
+                (p.relation(&who) == Relation::Other && p.copy.insert(who)) || asked
+            } else {
+                let had = p.copy.remove(&who);
+                if had {
+                    p.stopped.insert(who);
+                    stopped = true;
+                }
+                if had || asked {
+                    p.quiet.insert(who, Instant::now() + QUIET_AFTER_DENY);
+                }
+                had || asked
+            }
+        };
+        if stopped {
+            self.stops.send_modify(|s| *s.entry(who).or_default() += 1);
+        }
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    /// `who` was removed: everything known about it goes.
+    pub fn forget(&self, who: &IdentityId) {
+        {
+            let mut p = self.people.lock().unwrap();
+            p.same.remove(who);
+            p.copy.remove(who);
+            p.asked.remove(who);
+            p.stopped.remove(who);
+            p.quiet.remove(who);
+        }
+        self.changed();
+    }
+
+    /// `guests` of the host's `code`: each guest in the room, and each that
+    /// left with a copy still allowed.
+    pub fn guests_json(&self, members: &[Member]) -> Vec<Value> {
+        let p = self.people.lock().unwrap();
+        let mut who: Vec<IdentityId> = Vec::new();
+        for m in members.iter().filter(|m| m.role == Role::Guest) {
+            if !who.contains(&m.identity) {
+                who.push(m.identity);
+            }
+        }
+        let mut gone: Vec<IdentityId> = p.copy.iter().filter(|i| !who.contains(i)).copied().collect();
+        gone.sort_by_key(|i| i.0);
+        who.extend(gone);
+        who.iter()
+            .map(|i| {
+                json!({
+                    "identity": hex::encode(i.0),
+                    "relation": p.relation(i).code(),
+                    "asked": p.asked.contains(i),
+                })
+            })
+            .collect()
+    }
+
+    /// `who` may not have the `Fetch` it asked for: tell the person, once,
+    /// and answer why. Not while a no of theirs still stands.
+    fn ask(&self, who: IdentityId) -> SyncRefusal {
+        {
+            let mut p = self.people.lock().unwrap();
+            if p.quiet.get(&who).is_some_and(|t| Instant::now() < *t) {
+                return SyncRefusal::CopyDenied;
+            }
+            if !p.asked.insert(who) {
+                return SyncRefusal::NotSame;
+            }
+            p.quiet.remove(&who);
+        }
+        self.feed.push(event(
+            "notice",
+            json!({ "text": ASK_NOTICE, "activity": "copy_asked", "identity": hex::encode(who.0) }),
+        ));
+        self.changed();
+        SyncRefusal::NotSame
     }
 
     /// Why the uncommitted level is refused, as last found.
@@ -397,28 +575,6 @@ impl CodeHost {
         Ok(r)
     }
 
-    /// What the first step of `/coroh code` shows (blocking).
-    pub fn preview(&self) -> Preview {
-        let repo = match self.current() {
-            Ok(r) => r,
-            Err(u) => {
-                return Preview { unavailable: Some(u), head: Head::default(), uncommitted_reason: None, counts: None };
-            }
-        };
-        let head = self.head();
-        let mut reason = repo.uncommitted_refusal().ok().flatten();
-        let mut counts = None;
-        if reason.is_none() {
-            match repo.status() {
-                Ok(s) => counts = Some((s.total, s.new_files)),
-                Err(coroh_git::Error::Refused(r)) => reason = Some(r),
-                Err(e) => tracing::warn!("status for the preview: {e}"),
-            }
-        }
-        self.set_reason(reason);
-        Preview { unavailable: None, head, uncommitted_reason: reason, counts }
-    }
-
     fn read_key(repo: &Repo) -> coroh_git::Result<ReadKey> {
         Ok(ReadKey { head: repo.head()?, index: stamp(&repo.index_path()) })
     }
@@ -477,13 +633,13 @@ impl CodeHost {
 
     /// Answer one granted request (blocking). Anything that goes wrong is
     /// `Refused(unavailable)`; no error text reaches the guest.
-    fn serve(&self, req: &SyncReq, stop: &Arc<AtomicBool>) -> SyncResp {
+    fn serve(&self, guest: IdentityId, req: &SyncReq, stop: &Arc<AtomicBool>) -> SyncResp {
         let repo = match self.current() {
             Ok(r) => r,
             Err(_) => return unavailable(),
         };
         let out = match req {
-            SyncReq::Info => self.info(&repo, stop),
+            SyncReq::Info { ids } => self.info(&repo, guest, ids, stop),
             SyncReq::Status => self.status(&repo, stop),
             SyncReq::Diff { path } => self.diff(&repo, path.as_deref(), stop),
             // Served by `fetch`.
@@ -655,13 +811,40 @@ impl CodeHost {
         ));
     }
 
-    fn info(&self, repo: &Repo, stop: &AtomicBool) -> coroh_git::Result<SyncResp> {
+    /// The `Info` answer, once the guest has named a commit related to HEAD
+    /// (which makes it `same`) or may take a copy; no id before that. The
+    /// walk this can take needs a read permit, as a read does.
+    fn info(&self, repo: &Repo, guest: IdentityId, ids: &[Oid], stop: &AtomicBool) -> coroh_git::Result<SyncResp> {
+        if self.relation(&guest) == Relation::Other {
+            let ids: Vec<_> = ids.iter().map(|id| coroh_git::ObjectId::from(*id)).filter(|id| repo.has_commit(*id)).collect();
+            let proved = !ids.is_empty() && {
+                let Ok(_permit) = self.reads.try_acquire() else {
+                    return Ok(SyncResp::Refused(SyncRefusal::Busy));
+                };
+                repo.related(&ids, stop)?
+            };
+            let new = proved && {
+                let mut p = self.people.lock().unwrap();
+                let counts = !p.stopped.contains(&guest);
+                counts && {
+                    p.asked.remove(&guest);
+                    p.same.insert(guest)
+                }
+            };
+            if new {
+                self.changed();
+            }
+            if self.relation(&guest) == Relation::Other {
+                return Ok(SyncResp::Refused(SyncRefusal::NotSame));
+            }
+        }
         let i = repo.info(stop)?;
         Ok(SyncResp::Info {
             head: oid(i.head),
             branch: i.branch.map(|b| clean_branch(&b.to_string())).unwrap_or_default(),
             roots: i.roots.into_iter().take(sync::INFO_ROOTS_MAX).map(oid).collect(),
             ancestors: i.ancestors.into_iter().take(sync::INFO_ANCESTORS_MAX).map(oid).collect(),
+            same: self.relation(&guest) == Relation::Same,
         })
     }
 
@@ -746,6 +929,11 @@ impl SyncServer for CodeHost {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
+            // `Info` is where a guest proves itself, so it goes on.
+            if !matches!(req, SyncReq::Info { .. }) && self.relation(&guest) == Relation::Other {
+                let asks = matches!(req, SyncReq::Fetch { .. });
+                return SyncResp::Refused(if asks { self.ask(guest) } else { SyncRefusal::NotSame }).into();
+            }
             if let SyncReq::Fetch { haves, uncommitted } = req {
                 return self.answer_fetch(guest, haves, uncommitted, grant).await;
             }
@@ -753,7 +941,7 @@ impl SyncServer for CodeHost {
             let _stop = StopOnDrop(stop.clone());
             let host = self.clone();
             let is_read = matches!(req, SyncReq::Status | SyncReq::Diff { .. });
-            let resp = match tokio::task::spawn_blocking(move || host.serve(&req, &stop)).await {
+            let resp = match tokio::task::spawn_blocking(move || host.serve(guest, &req, &stop)).await {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("a SYNC answer failed: {e}");
@@ -764,6 +952,19 @@ impl SyncServer for CodeHost {
                 self.read_notice(guest);
             }
             resp.into()
+        })
+    }
+
+    fn taken_back(&self, guest: IdentityId) -> TakenBack {
+        let mut stops = self.stops.subscribe();
+        let count = move |s: &HashMap<IdentityId, u64>| s.get(&guest).copied().unwrap_or(0);
+        let now = count(&stops.borrow());
+        Box::pin(async move {
+            if stops.wait_for(|s| count(s) != now).await.is_err() {
+                // The repository is gone with the room, which ends the
+                // stream itself.
+                std::future::pending::<()>().await;
+            }
         })
     }
 }
@@ -842,11 +1043,135 @@ mod tests {
         Some((tmp, root))
     }
 
+    const GUEST: IdentityId = IdentityId([1; 32]);
+    const OTHER: IdentityId = IdentityId([2; 32]);
+
     async fn ask(h: &Arc<CodeHost>, req: SyncReq) -> SyncResp {
+        ask_as(h, GUEST, req).await
+    }
+
+    async fn ask_as(h: &Arc<CodeHost>, who: IdentityId, req: SyncReq) -> SyncResp {
         let (_tx, grant) = watch::channel(CodeGrant::ALL);
-        let a = h.clone().answer(IdentityId([1; 32]), req, grant).await;
-        assert!(a.body.is_none());
-        a.resp
+        h.clone().answer(who, req, grant).await.resp
+    }
+
+    fn opened(root: &Path) -> (Arc<Feed>, Arc<CodeHost>) {
+        let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
+        let code = open(root.to_str(), None, feed.clone(), root.join("lock"), Duration::ZERO);
+        let h = code.host().expect("available").clone();
+        h.set_room(EndpointId([7; 32]));
+        (feed, h)
+    }
+
+    async fn asks(feed: &Feed) -> usize {
+        feed.poll(Some(0), Duration::ZERO).await.0.matches("copy_asked").count()
+    }
+
+    const NOT_SAME: SyncResp = SyncResp::Refused(SyncRefusal::NotSame);
+
+    /// The host answers only a guest that named one of its commits; to
+    /// anyone else every request is the same refusal, which holds no id.
+    #[tokio::test]
+    async fn a_guest_is_answered_once_it_names_a_commit() {
+        let Some((_tmp, root)) = repo() else { return };
+        let (_feed, h) = opened(&root);
+        let head = h.head().head.unwrap();
+        let every = [
+            SyncReq::Info { ids: vec![] },
+            SyncReq::Info { ids: vec![[9; 20], [0; 20]] },
+            SyncReq::Status,
+            SyncReq::Diff { path: None },
+            SyncReq::Fetch { haves: vec![head], uncommitted: true },
+        ];
+        for req in &every {
+            let resp = ask(&h, req.clone()).await;
+            assert_eq!(resp, NOT_SAME, "{req:?}");
+            let bytes = coroh_proto::codec::encode(&resp).unwrap();
+            assert!(!bytes.windows(4).any(|w| w == &head[..4]));
+        }
+        assert_eq!(h.relation(&GUEST), Relation::Other);
+        match ask(&h, SyncReq::Info { ids: vec![[9; 20], head] }).await {
+            SyncResp::Info { head: got, .. } => assert_eq!(got, head),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.relation(&GUEST), Relation::Same);
+        // For the room's life, and for that guest only.
+        assert!(matches!(ask(&h, SyncReq::Info { ids: vec![] }).await, SyncResp::Info { .. }));
+        assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
+        assert_eq!(ask_as(&h, OTHER, SyncReq::Status).await, NOT_SAME);
+        // An id of something that is no commit proves nothing.
+        let tree = Command::new("git").current_dir(&root).args(["rev-parse", "HEAD^{tree}"]).output().unwrap();
+        let mut id = [0u8; 20];
+        hex::decode_to_slice(String::from_utf8(tree.stdout).unwrap().trim(), &mut id).unwrap();
+        assert_eq!(ask_as(&h, OTHER, SyncReq::Info { ids: vec![id] }).await, NOT_SAME);
+    }
+
+    /// A copy allowed is for that guest only, and taken back it stays so,
+    /// whatever ids the copy taught the guest; a kick forgets everything.
+    #[tokio::test]
+    async fn a_full_copy_is_allowed_per_guest_and_taken_back() {
+        let Some((_tmp, root)) = repo() else { return };
+        let (feed, h) = opened(&root);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        h.on_change(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+        let head = h.head().head.unwrap();
+        let fetch = SyncReq::Fetch { haves: vec![], uncommitted: false };
+        // Asking again and again is told once.
+        for _ in 0..3 {
+            assert_eq!(ask(&h, fetch.clone()).await, NOT_SAME);
+        }
+        assert_eq!((asks(&feed).await, calls.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(h.guests_json(&[]), Vec::<Value>::new());
+
+        assert!(h.allow_copy(GUEST, true));
+        assert!(h.any_copy());
+        assert_eq!(h.guests_json(&[])[0]["relation"], "copy");
+        assert!(matches!(ask(&h, SyncReq::Info { ids: vec![] }).await, SyncResp::Info { .. }));
+        assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
+        assert!(matches!(ask(&h, fetch.clone()).await, SyncResp::Pack { .. }));
+        assert_eq!(ask_as(&h, OTHER, SyncReq::Info { ids: vec![] }).await, NOT_SAME);
+        // Naming a commit doesn't make an allowed guest `same`.
+        ask(&h, SyncReq::Info { ids: vec![head] }).await;
+        assert_eq!(h.relation(&GUEST), Relation::Copy);
+
+        assert!(h.allow_copy(GUEST, false));
+        assert!(!h.allow_copy(GUEST, false), "nothing left to take back");
+        for req in [SyncReq::Info { ids: vec![head] }, SyncReq::Status] {
+            assert_eq!(ask(&h, req).await, NOT_SAME);
+        }
+        assert_eq!(ask(&h, fetch.clone()).await, SyncResp::Refused(SyncRefusal::CopyDenied));
+        assert_eq!(asks(&feed).await, 1, "no new ask right after a no");
+
+        h.allow_copy(GUEST, true);
+        h.forget(&GUEST);
+        assert_eq!(ask(&h, SyncReq::Status).await, NOT_SAME);
+        // A guest in this repository needs no allowance.
+        ask(&h, SyncReq::Info { ids: vec![head] }).await;
+        assert!(!h.allow_copy(GUEST, true));
+        assert_eq!(h.relation(&GUEST), Relation::Same);
+        h.end_room();
+        assert_eq!(h.relation(&GUEST), Relation::Other);
+    }
+
+    /// Taking a copy back tells what is being answered then, for that guest
+    /// only, and nothing asked afterwards.
+    #[tokio::test]
+    async fn a_copy_taken_back_tells_the_answers_to_that_guest() {
+        let Some((_tmp, root)) = repo() else { return };
+        let (_feed, h) = opened(&root);
+        h.allow_copy(GUEST, true);
+        h.allow_copy(OTHER, true);
+        let (mine, other) = (h.taken_back(GUEST), h.taken_back(OTHER));
+        let soon = Duration::from_millis(100);
+        h.allow_copy(GUEST, false);
+        // Allowed again at once: what ran then is cut all the same.
+        h.allow_copy(GUEST, true);
+        tokio::time::timeout(soon, mine).await.expect("told");
+        assert!(tokio::time::timeout(soon, other).await.is_err());
+        assert!(tokio::time::timeout(soon, h.taken_back(GUEST)).await.is_err());
     }
 
     fn diff_text(r: &SyncResp) -> &str {
@@ -862,9 +1187,8 @@ mod tests {
     #[tokio::test]
     async fn reads_past_the_permits_are_busy_and_repeats_come_from_the_cache() {
         let Some((_tmp, root)) = repo() else { return };
-        let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
-        let code = open(root.to_str(), None, feed, root.join("lock"), Duration::ZERO);
-        let h = code.host().expect("available").clone();
+        let (_feed, h) = opened(&root);
+        h.allow_copy(GUEST, true);
         let one = SyncReq::Diff { path: Some(b"a.txt".to_vec()) };
         let first = ask(&h, one.clone()).await;
         assert!(diff_text(&first).contains("+two"), "{first:?}");

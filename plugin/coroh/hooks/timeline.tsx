@@ -5,17 +5,15 @@
 //
 // Each row is drawn under a speaker line: the host's prompt under
 // `› <host>`, a reply under `● Claude`. A tool call is one dim line (its
-// name and the first line of its text, at most TOOL_LINE_CHARS); a tool's
-// output is one dim `⎿` line with how many more lines it has, or in full
-// once the person presses `Show tool output` (`tl-results`, their own
-// choice in the `pane` atom, for every row at once). A row's text is first
+// name and the first line of its text, at most TOOL_LINE_CHARS). What a tool
+// answered is never sent, so nothing of it is drawn. A row's text is first
 // cut by `clip` (40 lines, 4000 characters) whatever is drawn.
 //
 // Only a reply is read as markdown (rich.ts), and only into Box, Text and
 // Code: no Markdown, Link or image element is ever given peer text, so no
 // link in it can be opened and nothing it names is fetched. Code gets its
 // source and an allow-listed language, never a path. Prompts, chat lines,
-// tool lines and tool output are drawn as written. Nothing in a reply is
+// and tool lines are drawn as written. Nothing in a reply is
 // coloured (inline code is mono and dim), so the speaker lines, bold and in
 // a fixed colour, are never what a reply can draw.
 //
@@ -33,23 +31,17 @@ import type { RenderChildren, RenderInput } from 'claude-code'
 
 import { parseBlocks, plain } from './rich'
 import type { Block, Span } from './rich'
-import { ROW_DRAW_CHARS, setPaneUi } from './shared'
+import { ROW_DRAW_CHARS } from './shared'
 import type { $T } from './shared'
-import type { CorohChatLine, CorohPaneUi, CorohRowView } from '../types'
+import type { CorohChatLine, CorohRowView } from '../types'
 
 /** Most lines of a row's text the pane draws. */
 export const ROW_DRAW_LINES = 40
 export const MORE = '… (more: ask your Claude to search the session)'
-/** Most characters of a tool call's line, and of a compact tool output's line. */
+/** Most characters of a tool call's line. */
 export const TOOL_LINE_CHARS = 120
-/** Lines of a tool's output drawn until the person asks for all of it. */
-export const RESULT_PREVIEW_LINES = 1
 /** After a row the host's side cut before sending it. */
 export const CUT = ' (cut before it was sent)'
-/** What leads a tool output's line. */
-export const RESULT_MARK = '    ⎿ '
-/** The toggle's key: the person's view choice only (no daemon route). */
-export const RESULTS_KEY = 'tl-results'
 /** Most elements and strings one reply's blocks make; the blocks past it are drawn as one plain Text. */
 export const REPLY_NODES = 150
 /** Most elements and strings the whole timeline makes (the engine refuses a Pane of more than 20,000). */
@@ -63,8 +55,6 @@ export function olderLine(n: number): string {
 /** The speaker lines' fixed colours: nothing a reply draws is coloured. */
 export const HOST_COLOR = 'suggestion'
 export const CLAUDE_COLOR = 'claude'
-export const SHOW_RESULTS = 'Show tool output'
-export const HIDE_RESULTS = 'Hide tool output'
 
 /** A row's text as drawn: at most ROW_DRAW_LINES lines and ROW_DRAW_CHARS characters. */
 export function clip(text: string): { text: string; more: boolean } {
@@ -86,7 +76,6 @@ export function clip(text: string): { text: string; more: boolean } {
 export type TimelineOpts = {
   /** The host's name, for the prompt rows' speaker line. */
   host?: string
-  results: CorohPaneUi['results']
   /** A chat line's `to Claude` (the host's pane while hosting): its press. */
   forward?: (seq: number) => unknown
   /** This person's own peer id: their lines get no `to Claude`. */
@@ -102,41 +91,16 @@ export function timelineItems(rows: readonly CorohRowView[], lines: readonly Cor
   )
 }
 
-/** The first line of `text`, at most `max` code points, `…` when cut; and how many lines it has. */
-export function firstLine(text: string, max = TOOL_LINE_CHARS): { line: string; lines: number } {
-  // Newlines that only end the text add no line.
-  let end = text.length
-  while (end > 0 && text[end - 1] === '\n') end--
-  const body = text.slice(0, end)
-  const all = body.split('\n')
-  const cps = Array.from(all[0] ?? '')
-  const line = cps.length > max ? `${cps.slice(0, max).join('')}…` : cps.join('')
-  return { line, lines: body === '' ? 0 : all.length }
+/** The first line of `text`, at most `max` code points, `…` when cut. */
+export function firstLine(text: string, max = TOOL_LINE_CHARS): string {
+  const cps = Array.from(text.split('\n')[0] ?? '')
+  return cps.length > max ? `${cps.slice(0, max).join('')}…` : cps.join('')
 }
 
 /** A tool call's one line. */
 export function toolLine(r: CorohRowView): string {
-  const { line } = firstLine(clip(r.text).text)
+  const line = firstLine(clip(r.text).text)
   return `  ${r.name ?? 'tool'}${line ? `  ${line}` : ''}${r.truncated ? CUT : ''}`
-}
-
-/** A tool output's compact line. */
-export function resultLine(r: CorohRowView): string {
-  const { line, lines } = firstLine(clip(r.text).text)
-  const more = lines > RESULT_PREVIEW_LINES ? ` (+${lines - RESULT_PREVIEW_LINES} more line${lines - RESULT_PREVIEW_LINES === 1 ? '' : 's'})` : ''
-  return `${RESULT_MARK}${r.isError ? '(error) ' : ''}${line}${more}${r.truncated ? CUT : ''}`
-}
-
-/** `Show tool output` / `Hide tool output`: writes the person's own choice, nothing else. */
-export function drawResultsToggle($: $T, e: RenderInput<'Pane'>, ui: CorohPaneUi) {
-  const { Button } = $.ui.resolve(e)
-  return (
-    <Button
-      key={RESULTS_KEY}
-      label={ui.results === 'full' ? HIDE_RESULTS : SHOW_RESULTS}
-      onPress={() => setPaneUi($, v => ({ ...v, results: v.results === 'full' ? 'compact' : 'full' })).then(() => undefined)}
-    />
-  )
 }
 
 /** One chat line: the name bold, the text as written; `to Claude` only where `opts.forward` is given and the line is another person's. */
@@ -295,32 +259,6 @@ function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opts: TimelineO
         cost: 3,
         chars: toolLine(r).length,
       }
-    default:
-      return opts.results === 'full'
-        ? {
-            el: (
-              // A hanging indent: every line of the output sits right of the `⎿`.
-              <Box flexDirection="row">
-                <Text dimColor>{RESULT_MARK}</Text>
-                <Box flexDirection="column" mono flexShrink={1}>
-                  <Text dimColor>{`${r.isError ? '(error) ' : ''}${text}${cut}${tail}`}</Text>
-                </Box>
-              </Box>
-            ),
-            cost: 6,
-            chars: RESULT_MARK.length + 8 + text.length + cut.length + tail.length,
-          }
-        : {
-            el: (
-              <Box flexDirection="column">
-                <Text dimColor wrap="truncate-end">
-                  {resultLine(r)}
-                </Text>
-              </Box>
-            ),
-            cost: 3,
-            chars: resultLine(r).length,
-          }
   }
 }
 

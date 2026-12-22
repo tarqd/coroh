@@ -114,9 +114,9 @@ pub(crate) struct GuestMirror {
     /// What the host shares of its code, as its last `Code` frame said
     /// (nothing until one arrives, and again once the role ended).
     pub code: HostCode,
-    /// Whether the guest's repository shares the host's history (the
-    /// last `Info` answered; `None` until one was).
-    pub same_repo: Option<bool>,
+    /// What this guest is to the host's repository (the last `Info`
+    /// answered, [`fetch_guest::relate`]; `None` until one was).
+    pub same_repo: Option<fetch_guest::Relation>,
     /// The host asked this join to wait (`Pending`).
     pub asked: bool,
     /// Let in after waiting, so by the host person's press: only then may
@@ -146,6 +146,17 @@ pub(crate) struct HostCode {
     pub branch: String,
 }
 
+impl HostCode {
+    /// A guest's `code` feed event.
+    pub fn json(&self) -> Value {
+        json!({
+            "grant": grant_json(self.grant),
+            "head": self.head.map(hex::encode),
+            "branch": (!self.branch.is_empty()).then_some(&self.branch),
+        })
+    }
+}
+
 /// The guest's own repository, as `POST /v1/join` named it (`repo_root`,
 /// `work_tree`), opened the way the host opens its own: exactly that
 /// folder, no upward search, no `GIT_*` variables. Fixed for the role's
@@ -154,7 +165,11 @@ pub(crate) struct GuestRepo {
     /// `ok`, `none` (no folder given), or why it can't be used: `no_repo`,
     /// `bare`, `sha256`, `shallow`, `partial`.
     pub state: &'static str,
+    /// Only while `ok`.
     pub repo: Option<Arc<coroh_git::Repo>>,
+    /// A `shallow` or `partial` one, opened to name the commits it has to
+    /// the host (`coroh_git::open_cut`) and for nothing else.
+    pub cut: Option<Arc<coroh_git::Repo>>,
 }
 
 impl GuestRepo {
@@ -164,11 +179,11 @@ impl GuestRepo {
     /// logged and changes nothing else.
     pub fn open(repo_root: Option<&str>, work_tree: Option<&str>) -> GuestRepo {
         let Some(root) = repo_root else {
-            return GuestRepo { state: "none", repo: None };
+            return GuestRepo { state: "none", repo: None, cut: None };
         };
         let root = Path::new(root);
         if !root.is_absolute() {
-            return GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None };
+            return GuestRepo { state: coroh_git::Unavailable::NoRepo.code(), repo: None, cut: None };
         }
         match coroh_git::sweep_root(root) {
             Ok(s) if !s.refs.is_empty() || s.incoming > 0 => {
@@ -179,8 +194,12 @@ impl GuestRepo {
         }
         let work_tree = work_tree.map(Path::new).filter(|p| p.is_absolute());
         match coroh_git::open(root, work_tree) {
-            Ok(r) => GuestRepo { state: "ok", repo: Some(Arc::new(r)) },
-            Err(u) => GuestRepo { state: u.code(), repo: None },
+            Ok(r) => GuestRepo { state: "ok", repo: Some(Arc::new(r)), cut: None },
+            Err(u) => {
+                let short = matches!(u, coroh_git::Unavailable::Shallow | coroh_git::Unavailable::Partial);
+                let cut = short.then(|| coroh_git::open_cut(root, work_tree).ok().map(Arc::new)).flatten();
+                GuestRepo { state: u.code(), repo: None, cut }
+            }
         }
     }
 }
@@ -276,7 +295,7 @@ impl GuestCtl {
             "row_seq": row_seq,
             "last_row": null,
             "ports": ports_json(&self.ports.view(), m.host_identity),
-            "offer": self.offers.json(self.join_key.is_some() && m.pressed),
+            "offer": self.offers.json(),
             "can_open_ports": self.join_key.is_some() && m.pressed,
             "code": {
                 "grant": grant_json(m.code.grant),
@@ -287,7 +306,7 @@ impl GuestCtl {
                     "wip": wip.map(hex::encode),
                     "ts": ts,
                 })),
-                "same_repo": m.same_repo,
+                "same_repo": m.same_repo.map(|r| r.code()),
                 "repo": self.repo.state,
                 "job": job,
                 "clone": clone,
@@ -582,23 +601,20 @@ impl Pump<'_> {
                     self.feed.push(event("row", json!({ "row": v })));
                 }
             }
-            // Checked by the connection (bounds, clean branch, blank
-            // without `commits`); cleaned again as every host string is.
-            GuestEvent::Code { grant, head, branch } => {
-                let code = HostCode { grant, head, branch: super::sync_host::clean_branch(&branch) };
-                let ev = json!({
-                    "grant": grant_json(code.grant),
-                    "head": code.head.map(hex::encode),
-                    "branch": (!code.branch.is_empty()).then_some(&code.branch),
-                });
-                let check = {
+            // Which commit the host is on comes with the answer to the
+            // question asked here; until then the last one stands.
+            GuestEvent::Code { grant } => {
+                let ev = {
                     let mut m = self.ctl.mirror.lock().unwrap();
-                    m.code = code;
-                    grant.commits && m.same_repo.is_none()
+                    m.code.grant = grant;
+                    if !grant.commits {
+                        m.code = HostCode { grant, ..HostCode::default() };
+                    }
+                    m.code.json()
                 };
                 self.feed.push(event("code", ev));
-                if check {
-                    fetch_guest::check_at_join(self.ctl);
+                if grant.commits {
+                    fetch_guest::relate_soon(self.ctl);
                 }
             }
             // Already checked by the connection. Offers only; a port no

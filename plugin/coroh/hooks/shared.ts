@@ -5,20 +5,20 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohGuestCodeView, CorohLink, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
+import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-6' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-9' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
-const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-1' })
+const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-2' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
 const workspace = atom({ plugin: 'coroh', key: 'workspace' } as const, null as CorohWorkspace | null, { shape: 'workspace-1' })
 /** The default of the person's own view choices (`CorohPaneUi`). */
-export const PANE_UI: CorohPaneUi = { tab: 'chat', results: 'compact' }
-const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-1' })
+export const PANE_UI: CorohPaneUi = { tab: 'chat' }
+const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-2' })
 
 // Every read and write of them goes through these (the validator reads a
 // state reference only in the file that makes it). A read while a render
@@ -59,7 +59,7 @@ export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorks
 }
 /** The person's own view choices as fixed enums, whatever was stored. */
 function paneUi(v: Partial<CorohPaneUi> | null | undefined): CorohPaneUi {
-  return { tab: v?.tab === 'room' ? 'room' : 'chat', results: v?.results === 'full' ? 'full' : 'compact' }
+  return { tab: v?.tab === 'room' ? 'room' : 'chat' }
 }
 export async function getPaneUi($: $T): Promise<CorohPaneUi> {
   return paneUi(await read($, pane))
@@ -108,6 +108,17 @@ export const IDENTITY_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$/
 export function isIdentityName(v: unknown): v is string {
   return typeof v === 'string' && IDENTITY_NAME.test(v)
 }
+/** The daemon's standing exposure lines (its own fixed sentences). */
+export function exposureLines(v: unknown): CorohExposure[] {
+  return (Array.isArray(v) ? v : []).map(exposureLine)
+}
+export function exposureLine(v: any): CorohExposure {
+  const str = (s: unknown, max: number) => (typeof s === 'string' ? s.slice(0, max) : '')
+  return { code: str(v?.code, 32), text: str(v?.text, EXPOSURE_CHARS), ts: typeof v?.ts === 'number' ? v.ts : 0 }
+}
+/** Over the longest exposure sentence (`shared`, with code and uncommitted changes). */
+const EXPOSURE_CHARS = 600
+
 /** Lines of chat and rows kept for drawing. */
 export const KEEP = 300
 /**
@@ -120,7 +131,7 @@ export const ROW_DRAW_CHARS = 4000
 /** One row of a daemon answer or a `row` feed event, as the pane keeps it. */
 export function rowView(v: any): CorohRowView | undefined {
   if (typeof v?.seq !== 'number') return undefined
-  const kinds = ['prompt', 'reply', 'tool', 'tool_result'] as const
+  const kinds = ['prompt', 'reply', 'tool'] as const
   const kind = kinds.find(k => k === v.kind)
   if (!kind) return undefined
   return {
@@ -128,7 +139,6 @@ export function rowView(v: any): CorohRowView | undefined {
     ts: typeof v.ts === 'number' ? v.ts : 0,
     kind,
     ...(typeof v.name === 'string' ? { name: v.name.slice(0, 128) } : {}),
-    ...(v.is_error === true ? { isError: true } : {}),
     text: typeof v.text === 'string' ? v.text.slice(0, ROW_DRAW_CHARS + 1) : '',
     truncated: v.truncated === true,
   }
@@ -187,7 +197,6 @@ export const S: {
   /** The download `/coroh install` asked consent for; never outlives a reload. */
   pendingInstall: { url: string; digest: string; target: string; dest: string } | undefined
   /** The `userConfig` values. */
-  /** (`tool_results`, the default of a fresh share, is read by capture.ts: `setCaptureOptions`.) */
   options: { bin_path: string }
   /**
    * The room's ticket, read from /v1/state at share, attach and re-attach,
@@ -195,29 +204,20 @@ export const S: {
    */
   ticket: string | undefined
   /**
-   * The pending first press of the host pane's tool results switch (host.ts).
-   * It belongs to one room: every room boundary (begin, attach, a feed
-   * `ended`, clearLink) drops it, so a press made in one room is never the
-   * second press in the next.
+   * The first run of `/coroh code allow <name>` (code.ts): the room, the
+   * guest it named and when (`$.clock`). Only the person's own run sets it;
+   * the next one for the same guest in the same room, one second to five
+   * minutes later, allows the copy. Any other `/coroh` run and every room
+   * boundary drop it.
    */
-  pendingToolResults: boolean
+  pendingCopy: { room: string; identity: string; at: number } | undefined
   /**
-   * The first step of `/coroh code` (code.ts): the room it was asked in (its
-   * ticket) and whether its consent offered the uncommitted level too. Only
-   * the person's own run sets it; the next `/coroh code` from the person in
-   * the same room is the second step. Any other `/coroh` verb, any change to
-   * the grant and every room boundary drop it. `at` is when it was asked
-   * (`$.clock`) and `seen` the preview it showed: the second step counts
-   * only from one second to five minutes after `at`, and only if the
-   * preview is still `seen` (code.ts).
+   * The pending first press of a guest's `Allow a full copy`, with the
+   * question it put in the notice line (the same lifetime as `pendingCopy`).
+   * Every room boundary (begin, attach, a feed `ended`, clearLink) drops it,
+   * so a press made in one room is never the second press in the next.
    */
-  pendingCode: { room: string; uncommitted: boolean; at: number; seen: string } | undefined
-  /**
-   * The pending first press of one of the pane's two Code switches, with the
-   * consent it put in the notice line, when, and the preview it showed (the
-   * same lifetime as `pendingCode`). Dropped like `pendingToolResults`.
-   */
-  pendingCodePress: { level: 'commits' | 'uncommitted'; text: string; at: number; seen: string } | undefined
+  pendingCopyPress: { room: string; identity: string; text: string; at: number } | undefined
   /**
    * The first step of `/coroh forward <port>` (ports.ts): the room it was
    * asked in, the port, when (`$.clock`) and what its consent showed of the
@@ -231,11 +231,12 @@ export const S: {
   pendingPort: { room: string; port: number; at: number; seen: string; guests: number } | undefined
   /**
    * The key this load's share was made with (`grant_key` in POST
-   * /v1/share): the daemon turns a code level on only with it. Random per
+   * /v1/share): the daemon turns code sharing back on, allows a full copy
+   * and shares a port only with it. Random per
    * share, held here only, never in $.state or a file, so the daemon's
    * token (in its info file, readable by any process of this user, the
-   * host's own Claude included) cannot widen the grant. A reload loses it:
-   * code sharing then can't be turned on in that room (off still works).
+   * host's own Claude included) cannot. A reload loses it:
+   * none of those can then be done in that room (turning off still works).
    */
   grantKey: string | undefined
   /**
@@ -275,25 +276,6 @@ export const S: {
    * copy. Any other `/coroh` run and every room boundary drop it.
    */
   pendingClone: { room: string; path: string; at: number } | undefined
-  /**
-   * The first step of `/coroh take` (offers.ts): the room it was asked in,
-   * when (`$.clock`) and what its consent showed (`[available, root,
-   * guests]`). Only the person's own run sets it; the next bare `/coroh
-   * take` from the person in the same room, one second to five minutes
-   * later, with the same values, turns taking work from guests on. Any
-   * other `/coroh` verb and every room boundary drop it.
-   */
-  pendingTake: { room: string; at: number; seen: string } | undefined
-  /** The pending first press of the pane's `offers-accept` switch, with its consent text (dropped like `pendingCodePress`). */
-  pendingTakePress: { room: string; text: string; at: number; seen: string } | undefined
-  /**
-   * The first step of `/coroh offer` (guestoffer.ts): the room, when, and
-   * what its consent showed (`[source, root]`); the same lifetime as
-   * `pendingTake`. The second step turns offering work on with the join key.
-   */
-  pendingOffer: { room: string; at: number; seen: string } | undefined
-  /** The pending first press of the guest pane's `offer-allow` switch (dropped like `pendingCodePress`). */
-  pendingOfferPress: { room: string; text: string; at: number; seen: string } | undefined
 } = {
   mode: undefined,
   conn: undefined,
@@ -302,9 +284,8 @@ export const S: {
   pendingInstall: undefined,
   options: { bin_path: '' },
   ticket: undefined,
-  pendingToolResults: false,
-  pendingCode: undefined,
-  pendingCodePress: undefined,
+  pendingCopy: undefined,
+  pendingCopyPress: undefined,
   pendingPort: undefined,
   grantKey: undefined,
   joinKey: undefined,
@@ -312,10 +293,6 @@ export const S: {
   pendingDiscard: undefined,
   discarding: undefined,
   pendingClone: undefined,
-  pendingTake: undefined,
-  pendingTakePress: undefined,
-  pendingOffer: undefined,
-  pendingOfferPress: undefined,
 }
 
 /** A fresh share's grant key: 32 random bytes as hex. */
@@ -325,72 +302,45 @@ export function newGrantKey(): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
 
-/** The first press of the tool results switch: what it will expose. */
-export const CONFIRM_TOOL_RESULTS =
-  'Guests will also read what tools return (file contents, command output) from now on. Press again to share.'
-
 /**
- * Any pane action but a switch's own press cancels that switch's pending
- * first press (and takes its consent out of the notice line). `keep` is the
- * switch being pressed, whose own press decides what its pending one means.
+ * Any pane action but `Allow a full copy` itself cancels its pending first
+ * press (and takes its consent out of the notice line); with `keep`, that
+ * button's own press decides what the pending one means.
  */
-export async function cancelPending($: $T, keep?: 'tool_results' | 'commits' | 'uncommitted' | 'offers-accept' | 'offer-allow'): Promise<void> {
-  const texts: string[] = []
-  if (S.pendingToolResults && keep !== 'tool_results') {
-    S.pendingToolResults = false
-    texts.push(CONFIRM_TOOL_RESULTS)
-  }
-  const press = S.pendingCodePress
-  if (press && keep !== press.level) {
-    S.pendingCodePress = undefined
-    texts.push(press.text)
-  }
-  if (S.pendingTakePress && keep !== 'offers-accept') {
-    texts.push(S.pendingTakePress.text)
-    S.pendingTakePress = undefined
-  }
-  if (S.pendingOfferPress && keep !== 'offer-allow') {
-    texts.push(S.pendingOfferPress.text)
-    S.pendingOfferPress = undefined
-  }
-  if (texts.length === 0) return
-  await setRoom($, v => (v && v.notice !== undefined && texts.includes(v.notice) ? { ...v, notice: undefined } : v))
+export async function cancelPending($: $T, keep?: 'copy'): Promise<void> {
+  const pending = S.pendingCopyPress
+  if (!pending || keep === 'copy') return
+  S.pendingCopyPress = undefined
+  await setRoom($, v => (v && v.notice === pending.text ? { ...v, notice: undefined } : v))
 }
 
 /** Every pending first step and first press goes (a room boundary). */
 export function dropPending(): void {
-  S.pendingToolResults = false
-  S.pendingCode = undefined
-  S.pendingCodePress = undefined
+  S.pendingCopy = undefined
+  S.pendingCopyPress = undefined
   S.pendingPort = undefined
   S.pendingClone = undefined
-  S.pendingTake = undefined
-  S.pendingTakePress = undefined
-  S.pendingOffer = undefined
-  S.pendingOfferPress = undefined
 }
 
 /**
  * A room view with code sharing gone: no Code section (a host's or a
- * guest's), and neither code exposure line. Every end path writes this, so no switch outlives its room.
+ * guest's), and no line about an allowed copy. Every end path writes this, so no switch outlives its room.
  */
 export function codeOff(v: CorohRoomView): CorohRoomView {
   const { code: _code, guestCode: _guestCode, ...rest } = v
-  return { ...rest, exposure: v.exposure.filter(x => x.code !== 'code_commits' && x.code !== 'code_uncommitted') }
+  return { ...rest, exposure: v.exposure.filter(x => x.code !== 'copy') }
 }
 
 /**
  * A room view with offers gone (every end path): no Offers section (a
- * host's, with the count of taken refs that stay kept as `offersKept`), no
- * Offer section (a guest's), and no offers exposure line. No switch outlives
- * its room.
+ * host's, with the count of taken refs that stay kept as `offersKept`) and
+ * no Offer section (a guest's).
  */
 export function offersOff(v: CorohRoomView): CorohRoomView {
   const { offers, guestOffer: _g, ...rest } = v
   const kept = offers ? offers.list.filter(o => o.state === 'taken').length : 0
   return {
     ...rest,
-    exposure: v.exposure.filter(x => x.code !== 'offers'),
     ...(kept > 0 ? { offersKept: kept } : {}),
   }
 }
@@ -432,8 +382,9 @@ export function statusText(v: CorohRoomView): string {
   const n = v.members.filter(m => m.role === 'guest').length
   const m = v.requests.length
   const parts = [`coroh: sharing`, `${n} guest${n === 1 ? '' : 's'}`, `${m} waiting`]
+  const copies = v.code?.guests.filter(g => g.asked).length ?? 0
+  if (copies > 0) parts.push(`${copies} cop${copies === 1 ? 'y' : 'ies'} asked`)
   if (!v.locked) parts.push('unlocked')
-  if (v.session.tool_results) parts.push('tool results shared')
   if (v.code?.grant.commits || v.code?.grant.uncommitted) parts.push('code shared')
   if (v.ports?.list.length) parts.push('ports shared')
   const offers = openOffers(v)

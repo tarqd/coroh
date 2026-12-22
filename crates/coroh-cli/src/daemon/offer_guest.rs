@@ -1,14 +1,15 @@
 //! The guest's side of offers (protocol v11): offering the host commits
 //! made on top of the host's own.
 //!
-//! - **The switch** (`POST /v1/offer/allow`): on needs the join's
-//!   `join_key`, a joined room and a join the host person pressed
-//!   ([`GuestCtl::can_widen`]); off needs the token only and withdraws every
-//!   open offer.
-//! - **An offer** ([`offer()`]) names a commit of the source repository (the
-//!   join's when usable, else this room's coroh copy in `data_dir`, never
-//!   both) and the host commit it builds on (the room's
-//!   `refs/coroh/<room>/host`, or the copy's recorded tip). With the join's
+//! - **Nothing to turn on.** An offer can be made while the room is joined
+//!   and the host takes offers (`HostMsg::Offers`, which follows its code
+//!   sharing).
+//! - **An offer** ([`offer()`]) names a commit of the source repository
+//!   (this room's coroh copy in `data_dir` when the join named no whole
+//!   repository, or one known not to be the host's; else the join's) and the host commit it builds on (the room's
+//!   `refs/coroh/<room>/host`, or the copy's recorded tip). With no such
+//!   ref yet the ordinary commits-only fetch runs first ([`fetch_base`]).
+//!   With the join's
 //!   repository the session's folder (`work_tree`) picks the checkout: the
 //!   main one or one of the repository's own linked worktrees; with no
 //!   commit given the offer is of that checkout's HEAD, and a folder in
@@ -19,8 +20,8 @@
 //!   [`PushConfig::answer_wait`] is withdrawn, code `no_answer`.
 //! - **A push** happens only when the host sends `OfferState { n, Take }`
 //!   for an offer of this table that is listed (or failed before), the
-//!   switch is on, the room joined, the offer pushed fewer than
-//!   `OFFER_TAKES_MAX` times, and no push runs; anything else is ignored.
+//!   room is joined, the offer was pushed fewer than `OFFER_TAKES_MAX`
+//!   times, and no push runs; anything else is ignored.
 //!   The pack is built again from the recorded tip and base (a different
 //!   count withdraws the offer, state `withdrawn`, code `local`), sent on a PUSH stream with
 //!   [`PushConfig::idle`] per write, and the host's clean finish is the
@@ -40,7 +41,7 @@ use coroh_proto::{Oid, PushHead};
 use serde_json::{Value, json};
 
 use super::feed::{Feed, event};
-use super::fetch_guest::{object_id, oid, room_id};
+use super::fetch_guest::{self, Relation, object_id, oid, room_id};
 use super::guest_role::{GuestCtl, GuestState};
 use crate::body::{Body, Chunk};
 use crate::guest::GuestCmd;
@@ -70,11 +71,14 @@ impl Default for PushConfig {
     }
 }
 
-/// Why an offer (or its preview) was not made: a fixed code and sentence.
+/// How long an offer waits for the fetch of the host's commits it had to
+/// start first. The fetch itself goes on past it.
+const BASE_WAIT: Duration = Duration::from_secs(4 * 60);
+
+/// Why an offer was not made: a fixed code and sentence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OfferFail {
     WrongState,
-    NotAllowed,
     HostClosed,
     NoRepository,
     Shallow,
@@ -96,7 +100,6 @@ impl OfferFail {
     pub fn code(self) -> &'static str {
         match self {
             OfferFail::WrongState => "wrong_state",
-            OfferFail::NotAllowed => "not_allowed",
             OfferFail::HostClosed => "host_closed",
             OfferFail::NoRepository => "no_repository",
             OfferFail::Shallow => "shallow",
@@ -118,7 +121,6 @@ impl OfferFail {
     pub fn message(self) -> &'static str {
         match self {
             OfferFail::WrongState => "not in the room; nothing was offered",
-            OfferFail::NotAllowed => "offering work is off in this session; nothing was offered",
             OfferFail::HostClosed => "the host is not taking offers right now; nothing was offered",
             OfferFail::NoRepository => {
                 "this session has no git repository or coroh copy to offer from; nothing was offered"
@@ -126,7 +128,7 @@ impl OfferFail {
             OfferFail::Shallow => "this clone is shallow; nothing was offered",
             OfferFail::Partial => "this clone is partial; nothing was offered",
             OfferFail::NoBase => {
-                "coroh does not know which commits the host has: fetch the host's commits first (mcp__coroh__code_fetch), then offer again"
+                "coroh could not fetch the host's commits, so it does not know which ones the host has; nothing was offered. mcp__coroh__code_fetch says why"
             }
             OfferFail::BadCommit => {
                 "that is not a commit in this repository; give the full 40-character id, or leave it out for the current HEAD"
@@ -174,8 +176,6 @@ impl From<OfferRefusal> for OfferFail {
 /// What an offer would send, counted on this machine.
 #[derive(Clone)]
 pub(crate) struct Plan {
-    pub source: &'static str,
-    pub root: String,
     pub tip: Oid,
     pub base: Oid,
     pub commits: u32,
@@ -187,8 +187,6 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn json(&self) -> Value {
         json!({
-            "source": self.source,
-            "root": self.root,
             "tip": hex::encode(self.tip),
             "base": hex::encode(self.base),
             "commits": self.commits,
@@ -222,14 +220,11 @@ impl Mine {
 
 #[derive(Default)]
 struct Inner {
-    allow: bool,
     host_open: bool,
     next_n: u32,
     table: BTreeMap<u32, Mine>,
     /// The offer being pushed, and the push's stop flag.
     pushing: Option<(u32, Arc<AtomicBool>)>,
-    /// The source of the last offer or preview.
-    source: Option<&'static str>,
 }
 
 /// Most rows the table keeps (the oldest settled ones go first).
@@ -244,7 +239,7 @@ pub(crate) struct GuestOffers {
 
 impl GuestOffers {
     /// `offer` in a guest's `/v1/state`, and the `offer` event's body.
-    pub fn json(&self, can_allow: bool) -> Value {
+    pub fn json(&self) -> Value {
         let g = self.inner.lock().unwrap();
         // Oldest first, as the host's list and the transcript run.
         let list: Vec<Value> = g
@@ -266,10 +261,7 @@ impl GuestOffers {
             })
             .collect();
         json!({
-            "allow": g.allow,
             "host_open": g.host_open,
-            "can_allow": can_allow,
-            "source": g.source,
             "list": list,
         })
     }
@@ -285,7 +277,7 @@ impl GuestOffers {
 
 /// The `offer` event, unless the last one showed the same.
 pub(crate) fn push_event(ctl: &GuestCtl, feed: &Feed) {
-    let body = ctl.offers.json(ctl.can_widen());
+    let body = ctl.offers.json();
     {
         let mut last = ctl.offers.last_event.lock().unwrap();
         if last.as_ref() == Some(&body) {
@@ -296,41 +288,36 @@ pub(crate) fn push_event(ctl: &GuestCtl, feed: &Feed) {
     feed.push(event("offer", body));
 }
 
-/// Turn the switch (the route has checked the key and the press for on).
-/// Off withdraws every open offer and stops a push.
-pub(crate) async fn allow(ctl: &GuestCtl, feed: &Feed, on: bool) {
-    let withdraw: Vec<u32> = {
-        let mut g = ctl.offers.inner.lock().unwrap();
-        g.allow = on;
-        if on {
-            Vec::new()
-        } else {
-            if let Some((_, stop)) = g.pushing.take() {
-                stop.store(true, Ordering::SeqCst);
-            }
-            let open: Vec<u32> = g.table.iter().filter(|(_, m)| m.open()).map(|(n, _)| *n).collect();
-            for n in &open {
-                if let Some(m) = g.table.get_mut(n) {
-                    m.state = "withdrawn";
-                }
-            }
-            open
+/// Where an offer comes from: the repository, the host commit it builds
+/// on, and whether the session's folder is in it.
+type Source = (Arc<Repo>, Oid, bool);
+
+/// This room's copy as a source, if there is one (blocking).
+fn copy_source(room: &coroh_git::RoomId, data_dir: Option<&str>) -> Result<Option<Source>, OfferFail> {
+    let Some(layout) = data_dir.and_then(|d| CloneLayout::derive(Path::new(d), room).ok()) else { return Ok(None) };
+    match open_copy(&layout) {
+        Ok(copy) => Ok(copy.map(|(repo, marker)| (Arc::new(repo), oid(marker.tip), true))),
+        Err(e) => {
+            tracing::warn!("opening this room's copy: {e}");
+            Err(OfferFail::Local)
         }
-    };
-    for n in withdraw {
-        ctl.send(GuestCmd::OfferWithdraw { n }).await;
     }
-    push_event(ctl, feed);
 }
 
-/// The source repository and the host commit it builds on (blocking).
-/// With the join's repository, `work_tree` (the folder the session works
-/// in) picks which of its checkouts: one of its own linked worktrees, or
-/// the main checkout ([`coroh_git::Repo::checkout_of`]); a folder in
-/// neither is [`Checkout::Elsewhere`]. The base is the room's fetched host
-/// ref, shared by every checkout.
-fn source(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Option<&str>) -> Result<(&'static str, Arc<Repo>, Oid, bool), OfferFail> {
+/// The source of an offer (blocking). With the join's repository,
+/// `work_tree` (the folder the session works in) picks which of its
+/// checkouts: one of its own linked worktrees, or the main checkout
+/// ([`coroh_git::Repo::checkout_of`]); a folder in neither is
+/// [`Checkout::Elsewhere`]. The base is the room's fetched host ref, shared
+/// by every checkout.
+fn source(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Option<&str>) -> Result<Source, OfferFail> {
     let room = room_id(ctl).ok_or(OfferFail::Local)?;
+    // The join's repository is known not to be the host's: the copy, if any.
+    if not_the_hosts(ctl)
+        && let Some(copy) = copy_source(&room, data_dir)?
+    {
+        return Ok(copy);
+    }
     match (ctl.repo.state, &ctl.repo.repo) {
         ("ok", Some(r)) => {
             let host = r.fetched_refs(&room).map_err(|_| OfferFail::Local)?.host.ok_or(OfferFail::NoBase)?;
@@ -346,45 +333,17 @@ fn source(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Option<&str>) -> Re
                     });
                 }
             };
-            return Ok(("repo", repo, oid(host), here));
+            Ok((repo, oid(host), here))
         }
-        ("shallow", _) => return Err(OfferFail::Shallow),
-        ("partial", _) => return Err(OfferFail::Partial),
-        _ => {}
-    }
-    let Some(dir) = data_dir else { return Err(OfferFail::NoRepository) };
-    let layout = CloneLayout::derive(Path::new(dir), &room).map_err(|_| OfferFail::NoRepository)?;
-    match open_copy(&layout) {
-        Ok(Some((repo, marker))) => Ok(("copy", Arc::new(repo), oid(marker.tip), true)),
-        Ok(None) => Err(OfferFail::NoRepository),
-        Err(e) => {
-            tracing::warn!("opening this room's copy: {e}");
-            Err(OfferFail::Local)
-        }
+        ("shallow", _) => copy_source(&room, data_dir)?.ok_or(OfferFail::Shallow),
+        ("partial", _) => copy_source(&room, data_dir)?.ok_or(OfferFail::Partial),
+        _ => copy_source(&room, data_dir)?.ok_or(OfferFail::NoRepository),
     }
 }
 
-/// The source an offer would come from and its folder, when there is one
-/// (blocking): what a refused preview still names, so the switch's consent
-/// can say which repository it is about. `None` for no source.
-pub(crate) fn source_root(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Option<&str>) -> Option<(&'static str, String)> {
-    match (ctl.repo.state, &ctl.repo.repo) {
-        ("ok", Some(r)) => {
-            let root = match work_tree.map(|w| r.checkout_of(Path::new(w))) {
-                Some(Ok(Checkout::Other(linked))) => linked.work_tree().to_path_buf(),
-                _ => r.work_tree().to_path_buf(),
-            };
-            return Some(("repo", root.to_string_lossy().into_owned()));
-        }
-        ("shallow" | "partial", _) => return None,
-        _ => {}
-    }
-    let room = room_id(ctl)?;
-    let layout = CloneLayout::derive(Path::new(data_dir?), &room).ok()?;
-    match open_copy(&layout) {
-        Ok(Some((repo, _))) => Some(("copy", repo.work_tree().to_string_lossy().into_owned())),
-        _ => None,
-    }
+/// Whether the join's folder is known not to be the host's repository.
+fn not_the_hosts(ctl: &GuestCtl) -> bool {
+    matches!(ctl.mirror.lock().unwrap().same_repo, Some(Relation::Copy | Relation::Other))
 }
 
 /// Count what offering `commit` (else HEAD of the session's checkout)
@@ -392,7 +351,7 @@ pub(crate) fn source_root(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Opt
 /// repository's checkouts is [`OfferFail::OtherFolder`]: coroh does not
 /// guess which commit is meant.
 fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>, data_dir: Option<&str>) -> Result<Plan, OfferFail> {
-    let (kind, repo, base, here) = source(ctl, work_tree, data_dir)?;
+    let (repo, base, here) = source(ctl, work_tree, data_dir)?;
     let tip = match commit {
         Some(c) => object_id(&c),
         None if !here => return Err(OfferFail::OtherFolder),
@@ -406,8 +365,6 @@ fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>, d
         OfferFail::from(r)
     })?;
     Ok(Plan {
-        source: kind,
-        root: repo.work_tree().to_string_lossy().into_owned(),
         tip: oid(tip),
         base,
         commits: p.commits,
@@ -418,41 +375,57 @@ fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>, d
 }
 
 /// What an offer of `commit` would send; sends nothing.
-pub(crate) async fn preview(ctl: &GuestCtl, commit: Option<Oid>, (work_tree, data_dir): (Option<String>, Option<String>)) -> Result<Plan, OfferFail> {
+async fn plan(ctl: &GuestCtl, commit: Option<Oid>, (work_tree, data_dir): (Option<String>, Option<String>)) -> Result<Plan, OfferFail> {
     if ctl.state() != GuestState::Joined {
         return Err(OfferFail::WrongState);
     }
     let c = ctl.clone();
-    let plan = tokio::task::spawn_blocking(move || plan_blocking(&c, commit, work_tree.as_deref(), data_dir.as_deref()))
+    tokio::task::spawn_blocking(move || plan_blocking(&c, commit, work_tree.as_deref(), data_dir.as_deref()))
         .await
-        .map_err(|_| OfferFail::Local)??;
-    ctl.offers.inner.lock().unwrap().source = Some(plan.source);
-    Ok(plan)
+        .map_err(|_| OfferFail::Local)?
+}
+
+/// Fetch the host's commits into the join's repository, as
+/// `mcp__coroh__code_fetch` would, for an offer that found no base: only
+/// `refs/coroh/<room>/host` and its pack are written. A fetch already
+/// running is waited for instead. Not where the host's repository is known
+/// to be another one (the fetch would refuse). How it went is for the next
+/// [`plan`] to find; its summary stays unread, so the next fetch the model
+/// asks for still counts these commits and warns about their settings.
+async fn fetch_base(ctl: &GuestCtl) {
+    if not_the_hosts(ctl) {
+        return;
+    }
+    match fetch_guest::start(ctl, false) {
+        Ok((job, _)) => job.wait(BASE_WAIT).await,
+        Err(e) => tracing::info!(code = e.code(), "an offer could not fetch the host's commits first"),
+    }
 }
 
 /// Offer `commit` (else HEAD): `(n, plan, new)`; the same tip already open
-/// answers that offer, one the host already took is refused.
+/// answers that offer, one the host already took is refused. With none of
+/// the host's commits fetched yet, they are fetched first ([`fetch_base`]).
 pub(crate) async fn offer(
     ctl: &GuestCtl,
     feed: &Arc<Feed>,
     commit: Option<Oid>,
     folders: (Option<String>, Option<String>),
 ) -> Result<(u32, Plan, bool), OfferFail> {
-    {
-        let g = ctl.offers.inner.lock().unwrap();
-        if !g.allow {
-            return Err(OfferFail::NotAllowed);
-        }
-        if !g.host_open {
-            return Err(OfferFail::HostClosed);
-        }
+    if ctl.state() != GuestState::Joined {
+        return Err(OfferFail::WrongState);
     }
-    let plan = preview(ctl, commit, folders).await?;
+    if !ctl.offers.inner.lock().unwrap().host_open {
+        return Err(OfferFail::HostClosed);
+    }
+    let plan = match plan(ctl, commit, folders.clone()).await {
+        Err(OfferFail::NoBase) => {
+            fetch_base(ctl).await;
+            plan(ctl, commit, folders).await?
+        }
+        r => r?,
+    };
     let n = {
         let mut g = ctl.offers.inner.lock().unwrap();
-        if !g.allow {
-            return Err(OfferFail::NotAllowed);
-        }
         if !g.host_open {
             return Err(OfferFail::HostClosed);
         }
@@ -563,7 +536,6 @@ pub(crate) fn on_state(ctl: &GuestCtl, feed: &Arc<Feed>, n: u32, state: OfferSta
     let joined = ctl.state() == GuestState::Joined;
     let start = {
         let mut g = ctl.offers.inner.lock().unwrap();
-        let allow = g.allow;
         let busy = g.pushing.is_some();
         let Some(m) = g.table.get_mut(&n) else { return };
         if matches!(m.state, "withdrawn" | "dropped" | "refused" | "taken") {
@@ -597,8 +569,7 @@ pub(crate) fn on_state(ctl: &GuestCtl, feed: &Arc<Feed>, n: u32, state: OfferSta
                 None
             }
             OfferState::Take => {
-                let ok = allow
-                    && !busy
+                let ok = !busy
                     && matches!(m.state, "listed" | "failed")
                     && m.pushes < offer::OFFER_TAKES_MAX
                     && joined;
@@ -776,10 +747,9 @@ async fn settle(ctl: &GuestCtl, feed: &Feed, n: u32, stop: &Arc<AtomicBool>, out
     push_event(ctl, feed);
 }
 
-/// The role ended: a push stops, the switch goes off.
+/// The role ended: a push stops, nothing more is offered.
 pub(crate) fn end_room(ctl: &GuestCtl) {
     let mut g = ctl.offers.inner.lock().unwrap();
-    g.allow = false;
     g.host_open = false;
     if let Some((_, stop)) = g.pushing.take() {
         stop.store(true, Ordering::SeqCst);
@@ -794,7 +764,7 @@ mod tests {
     fn offer_failures_have_fixed_distinct_codes() {
         use OfferFail::*;
         let all = [
-            WrongState, NotAllowed, HostClosed, NoRepository, Shallow, Partial, NoBase, BadCommit, NothingNew, TooMany,
+            WrongState, HostClosed, NoRepository, Shallow, Partial, NoBase, BadCommit, NothingNew, TooMany,
             Unrelated, TooBig, OffersFull, NotOnBranch, OtherFolder, AlreadyTaken, Local,
         ];
         let codes: std::collections::HashSet<_> = all.iter().map(|f| f.code()).collect();

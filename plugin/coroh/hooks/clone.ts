@@ -15,6 +15,10 @@
 //   every room boundary (`dropPending`) end the first step. Nothing typed
 //   after `/coroh clone` stands in for the second run: any other words are
 //   the usage line and end it too.
+// - The host has a say of its own: a guest who is not in the host's
+//   repository gets a copy only once the host's person allows it. The copy
+//   then waits (`asking_host`, two minutes at most) and goes on by itself,
+//   or ends when they say no.
 // - `/coroh clone cancel` only narrows: it runs from any origin and posts
 //   the cancel alone.
 // - Outside this mod: the daemon's token is readable by any process of this
@@ -121,6 +125,8 @@ export const CLONE_SENTENCES: Readonly<Record<string, string>> = {
   rejoin: 'the host let this join in without asking its person; leave, join again and run /coroh clone; nothing was made',
   wrong_state: CLONE_NOT_JOINED,
   not_granted: 'the host is not sharing its commits; nothing was made',
+  not_same: 'the host has not allowed a full copy; nothing was made',
+  copy_denied: 'the host said no to a full copy; asking again within three minutes does not reach them; nothing was made',
   fetch_running: 'a fetch from the host is running; run /coroh clone again when it has finished; nothing was made',
   same_repo: "this session's folder already shares history with the host's, so its commits can be fetched into it; nothing was made",
   clone_place: "coroh's data folder is inside a git repository or is not a plain folder; nothing was made",
@@ -134,7 +140,7 @@ export const CLONE_SENTENCES: Readonly<Record<string, string>> = {
   tree_too_big: "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders); nothing was made",
   odd_names: "the host's code has files whose names imitate files Claude Code loads by itself; nothing was made",
   collision: "the host's code has file names this file system cannot tell apart; nothing was made",
-  revoked: 'the host turned code sharing off during the copy; nothing was made',
+  revoked: 'the host stopped the copy; nothing was made',
   timeout: 'the link to the host was too slow, or the copy took too long; nothing was made',
   connection: 'the connection to the host failed during the copy; nothing was made',
   bad_answer: "the host sent an answer outside the protocol's bounds; nothing was made",
@@ -149,6 +155,14 @@ export const CLONE_SENTENCES: Readonly<Record<string, string>> = {
 export function cloneSentence(code: unknown): string {
   return typeof code === 'string' && Object.prototype.hasOwnProperty.call(CLONE_SENTENCES, code) ? CLONE_SENTENCES[code]! : CLONE_FAILED
 }
+
+/** The daemon's phase of a copy that waits for the host's person. */
+export const ASKING_HOST = 'asking_host'
+export const CLONE_ASKING = 'Waiting for the host to allow a copy.'
+/** The command's answer while it waits. */
+export const CLONE_ASKING_ANSWER =
+  'waiting for the host to allow a copy: their coroh pane shows that you asked. The copy starts by itself if they allow it within two minutes; ' +
+  '/coroh clone cancel stops asking. Nothing was made yet.'
 
 /** The pane's lines (view.tsx). */
 export function cloneRunningLine(path: string): string {
@@ -204,7 +218,8 @@ export function cloneFromState(c: any, hostId: unknown): CorohCloneView | undefi
   const room8 = typeof hostId === 'string' && ROOM8.test(hostId) ? hostId.slice(0, 8) : undefined
   const path = typeof c.path === 'string' && c.path.startsWith('/') && c.path.length <= 4096 ? c.path : undefined
   const code = state === 'failed' ? word(c.error?.code) : undefined
-  return { state, ...(path ? { path } : {}), ...(room8 ? { room8 } : {}), ...(code ? { code } : {}) }
+  const asking = state === 'running' && c.phase === ASKING_HOST
+  return { state, ...(path ? { path } : {}), ...(room8 ? { room8 } : {}), ...(code ? { code } : {}), ...(asking ? { asking } : {}) }
 }
 
 // ---- The command -----------------------------------------------------------------------
@@ -306,7 +321,7 @@ async function waitFor($: $T, conn: NonNullable<typeof S.conn>, path: string, ro
   const job = r.json?.clone
   const p = checkedPath(job?.path, path)
   if (!job || !p) return CLONE_FAILED
-  if (job.state === 'running') return cloneStarted(p)
+  if (job.state === 'running') return job.phase === ASKING_HOST ? CLONE_ASKING_ANSWER : cloneStarted(p)
   if (job.state === 'failed') return cloneSentence(job.error?.code)
   if (job.state !== 'done') return CLONE_FAILED
   const tip = hex40(job.tip)

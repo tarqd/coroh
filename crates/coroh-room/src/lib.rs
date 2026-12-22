@@ -64,9 +64,8 @@
 //!   ([`RowsError::TooBig`]).
 //! - Otherwise each draft in order: one whose `(id, idx)` is already held
 //!   (including earlier in the same batch) is counted as a duplicate; one
-//!   that fails [`coroh_proto::Row::check`], or is a `ToolResult` while the
-//!   session's `tool_results` is off, is skipped and reported by its index
-//!   ([`RowRefusal`]); the rest get the next row seqs (from 1, apart from
+//!   that fails [`coroh_proto::Row::check`] is skipped and reported by its
+//!   index with the [`RowError`]; the rest get the next row seqs (from 1, apart from
 //!   chat seqs). No host Notice either way: the [`RowsOutcome`] is the
 //!   report.
 //! - Exactly one `Broadcast(HostMsg::Rows)` holding the accepted rows in
@@ -75,8 +74,7 @@
 //!   text, oldest dropped. [`Room::last_row`] and [`Room::row_seq`] survive
 //!   eviction, so the integration can say where capture stopped.
 //! - `HostSession` is stored and broadcast as `HostMsg::Session` when it
-//!   changes; in a `Chat` room it is refused with a host Notice. Turning `tool_results` on adds a System line; earlier results
-//!   are never sent because of it.
+//!   changes; in a `Chat` room it is refused with a host Notice.
 //! - A joiner gets `Session`, then the last [`ROW_BACKLOG`] rows cut to
 //!   [`ROW_BACKLOG_BYTES`] of text, ascending, in `RowHistory` chunks: a
 //!   chunk closes when the next row would take its text past
@@ -87,8 +85,9 @@
 //!
 //! ## Code sharing (`RoomKind::CoClaude`, protocol v9)
 //! The room holds the host's [`CodeGrant`] (two levels, `commits` and
-//! `uncommitted`) and the host's HEAD and branch as the integration last
-//! read them ([`RoomInput::HostHead`]). It serves no code itself: the
+//! `uncommitted`) and a count of how often the host's HEAD or branch moved
+//! ([`RoomInput::HeadMoved`]); it never holds where they are, so no frame
+//! of the room can tell a guest. It serves no code itself: the
 //! integration answers SYNC streams, and asks [`Room::code_grant`] and
 //! [`Room::guest_identity`] before it reads a request.
 //! - [`HostAction::CodeGrant`] sets the grant. Turning a level **on** is
@@ -98,11 +97,9 @@
 //!   `/admit`, so the grant follows admission and nothing else. Turning
 //!   levels off is always allowed. A join code set later
 //!   ([`RoomInput::SetJoinCode`]) turns the grant off.
-//! - A change of grant is broadcast as `HostMsg::Code`; so is a change of
-//!   HEAD or branch while `commits` is on. `head` and `branch` are `None`
-//!   and empty unless `commits` is on. The branch is cleaned
-//!   ([`coroh_proto::text::clean_line`]) and cut to
-//!   [`coroh_proto::sync::BRANCH_MAX`] bytes.
+//! - A change of grant is broadcast as `HostMsg::Code`; so is a move of
+//!   HEAD or its branch while `commits` is on. The frame carries the grant
+//!   and the count, never an id or a name.
 //! - The grant follows admission, not the lock. Locking or unlocking
 //!   doesn't touch it; locking stops new joins, not serving guests already
 //!   in. An identity the host let in this session gets `Code` again when it
@@ -281,7 +278,7 @@ use coroh_proto::{
     },
     ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
     Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
-    Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey, sync::BRANCH_MAX,
+    Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey,
     text::clean_chat,
 };
 
@@ -417,11 +414,10 @@ pub enum RoomInput {
     HostRows(Vec<RowDraft>),
     /// `CoClaude` rooms: the host session's state.
     HostSession(SessionInfo),
-    /// The host repository's HEAD and its branch name, as the integration
-    /// last read them (`None` and empty: detached with no commits, or no
-    /// repository). Stored in any room; announced only while `commits` is
+    /// The host repository's HEAD or its branch moved, as the integration
+    /// saw it. Counted in any room; announced only while `commits` is
     /// shared.
-    HostHead { head: Option<Oid>, branch: String },
+    HeadMoved,
 }
 
 /// A transcript row before the room gives it its seq: a
@@ -451,20 +447,11 @@ pub struct RowsOutcome {
     /// Drafts whose `(id, idx)` was already held.
     pub duplicates: usize,
     /// Drafts skipped, by their index in the batch.
-    pub refused: Vec<(usize, RowRefusal)>,
+    pub refused: Vec<(usize, RowError)>,
     /// [`Room::row_seq`] after the batch.
     pub row_seq: Seq,
     /// [`Room::last_row`] after the batch.
     pub last_row: Option<([u8; 16], u16)>,
-}
-
-/// Why one draft of a batch was skipped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowRefusal {
-    /// It fails [`coroh_proto::Row::check`].
-    Check(RowError),
-    /// A `ToolResult` while the session's `tool_results` is off.
-    ToolResultsOff,
 }
 
 /// Why [`Room::host_rows`] refused a whole batch (nothing changed).
@@ -691,9 +678,8 @@ pub struct Room {
     session: SessionInfo,
     /// What the host shares of its code.
     grant: CodeGrant,
-    /// The host's HEAD and (cleaned) branch, last read.
-    head: Option<Oid>,
-    branch: String,
+    /// How often the host's HEAD or branch moved.
+    head_rev: u32,
     /// The TCP ports the host shares (see "Ports"); at most [`PORTS_MAX`],
     /// never 0.
     ports: BTreeSet<u16>,
@@ -741,8 +727,7 @@ impl Room {
             last_row: None,
             session: SessionInfo::default(),
             grant: CodeGrant::NONE,
-            head: None,
-            branch: String::new(),
+            head_rev: 0,
             ports: BTreeSet::new(),
             accept_offers: false,
             offers: Vec::new(),
@@ -774,8 +759,13 @@ impl Room {
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
             RoomInput::HostRows(drafts) => fx = self.host_rows(drafts).1,
-            RoomInput::HostSession(info) => self.on_host_session(info, now_ms, &mut fx),
-            RoomInput::HostHead { head, branch } => self.on_host_head(head, &branch, &mut fx),
+            RoomInput::HostSession(info) => self.on_host_session(info, &mut fx),
+            RoomInput::HeadMoved => {
+                self.head_rev = self.head_rev.wrapping_add(1);
+                if self.grant.commits {
+                    fx.push(Effect::Broadcast(self.code_msg()));
+                }
+            }
         }
         fx
     }
@@ -899,6 +889,11 @@ impl Room {
     /// What the host shares of its code now.
     pub fn code_grant(&self) -> CodeGrant {
         self.grant
+    }
+
+    /// Whether the host takes guests' offers now.
+    pub fn accepts_offers(&self) -> bool {
+        self.accept_offers
     }
 
     /// The TCP ports the host shares now, ascending.
@@ -1226,16 +1221,13 @@ impl Room {
 
     /// One draft of a batch: `Ok(Some(row))` accepted, `Ok(None)` a
     /// duplicate, `Err` refused.
-    fn add_row(&mut self, draft: RowDraft) -> Result<Option<Row>, RowRefusal> {
+    fn add_row(&mut self, draft: RowDraft) -> Result<Option<Row>, RowError> {
         let key = (draft.id, draft.idx);
         if self.row_keys.contains(&key) {
             return Ok(None);
         }
         let row = draft.into_row(self.row_seq + 1);
-        row.check().map_err(RowRefusal::Check)?;
-        if matches!(row.kind, RowKind::ToolResult { .. }) && !self.session.tool_results {
-            return Err(RowRefusal::ToolResultsOff);
-        }
+        row.check()?;
         self.row_seq = row.seq;
         self.last_row = Some(key);
         self.row_keys.insert(key);
@@ -1251,32 +1243,27 @@ impl Room {
         Ok(Some(row))
     }
 
-    fn on_host_session(&mut self, info: SessionInfo, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+    fn on_host_session(&mut self, info: SessionInfo, fx: &mut Vec<Effect>) {
         if self.cfg.kind != RoomKind::CoClaude {
             return Self::notice(fx, Target::Host, "this room doesn't share a Claude session");
         }
         if info == self.session {
             return;
         }
-        let shared_now = info.tool_results && !self.session.tool_results;
         self.session = info;
         fx.push(Effect::Broadcast(HostMsg::Session(info)));
-        if shared_now {
-            self.system("tool results are now shared".into(), now_ms, fx);
-        }
     }
 
     // ---- code sharing ---------------------------------------------------
 
     /// `HostMsg::Code` as guests see it now.
     fn code_msg(&self) -> HostMsg {
-        let (head, branch) = if self.grant.commits { (self.head, self.branch.clone()) } else { (None, String::new()) };
-        HostMsg::Code { grant: self.grant, head, branch }
+        HostMsg::Code { grant: self.grant, rev: self.head_rev }
     }
 
     /// Whether this room may share code at all: every new identity needs
     /// the host's `/admit` (see "Code sharing").
-    fn admits_every_guest(&self) -> bool {
+    pub fn admits_every_guest(&self) -> bool {
         self.cfg.kind == RoomKind::CoClaude
             && self.cfg.approve
             && matches!(self.code, CodeState::Open)
@@ -1506,26 +1493,6 @@ impl Room {
         }
         self.offer_list(fx);
         Ok(())
-    }
-
-    fn on_host_head(&mut self, head: Option<Oid>, branch: &str, fx: &mut Vec<Effect>) {
-        let mut branch = sanitize_text(branch);
-        if branch.len() > BRANCH_MAX {
-            let mut end = BRANCH_MAX;
-            while !branch.is_char_boundary(end) {
-                end -= 1;
-            }
-            branch.truncate(end);
-            branch = sanitize_text(&branch);
-        }
-        if head == self.head && branch == self.branch {
-            return;
-        }
-        self.head = head;
-        self.branch = branch;
-        if self.grant.commits {
-            fx.push(Effect::Broadcast(self.code_msg()));
-        }
     }
 
     // ---- approval -------------------------------------------------------

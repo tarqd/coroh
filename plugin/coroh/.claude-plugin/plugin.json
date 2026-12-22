@@ -1,7 +1,7 @@
 {
   "name": "coroh",
   "version": "0.1.0",
-  "description": "Share a Claude Code session with people over iroh: they watch and chat; only the host's own input reaches Claude",
+  "description": "Share a Claude Code session with people over iroh: they watch, chat and, in the same repository, read the code you are working on; only the host's own input reaches Claude",
   "author": { "name": "coroh" },
   "license": "MIT OR Apache-2.0",
   "types": "./types/index.d.ts",
@@ -11,12 +11,6 @@
       "title": "coroh binary",
       "description": "Absolute path of a coroh binary to run instead of the installed one (asks /coroh trust before its first run)",
       "default": ""
-    },
-    "tool_results": {
-      "type": "boolean",
-      "title": "Share tool results",
-      "description": "Also share what tools returned (off: guests see tool names and one-line summaries only)",
-      "default": false
     }
   }
 }

@@ -49,7 +49,7 @@ const movedAnswer = (from: string) =>
   `${cdNotice(COPY, BRANCH)}\nIt starts at your own HEAD (${REV.slice(0, 7)}) and holds committed files only: your uncommitted edits stay in ${from}.`
 
 const STATE = {
-  base: { role: 'guest', me: ME, cursor: 0, members: [], requests: [], exposure: [], session: { status: 'idle', tool_results: false }, chat_seq: 0, row_first: 0, row_seq: 0, last_row: null },
+  base: { role: 'guest', me: ME, cursor: 0, members: [], requests: [], exposure: [], session: { status: 'idle' }, chat_seq: 0, row_first: 0, row_seq: 0, last_row: null },
   connecting(): any {
     return { ...this.base, state: 'connecting', host: null, join: null, ended: null }
   },
@@ -485,8 +485,8 @@ test('a reload between the join and the move: the repository kept in $.state gua
   const kept = {
     'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 3, transport: 'stream' } },
     'coroh.room': {
-      shape: 'room-6',
-      value: { role: 'guest', state: 'joined', hostName: HOST, locked: false, members: [], requests: [], session: { status: 'idle', tool_results: false }, exposure: [], bin: BIN, told: { join: true, end: false }, tools: true },
+      shape: 'room-9',
+      value: { role: 'guest', state: 'joined', hostName: HOST, locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: BIN, told: { join: true, end: false }, tools: true },
     },
     'coroh.workspace': { shape: 'workspace-1', value: { session: 'sess-1', repoRoot: ROOT } },
   }

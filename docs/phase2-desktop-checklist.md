@@ -72,13 +72,12 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 ### 4. The status row and the exposure lines
 
 - Do: while sharing with one guest in, look at the area around the
-  composer and at the pane. Click `Unlock`/`Lock`, and press
-  `Share tool results` twice.
+  composer and at the pane. Click `Unlock`/`Lock`.
 - Expect: a status row reading like "coroh: sharing · 1 guest · 0
   waiting" (with "unlocked" while unlocked) is visible. The standing
   lines ("! sharing this session: …", "! a guest was let in: …", and "the
-  room is unlocked: …" or "tool results are now shared with guests" while
-  those apply) are at the top of the pane and again right above the chat
+  room is unlocked: …" while it is) are at the top of the pane and
+  again right above the chat
   input, so they are in view at either end as chat lines arrive.
 - **Result:**
 
@@ -146,13 +145,12 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 ### 10. Project `pluginConfigs` in the desktop app
 
 - Do: in a project's `.claude/settings.json`, set `pluginConfigs` for the
-  coroh plugin with `bin_path` set to `<coroh>` and `tool_results` true.
+  coroh plugin with `bin_path` set to `<coroh>`.
   Open that project in the desktop app (with no `COROH_BIN` set) and type
   `/coroh share`.
-- Expect (as in the terminal on 2.1.353): neither value reaches the mod,
-  so the answer does not name `<coroh>`, and a new room starts with tool
-  results off. If the path is named, it must still wait for
-  `/coroh trust` before anything runs.
+- Expect (as in the terminal on 2.1.353): the value does not reach the mod,
+  so the answer does not name `<coroh>`. If the path is named, it must still
+  wait for `/coroh trust` before anything runs.
 - **Result:**
 
 ### 11. A real relay
@@ -217,23 +215,15 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   all.
 - **Result:**
 
-### 15. A tool result reaching a guest
+### 15. What a tool answered stays on the host
 
 - Do: with a guest in (terminal or desktop) and the host on the desktop
   app, ask the host's Claude to read a small file that holds a marker
-  line you made up. Then press `Share tool results` in the host pane
-  twice (the first press only says what it exposes), and ask the host's
-  Claude to read the same file again. On the guest, look at the pane and
-  ask the guest's Claude for the newest rows.
-- Expect: after the first read the guest sees only the one-line summary
-  of the call (the file's path), never the marker. After the second
-  press the host's pane shows "tool results are now shared with guests"
-  as a standing line and the guest's pane says "tool results shared";
-  the second read's result arrives on the guest ("result of Read: …"
-  holding the marker) and in the guest's Claude's `session_recent`
-  answer. The first read's result never arrives. Press
-  `Stop sharing tool results`, read the file a third time: that result
-  never arrives.
+  line you made up. On the guest, look at the pane and ask the guest's
+  Claude for the newest rows.
+- Expect: the guest sees only the one-line summary of the call (the
+  file's path), never the marker, in the pane and in the guest's Claude's
+  `session_recent` answer. Neither pane has a control for tool output.
 - **Result:**
 
 ### 16. `/coroh share` from Remote Control, and from elsewhere

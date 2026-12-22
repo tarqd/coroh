@@ -13,15 +13,18 @@
 //! uncommitted change), so the host's Claude loads none of them; the commit
 //! still holds them.
 //!
-//! 1. The host types `/coroh share`, then `/coroh code` twice, then a prompt.
+//! 1. The host types `/coroh share`, then a prompt.
 //! 2. The guest, launched in a folder that is in no repository, types a
 //!    prompt, then `/coroh join <ticket>`; the host types the pairing code
 //!    into its pane. The guest's daemon reports `repo: none`.
 //! 3. The guest types `/coroh clone`: the answer is the ask, naming the path
 //!    under the guest's plugin data folder, and nothing is made (not even
 //!    `<data>/clone`).
-//! 4. A second and a half later, `/coroh clone` again: the answer is that the
-//!    copy is made (or that it is being made, then a third run reports it).
+//! 4. A second and a half later, `/coroh clone` again: the guest is in no
+//!    repository, so its daemon asks the host and waits. Nothing has arrived
+//!    and nothing is on disk; the host's pane says who asked. The host
+//!    presses `Allow a full copy` twice (the first press only asks), the copy
+//!    is made without another word from the guest, and a third run reports it.
 //!    The pane draws the copy's line.
 //! 5. The copy: the host's HEAD on `coroh/<room8>`, its files on disk, none
 //!    of the withheld files there, `git status --porcelain` empty (with
@@ -29,6 +32,10 @@
 //!    request still names its own folder, lists no `code_fetch` and holds
 //!    nothing of the copy.
 //! 6. A further `/coroh clone` answers that the copy is already there.
+//!
+//! A second test covers a guest in an unrelated repository: no coroh code
+//! tool, and a request of its daemon's own answers `not_same`, until the
+//! host types `/coroh code allow <name>` twice; then the two reads.
 //!
 //! Every recorded request of both mocks is scanned: neither holds the
 //! `CLAUDE.md` or `AGENTS.md` marker, the `.env` marker or the file body;
@@ -57,10 +64,14 @@ const T: Duration = Duration::from_secs(60);
 const MOCK_REPLY: &str = "MOCK-REPLY-E2E";
 const SIZE: (u16, u16) = (160, 50);
 const FETCH: &str = "mcp__coroh__code_fetch";
+const CHANGES: &str = "mcp__coroh__code_changes";
+const DIFF: &str = "mcp__coroh__code_diff";
+/// The answer while the host has not allowed a copy (hooks/clone.ts).
+const WAITING: &str = "waiting for the host to allow a copy: ";
+const ALLOW: &str = "Allow a full copy";
 /// The first line of the first step's answer (hooks/clone.ts).
 const ASKED: &str = "coroh can copy the host's committed code into a new folder of its own: ";
 const MADE: &str = "coroh copied the host's code to ";
-const STARTED: &str = "coroh is copying the host's code to ";
 const ALREADY: &str = "coroh already made a copy for this room at ";
 /// The pane's line for a finished copy.
 const PANE_LINE: &str = "coroh's copy of the host's code:";
@@ -137,13 +148,8 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     let mut ht = launch(&bin, &host_home, &host, "e2e-clone-host");
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-clone-guest");
 
-    // 1. Host: share, then code on with two runs of /coroh code.
+    // 1. Host: share, which shares the code with who is in the repository.
     let (h, ticket) = trust_and_share(&mut ht, &host);
-    type_line(&mut ht, "/coroh code");
-    ht.wait_text("Share code with guests?", T);
-    std::thread::sleep(Duration::from_millis(1500));
-    type_line(&mut ht, "/coroh code");
-    ht.wait_text("code sharing is on", T);
     h.wait_state(&mut ht, "commits on", |v| v["code"]["grant"]["commits"] == true);
     // A host prompt: the host's own requests are scanned too (its checkout
     // no longer holds the withheld files, so its Claude loads none of them).
@@ -160,26 +166,10 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
         .expect("the guest's first prompt reached its mock");
     gt.wait_until("the guest's first reply", T, |s| s.contains(MOCK_REPLY));
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_text("not trusted yet", T);
-    type_line(&mut gt, "/coroh trust");
-    gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
-    let g = guest.daemon();
-    let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
-    assert_eq!(st["code"]["repo"], "none", "a guest with no folder: {st}");
-    let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
-    g.wait_state(&mut gt, "joined with commits", |v| v["state"] == "joined" && v["code"]["grant"]["commits"] == true);
-    ht.send(b"\x1b");
-    ht.pump(Duration::from_millis(300));
+    let g = join(&mut ht, &mut gt, &guest, &ticket, "none");
+    let st = g.wait_state(&mut gt, "told it is not the same repository", |v| v["code"]["same_repo"] == "other");
+    assert_eq!(st["code"]["grant"]["commits"], true, "{st}");
+    assert!(st["code"]["host_head"].is_null(), "the host's HEAD reached a guest outside the repository: {st}");
     let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
 
@@ -201,34 +191,49 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     assert!(path.ends_with(&format!("/clone/coroh-{room8}")), "{path}");
     assert!(asked.contains("Run /coroh clone again to make it; nothing was made."), "{asked}");
     assert!(!data.join("clone").exists(), "the first step made {}", data.join("clone").display());
+    assert!(g.get("/v1/state").json()["code"]["clone"].is_null(), "one /coroh clone started a copy");
+    assert_eq!(h.get("/v1/state").json()["code"]["guests"][0]["asked"], false, "one /coroh clone asked the host");
 
-    // 4. The second makes it.
+    // 4. The second asks the host and waits: nothing arrives, nothing is made.
     std::thread::sleep(Duration::from_millis(1500));
-    let seen = counts(&guest_home, &[MADE, STARTED]);
+    let seen = counts(&guest_home, &[WAITING]);
     type_line(&mut gt, "/coroh clone");
-    let second = wait_any_answer(&mut gt, &guest_home, &[MADE, STARTED], &seen);
+    let who = format!("{} asked for a full copy", guest.name);
+    let s = ht.wait_text(&who, T);
+    snap("1-host-asked", &s);
+    let c = g.wait_state(&mut gt, "waiting for the host", |v| v["code"]["clone"]["phase"] == "asking_host")["code"]["clone"].clone();
+    assert_eq!((&c["state"], &c["received"]), (&json!("running"), &json!(0)), "{c}");
+    // The host's first press only asks: a second one, read, allows it.
+    let press = |t: &mut Term| {
+        let s = t.wait_text(ALLOW, T);
+        let at = s.locate(ALLOW).unwrap();
+        t.click((at.0, at.1 + 2));
+    };
+    press(&mut ht);
+    let s = ht.wait_until("the question", T, |s| squeezed(s).contains("Pressagaintolet"));
+    snap("2-host-first-press", &s);
+    let second = wait_any_answer(&mut gt, &guest_home, &[WAITING], &seen);
     eprintln!("/coroh clone (2): {second}");
-    if second.starts_with(STARTED) || second.contains(STARTED) {
-        assert!(second.contains(&format!("{STARTED}{path}; this session has not moved.")), "{second}");
-        g.wait_state(&mut gt, "the copy done", |v| v["code"]["clone"]["state"] == "done");
-        // What cloneDone would have said, from the finished job.
-        let c = g.get("/v1/state").json()["code"]["clone"].clone();
-        assert_eq!(c["path"], path.as_str(), "{c}");
-        assert_eq!(c["tip"], host_head.as_str(), "{c}");
-        assert_eq!(c["withheld"], 6, "{c}");
-        assert!(c["objects"].as_u64().is_some_and(|n| n > 0), "{c}");
-        // The third run's first step finds the finished copy.
-        let seen = counts(&guest_home, &[MADE, ALREADY]);
-        type_line(&mut gt, "/coroh clone");
-        let third = wait_any_answer(&mut gt, &guest_home, &[MADE, ALREADY], &seen);
-        eprintln!("/coroh clone (3): {third}");
-        assert!(third.contains(&format!("{ALREADY}{path}; nothing was made.")), "{third}");
-    } else {
-        assert!(second.contains(&format!("{MADE}{path} (")), "{second}");
-        assert!(second.contains(&format!("on branch coroh/{room8} at {}", &host_head[..7])), "{second}");
-        assert!(second.contains("6 files Claude Code loads by itself are in git but were not written to disk."), "{second}");
-        assert!(second.contains(&format!("This session has not moved. To work there, start a new Claude Code session in that folder: cd '{path}'")), "{second}");
-    }
+    let hst = h.get("/v1/state").json();
+    assert_eq!((&hst["code"]["guests"][0]["relation"], &hst["code"]["guests"][0]["asked"]), (&json!("other"), &json!(true)), "{hst}");
+    let c = g.get("/v1/state").json()["code"]["clone"].clone();
+    assert_eq!((&c["phase"], &c["received"]), (&json!("asking_host"), &json!(0)), "{c}");
+    assert!(!copy.exists(), "something was made before the host allowed it");
+    press(&mut ht);
+    h.wait_state(&mut ht, "the copy allowed", |v| v["code"]["guests"][0]["relation"] == "copy");
+    // The copy goes on by itself.
+    let st = g.wait_state(&mut gt, "the copy done", |v| v["code"]["clone"]["state"] == "done");
+    let c = &st["code"]["clone"];
+    assert_eq!((&c["path"], &c["tip"]), (&json!(path), &json!(host_head)), "{c}");
+    assert!(c["objects"].as_u64().is_some_and(|n| n > 0), "{c}");
+    to_composer(&mut ht);
+    // A third run finds the finished copy.
+    let seen = counts(&guest_home, &[MADE, ALREADY]);
+    to_composer(&mut gt);
+    type_line(&mut gt, "/coroh clone");
+    let third = wait_any_answer(&mut gt, &guest_home, &[MADE, ALREADY], &seen);
+    eprintln!("/coroh clone (3): {third}");
+    assert!(third.contains(&format!("{ALREADY}{path}; nothing was made.")), "{third}");
     let st = g.get("/v1/state").json();
     assert_eq!(st["code"]["clone"]["state"], "done", "{st}");
     assert_eq!(st["code"]["clone"]["withheld"], 6, "{st}");
@@ -237,7 +242,7 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     // The copy's lines are on the Room tab.
     click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the pane's line for the copy", T, |s| squeezed(s).contains(&squeeze(PANE_LINE)));
-    snap("1-guest-copied", &s);
+    snap("3-guest-copied", &s);
 
     // 5. The copy.
     assert!(copy.join(".git").is_dir(), "a repository of its own: {}", copy.display());
@@ -318,6 +323,96 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     assert_eq!(std::fs::read_dir(canaries.path()).unwrap().count(), 0, "a canary was written");
     drop(ht);
     drop(gt);
+}
+
+/// A guest whose folder is another repository: nothing of the host's code is
+/// offered to its Claude or answered to its daemon, and no offer goes the
+/// other way, until the host allows that
+/// guest a full copy, which here the host types.
+#[test]
+fn a_guest_in_an_unrelated_repository_reads_no_code_until_the_host_allows_a_copy() {
+    let Some(bin) = claude::require() else { return };
+    if !git_present() {
+        eprintln!("skipping: no `git` on PATH");
+        return;
+    }
+    let tag = format!("{:08X}", rand::random::<u32>());
+    let (before, after) = (format!("REFUSED-{tag}"), format!("ALLOWED-{tag}"));
+    let host = Person::new("hana");
+    let guest = Person::new("gus");
+    let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let host_home = ClaudeHome::new(host_mock.url());
+    let guest_home = ClaudeHome::new(guest_mock.url());
+    let git = Git::new();
+    for (dir, name) in [(host_home.workdir(), "host"), (guest_home.workdir(), "guest")] {
+        git.run(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join(format!("{name}.md")), format!("the {name}'s project {tag}\n")).unwrap();
+        git.run(&dir, &["add", "-A"]);
+        git.run(&dir, &["commit", "-q", "-m", &format!("{name} {tag}")]);
+    }
+    std::fs::write(host_home.workdir().join("host.md"), "changed\n").unwrap();
+
+    let mut ht = launch(&bin, &host_home, &host, "e2e-unrelated-host");
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-unrelated-guest");
+    let (h, ticket) = trust_and_share(&mut ht, &host);
+    let g = join(&mut ht, &mut gt, &guest, &ticket, "ok");
+    let both = json!({ "commits": true, "uncommitted": true });
+    let st = g.wait_state(&mut gt, "told it is another repository", |v| v["code"]["grant"] == both && v["code"]["same_repo"] == "other");
+    assert!(st["code"]["host_head"].is_null(), "the host's HEAD reached a guest outside the repository: {st}");
+    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
+
+    let code_tools = |gt: &mut Term, ask: &str| {
+        to_composer(gt);
+        let from = guest_mock.mark();
+        type_line(gt, &format!("hello {ask}"));
+        let r = guest_mock
+            .wait_for(T, |r| r.index >= from && r.has_tools() && r.last_user_text().contains(ask))
+            .unwrap_or_else(|| gt.fail("the guest's prompt never reached its mock"));
+        gt.settle(Duration::from_secs(1), Duration::from_secs(4));
+        let mut t = coroh_tools(&r);
+        t.retain(|n| n.starts_with("mcp__coroh__code_"));
+        t.sort();
+        t
+    };
+    assert_eq!(code_tools(&mut gt, &before), Vec::<String>::new());
+    let refused = |r: uds::Response| (r.status, r.json()["error"]["code"].clone());
+    for path in ["/v1/sync/files", "/v1/sync/diff"] {
+        assert_eq!(refused(g.get(path)), (409, json!("not_same")), "{path}");
+    }
+    // Nor can it offer into it: nothing of the host's is fetched to count on.
+    let r = g.post("/v1/offer", json!({}));
+    assert_eq!(refused(r), (409, json!("no_base")));
+    let hst = h.get("/v1/state").json();
+    assert_eq!((&hst["offers"]["accept"], &hst["offers"]["list"]), (&json!(true), &json!([])), "{hst}");
+    let refs = git.run(&guest_home.workdir(), &["for-each-ref", "refs/coroh"]);
+    assert_eq!(refs, "", "a ref of the host's in the guest's repository");
+
+    // The host allows it by name: the first run only asks.
+    let line = format!("/coroh code allow {}", guest.name);
+    type_line(&mut ht, &line);
+    let asked = wait_new_answer(&mut ht, &host_home, "Run it again to let that guest copy", 0);
+    assert!(asked.contains("They are not in this repository."), "{asked}");
+    assert_eq!(h.get("/v1/state").json()["code"]["guests"][0]["relation"], "other", "one run allowed a copy");
+    assert_eq!(refused(g.get("/v1/sync/files")), (409, json!("not_same")));
+    std::thread::sleep(Duration::from_millis(1500));
+    type_line(&mut ht, &line);
+    wait_new_answer(&mut ht, &host_home, "that guest may now take a full copy", 0);
+    g.wait_state(&mut gt, "allowed a copy", |v| v["code"]["same_repo"] == "copy");
+    let files = g.get("/v1/sync/files");
+    assert!(files.status == 200 && files.text().contains("host.md"), "{} {}", files.status, files.text());
+    // The reads, and still no fetch: the commits cannot go into this folder.
+    assert_eq!(code_tools(&mut gt, &after), [CHANGES, DIFF]);
+
+    type_line(&mut ht, "/coroh stop");
+    ht.wait_text("stopped sharing", T);
+    gt.wait_text(HOST_CLOSED, T);
+    wait_gone(&mut ht, h.pid);
+    to_composer(&mut gt);
+    type_line(&mut gt, "/coroh stop");
+    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(&mut gt, g.pid);
 }
 
 // ------------------------------------------------------------------ git
@@ -605,6 +700,33 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
+}
+
+/// `/coroh join`, `/coroh trust`, `/coroh join`, then the host types the
+/// pairing code into its pane: the guest's daemon, joined. `repo` is the
+/// guest's repository as its daemon opened it.
+fn join(ht: &mut Term, gt: &mut Term, guest: &Person, ticket: &str, repo: &str) -> Daemon {
+    type_line(gt, &format!("/coroh join {ticket}"));
+    gt.wait_text("not trusted yet", T);
+    type_line(gt, "/coroh trust");
+    gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
+    type_line(gt, &format!("/coroh join {ticket}"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    let g = guest.daemon();
+    let st = g.wait_state(gt, "pending", |v| v["state"] == "pending");
+    assert_eq!(st["code"]["repo"], repo, "the guest's repository as its daemon opened it: {st}");
+    let code = st["join"]["code"].as_str().unwrap().to_owned();
+    ht.wait_text(&format!("waiting: {}", guest.name), T);
+    let s = ht.wait_text("the code they read to you", T);
+    let at = s.locate("the code they read to you").unwrap();
+    ht.click((at.0, at.1 + 2));
+    ht.type_text(&code);
+    ht.pump(Duration::from_millis(200));
+    ht.send(b"\r");
+    g.wait_state(gt, "joined", |v| v["state"] == "joined");
+    ht.send(b"\x1b");
+    ht.pump(Duration::from_millis(300));
+    g
 }
 
 /// Press the pane Button drawn as `label` (the tabs `[ Room ]` and

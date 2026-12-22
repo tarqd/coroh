@@ -4,9 +4,9 @@
 //! sender applies [`clean_chat`] before signing; the room checks the text is
 //! already clean and refuses it otherwise.
 //!
-//! Transcript rows ([`crate::Row`]) carry prompts, replies and tool output,
-//! where indentation and blank lines matter: they use [`clean_block`], which
-//! makes text terminal-safe without reflowing it.
+//! Transcript rows ([`crate::Row`]) carry prompts and replies, where
+//! indentation and blank lines matter: they use [`clean_block`], which makes
+//! text terminal-safe without reflowing it.
 
 /// Characters a terminal shows as nothing (or that reorder what it shows)
 /// but a model still reads: every Unicode format character (category Cf:

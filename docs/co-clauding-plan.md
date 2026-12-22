@@ -44,7 +44,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | Harness-agnostic | Dropped. Claude Code only. |
 | Terminal sharing | Dropped: PTY mirror, TUI, prompt-box scraping, typed-in prompts. |
 | Guest view | A pane the mod draws from transcript rows. No replayed turns in the guest's session, and the guest's model is never called on the host's behalf. |
-| Rows on the wire | Prompts, replies and a one-line summary per tool call. Tool results are off unless the host turns them on. Text passes `$.session.redact` first. |
+| Rows on the wire | Prompts, replies and a one-line summary per tool call. What a tool answered is never sent. Text passes `$.session.redact` first. |
 | Guests reaching the host's Claude | Removed from co-clauding. People chat; the host forwards a message to Claude by filling their own prompt box and pressing Enter. |
 | Trust | Being admitted to a room means being trusted to read. Admission (pairing code, signed identities, kick, lock) is the boundary. |
 | Code sync | Real commits only, on demand, into a private ref on the guest. Nothing is merged or checked out automatically. |
@@ -130,7 +130,7 @@ transports), binary delivery (`COROH_BIN` or `bin_path` after `/coroh
 trust`, or `/coroh install` of a release pinned by SHA-256; until the first
 release the placeholder refuses), the host mod (pane with invite,
 admission, people, Kick, Lock, standing exposure notices, capture health,
-the per-room tool results switch and forward to Claude; capture as an
+forward to Claude; capture as an
 allow-list from the share point), the guest mod (pane with rows and chat;
 three read-only tools while joined) and the release workflow (written,
 never run). Proven in a terminal against the mock Messages API by
@@ -143,10 +143,14 @@ checklist), a real download, a marketplace install, real relays.
 Built; the details are in `DESIGN.md` (§7 wire v9, §9 results, §10 security,
 §13 tests) and `plugin/coroh/README.md`. What it is:
 
-1. **Host.** `/coroh code` (two person-only steps) or the pane's switches turn
-   on two levels: `commits` and `uncommitted`. Admitted guests ask the host's
-   daemon over a SYNC stream. Turning a level on also needs a key the sharing
-   mod holds in memory.
+1. **Host.** Sharing a session shares its code with admitted guests in the
+   same repository, at two levels: `commits` and `uncommitted`. Admitted
+   guests ask the host's daemon over a SYNC stream. Two switches narrow it. A
+   guest who is not in the repository needs the host's consent to a full copy.
+   Undoing a narrowing and giving that consent also need a key the sharing mod
+   holds in memory. (As first built, the host turned each level on in two
+   steps; the owner dropped that: co-clauding implies trust, and admission is
+   where it is decided. `DESIGN.md` §3 and §10.)
 2. **Guest tools.** `code_changes` and `code_diff` read the host's uncommitted
    changes; `code_fetch` stores the host's commits under a private
    `refs/coroh/<room>/host` ref after a same-repository check by shared
@@ -209,16 +213,19 @@ rest.
 `/coroh clone`, for a guest whose session has no folder that shares the
 host's history. Decisions taken:
 
-1. No wire change and no new protocol version; the host's code is untouched.
-   The host sees the ordinary fetch notice.
+1. The host has to allow this guest a full copy (protocol v12; at first any
+   admitted guest could clone while commits were shared). The clone waits up
+   to two minutes for that (a Refuse ends it at once, and a Stop later cuts a
+   running copy), and no byte moves before it. The copy then is an
+   ordinary fetch, and the host sees the ordinary notice.
 2. One history mode: the full history of the host's HEAD. Never uncommitted
    work, even when granted. No depth, no branch choice.
 3. The copy goes to `<plugin data>/clone/coroh-<room8>` only; no destination
    argument. The person may move it afterwards. A data folder inside a
    repository is refused.
 4. The session never moves: no `EnterWorktree` and no `vcs` hook for a copy.
-5. Two person-only runs of `/coroh clone` in the window of `/coroh code` (one
-   second to five minutes), plus the join key and a join the host person
+5. Two person-only runs of `/coroh clone` one second to five minutes
+   apart, plus the join key and a join the host person
    pressed at the daemon. `/coroh clone cancel` runs from any origin with the
    token alone. The command waits at most 15 s; the pane and a further run
    report the rest.
@@ -261,15 +268,16 @@ security, §13 tests) and `plugin/coroh/README.md`. Decisions taken:
    take for that exact peer, decided before a byte is read.
 3. No haves and no host-chosen ids: the host names only the guest's own
    offer number, and the pack was fixed at offer time.
-4. An offer needs a base, the host commit the guest's fetch or copy brought;
+4. An offer needs a base, the host commit the guest's fetch or copy brought
+   (with none yet, the guest's daemon fetches the host's commits first);
    refused when nothing is new, past 1000 commits, with a root commit, or
    past 200,000 objects.
-5. Host consent: one person-only room switch (two presses, or `/coroh
-   take` twice), the share's key, a room where the host admits every guest;
-   then the host's Claude may list, take and drop offers by tool calls.
-6. Guest consent: one person-only switch (`/coroh offer` twice), the join's
-   key and a join the host person pressed; then the guest's Claude may
-   offer by a tool call.
+5. No host switch: offers are open exactly while the host shares its code,
+   in a room where the host admits every guest. The host's Claude may list,
+   take and drop offers by tool calls.
+6. No guest switch: a guest in the same repository, or with a copy made in
+   this room, may offer by a tool call. (5 and 6 first had a person-only
+   switch each, removed with protocol v12: co-clauding implies that trust.)
 7. Commits go as they are; nothing is checked for secrets; the guest is
    told so and shown a count of project-setting paths.
 8. The host is told, inside the take frame: the changed project settings,
@@ -278,8 +286,7 @@ security, §13 tests) and `plugin/coroh/README.md`. Decisions taken:
 9. An offer carries no text: ids and a count. Guests' names, subjects and
    paths reach the host's model only inside `<coroh-offer>` blocks the
    daemon builds; ref names come only from the daemon's own values.
-10. Results of the offer tools are never sent to guests, even with tool
-    results shared.
+10. What the offer tools answer is never sent to guests.
 11. Taken refs stay until the host drops them, also after the room ends; a
     failed take keeps nothing.
 12. Caps: 256 MiB and 200,000 objects a pack, 1000 commits an offer, 1 GiB a
@@ -287,11 +294,11 @@ security, §13 tests) and `plugin/coroh/README.md`. Decisions taken:
     take at a time, a rate per identity, and time bounds on the stream.
 13. One refusal code to the guest for every failed pack, so the guest learns
     nothing of the host's objects.
-14. The source on the guest is the join's repository, else this room's
-    coroh copy, never both; a model's id selects only a commit.
+14. The source on the guest is the join's repository when it is the host's
+    too, else this room's coroh copy; a model's id selects only a commit.
 15. No ref on the guest for an offer.
 16. Stream budget 41 (one more for PUSH); the window invariant still holds.
-17. Verbs: `/coroh offer` (guest), `/coroh take` (host).
+17. Verbs: `/coroh offer` (guest), `/coroh take` (host); bare, they list.
 
 ## Later
 

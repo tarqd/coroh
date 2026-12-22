@@ -8,12 +8,11 @@
 //!
 //! 1. The host's clone gets a commit the upstream doesn't have (its subject
 //!    holds a marker) and an uncommitted change (another marker). The host
-//!    types `/coroh share`, then `/coroh code` twice: the first answer is the
-//!    consent, the second turns both levels on.
+//!    types `/coroh share`, and nothing else about code: both levels are on.
 //! 2. The guest types `/coroh join <ticket>` (the join names the guest's
 //!    clone as `repo_root`, from `$.session.repo()`); the host types the
 //!    pairing code into its pane. The guest's daemon reports the host's
-//!    grant and `repo: ok`.
+//!    grant and that this is the same repository.
 //! 3. Chat both ways through the panes.
 //! 4. The guest asks its Claude about the host's code: its mock calls
 //!    `mcp__coroh__code_changes`, then `code_diff`, then `code_fetch`, each
@@ -23,7 +22,9 @@
 //!    names `refs/coroh/<room>/host` and the commit's subject. The guest's
 //!    Claude runs in `dontAsk` mode with `--allowedTools` naming the tools
 //!    it calls (auto mode's server-side check cannot reach the mock, and
-//!    auto mode sets a plain `Bash` rule aside).
+//!    auto mode sets a plain `Bash` rule aside). Neither person pressed or
+//!    typed anything for it: the host's switches are as the share left them
+//!    and no guest was allowed a full copy.
 //! 5. `refs/coroh/<room>/host` in the guest's clone is the host's HEAD;
 //!    the guest's HEAD, branches and files did not change.
 //! 6. The guest types `/coroh worktree` (C9a): the session moves into
@@ -79,7 +80,7 @@ const BASH: &str = "Bash";
 /// The start of `/coroh worktree`'s answer (hooks/workspace.ts).
 const MOVED: &str = "This session now works in ";
 /// The row the mod appends once per room for the guest's Claude (hooks/guestcode.ts).
-const CODE_ROW_HEAD: &str = "[coroh] The host of the shared session lets guests see their code.";
+const CODE_ROW_HEAD: &str = "[coroh] The host shares this repository's commits and uncommitted changes;";
 const HOST_CLOSED: &str = "The host closed the room.";
 const STAYS: &str = "The room ended; this session stays in coroh's worktree, which is yours.";
 const EXIT_WT: &str = "ExitWorktree";
@@ -178,19 +179,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let allowed = [&TOOLS[..], &[RECENT, BASH]].concat().join(",");
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-code-guest", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
 
-    // 1. Host: share, then turn code on with two runs of /coroh code.
+    // 1. Host: share. That is all: code is shared from then on.
     let (h, ticket) = trust_and_share(&mut ht, &host);
-    type_line(&mut ht, "/coroh code");
     // The answer wraps beside the pane: each phrase looked for is on one row.
-    let s = ht.wait_text("Share code with guests?", T);
-    snap("1-host-consent", &s);
-    assert_eq!(h.get("/v1/state").json()["code"]["grant"], json!({ "commits": false, "uncommitted": false }));
-    // The mod refuses a second run less than a second after the first (it
-    // was not read): the person reads first.
-    std::thread::sleep(Duration::from_millis(1500));
-    type_line(&mut ht, "/coroh code");
-    ht.wait_text("code sharing is on:", T);
-    h.wait_state(&mut ht, "both levels on", |v| v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }));
+    let s = ht.wait_until("the share answer names the code", T, |s| squeezed(s).contains(&squeeze("copy the commits your checkout is on")));
+    snap("1-host-shared", &s);
+    let as_shared = h.wait_state(&mut ht, "both levels on", |v| v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }))["code"].clone();
+    assert_eq!(as_shared["want"], json!({ "code": true, "uncommitted": true }), "{as_shared}");
 
     // 2. Guest: a prompt before joining (no coroh tool), then join; the
     // host types the pairing code into its pane.
@@ -223,12 +218,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     ht.pump(Duration::from_millis(200));
     ht.send(b"\r");
     let st = g.wait_state(&mut gt, "joined with the host's grant", |v| {
-        v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true })
+        v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }) && v["code"]["same_repo"] == "same"
     });
     assert_eq!(st["code"]["host_head"], host_head.as_str(), "{st}");
     // The Code section is on the Room tab; the header says what is shared on both.
-    gt.wait_text("Code: commits, uncommitted", T);
+    gt.wait_text("Code: on (uncommitted included)", T);
     click_text(&mut gt, "[ Room ]");
+    gt.wait_text("Same repository as the host", T);
     let s = gt.wait_text("Uncommitted changes: shared by the host", T);
     snap("2-guest-code-section", &s);
     // Back to Chat: the chat below is read from the transcript.
@@ -269,6 +265,8 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let mut listed = coroh_code_tools(&asked);
     listed.sort();
     let mut want = TOOLS.map(String::from).to_vec();
+    // Both sides are in one repository, so offering is there from the join too.
+    want.extend(["mcp__coroh__code_offer", "mcp__coroh__code_offer_status"].map(String::from));
     want.sort();
     assert_eq!(listed, want, "coroh code tools while joined with both levels");
     assert!(texts(&asked).iter().any(|s| s.contains(CODE_ROW_HEAD)), "no code row in the guest's request");
@@ -302,6 +300,20 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     assert!(text.contains(&host_ref), "the fetch frame does not name {host_ref}: {text}");
     assert!(text.contains(&commit_marker), "the fetch frame does not hold the commit's subject: {text}");
     snap("3-guest-answered", &gt.wait_text(&answered, T));
+    // All of it with no gesture about code by either person: the switches
+    // stand as the share left them, and in every `code` event of the room
+    // both levels are on and no guest was allowed a copy.
+    let now = h.get("/v1/state").json()["code"].clone();
+    assert_eq!((&now["want"], &now["grant"]), (&as_shared["want"], &as_shared["grant"]), "{now}");
+    let relations: Vec<&Value> = now["guests"].as_array().unwrap().iter().map(|g| &g["relation"]).collect();
+    assert_eq!(relations, [&json!("same")], "{now}");
+    let feed = h.get("/v1/feed?after=0&wait=1").json();
+    let codes: Vec<&Value> = feed["events"].as_array().unwrap().iter().filter(|e| e["t"] == "code").collect();
+    assert!(!codes.is_empty(), "no code event told of the guest: {feed}");
+    for e in codes {
+        assert_eq!(e["want"], as_shared["want"], "a switch was used: {e}");
+        assert!(e["guests"].as_array().unwrap().iter().all(|g| g["relation"] != "copy"), "a copy was allowed: {e}");
+    }
 
     // 5. The ref is in the guest's clone; nothing else of it moved.
     assert_eq!(repos.git(&repos.guest, &["rev-parse", &host_ref]), host_head, "{host_ref} in the guest's clone");
@@ -489,8 +501,7 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
 /// worktree of its clone (outside the main checkout) joins; its daemon opens
 /// the repository `$.session.repo()` names (`repo: ok`), and `/coroh
 /// worktree` makes coroh's worktree from the linked worktree's own HEAD,
-/// not the main checkout's. The host shares no code: the move needs only the
-/// join.
+/// not the main checkout's. The move needs only the join.
 #[test]
 fn a_guest_in_a_linked_worktree_moves_from_that_worktrees_head() {
     let Some(bin) = claude::require() else { return };

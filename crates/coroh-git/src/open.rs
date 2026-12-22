@@ -327,6 +327,19 @@ fn open_exact(root: &Path, scope: Scope) -> Result<(gix::Repository, PathBuf), U
     Ok((repo, root))
 }
 
+/// Open `repo_root` for [`Repo::cut_history`] only, where [`open`] refused
+/// it as shallow or partial (`work_tree` as there): the same exact folder,
+/// no upward search, no environment overrides. Everything that needs whole
+/// history still refuses it.
+pub fn open_cut(repo_root: &Path, work_tree: Option<&Path>) -> Result<Repo, Unavailable> {
+    let (repo, root) = open_exact(repo_root, Scope::User)?;
+    let linked = work_tree
+        .and_then(|w| std::fs::canonicalize(w).ok())
+        .filter(|w| *w != root)
+        .and_then(|w| linked_worktree(&repo, &w));
+    open_checkout(linked.map_or(root, |(_, dir)| dir).as_path(), Scope::User)
+}
+
 /// Open exactly the working copy at `root` (a main checkout or a linked
 /// worktree, using that checkout's own index and HEAD) for local work that
 /// needs no history guarantee: a shallow or partial clone is fine here.

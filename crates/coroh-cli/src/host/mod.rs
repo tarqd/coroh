@@ -118,7 +118,7 @@ pub(crate) use forward::{Family, FwdLimits, FwdNotify, FwdShared, connect_to, lo
 use net::{GuestQueue, GuestSlot, accept_loop, close_slot};
 pub(crate) use push::{PushAnswer, PushBody, PushFail, PushLimits, PushServer, PushTake};
 use push::{OfferWatch, let_push_in, push_accept_loop};
-pub(crate) use sync::{Answer, Body, BodyWriter, SYNC_MIN_RATE, SyncAnswer, SyncServer};
+pub(crate) use sync::{Answer, Body, BodyWriter, SYNC_MIN_RATE, SyncAnswer, SyncServer, TakenBack};
 use sync::{SyncLimits, SyncRate, let_sync_in, sync_accept_loop};
 
 /// Per-guest outbound queue (frames). A guest that falls this far behind on
@@ -176,11 +176,10 @@ pub(crate) enum LoopIn {
         rows: Vec<RowDraft>,
         reply: oneshot::Sender<Result<RowsOutcome, RowsError>>,
     },
-    /// Merge the given fields into the room's session state, apply it
-    /// ([`RoomInput::HostSession`]) and answer with the result.
+    /// Set the room's session status ([`RoomInput::HostSession`]) and
+    /// answer with the result.
     Session {
-        status: Option<SessionStatus>,
-        tool_results: Option<bool>,
+        status: SessionStatus,
         reply: oneshot::Sender<SessionInfo>,
     },
     /// A SYNC stream a guest opened (kind byte read, nothing else): let it
@@ -206,6 +205,14 @@ pub(crate) struct RoomSnapshot {
     pub row_seq: Seq,
     pub last_row: Option<([u8; 16], u16)>,
     pub session: SessionInfo,
+    /// Whether every guest needs the host's admit (code can be shared).
+    pub admits_every_guest: bool,
+    /// What the room shares and takes, for tests that hold the mirror
+    /// against it.
+    #[cfg(test)]
+    pub code_grant: coroh_proto::CodeGrant,
+    #[cfg(test)]
+    pub accepts_offers: bool,
 }
 
 /// Everything a hosted room needs, already resolved (identity, saved room,
@@ -614,6 +621,11 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
                 row_seq: room.row_seq(),
                 last_row: room.last_row(),
                 session: room.session(),
+                admits_every_guest: room.admits_every_guest(),
+                #[cfg(test)]
+                code_grant: room.code_grant(),
+                #[cfg(test)]
+                accepts_offers: room.accepts_offers(),
             });
             return;
         }
@@ -623,15 +635,8 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
             let _ = reply.send(result);
             return;
         }
-        LoopIn::Session { status, tool_results, reply } => {
-            let mut info = room.session();
-            if let Some(s) = status {
-                info.status = s;
-            }
-            if let Some(t) = tool_results {
-                info.tool_results = t;
-            }
-            apply(room, RoomInput::HostSession(info), ctx);
+        LoopIn::Session { status, reply } => {
+            apply(room, RoomInput::HostSession(SessionInfo { status }), ctx);
             let _ = reply.send(room.session());
             return;
         }

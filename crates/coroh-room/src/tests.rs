@@ -1380,9 +1380,7 @@ fn history(fx: &[Effect], p: EndpointId) -> Vec<(Vec<Row>, bool)> {
         .collect()
 }
 
-fn session(tool_results: bool) -> SessionInfo {
-    SessionInfo { status: coroh_proto::SessionStatus::Idle, tool_results }
-}
+const BUSY: SessionInfo = SessionInfo { status: coroh_proto::SessionStatus::Busy };
 
 #[test]
 fn row_seq_starts_at_one_and_duplicates_are_dropped() {
@@ -1444,7 +1442,7 @@ fn coclaude_join_sends_session_then_backlog_in_order() {
     for i in 1..=600 {
         push(&mut r, reply(i, "line"));
     }
-    r.handle(RoomInput::HostSession(SessionInfo { status: coroh_proto::SessionStatus::Busy, tool_results: false }), 10);
+    r.handle(RoomInput::HostSession(BUSY), 10);
     let a = pid(1);
     let fx = join(&mut r, a, "alice");
     assert_eq!(fx.len(), 7, "{fx:?}");
@@ -1456,7 +1454,7 @@ fn coclaude_join_sends_session_then_backlog_in_order() {
         fx[4],
         Effect::SendTo(
             Target::Peer(a),
-            HostMsg::Session(SessionInfo { status: coroh_proto::SessionStatus::Busy, tool_results: false })
+            HostMsg::Session(BUSY)
         )
     );
     let h = history(&fx, a);
@@ -1516,7 +1514,7 @@ fn chat_rooms_refuse_rows_and_session() {
     assert_eq!(r.host_rows(vec![reply(1, "x")]), (Err(RowsError::NotCoClaude), vec![]));
     assert!(r.handle(RoomInput::HostRows(vec![reply(1, "x")]), 10).is_empty());
     // Session: a host Notice.
-    let fx = r.handle(RoomInput::HostSession(session(true)), 10);
+    let fx = r.handle(RoomInput::HostSession(BUSY), 10);
     assert_eq!(fx.len(), 1, "{fx:?}");
     assert!(notices(&fx, Target::Host)[0].contains("doesn't share a Claude session"));
     assert_eq!(r.row_seq(), 0);
@@ -1542,7 +1540,7 @@ fn oversize_and_unclean_rows_are_refused() {
     for (d, want) in bad.into_iter().zip(want) {
         let (out, fx) = batch(&mut r, vec![d.clone()]);
         assert!(fx.is_empty(), "{d:?}: no effect, no Notice: {fx:?}");
-        assert_eq!(out.refused, vec![(0, RowRefusal::Check(want))], "{d:?}");
+        assert_eq!(out.refused, vec![(0, want)], "{d:?}");
         assert_eq!((out.accepted, out.duplicates), (0, 0));
         // Through RoomInput too: nothing at all.
         assert!(push(&mut r, d).is_empty());
@@ -1553,30 +1551,13 @@ fn oversize_and_unclean_rows_are_refused() {
 }
 
 #[test]
-fn tool_results_only_while_shared_and_never_backfilled() {
+fn session_changes_are_broadcast_once() {
     let mut r = coclaude();
     join(&mut r, pid(1), "alice");
-    let result = |n| draft(n, RowKind::ToolResult { name: "Bash".into(), is_error: false }, "ok\n");
-    let (out, fx) = batch(&mut r, vec![result(1)]);
-    assert!(fx.is_empty(), "{fx:?}");
-    assert_eq!(out.refused, vec![(0, RowRefusal::ToolResultsOff)]);
-    assert_eq!(r.row_seq(), 0);
-    // Tool calls themselves are fine while results are off.
-    assert_eq!(rows_of(&push(&mut r, draft(2, RowKind::Tool { name: "Bash".into() }, "ls"))).len(), 1);
-
-    let fx = r.handle(RoomInput::HostSession(session(true)), 20);
-    assert_eq!(fx[0], Effect::Broadcast(HostMsg::Session(session(true))));
-    assert_eq!(chats(&fx).iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["tool results are now shared"]);
-    assert!(rows_of(&fx).is_empty(), "no backfill: {fx:?}");
-    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Rows(_) | HostMsg::RowHistory { .. }))));
+    let fx = r.handle(RoomInput::HostSession(BUSY), 20);
+    assert_eq!(fx, vec![Effect::Broadcast(HostMsg::Session(BUSY))]);
     // Unchanged session: nothing.
-    assert!(r.handle(RoomInput::HostSession(session(true)), 21).is_empty());
-    // Now the refused result goes through, as a new row.
-    assert_eq!(rows_of(&push(&mut r, result(1)))[0].seq, 2);
-    // Off again: no System line, results refused again.
-    let fx = r.handle(RoomInput::HostSession(session(false)), 22);
-    assert_eq!(fx, vec![Effect::Broadcast(HostMsg::Session(session(false)))]);
-    assert!(rows_of(&push(&mut r, result(3))).is_empty());
+    assert!(r.handle(RoomInput::HostSession(BUSY), 21).is_empty());
 }
 
 #[test]
@@ -1688,7 +1669,7 @@ fn guests_not_yet_in_get_no_rows() {
     assert!(matches!(fx[0], Effect::Broadcast(HostMsg::Rows(_))));
     // Broadcast reaches joined members only, and neither is one.
     assert!(r.members().iter().all(|m| m.peer != waiting && m.peer != pid(2)));
-    let fx = r.handle(RoomInput::HostSession(session(true)), 10);
+    let fx = r.handle(RoomInput::HostSession(BUSY), 10);
     assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Peer(_), _))), "{fx:?}");
     // Once admitted, the backlog arrives.
     let fx = host(&mut r, &format!("/admit {code}"));
@@ -1701,18 +1682,16 @@ fn guests_not_yet_in_get_no_rows() {
 /// every bound, with the widest characters.
 #[test]
 fn worst_case_row_history_frame() {
-    use coroh_proto::{MAX_FRAME, ROW_TEXT_MAX, TOOL_NAME_MAX, TOOL_RESULT_MAX, TOOL_SUMMARY_MAX, codec};
+    use coroh_proto::{MAX_FRAME, ROW_TEXT_MAX, TOOL_NAME_MAX, TOOL_SUMMARY_MAX, codec};
     let wide = '\u{10FFFF}';
     let w = |n: usize| wide.to_string().repeat(n);
     let mut biggest = 0;
-    let scenarios: [&dyn Fn(u32) -> RowDraft; 3] = [
+    let scenarios: [&dyn Fn(u32) -> RowDraft; 2] = [
         &|i| reply(i, &w(ROW_TEXT_MAX / 4)),
         &|i| draft(i, RowKind::Tool { name: w(TOOL_NAME_MAX) }, &w(TOOL_SUMMARY_MAX)),
-        &|i| draft(i, RowKind::ToolResult { name: w(TOOL_NAME_MAX), is_error: true }, &w(TOOL_RESULT_MAX / 4)),
     ];
     for make in scenarios {
         let mut r = coclaude();
-        r.handle(RoomInput::HostSession(session(true)), 1);
         for i in 0..ROW_BACKLOG as u32 {
             let mut d = make(i);
             d.ts_ms = u64::MAX;
@@ -1760,7 +1739,6 @@ fn a_refused_row_is_skipped_and_its_neighbours_accepted() {
     let drafts = vec![
         reply(1, "one"),
         reply(2, "tab\there"),
-        draft(3, RowKind::ToolResult { name: "Bash".into(), is_error: false }, "out"),
         reply(4, "four"),
         draft(5, RowKind::Tool { name: "".into() }, "x"),
     ];
@@ -1768,9 +1746,8 @@ fn a_refused_row_is_skipped_and_its_neighbours_accepted() {
     assert_eq!(
         out.refused,
         vec![
-            (1, RowRefusal::Check(coroh_proto::RowError::NotClean)),
-            (2, RowRefusal::ToolResultsOff),
-            (4, RowRefusal::Check(coroh_proto::RowError::BadName)),
+            (1, coroh_proto::RowError::NotClean),
+            (3, coroh_proto::RowError::BadName),
         ]
     );
     assert_eq!((out.accepted, out.duplicates, out.row_seq, out.last_row), (2, 0, 2, Some((key(4), 0))));
@@ -1879,14 +1856,13 @@ fn shared_room() -> Room {
 
 const COMMITS: CodeGrant = CodeGrant { commits: true, uncommitted: false };
 const UNCOMMITTED: CodeGrant = CodeGrant { commits: false, uncommitted: true };
-const HEAD: [u8; 20] = [0xc0; 20];
 
 fn grant(r: &mut Room, g: CodeGrant) -> (Result<(), HostActionError>, Vec<Effect>) {
     r.host_action(HostAction::CodeGrant(g), 10)
 }
 
-fn code_msg(g: CodeGrant, head: Option<[u8; 20]>, branch: &str) -> HostMsg {
-    HostMsg::Code { grant: g, head, branch: branch.into() }
+fn code_msg(g: CodeGrant, rev: u32) -> HostMsg {
+    HostMsg::Code { grant: g, rev }
 }
 
 /// `Code` frames sent to `p` (directly or by broadcast), in order.
@@ -1919,17 +1895,11 @@ fn reconnect(r: &mut Room, p: EndpointId, now: TimestampMs) -> Vec<Effect> {
 fn grant_on_off_and_each_level_alone() {
     let mut r = shared_room();
     assert_eq!(r.code_grant(), CodeGrant::NONE);
-    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
-    for (g, head, branch) in [
-        (COMMITS, Some(HEAD), "main"),
-        (CodeGrant::ALL, Some(HEAD), "main"),
-        // Uncommitted alone: head and branch are blank.
-        (UNCOMMITTED, None, ""),
-        (CodeGrant::NONE, None, ""),
-    ] {
+    r.handle(RoomInput::HeadMoved, 1);
+    for g in [COMMITS, CodeGrant::ALL, UNCOMMITTED, CodeGrant::NONE] {
         let (res, fx) = grant(&mut r, g);
         assert_eq!(res, Ok(()));
-        assert_eq!(fx, vec![Effect::Broadcast(code_msg(g, head, branch))], "{g:?}");
+        assert_eq!(fx, vec![Effect::Broadcast(code_msg(g, 1))], "{g:?}");
         assert_eq!(r.code_grant(), g);
         // Setting the same grant again changes nothing and says nothing.
         assert_eq!(grant(&mut r, g), (Ok(()), vec![]));
@@ -1937,40 +1907,25 @@ fn grant_on_off_and_each_level_alone() {
 }
 
 #[test]
-fn head_changes_are_broadcast_only_while_commits_are_shared() {
+fn head_moves_are_broadcast_only_while_commits_are_shared() {
     let mut r = shared_room();
-    // Nothing shared: stored, not announced.
-    assert!(r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1).is_empty());
+    // Nothing shared: counted, not announced.
+    assert!(r.handle(RoomInput::HeadMoved, 1).is_empty());
     assert_eq!(grant(&mut r, UNCOMMITTED).0, Ok(()));
-    assert!(r.handle(RoomInput::HostHead { head: Some([1; 20]), branch: "dev".into() }, 2).is_empty());
+    assert!(r.handle(RoomInput::HeadMoved, 2).is_empty());
     let (_, fx) = grant(&mut r, CodeGrant::ALL);
-    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, Some([1; 20]), "dev"))]);
-    // Commits on: a new HEAD or branch goes out; the same one doesn't.
-    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "dev".into() }, 3);
-    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, Some(HEAD), "dev"))]);
-    assert!(r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "dev".into() }, 4).is_empty());
-    let fx = r.handle(RoomInput::HostHead { head: None, branch: String::new() }, 5);
-    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, None, ""))]);
-}
-
-#[test]
-fn the_branch_is_cleaned_and_cut() {
-    let mut r = shared_room();
-    assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
-    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "  a\u{1b}[2J\u{202E}b\nc ".into() }, 1);
-    let Effect::Broadcast(HostMsg::Code { branch, .. }) = &fx[0] else { panic!("{fx:?}") };
-    assert_eq!(branch, "a [2Jb c");
-    let long = "é".repeat(coroh_proto::sync::BRANCH_MAX);
-    let fx = r.handle(RoomInput::HostHead { head: Some(HEAD), branch: long }, 2);
-    let Effect::Broadcast(HostMsg::Code { grant, head, branch }) = &fx[0] else { panic!("{fx:?}") };
-    assert_eq!(branch.len(), coroh_proto::sync::BRANCH_MAX);
-    assert_eq!(coroh_proto::sync::check_code(*grant, head.as_ref(), branch), Ok(()));
+    assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, 2))]);
+    // Commits on: each move goes out with the next count.
+    for rev in 3..6 {
+        let fx = r.handle(RoomInput::HeadMoved, 3);
+        assert_eq!(fx, vec![Effect::Broadcast(code_msg(CodeGrant::ALL, rev))]);
+    }
 }
 
 #[test]
 fn a_joiner_gets_code_right_after_session_only_while_shared() {
     let mut r = shared_room();
-    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     // Nothing shared: no Code at all.
     let fx = ask_and_admit(&mut r, a, "alice", 2);
@@ -1999,7 +1954,7 @@ fn a_joiner_gets_code_right_after_session_only_while_shared() {
         })
         .collect();
     assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Session", "Code", "RowHistory"]);
-    assert_eq!(*to_b[4], code_msg(COMMITS, Some(HEAD), "main"));
+    assert_eq!(*to_b[4], code_msg(COMMITS, 1));
     // Only bob was sent it; alice already heard the broadcast.
     assert!(codes_to(&fx, a).is_empty());
 }
@@ -2035,7 +1990,7 @@ fn a_join_code_set_later_turns_code_sharing_off() {
     let mut r = shared_room();
     assert_eq!(grant(&mut r, CodeGrant::ALL).0, Ok(()));
     let fx = r.handle(RoomInput::SetJoinCode(code()), 5);
-    assert!(fx.contains(&Effect::Broadcast(code_msg(CodeGrant::NONE, None, ""))), "{fx:?}");
+    assert!(fx.contains(&Effect::Broadcast(code_msg(CodeGrant::NONE, 0))), "{fx:?}");
     assert_eq!(r.code_grant(), CodeGrant::NONE);
     assert_eq!(grant(&mut r, COMMITS).0, Err(HostActionError::OpenRoom));
 }
@@ -2071,7 +2026,7 @@ fn unlocking_never_lets_a_new_identity_reach_code() {
             .unwrap();
         let (res, fx) = r.host_action(HostAction::Admit { code: pair }, 11);
         assert_eq!(res, Ok(()));
-        assert_eq!(codes_to(&fx, n), vec![code_msg(CodeGrant::ALL, None, "")]);
+        assert_eq!(codes_to(&fx, n), vec![code_msg(CodeGrant::ALL, 0)]);
         assert_eq!(r.guest_identity(n), Some(id(n)));
     }
 }
@@ -2080,7 +2035,7 @@ fn unlocking_never_lets_a_new_identity_reach_code() {
 fn an_admitted_identity_comes_back_to_code_without_the_host_unless_locked() {
     let mut r = shared_room();
     assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
-    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     ask_and_admit(&mut r, a, "alice", 2);
 
@@ -2090,7 +2045,7 @@ fn an_admitted_identity_comes_back_to_code_without_the_host_unless_locked() {
     let session = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Session(_)) if *p == a));
     let code = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Code { .. }) if *p == a));
     assert_eq!(code, session.map(|s| s + 1), "{fx:?}");
-    assert_eq!(codes_to(&fx, a), vec![code_msg(COMMITS, Some(HEAD), "main")]);
+    assert_eq!(codes_to(&fx, a), vec![code_msg(COMMITS, 1)]);
 
     // Locked: the guest already in stays and keeps the grant, but a
     // reconnect is refused.
@@ -2287,7 +2242,7 @@ fn a_join_code_set_later_empties_the_port_list() {
 #[test]
 fn a_joiner_gets_ports_after_code_only_while_shared() {
     let mut r = shared_room();
-    r.handle(RoomInput::HostHead { head: Some(HEAD), branch: "main".into() }, 1);
+    r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     // Nothing shared: no Ports frame at all, not even an empty one.
     let fx = ask_and_admit(&mut r, a, "alice", 2);

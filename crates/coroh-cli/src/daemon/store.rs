@@ -246,7 +246,7 @@ fn excerpt(text: &str, at: usize, len: usize) -> (String, bool, bool) {
 
 fn tool_name(k: &RowKind) -> Option<&str> {
     match k {
-        RowKind::Tool { name } | RowKind::ToolResult { name, .. } => Some(name),
+        RowKind::Tool { name } => Some(name),
         RowKind::Prompt | RowKind::Reply => None,
     }
 }
@@ -256,7 +256,6 @@ fn kind_str(k: &RowKind) -> &'static str {
         RowKind::Prompt => "prompt",
         RowKind::Reply => "reply",
         RowKind::Tool { .. } => "tool",
-        RowKind::ToolResult { .. } => "tool_result",
     }
 }
 
@@ -267,7 +266,7 @@ pub(crate) fn uuid_text(id: &[u8; 16]) -> String {
 }
 
 /// A row as every route and the `row` feed event give it: `{seq, ts, id,
-/// idx, kind, name?, is_error?, text, truncated}`.
+/// idx, kind, name?, text, truncated}`.
 pub(crate) fn row_json(r: &Row) -> Value {
     let mut v = json!({
         "seq": r.seq,
@@ -278,13 +277,8 @@ pub(crate) fn row_json(r: &Row) -> Value {
         "text": r.text,
         "truncated": r.truncated,
     });
-    match &r.kind {
-        RowKind::Tool { name } => v["name"] = json!(name),
-        RowKind::ToolResult { name, is_error } => {
-            v["name"] = json!(name);
-            v["is_error"] = json!(is_error);
-        }
-        RowKind::Prompt | RowKind::Reply => {}
+    if let Some(name) = tool_name(&r.kind) {
+        v["name"] = json!(name);
     }
     v
 }
@@ -531,7 +525,7 @@ mod tests {
         s.push(reply(1, "the NEEDLE is here"));
         s.push(row(2, RowKind::Tool { name: "NeedleTool".into() }, "ls -la"));
         s.push(reply(3, "nothing to see"));
-        s.push(row(4, RowKind::ToolResult { name: "Bash".into(), is_error: true }, "needle in output"));
+        s.push(row(4, RowKind::Tool { name: "Bash".into() }, "grep needle"));
         let long = format!("{}needle{}", "a".repeat(5000), "z".repeat(5000));
         s.push(reply(5, &long));
 
@@ -573,16 +567,15 @@ mod tests {
 
     #[test]
     fn row_json_shapes() {
-        let v = row_json(&row(7, RowKind::ToolResult { name: "Bash".into(), is_error: true }, "out"));
+        let v = row_json(&row(7, RowKind::Tool { name: "Bash".into() }, "ls"));
         assert_eq!(
             v,
             json!({ "seq": 7, "ts": 70, "id": "07070707-0707-0707-0707-070707070707", "idx": 0,
-                    "kind": "tool_result", "name": "Bash", "is_error": true, "text": "out", "truncated": false })
+                    "kind": "tool", "name": "Bash", "text": "ls", "truncated": false })
         );
         let v = row_json(&reply(1, "hi"));
-        assert!(v.get("name").is_none() && v.get("is_error").is_none(), "{v}");
+        assert!(v.get("name").is_none(), "{v}");
         assert_eq!(v["kind"], "reply");
-        assert_eq!(row_json(&row(2, RowKind::Tool { name: "Read".into() }, "a.rs"))["name"], "Read");
     }
 
     #[test]

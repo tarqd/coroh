@@ -8,8 +8,7 @@
 //! bounds ([`RowGate`]: per-row checks, seqs that only go up, a bounded
 //! backlog, nothing after its last chunk, no rows in a chat room; a bad
 //! frame ends the connection with [`FailKind::BadRows`]), and every code
-//! grant against its bounds (`coroh_proto::sync::check_code`, `CoClaude`
-//! rooms only; else [`FailKind::BadCode`]), and every port list
+//! grant (`CoClaude` rooms only; else [`FailKind::BadCode`]), and every port list
 //! ([`ports_from_frame`]: a list breaking its bounds, or one in a chat
 //! room, is taken as empty and logged; it never ends the connection), and
 //! every offer frame (`Offers`, `OfferState`: only in a `CoClaude` room;
@@ -104,9 +103,10 @@ pub(crate) enum GuestEvent {
         done: bool,
     },
     Session(SessionInfo),
-    /// What the host shares of its code (already checked against the
-    /// protocol's bounds).
-    Code { grant: CodeGrant, head: Option<Oid>, branch: String },
+    /// What the host shares of its code. Sent again when the commit it is
+    /// on moves; which commit that is comes only in the answer to
+    /// [`coroh_proto::SyncReq::Info`].
+    Code { grant: CodeGrant },
     /// The ports the host offers now ([`ports_from_frame`]: sorted, at
     /// most `PORTS_MAX`, no 0; empty for a list that broke a bound).
     Ports(Vec<u16>),
@@ -413,10 +413,12 @@ impl Session {
                             Ok(()) => self.emit(GuestEvent::RowHistory { rows, done }).await,
                             Err(e) => break Some(Failure::new(FailKind::BadRows, format!("the host sent bad rows: {e}"))),
                         },
-                        HostMsg::Code { grant, head, branch } => match check_code_frame(kind, grant, head.as_ref(), &branch) {
-                            Ok(()) => self.emit(GuestEvent::Code { grant, head, branch }).await,
-                            Err(e) => break Some(Failure::new(FailKind::BadCode, format!("the host sent a bad code grant: {e}"))),
-                        },
+                        HostMsg::Code { grant, rev: _ } if kind == RoomKind::CoClaude => {
+                            self.emit(GuestEvent::Code { grant }).await
+                        }
+                        HostMsg::Code { .. } => {
+                            break Some(Failure::new(FailKind::BadCode, "the host sent a code grant in a chat room"));
+                        }
                         HostMsg::Ports { ports } => self.emit(GuestEvent::Ports(ports_from_frame(kind, ports))).await,
                         // Offer frames: only in a room that shares a
                         // session. The list is the host's own; a host that
@@ -538,15 +540,6 @@ pub(crate) fn ports_from_frame(kind: RoomKind, ports: Vec<u16>) -> Vec<u16> {
             Vec::new()
         }
     }
-}
-
-/// A `Code` frame: only in a `CoClaude` room, and within the protocol's
-/// bounds.
-fn check_code_frame(kind: RoomKind, grant: CodeGrant, head: Option<&Oid>, branch: &str) -> Result<(), String> {
-    if kind != RoomKind::CoClaude {
-        return Err("code grant in a chat room".into());
-    }
-    coroh_proto::sync::check_code(grant, head, branch).map_err(|e| e.to_string())
 }
 
 /// The row frames of one joined connection, checked against the protocol's
@@ -1083,16 +1076,5 @@ mod tests {
         // Signed for another room: flagged.
         let mut other = EntryChecker { room: EndpointId([9; 32]), last: HashMap::new() };
         assert!(!other.check(&first));
-    }
-
-    #[test]
-    fn code_frames_are_checked() {
-        let commits = CodeGrant { commits: true, uncommitted: false };
-        assert_eq!(check_code_frame(RoomKind::CoClaude, commits, Some(&[1; 20]), "main"), Ok(()));
-        assert_eq!(check_code_frame(RoomKind::CoClaude, CodeGrant::NONE, None, ""), Ok(()));
-        assert!(check_code_frame(RoomKind::Chat, commits, None, "").is_err(), "no code in a chat room");
-        let uncommitted = CodeGrant { commits: false, uncommitted: true };
-        assert!(check_code_frame(RoomKind::CoClaude, uncommitted, Some(&[1; 20]), "").is_err());
-        assert!(check_code_frame(RoomKind::CoClaude, commits, None, "a\u{1b}b").is_err());
     }
 }

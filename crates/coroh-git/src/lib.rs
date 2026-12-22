@@ -69,7 +69,7 @@ pub use gix::bstr::{BStr, BString};
 pub use info::Info;
 pub use ingest::{FetchedRefs, IngestError, IngestLimits, Quarantined, Rejection};
 pub use ledger::{Role, Sweep, sweep_root};
-pub use open::{Checkout, Refusal, Repo, Unavailable, open};
+pub use open::{Checkout, Refusal, Repo, Unavailable, open, open_cut};
 pub use pack::PackBuild;
 pub use refs::{PeerId, RoomId};
 pub use snapshot::{LeftOut, LeftOutReason, Snapshot};

@@ -80,6 +80,8 @@ const SENTENCES: [string, string][] = [
   ['rejoin', 'the host let this join in without asking its person; leave, join again and run /coroh clone; nothing was made'],
   ['wrong_state', NOT_JOINED],
   ['not_granted', 'the host is not sharing its commits; nothing was made'],
+  ['not_same', 'the host has not allowed a full copy; nothing was made'],
+  ['copy_denied', 'the host said no to a full copy; asking again within three minutes does not reach them; nothing was made'],
   ['fetch_running', 'a fetch from the host is running; run /coroh clone again when it has finished; nothing was made'],
   ['same_repo', "this session's folder already shares history with the host's, so its commits can be fetched into it; nothing was made"],
   ['clone_place', "coroh's data folder is inside a git repository or is not a plain folder; nothing was made"],
@@ -95,7 +97,7 @@ const SENTENCES: [string, string][] = [
   ['tree_too_big', "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders); nothing was made"],
   ['odd_names', "the host's code has files whose names imitate files Claude Code loads by itself; nothing was made"],
   ['collision', "the host's code has file names this file system cannot tell apart; nothing was made"],
-  ['revoked', 'the host turned code sharing off during the copy; nothing was made'],
+  ['revoked', 'the host stopped the copy; nothing was made'],
   ['timeout', 'the link to the host was too slow, or the copy took too long; nothing was made'],
   ['connection', 'the connection to the host failed during the copy; nothing was made'],
   ['bad_answer', "the host sent an answer outside the protocol's bounds; nothing was made"],
@@ -114,13 +116,13 @@ const SENTENCES: [string, string][] = [
  * daemon's CloneFailure codes.
  */
 const DAEMON_CODES = [
-  'join_key', 'rejoin', 'wrong_state', 'not_granted', 'fetch_running', 'same_repo', 'clone_place', 'exists',
+  'join_key', 'rejoin', 'wrong_state', 'not_granted', 'not_same', 'copy_denied', 'fetch_running', 'same_repo', 'clone_place', 'exists',
   'clone_busy', 'room_limit', 'busy', 'unavailable', 'too_big', 'tree_too_big', 'odd_names', 'collision',
   'revoked', 'timeout', 'connection', 'bad_answer', 'bad_pack', 'low_disk', 'cancelled', 'ended', 'local',
 ]
 
 const STATE = {
-  base: { role: 'guest', me: ME, cursor: 0, members: [], requests: [], exposure: [], session: { status: 'idle', tool_results: false }, chat_seq: 0, row_first: 0, row_seq: 0, last_row: null },
+  base: { role: 'guest', me: ME, cursor: 0, members: [], requests: [], exposure: [], session: { status: 'idle' }, chat_seq: 0, row_first: 0, row_seq: 0, last_row: null },
   connecting(): any {
     return { ...this.base, state: 'connecting', host: null, join: null, ended: null }
   },
@@ -467,6 +469,20 @@ test('the first /coroh clone only asks (a dry run); the second makes the copy an
   expect(await w.run('clone')).toBe(exists(PATH))
 })
 
+test('a host who has not allowed a copy is asked: the answer says it is waiting; the next run waits for it again', async ($, on) => {
+  const w = world($, on)
+  await joined($, w)
+  w.wait = () => ({ status: 200, body: { clone: job('running', { phase: 'asking_host' }) } })
+  const [, second] = await twoSteps(w)
+  expect(second).toBe(
+    'waiting for the host to allow a copy: their coroh pane shows that you asked. The copy starts by itself if they allow it within two minutes; ' +
+      '/coroh clone cancel stops asking. Nothing was made yet.',
+  )
+  w.dry = () => ({ status: 200, body: { running: true, path: PATH } })
+  w.wait = () => ({ status: 200, body: { clone: job('failed', { error: { code: 'not_same', message: DAEMON_MSG } }) } })
+  expect(await w.run('clone')).toBe('the host has not allowed a full copy; nothing was made')
+})
+
 test('a copy still running after the 15 s wait answers that it started; a later /coroh clone waits for it again', async ($, on) => {
   const w = world($, on)
   await joined($, w)
@@ -632,7 +648,7 @@ test('no data folder: CLONE_NO_DATA, and no clone route is called', async ($, on
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const KEPT_ROOM = {
-  shape: 'room-6',
+  shape: 'room-9',
   value: {
     role: 'guest',
     state: 'joined',
@@ -640,7 +656,7 @@ const KEPT_ROOM = {
     locked: false,
     members: [],
     requests: [],
-    session: { status: 'idle', tool_results: false },
+    session: { status: 'idle' },
     exposure: [],
     bin: BIN,
     told: { join: true, end: false },

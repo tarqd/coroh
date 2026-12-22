@@ -604,7 +604,7 @@ async fn open_sync_carries_a_request_and_maps_reset_codes() {
         // The send side learns it too (the host stopped it).
         let mut late = Err(SyncError::Closed);
         for _ in 0..50 {
-            late = call.request(&coroh_proto::SyncReq::Info).await;
+            late = call.request(&coroh_proto::SyncReq::Info { ids: vec![] }).await;
             if late.is_err() {
                 break;
             }
