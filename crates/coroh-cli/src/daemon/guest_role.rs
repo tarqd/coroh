@@ -17,7 +17,8 @@
 //! - a failure is reported with a fixed sentence
 //!   ([`crate::guest::FailKind::detail`]),
 //!   never the error text (which can carry what the host wrote);
-//! - rows are kept in memory only and nothing in them is run or followed;
+//! - rows are kept in memory (and, when an answer is cut, in its file until
+//!   the room ends: [`super::spill`]) and nothing in them is run or followed;
 //!   this guest's own come back from the room the same way (`POST /v1/rows`
 //!   sends them and waits for the room's count of each frame, and keeps none);
 //! - the code grant (`HostMsg::Code`, checked by the connection) is kept
@@ -64,6 +65,7 @@ use super::fetch_guest::{self, Fetcher};
 use super::forward_guest::{GuestPorts, PortView, PortsConfig};
 use super::host_role::{HEAD_POLL, grant_json, member_json};
 use super::offer_guest::{self, GuestOffers, PushConfig};
+use super::spill::Spill;
 use super::store::{ChatStore, RowStore, activity_event, keep_rows, last_row_json, sessions_json, status_json};
 use super::watch::{Room, Sender, Watching, overlap_event, watches_event};
 use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
@@ -300,6 +302,8 @@ pub(crate) struct GuestCtl {
     pub watching: Arc<Watching>,
     /// What this session changed in the repository.
     pub changes: Arc<Changes>,
+    /// This daemon's files: they go with the room.
+    spill: Arc<Spill>,
 }
 
 impl GuestCtl {
@@ -419,6 +423,7 @@ impl GuestCtl {
             "ports": ports_json(&self.ports.view(), m.host_identity),
             "offer": self.offers.json(),
             "watches": self.watching.json(Room { me: m.me.unwrap_or(self.room), members: &m.members }),
+            "limit": self.fetch.limit.get().json(),
             "can_open_ports": self.join_key.is_some() && m.pressed,
             "code": {
                 "grant": grant_json(m.code.grant),
@@ -479,6 +484,7 @@ pub(crate) fn start(
     no_relay: bool,
     repo: GuestRepo,
     fetch: Fetcher,
+    spill: Arc<Spill>,
     (join_key, ports, push_cfg): (Option<String>, PortsConfig, PushConfig),
     on_end: impl FnOnce() + Send + 'static,
 ) -> GuestRole {
@@ -505,6 +511,7 @@ pub(crate) fn start(
         push_cfg,
         watching: Default::default(),
         changes: Arc::new(Changes::of(room)),
+        spill,
     };
     let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, me_id, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
@@ -567,6 +574,8 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<&'static str
     offer_guest::end_room(ctl);
     ctl.watching.end();
     ctl.changes.end();
+    ctl.spill.clear();
+    ctl.fetch.limit.reset();
     feed.push(event("ended", json!({ "reason": reason })));
     true
 }

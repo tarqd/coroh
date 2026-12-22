@@ -38,7 +38,7 @@ takes it as one ref,
 `refs/coroh/<room16>/from/<guest16>/<n>`, in the host's repository; coroh
 merges and checks out nothing. Tested on one Mac, on loopback, in a
 terminal against the mock Messages API (§9, §13). Not run: the desktop
-app, Linux, a relay, packs at the real size limits.
+app, Linux, a relay, packs near the default size warnings.
 
 One shared view of everyone's session is built too, over protocol v13: the
 row log says who wrote each row, a turn ends with a row
@@ -261,7 +261,8 @@ for other people's identities), `coroh host`, `coroh join <ticket> [code]`,
 **The mod's command** (`/coroh`, never registered `immediate`; every
 answer display-only, a fixed sentence plus host-owned values): `share`,
 `join <ticket>`, `lock`, `unlock`, `kick <name>`,
-`forward [<port> | off [<port>]]`, `stop`, `trust`, `install`; `say` refuses
+`forward [<port> | off [<port>]]`, `limit [<size> | off | default]`, `stop`,
+`trust`, `install`; `say` refuses
 and points at the pane, and any other word is answered with the usage line.
 The code switches, the clones box and the offers are buttons in the pane or
 tools of an agent's. Chat, pairing codes, the
@@ -347,7 +348,7 @@ The full rules are the module doc of
   per identity, and
   the log keeps `LOG_CAP` entries (constants in coroh-room).
 
-## 7. Wire protocol v14 (built)
+## 7. Wire protocol v15 (built)
 
 [coroh-proto](crates/coroh-proto/src/lib.rs): postcard frames, length
 prefixed, on each guest's **control stream**: the first bidirectional QUIC
@@ -555,7 +556,8 @@ bump. A proto unit test pins both.
   minutes. If an open stream held the lease, a peer could keep an
   unattended room alive for as long as it liked.
 - **Offering work back (v11, `CoClaude` only).** Two guest frames are
-  appended, `Offer { n, tip, base, commits }` (variant 4) and
+  appended, `Offer { n, tip, base, commits, objects }` (variant 4; `objects`,
+  v15, is what its pack holds, 0 when not known) and
   `OfferWithdraw { n }` (5), and three host frames, `Offers { open }` (17),
   `OfferState { n, state }` (18) and `OfferList(entries)` (19, the host's
   own client only, never to a guest, like `JoinRequests`); variant 14,
@@ -578,20 +580,24 @@ bump. A proto unit test pins both.
   text: `STREAM_REFUSED` (2: not a joined guest, or not taking offers),
   `PUSH_NOT_ASKED` 23 (no take outstanding for this peer),
   `PUSH_BUSY` 24, `PUSH_BAD_REQUEST` 25 (head too big, undecodable, the
-  wrong `n`, objects over the cap), `PUSH_TIMEOUT` 26 (head late, idle,
+  wrong `n`), `PUSH_TIMEOUT` 26 (head late, idle,
   wall clock), `PUSH_REVOKED` 27 (offers closed, kicked, left, dropped,
   withdrawn, cancelled, room ended) and `PUSH_REJECTED` 28 (the pack failed
   a check or a bound, or the host failed locally: one code for all, so a
   guest learns nothing of the host's objects). The host decides before it
   reads a byte of the head: a joined guest, offers open, a take
   outstanding for that exact peer, the room's one push slot free.
-- **Offer limits** (`coroh_proto::offer`): 1000 commits an offer; a pack of
-  at most 256 MiB and 200,000 objects; 1 GiB of taken packs a room; 4 open
+- **Offer limits** (`coroh_proto::offer`): the host person's size warning
+  (§8 "Limits"), by default at 1000 commits, 256 MiB and 200,000 objects an offer and
+  1 GiB of taken packs a room (v15: the guest and the room refuse no offer
+  for its size); 4 open
   offers a guest identity, 16 a room, 32 taken kept a room; 3 take attempts
   an offer; one take at a time in a room; offers per identity at a burst of
   4, one more every 15 s (past it, dropped with no answer); 30 s for the
   PUSH stream to come after `Take`, 10 s for its head, 30 s idle, 10
-  minutes in all.
+  minutes in all while the warning is at its default. The guest is not told
+  the setting, so it waits for the verdict on a pack it sent whole until the
+  host gives one, the push is stopped or the connection ends.
 - **Signed chat:** each line is signed by its sender over
   `"coroh-msg-v2" ‖ room ‖ sender endpoint ‖ seq ‖ text`, with `seq` going up
   per endpoint. The room relays signatures untouched and refuses text the
@@ -621,10 +627,14 @@ bump. A proto unit test pins both.
   one of them is a commit with history in common with its HEAD, or when the
   host allows full clones (`same` says which). Anything else, and
   every other op from a guest that is neither, is `Refused(not_same)`; `Status` or `Diff` while the host's index has
-  unmerged entries is `Refused(unmerged)` ("try again later"). A `Fetch` answer is `Pack { tip, wip, objects }`
+  unmerged entries is `Refused(unmerged)` ("try again later"). A `Status` lists at most 2000 paths and says how many it
+  omitted. A `Diff` header is followed by its text, `text_len` raw bytes, at most
+  16 MiB (`DIFF_TEXT_HARD`, checked before a byte of it is read), and says how many
+  files and bytes were not sent. A `Fetch` answer is
+  `Pack { tip, wip, objects, left_out, left_out_more }` (what the snapshot does not carry, with sizes)
   followed by the raw pack until the stream finishes; a `wip` (snapshot)
   is sent only while both levels are on, and narrowing either resets the
-  stream, as unticking the box resets the stream of every guest outside the repository. A pack the host cannot finish after its header (byte cap, a
+  stream, as unticking the box resets the stream of every guest outside the repository. A pack the host cannot finish after its header (a
   failed read) is reset with `SYNC_ABORTED`.
 - v7 dropped the recipient from chat lines and signatures, and everything
   that served the terminal mirror and `@claude` delivery (snapshots, output,
@@ -642,7 +652,10 @@ bump. A proto unit test pins both.
   `Watch`, `Commits` and `Overlap` (guest 8 to 10; host 21 to 23), and `to`
   on a note. v14 drops the refusal reason `copy_denied`, which no host
   sent any more, and changes nothing else: guest frames 0 to 10, host frames 0
-  to 23.
+  to 23. v15 moves sizes to the receiver: a sender no longer refuses a pack or
+  an offer for its size (`too_big` is gone from `SyncRefusal`), `Pack`,
+  `Status`, `Diff`, `LeftOut` reasons, `Offer` and its list entry carry the
+  counts and sizes named above, and a diff's text follows its header.
 - Nothing on the wire changed after v8 in Phase 2: the mod, the guest tools
   and `framed` on `GET /v1/rows` are HTTP between a mod and its own daemon.
 
@@ -778,6 +791,106 @@ last event printed, exits 0 after `ended` or when its reader hangs up, and
 exits 1 on a refused token or a daemon gone for 10 s. `coroh host` no
 longer serves the raw NDJSON chat socket it had before.
 
+### Limits
+
+Three kinds. A **size warning** stops a transfer that its receiver's person
+may let through; a **context cap** shortens what a model is shown and puts the
+whole in a file; a **hard bound** protects a process, the disk or a room and
+has no switch. Nothing is dropped without a count.
+
+**The size warning** (`daemon/limit.rs`, `hooks/limit.ts`) is one setting a
+daemon, for the room: at its defaults, raised to a size, or off. It ends with
+the room. It holds for what this side takes in (fetch, clone, take) and for
+the new files in this side's own snapshot of uncommitted work; a sender never
+refuses for its receiver (v15).
+
+| Threshold | Default | Raised to `n` | Off |
+| --- | --- | --- | --- |
+| Bytes: a fetched or cloned pack 512 MiB, all of them in a room 1 GiB, an offer's pack 256 MiB, all taken in a room 1 GiB, a clone's files 2 GiB, a snapshot's new files 64 MiB | as named | the larger of it and `n` | none |
+| One new file in a snapshot | 8 MiB | the larger, 64 MiB at most | 64 MiB |
+| Counts: a pack's objects 2,000,000, an offer's commits 1000 and objects 200,000, a clone's files 200,000 and folders 200,000 | as named | none | none |
+| Wall clock of a transfer | 10 minutes | none | none |
+
+- **It is only raised.** A size under a default leaves that default (and
+  still takes the counts and the clock away), so the answer to `/coroh limit
+  100m`, the bare `limit` and the Room view name the defaults that stay and
+  say that counts and time no longer hold.
+- **Over one**, the transfer stops, or does not start where the size is known
+  before (objects and commits are; a pack's bytes only as they arrive).
+  Nothing is kept. The daemon answers `over_limit` with `what`, `size`,
+  `threshold` and what goes with them; the tool's answer is a fixed sentence
+  of the mod around those numbers (`hooks/sizes.ts`), which ends with how to
+  go on: `/coroh limit <size>`, `/coroh limit off` or `Allow bigger`, and
+  that a tool cannot change it. The pane says so too, and to press `Review` or
+  `Pull` again when the person's own press started it, not to ask Claude. One that ran out of the default's
+  ten minutes says the same (`wall_clock` in the error). Asked again after
+  the person allowed more, the same call works.
+- **A person's act only.** `POST /v1/limit` wants the share's `grant_key` or
+  the join's `join_key` for a size or `off`; `default` needs the token alone.
+  The mod sends the key from two places: `/coroh limit` typed by the person
+  (another origin gets the usual refusal; bare `limit` and `limit default` run
+  from any), and one row of the Room view, `Size warnings: ...` with `Allow
+  bigger` (off) or `Back to defaults`, one press each, with no dialog.
+  `limit.ts` is imported by those two alone, and no tool calls the route.
+- **Sizes are always said**: what a fetch, clone or take brought and how much
+  the room has kept, how far a running one is, how many objects an offer has,
+  and every file a snapshot left out, with its size and why. A list of offers
+  that is cut ends with `N older not listed`.
+
+**Context caps** (`daemon/spill.rs`). A frame for a model is cut as before,
+and the whole answer is a file, inside the same markers and escaped by the
+same builder, `<session>.spill/<kind>-<n>.txt` in the daemon's runtime folder
+(0700, files 0600). The daemon's own line after the closing marker says how
+much is shown, the size, the path and that it goes when the room ends. If it
+could not be written, that line says so instead. Every end of a role removes
+them, and a daemon's start sweeps what a killed one left.
+
+| Shown | Cut at | The rest |
+| --- | --- | --- |
+| `code_changes`, `code_diff`, and the fetch and take blocks | 60,000 characters; a line 2000, a path 300, a list 40 | file |
+| `session_read`, `session_search` | 60,000 characters; a row 2000, a turn's reply 20,000 | file |
+| `<coroh-updates>` | 12 items, 4 KiB | file, or still waiting if there is none |
+| `<coroh-topics>` | 2 KiB | file |
+
+**Hard, whatever the setting:**
+
+- The disk: 128 MiB stays free during every transfer and spill, and a clone
+  checks the room for its files first. With the warning off this is what
+  stops a transfer.
+- Time: 30 s idle, 16 KiB a second at least, 10 s for a head.
+- Parsing and memory: frame and request sizes, tree depth and entries, names
+  and paths; 8,000,000 objects in one pack, known from its header, before
+  room is made for them (`too_many_objects`, which says that `/coroh limit`
+  cannot change it); 5,000,000 files and folders a clone counts, 256 MiB of
+  their full paths and 4096 bytes for one path (`bad_pack`); 64 MiB for one file in a
+  snapshot (listed when left out), 8 MiB a side and 64 MiB in all that a diff
+  reads (listed when left out), 16 MiB of diff text sent, 2000 changed paths
+  in a list. The last two say how much was not sent.
+- Pages: 500 rows and 50 search results, with how many there are.
+- Room bookkeeping: 4 open offers a guest, 16 a room, 32 taken, 3 attempts,
+  the rate; 1024 updates and 1 MiB waiting, 32 senders (what is not kept is
+  counted); 64 MiB a spilled file, 200 of them, 512 MiB in all (the oldest
+  goes first).
+- Everything before admission: the wrong-code limit, the hello, the waiting
+  requests.
+
+Left as they were, for the owner to decide: note and chat sizes and rates,
+and 2000 characters of a chat line forwarded to Claude.
+
+**Accepted:**
+
+- The key proves "this load of the mod", not a person. The daemon's token
+  alone (which a model with a shell can read) cannot raise the warning; a
+  program that could read the mod's memory could.
+- A transfer stopped by its bytes is sent again from the start after the
+  person allows more: there is no resume, and its whole size is not known
+  before it has arrived.
+- `Read` of a spilled file may raise the engine's permission question (not
+  verified).
+- The list of changed paths has no pages (2000, with a count), and an offer
+  list or the summary of a fetch or take past its own bounds is counted, not
+  spilled: after either, git has the rest.
+
 ## 9. Phases
 
 The phases, their steps and their "done when" are in
@@ -875,7 +988,7 @@ API; §13 lists the tests). Built:
   work back to the host (protocol v11) and the guest with no folder.
 
 Not verified: the desktop app (the Repositories section, the switches), Linux, a relayed or slow link,
-the 512 MiB and 1 GiB limits at real size (tests lower them), and the engine's
+the 512 MiB and 1 GiB defaults of the size warning at real size (tests lower them), and the engine's
 `$.session.repo()` for a session in a subfolder of a repository or in a plain
 folder inside an outer one. The checklist for the manual part is
 [docs/desktop-checklist.md](docs/desktop-checklist.md).
@@ -1126,7 +1239,7 @@ removed with protocol v12:
   session in the copy (`a_guest_offers_from_coroh_s_copy` covers the two
   daemons and `open_copy_opens_only_this_rooms_copy` the copy itself),
   Linux, a relayed or slow link, and the 256 MiB, 200,000-object
-  and 1 GiB caps at real size (tests lower them). The hand steps are in
+  and 1 GiB defaults at real size (tests lower them). The hand steps are in
   [docs/desktop-checklist.md](docs/desktop-checklist.md).
 
 ## 10. Security
@@ -1447,13 +1560,15 @@ removed with protocol v12:
   that is another repository is told so and never receives a byte of the
   host's objects. A fetch is a job of its own (it outlives the client that
   asked), one at a time; its pack goes through coroh-git's ingest
-  (quarantine folder, a 512 MiB byte cap, a wall clock, free disk, a full
+  (quarantine folder, the size warning's byte and object thresholds and its
+  wall clock (512 MiB, 2,000,000 and 10 minutes by default), free disk, a full
   walk that refuses a missing object, an unreferenced one, a bad name
   (including one over 1024 bytes, which no file system takes), mode or
   tree, a special `.gitmodules`, a depth over 1024). The packs one room's
   fetches keep are counted together, up to 1 GiB (an accepted pack stays
   on disk even once a later tip leaves it unreachable, until `git gc`):
-  past it a pack, and then a start, answers `room_limit`. The pack's
+  past it a pack, and then a start, answers `over_limit` (the 1 GiB is a
+  default too: §8 "Limits"). The pack's
   own header must claim the count the host's answer did, and the pack is
   kept only when the stream finished cleanly: any reset, timeout, cancel,
   kick or room end after the header deletes the quarantine and moves no
@@ -1502,8 +1617,8 @@ removed with protocol v12:
     room; until then it stays on the disk. No byte of the host's names a path: the folder is
     the guest's Claude's choice.
   - **What is in it.** The full history of the host's HEAD through the same
-    SYNC pack and ingest walk as a fetch (512 MiB, the 1 GiB room budget it
-    shares with fetches), never uncommitted work, on branch `coroh/<room8>`.
+    SYNC pack and ingest walk as a fetch (the same thresholds, and the room's
+    total, shared with fetches), never uncommitted work, on branch `coroh/<room8>`.
     `.git` is coroh's: its `config` is fixed text (no remote, include,
     filter, hooks path or fsmonitor; `symlinks=false`),
     there is no `hooks/` folder, and the repository is opened with its own
@@ -1518,7 +1633,7 @@ removed with protocol v12:
     as plain files, submodules are empty folders, and the files, folders and
     bytes are counted from the trees (each read once, however often it is
     named) before the index is built or any file is written (200,000 files,
-    200,000 folders, 2 GiB; `tree_too_big`). Each file holds exactly its
+    200,000 folders, 2 GiB by default; `over_limit`). Each file holds exactly its
     committed bytes: the host's `.gitattributes` converts nothing (no
     `ident`, line-ending or `working-tree-encoding` conversion), so what is
     written is what was counted.
@@ -1584,7 +1699,8 @@ removed with protocol v12:
   flagged; no error message from the guest daemon repeats host text (a
   failure is a fixed sentence). The `framed` block escapes the host name
   as an attribute and every `<coroh…`/`</coroh…` look-alike in row text
-  and tool names, so row text can't close the block or open another. Rows stay in memory and nothing in them is run or
+  and tool names, so row text can't close the block or open another. Rows stay in
+  memory, or for a while in a file (below), and nothing in them is run or
   followed. The guest's code reads (`GET /v1/sync/files`, `/v1/sync/diff`,
   `crates/coroh-cli/src/daemon/sync_guest.rs`) are asked on the guest
   daemon's own SYNC streams, one at a time, only while the host's last
@@ -1593,7 +1709,12 @@ removed with protocol v12:
   checks, be the kind asked for and end there, else the read fails with a
   fixed sentence. Paths are cleaned to one line and capped, diff text
   cleaned, and the `<coroh-code>` frame escapes like the session block and
-  is cut at a line to 60,000 characters with a mark. Busy and over-rate
+  is cut at a line to 60,000 characters with a mark. What a block for the
+  model leaves out is in a file instead (`crates/coroh-cli/src/daemon/spill.rs`):
+  the same block uncut, from the same builder and so escaped the same, 0600
+  in a 0700 folder of the runtime directory, removed when the room ends, the
+  daemon exits, or the next one starts. The line that names it stands after
+  the closing tag and holds only the daemon's own words. Busy and over-rate
   answers are retried a few times within 4 s.
 - **Each side's Claude reaches the others only through six tools**
   ([plugin/coroh/hooks/session.ts](plugin/coroh/hooks/session.ts)), the
@@ -1632,17 +1753,17 @@ removed with protocol v12:
   addressed note (400).
   - *What bounds it.* Only this person's own daemon builds the block; every
     peer string is cleaned to one line, cut, and escaped so it cannot close
-    the block or open another; at most 12 items and 4 KiB a turn, 32 waiting,
-    and 400 items and 256 KiB a join from any one identity; the same member at
+    the block or open another; at most 12 items and 4 KiB are in a block, and
+    the rest in the file its last line names; 1,024 items and 1 MiB wait at
+    most; the same member at
     the same file is one item in five minutes, and so are all of one member's
     topics together; the room rate-limits every frame that can cause an item;
     the fixed first line and the standing row say the block is data.
   - *One member cannot silence another.* Every item is charged to the identity
-    that caused it. What does not fit, in the queue or in a block, is dropped
-    from whoever has the most there, and reaching the limit for a join stops
-    that identity's items alone. There is no limit for all together: reaching
-    it would stop everyone's (at most 32 identities have a share, which only a
-    host inventing members could reach).
+    that caused it. What does not fit is taken from whoever has the most
+    there: out of the block it is still in the file, out of the queue it is
+    counted as not kept. At most 32 identities have a share, which only a host
+    inventing members could reach.
   - *Taking it back.* When the host kicks someone, all they had waiting for
     its Claude is dropped and nothing more of theirs is queued. When a member
     leaves, its topics, edits and overlaps go; a note or a commit it told of
@@ -1801,8 +1922,8 @@ removed with protocol v12:
     daemon's frame and the pane warn; it is not a boundary.
   - **Secrets in uncommitted or new files.** Nothing redacts them and there is
     no name list. Untracked files are sent unless `.gitignore` or another
-    ignore rule excludes them (at most 8 MiB each and 64 MiB together, the
-    rest reported as left out). They are shared by default; the share
+    ignore rule excludes them (at most 8 MiB each and 64 MiB together unless
+    the host's person raises the size warning, the rest listed with sizes). They are shared by default; the share
     answer and the standing line say so.
   - **The private refs.** While a room is open the host's repository holds
     `refs/coroh/<room>/wip`; the guest's holds `refs/coroh/<room>/host` after
@@ -1810,9 +1931,8 @@ removed with protocol v12:
     `host-wip` (removed at room end). They show in `git log --all` and `git
     for-each-ref`, and `git push --mirror` would send them.
   - **Pack size.** gix sends no new deltas, so a pack is larger than git's
-    for a long history. A pack over 512 MiB, or one that takes the guest's
-    1 GiB per-room budget past its end, is refused; a very large history may
-    not fit.
+    for a long history. One over the guest's size warning (512 MiB, 1 GiB a
+    room) stops, and its person can let it through (§8 "Limits").
   - **The same-repository check is weak evidence.** A guest that knows one
     commit id of the host's repository passes it: "What the simplified model
     trusts", above.
@@ -2054,7 +2174,8 @@ removed with protocol v12:
   A PUSH stream is reset unread unless it comes from a joined guest, while
   offers are open, for the take outstanding for that exact peer, in the
   room's one push slot; its head is 16 bytes at most and must name that
-  offer and an object count within the cap (`push_tests.rs`). Past the
+  offer (`push_tests.rs`); an object count over the host's size warning ends
+  the take before a byte of the pack is read. Past the
   idle bound of waiting on it, the body must average at least 16 KiB a
   second, so a trickle cannot hold the push slot for the wall clock
   (`a_trickled_body_is_cut_by_the_rate_floor`). A pack that is not what
@@ -2199,6 +2320,16 @@ examples of host and guest mods):
     desktop app, and an ask from a pane press on a real engine.
   - Leaving asks only while work was sent and not taken: the daemon does not
     know of commits that were never offered.
+- **Accepted: two-press residue.** The first press of `Drop` or `Share port N`
+  only arms it, and a press at least a second later acts. So someone who
+  presses Enter, and Enter again more than a second later while meaning the
+  control that was under the keys before a guest's act moved them, still acts
+  on `Share port N` or `Drop`. Accepted: the armed label (`Drop now`,
+  `Share port N now`) is on screen for that second (`ARMED_MS` and
+  `PRESS_AGAIN_MS` in `hooks/shared.ts`).
+- **Accepted: a shared colour.** A person who comes back after their colour was
+  given to someone else can share it with another member (`colorsOf` in
+  `hooks/shared.ts`).
 - Mods load with `--plugin-dir` (and from a marketplace install).
 - Text typed as a mod command's arguments reaches the model on every lane
   (Claude Code 2.1.353, checked by
@@ -2371,6 +2502,8 @@ the test named):
     what cannot be taken back, or gives anyone anything, and can have a control
     that others add above it, takes two presses
     (`an_arriving_offer_never_makes_one_enter_share_a_port_or_drop_work`).
+    What two presses still do not stop is under *Accepted: two-press residue*
+    above.
   - `→ Claude` appends a fixed sentence (with the offer's number at most) to
     the person's prompt box, submits nothing, and puts the card away.
   - The band has one row, by priority: a join request, then the oldest work
@@ -2475,7 +2608,7 @@ The plan's testing approach is under
 - Phase 3 adds: `coroh-git`'s own tests (status, diff, snapshot, packs, the
   hostile-pack cases, the ledger and sweep);
   [tests/bounds.rs](crates/coroh-cli/tests/bounds.rs), which pins
-  coroh-git's limits to the protocol's; in [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a raw hostile guest
+  coroh-git's bounds to the protocol's; in [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a raw hostile guest
   against the host's SYNC server and a hostile host against the guest
   (`the_packs_one_room_keeps_are_bounded_in_all`,
   `a_fetch_needs_the_same_full_repository`,
@@ -2484,7 +2617,7 @@ The plan's testing approach is under
   `an_unread_fetch_result_is_carried_into_the_next_fetch`); in the host's
   server tests, `a_trickling_reader_meets_the_minimum_rate` and
   `the_minimum_rate_counts_after_its_grace` (the 16 KiB/s floor);
-  in `coroh-git`, `a_pack_over_the_byte_cap_is_refused` (512 MiB, lowered),
+  in `coroh-git`, `a_pack_over_the_byte_cap_is_refused` (the threshold, lowered),
   `snapshot_leaves_out_large_new_files_and_reports_them` (8 MiB, 64 MiB),
   `filters_sparse_and_unmerged_each_refuse_the_uncommitted_level` and
   `a_configuration_change_is_noticed_and_reopen_reads_it`. The mod's tests
@@ -2626,6 +2759,15 @@ The plan's testing approach is under
   the only change, and an arriving Button never leaves the keys on `Drop`. A
   third has an offer arrive while the keys are in the Room view: one Enter
   neither drops work nor shares a port.
+- The size warning ("Limits", §8) adds `limit.test.tsx` in the mod (the
+  verb by origin, the key, the pane's row, each sentence, no tool ever at the
+  route), `mod_asks.rs` (which files may use `limit.ts`), the route and the
+  thresholds in `daemon.rs`, `daemon/limit.rs` and `daemon/spill_tests.rs`,
+  and in the real Claude Code
+  `only_the_person_lifts_the_size_warning_that_stopped_a_fetch` (e2e_code.rs)
+  and `only_the_person_lifts_the_size_warning_that_stopped_a_take`
+  (e2e_offer.rs): a tool call stops, the model's own tries change nothing,
+  the person lifts it, the same call works.
 - [e2e_code.rs](crates/coroh-cli/tests/e2e_code.rs), with a `claude` on
   PATH and the mock API: a host and a guest in real Claude Codes. The share
   and the join alone, then the guest's tools (every `code` event of the room
@@ -2735,8 +2877,7 @@ Phase 3 left these open (none is answered by a test):
   checkout.)
 - Linux, and the musl builds with the reduced gix features (CI builds them;
   nothing here ran them).
-- The 512 MiB pack cap, the 1 GiB room budget and the 10-minute header wait
-  at real size.
+- The 512 MiB and 1 GiB thresholds and the 10-minute header wait at real size.
 - Before the first release, a person adds the `v*` tag ruleset (§13,
   Release): nothing in the repository can do it.
 
@@ -2766,7 +2907,7 @@ The guest with no folder left these open (none is answered by a test):
   it that they load.
 - `RENAME_NOREPLACE` on file systems other than APFS (Linux untested; the
   fallback for a file system that refuses the flag has never run).
-- The caps at real size, slow links and relays, Linux, case-sensitive file
+- The thresholds at real size, slow links and relays, Linux, case-sensitive file
   systems, and the desktop app: the box, the tool's permission prompt and the
   guest's Repositories lines.
 
@@ -2777,8 +2918,8 @@ Offering work back left these open (none is answered by a test):
   with a card under it.
 - A relayed or slow link: the 30 s idle bound and the 10-minute wall clock
   against a real pack.
-- The caps at real size (256 MiB, 200,000 objects, 1 GiB a room; tests
-  lower them), and whether they are the right sizes.
+- The thresholds at real size (256 MiB, 200,000 objects, 1 GiB a room; tests
+  lower them), and whether they warn at the right sizes.
 - Linux and musl.
 - Open choices built on their defaults, not yet confirmed by the owner: taken
   refs at room end, uncommitted work, a note, and refusing `.env`-like
@@ -2786,6 +2927,16 @@ Offering work back left these open (none is answered by a test):
 - A take revoked after its ref was written deletes the ref, but its pack
   stays in `objects/pack` until `git gc` and still counts against the
   room's 1 GiB; "nothing was kept" there means no ref was kept.
+
+The size warning and the spilled files left these open (none is answered by
+a test):
+
+- Whether Claude Code asks its person before `Read` of a spilled file, which
+  is in the daemon's runtime folder and outside the project.
+- A transfer of more than a few megabytes: every threshold was met lowered,
+  and no fetch with the warning off ran past ten minutes or into a short disk.
+- The `Size warnings` row in the desktop app.
+- Whether a real model tells its user what to do instead of trying again.
 
 Watches and the overlap warning left these open (none is answered by a test):
 

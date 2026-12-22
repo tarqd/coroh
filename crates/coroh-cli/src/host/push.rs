@@ -9,7 +9,7 @@
 //! own record of the offer (id, `n`, tip, base, commit count), never the
 //! stream's word for it. Then a task ([`serve_push`]) reads the [`PushHead`]
 //! (at most `PUSH_HEAD_MAX` bytes within [`PushLimits::head`]; a wrong `n`
-//! or an object count over the bound is `PUSH_BAD_REQUEST`, no head
+//! is `PUSH_BAD_REQUEST`, no head
 //! `PUSH_TIMEOUT`) and hands the pack's bytes to the room's [`PushServer`]
 //! (the daemon) through a [`PushBody`]: a bounded channel filled by a pump
 //! that reads with [`PushLimits::idle`] per read, checks the pack's own
@@ -18,7 +18,8 @@
 //! past [`PushLimits::idle`] the guest must have sent at least
 //! [`PushLimits::min_rate`] on average (a trickle within the idle bound
 //! would otherwise hold the room's one PUSH slot for the whole wall clock).
-//! The whole stream has [`PushLimits::wall`].
+//! The whole stream has [`PushLimits::wall`] if the server says so
+//! ([`PushServer::timed`]).
 //!
 //! Throughout, the stream is cut with `PUSH_REVOKED` (the body's interrupt
 //! flag set first) when the host stops taking offers, the guest leaves the
@@ -61,7 +62,7 @@ pub(crate) struct PushTake {
     pub tip: Oid,
     pub base: Oid,
     pub commits: u32,
-    /// From the stream's head (checked against the bound).
+    /// From the stream's head.
     pub objects: u32,
 }
 
@@ -95,6 +96,11 @@ pub(crate) type PushAnswer = Pin<Box<dyn Future<Output = Result<(), PushFail>> +
 /// at any point, and must then keep nothing.
 pub(crate) trait PushServer: Send + Sync + 'static {
     fn receive(self: Arc<Self>, take: PushTake, body: PushBody) -> PushAnswer;
+
+    /// Whether [`PushLimits::wall`] holds for the stream about to be read.
+    fn timed(&self) -> bool {
+        true
+    }
 }
 
 /// The time bounds of a PUSH stream.
@@ -438,7 +444,7 @@ pub(super) async fn serve_push(
             settle(&loop_tx, id, false);
             return stream.refuse(PUSH_TIMEOUT);
         }
-        Got::Read(Ok(Ok(Some(h)))) if h.n == take.n && h.check().is_ok() => h,
+        Got::Read(Ok(Ok(Some(h)))) if h.n == take.n => h,
         Got::Read(Ok(_)) => {
             settle(&loop_tx, id, false);
             return stream.refuse(PUSH_BAD_REQUEST);
@@ -463,9 +469,14 @@ pub(super) async fn serve_push(
     };
     let (stop_tx, stop_rx) = watch::channel(false);
     let pump = tokio::spawn(pump(recv, tx, (limits.idle, limits.min_rate), head.objects, stalled, stop_rx));
+    let timed = server.timed();
     let mut answer = server.receive(take, body);
-    let wall = tokio::time::sleep_until(started + limits.wall);
-    tokio::pin!(wall);
+    let wall = async {
+        if !timed {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep_until(started + limits.wall).await;
+    };
     // A cut is answered at once (the flag set, the stream reset); the
     // server's word is still heard, so a pack kept just before the cut is
     // settled as kept.
@@ -473,7 +484,7 @@ pub(super) async fn serve_push(
         biased;
         r = &mut answer => Err(r),
         () = unless_asked(&asked, revoked(&mut w, id, peer)) => Ok(PushFail::Revoked),
-        () = unless_asked(&asked, &mut wall) => Ok(PushFail::Timeout),
+        () = unless_asked(&asked, wall) => Ok(PushFail::Timeout),
     };
     stop_tx.send_replace(true);
     let outcome = match cut {

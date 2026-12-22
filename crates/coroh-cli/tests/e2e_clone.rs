@@ -146,15 +146,18 @@ fn an_agent_clones_makes_a_worktree_and_offers_work_back() {
     snap("1-host-box", &s);
     h.wait_state(&mut ht, "full clones allowed", |v| v["code"]["clones"] == true);
 
-    // The transcript says they are in once their Claude has its tools.
     gt.wait_text(&format!("· You joined {HOST_NAME}'s session"), T);
+    to_composer(&mut gt);
+    claude::wait_for_tool(&mut gt, agent.mock(), CLONE, T);
 
     // From here on: plain requests by the guest, each one tool call of its Claude's.
     let r = agent.step(&mut gt, "please get their code", CLONE, json!({ "folder": folder }));
     let text = tool_result_text(&r.answer);
     assert!(!result_is_error(&r.answer), "{text}");
+    let (said, sizes) = text.rsplit_once(" (").unwrap_or_else(|| panic!("no sizes: {text}"));
+    assert!(sizes.contains(" fetched, 5 files, ") && sizes.ends_with(" on disk)"), "{text}");
     assert_eq!(
-        text,
+        said,
         format!(
             "copied the host's repository to {}: 5 files at {}, on branch coroh/{room8}. Make worktrees of it with git as you need; \
              mcp__coroh__code_fetch brings the host's later commits.",

@@ -253,13 +253,19 @@ line, with the Claude Code version and the machine.
   sentence and nothing kept. Write down the times.
 - **Result:**
 
-### 25. Linux, and the size limits
+### 25. Linux, and the size warnings
 
 - Do: run the whole test set on Linux (`COROH_REQUIRE_IPV6=1` where there is
   `::1`), and the musl build; then a clone, a fetch and a port there. On any
-  machine: a history near 512 MiB, a tree near 200,000 files, an offer near
-  256 MiB.
-- Expect: as on macOS; over a limit, one sentence that names it and nothing kept.
+  machine, as a guest started with `COROH_PACK_BYTES=100000`: ask your Claude
+  to fetch a bigger history. Press `Allow bigger` in the Room view and ask
+  again. Then have it read a diff of some megabytes, open the file its answer
+  names, and end the session. If you can, once with no lowered default: a
+  history over 512 MiB.
+- Expect: as on macOS. The first fetch stops with its size, the warning and how
+  to go on, nothing kept, and the pane says so; Claude does not try to lift it
+  itself. The second works, and its answer says the size. Write down whether
+  Claude Code asks before it reads the file. After End the file is gone.
 - **Result:**
 
 ### 26. The first release

@@ -44,7 +44,7 @@ use super::guest_role::{self, GuestCtl, GuestState};
 use super::host_role::{self, Exposure, HostCtl};
 use super::sync_host::{self, Code};
 use super::store::{
-    CHAT_PAGE_MAX, QUERY_MAX_CHARS, ROW_PAGE_BYTES, ROW_PAGE_DEFAULT, ROW_PAGE_MAX, SEARCH_DEFAULT,
+    CHAT_PAGE_MAX, PageGaps, QUERY_MAX_CHARS, ROW_PAGE_BYTES, ROW_PAGE_DEFAULT, ROW_PAGE_MAX, SEARCH_DEFAULT,
     RowStore, SEARCH_MAX, TURN_REPLY_CHARS, activity_json, cut_chars, framed, framed_rows, framed_turn,
     last_row_json, row_json, sessions_json, status_json,
 };
@@ -171,6 +171,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/kick" => reject_or_kick(d, body, true).await,
                 "/v1/lock" => lock(d, body).await,
                 "/v1/stop" => Ok(stop(d, body)),
+                "/v1/limit" => sync::limit(d, body).await,
                 "/v1/sync/grant" => sync::sync_grant(d, body).await,
                 "/v1/sync/clones" => sync::sync_clones(d, body).await,
                 "/v1/sync/fetch" => sync::sync_fetch(d, body).await,
@@ -269,6 +270,7 @@ async fn state(d: &Daemon) -> Resp {
         "ports": ports,
         "offers": offers,
         "watches": ctl.watching.json(Room { me: ctl.me, members: &m.members }),
+        "limit": ctl.offers.limit.get().json(),
     }))
 }
 
@@ -571,9 +573,10 @@ async fn open_room(
         tokio::time::sleep(d.share_delay).await;
     }
     let exit = d.exit.clone();
-    let (feed, delay, lock) = (d.feed.clone(), d.sync_delay, d.lock_path.clone());
+    let (feed, lock) = (d.feed.clone(), d.lock_path.clone());
+    let (code_cfg, limit) = (d.code_cfg.clone(), d.limit.clone());
     let code = tokio::task::spawn_blocking(move || {
-        sync_host::open(repo_root.as_deref(), work_tree.as_deref(), feed, lock, delay)
+        sync_host::open(repo_root.as_deref(), work_tree.as_deref(), feed, lock, code_cfg, limit)
     })
     .await
     .unwrap_or(Code::Unavailable(coroh_git::Unavailable::NoRepo));
@@ -584,7 +587,7 @@ async fn open_room(
         anchor,
         no_relay,
         (d.guest_queue_bytes, d.fwd_host, d.push_host, d.take.clone()),
-        (code, grant_key),
+        (code, grant_key, d.spill.clone(), d.limit.clone()),
         move || {
             let _ = exit.send(Exit::RoomEnded);
         },
@@ -691,9 +694,9 @@ async fn join(d: &Arc<Daemon>, body: Value) -> Reply {
         return Err(wrong_state("the daemon is stopping"));
     }
     let exit = d.exit.clone();
-    let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone());
+    let fetch = fetch_guest::Fetcher::new(d.fetch_cfg.clone(), d.sync_timing, d.lock_path.clone(), d.feed.clone(), d.limit.clone());
     let identity_name = me_id.name.clone();
-    let g = guest_role::start(d.feed.clone(), ticket, me_id, name, no_relay, repo, fetch, (join_key, d.fwd_guest, d.push_guest), move || {
+    let g = guest_role::start(d.feed.clone(), ticket, me_id, name, no_relay, repo, fetch, d.spill.clone(), (join_key, d.fwd_guest, d.push_guest), move || {
         let _ = exit.send(Exit::RoomEnded);
     });
     *role = RoleState::Guest(Box::new(g));
@@ -816,7 +819,8 @@ fn flag(k: &str, v: &str) -> std::result::Result<bool, Resp> {
 /// `to=<seq>` leaves out the rows after that one, `others=1` this daemon's
 /// own, `view=pane` the `Reply`
 /// rows. With `framed=1`, also `framed`: those rows as the model-facing
-/// block ([`framed_rows`]).
+/// block ([`framed_rows`]), without the page's bound on bytes: what does
+/// not fit the block is in its file.
 async fn get_rows(d: &Daemon, query: &str) -> Reply {
     let mut after = None;
     let mut tail = None;
@@ -841,16 +845,32 @@ async fn get_rows(d: &Daemon, query: &str) -> Reply {
     }
     let from = RowReads::of(d).await?;
     let want = |r: &Row| r.seq <= to && from.wants(r, others) && !(pane && r.kind == RowKind::Reply);
-    let store = from.rows.lock().unwrap();
-    let (first, last) = store.bounds();
-    let picked = match tail {
-        Some(n) => store.tail(n, ROW_PAGE_BYTES, want),
-        None => store.after(after.unwrap_or(0), limit, ROW_PAGE_BYTES, want),
+    let after = after.unwrap_or(0);
+    let (mut out, block) = {
+        let store = from.rows.lock().unwrap();
+        let (first, last) = store.bounds();
+        let picked = match tail {
+            Some(n) => store.tail(n, ROW_PAGE_BYTES, want),
+            None => store.after(after, limit, ROW_PAGE_BYTES, want),
+        };
+        let rows: Vec<Value> = picked.iter().map(|r| row_json(r, from.me)).collect();
+        let block = want_framed.then(|| match tail {
+            Some(n) => framed_rows(&from.host, &store.tail(n, usize::MAX, want), &PageGaps::default()),
+            None => {
+                let asked = after.saturating_add(1);
+                let mut rows = store.after(after, limit + 1, usize::MAX, want);
+                let mut gaps = PageGaps { gone_before: (asked < first).then_some(first), more: None };
+                if rows.len() > limit {
+                    rows.pop();
+                    gaps.more = rows.last().map(|r| (asked, r.seq, to.min(last)));
+                }
+                framed_rows(&from.host, &rows, &gaps)
+            }
+        });
+        (json!({ "rows": rows, "first": first, "last": last }), block)
     };
-    let rows: Vec<Value> = picked.iter().map(|r| row_json(r, from.me)).collect();
-    let mut out = json!({ "rows": rows, "first": first, "last": last });
-    if want_framed {
-        out["framed"] = json!(framed_rows(&from.host, &picked));
+    if let Some(a) = block {
+        out["framed"] = json!(d.spill.text(a).await);
     }
     Ok(ok_json(out))
 }
@@ -874,22 +894,22 @@ async fn search(d: &Daemon, query: &str) -> Reply {
         .filter(|q| (1..=QUERY_MAX_CHARS).contains(&q.chars().count()))
         .ok_or_else(|| bad_request("bad_query", &format!("q: 1 to {QUERY_MAX_CHARS} characters")))?;
     let from = RowReads::of(d).await?;
-    let store = from.rows.lock().unwrap();
-    let (hits, total) = store.search(&q, limit, |r| from.wants(r, others));
-    let rows: Vec<Value> = hits
-        .iter()
-        .map(|h| {
-            let mut v = row_json(h.row, from.me);
-            v["text"] = json!(h.text);
-            v["excerpt"] = json!(h.excerpt());
-            v
-        })
-        .collect();
-    Ok(ok_json(json!({
-        "rows": rows,
-        "total": total,
-        "framed": framed(&from.host, &hits),
-    })))
+    let (mut out, block) = {
+        let store = from.rows.lock().unwrap();
+        let (hits, total) = store.search(&q, limit, |r| from.wants(r, others));
+        let rows: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                let mut v = row_json(h.row, from.me);
+                v["text"] = json!(h.text);
+                v["excerpt"] = json!(h.excerpt());
+                v
+            })
+            .collect();
+        (json!({ "rows": rows, "total": total }), framed(&from.host, &hits, total))
+    };
+    out["framed"] = json!(d.spill.text(block).await);
+    Ok(ok_json(out))
 }
 
 /// `GET /v1/rows/turn?seq=<n>`: the turn that row belongs to
@@ -909,29 +929,32 @@ async fn turn(d: &Daemon, query: &str) -> Reply {
     }
     let seq = seq.ok_or_else(|| bad_request("bad_query", "seq: a row seq is required"))?;
     let from = RowReads::of(d).await?;
-    let store = from.rows.lock().unwrap();
-    let t = store
-        .turn(seq)
-        .filter(|t| from.wants(t.rows[0], others))
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no_such_row", "no row with that seq is held"))?;
-    let (first, last) = (t.rows[0], t.rows[t.rows.len() - 1]);
-    let reply = t.rows.iter().rev().find(|r| r.kind == RowKind::Reply).map(|r| {
-        let (text, cut) = cut_chars(&r.text, TURN_REPLY_CHARS);
-        json!({ "seq": r.seq, "text": text, "cut": cut || r.truncated })
-    });
-    let mut out = json!({
-        "turn": {
-            "from": hex::encode(last.from.0),
-            "who": last.from_name,
-            "mine": from.me == Some(last.from),
-            "ended": t.ended,
-            "first": first.seq,
-            "last": last.seq,
-        },
-        "reply": reply,
-    });
-    if want_framed {
-        out["framed"] = json!(framed_turn(&from.host, &t.rows));
+    let (mut out, block) = {
+        let store = from.rows.lock().unwrap();
+        let t = store
+            .turn(seq)
+            .filter(|t| from.wants(t.rows[0], others))
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "no_such_row", "no row with that seq is held"))?;
+        let (first, last) = (t.rows[0], t.rows[t.rows.len() - 1]);
+        let reply = t.rows.iter().rev().find(|r| r.kind == RowKind::Reply).map(|r| {
+            let (text, cut) = cut_chars(&r.text, TURN_REPLY_CHARS);
+            json!({ "seq": r.seq, "text": text, "cut": cut || r.truncated })
+        });
+        let out = json!({
+            "turn": {
+                "from": hex::encode(last.from.0),
+                "who": last.from_name,
+                "mine": from.me == Some(last.from),
+                "ended": t.ended,
+                "first": first.seq,
+                "last": last.seq,
+            },
+            "reply": reply,
+        });
+        (out, want_framed.then(|| framed_turn(&from.host, &t.rows)))
+    };
+    if let Some(a) = block {
+        out["framed"] = json!(d.spill.text(a).await);
     }
     Ok(ok_json(out))
 }
@@ -1615,10 +1638,12 @@ fn json_resp(status: StatusCode, v: &Value) -> Resp {
 }
 
 pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Resp {
-    json_resp(
-        status,
-        &json!({ "error": { "code": code, "message": message } }),
-    )
+    failure(status.as_u16(), json!({ "code": code, "message": message }))
+}
+
+/// A refusal whose `error` is `body`: `{code, message}` and maybe more.
+fn failure(status: u16, body: Value) -> Resp {
+    json_resp(StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT), &json!({ "error": body }))
 }
 
 fn bad_request(code: &str, message: &str) -> Resp {

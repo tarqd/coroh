@@ -31,10 +31,11 @@ use crate::{Error, ObjectId, PeerId, Result, Role, RoomId, limits, refs};
 pub enum Rejection {
     /// Not `PACK`, or not version 2.
     BadHeader,
-    /// The header claims more objects than the bound.
-    TooManyObjects,
-    /// More bytes than the byte cap.
-    TooBig,
+    /// The header claims more objects than [`IngestLimits::max_objects`], or
+    /// than [`limits::PACK_OBJECTS_HARD`].
+    TooManyObjects { objects: u32 },
+    /// More bytes than [`IngestLimits::max_bytes`]; `bytes` had arrived.
+    TooBig { bytes: u64 },
     /// An object or delta result larger than `alloc_limit_bytes`.
     ObjectTooLarge,
     /// Bad compression, a bad delta, a missing delta base, a short pack or a
@@ -96,8 +97,8 @@ impl Rejection {
     pub fn code(self) -> &'static str {
         match self {
             Rejection::BadHeader => "bad_header",
-            Rejection::TooManyObjects => "too_many_objects",
-            Rejection::TooBig => "too_big",
+            Rejection::TooManyObjects { .. } => "too_many_objects",
+            Rejection::TooBig { .. } => "too_big",
             Rejection::ObjectTooLarge => "object_too_large",
             Rejection::Corrupt => "corrupt",
             Rejection::TrailingData => "trailing_data",
@@ -151,15 +152,17 @@ impl From<io::Error> for IngestError {
 /// The bounds an ingest enforces. [`Default`] is plan section 4.2.
 #[derive(Clone, Debug)]
 pub struct IngestLimits {
-    /// Most objects the pack header may claim.
-    pub max_objects: u32,
-    /// Most bytes read (the whole pack, header and trailer included).
-    pub max_bytes: u64,
+    /// Most objects the pack header may claim (`None`:
+    /// [`limits::PACK_OBJECTS_HARD`], which holds whatever this is).
+    pub max_objects: Option<u32>,
+    /// Most bytes read, the whole pack, header and trailer included
+    /// (`None`: any).
+    pub max_bytes: Option<u64>,
     /// Largest single allocation while indexing (an object or a delta
     /// result).
     pub alloc_limit_bytes: usize,
-    /// Ingest plus walk.
-    pub wall_clock: Duration,
+    /// Ingest plus walk (`None`: as long as it takes).
+    pub wall_clock: Option<Duration>,
     /// Tree entries and commit parent links the walk may visit in total.
     pub tree_entries: u64,
     /// Deepest nesting of trees the pack carries (the root tree counts 1).
@@ -181,10 +184,10 @@ pub struct IngestLimits {
 impl Default for IngestLimits {
     fn default() -> Self {
         IngestLimits {
-            max_objects: limits::PACK_OBJECTS,
-            max_bytes: limits::PACK_BYTES,
+            max_objects: Some(limits::PACK_OBJECTS),
+            max_bytes: Some(limits::PACK_BYTES),
             alloc_limit_bytes: limits::ALLOC_BYTES,
-            wall_clock: limits::INGEST_WALL_CLOCK,
+            wall_clock: Some(limits::INGEST_WALL_CLOCK),
             tree_entries: limits::TREE_ENTRIES,
             tree_depth: limits::TREE_DEPTH,
             entries_per_tree: limits::ENTRIES_PER_TREE,
@@ -370,7 +373,7 @@ struct Guarded<'a> {
     total: u64,
     next_disk_check: u64,
     limits: &'a IngestLimits,
-    deadline: Instant,
+    deadline: Option<Instant>,
     interrupt: &'a AtomicBool,
     stop: &'a AtomicBool,
     why: &'a Cell<Option<Rejection>>,
@@ -395,7 +398,7 @@ impl Read for Guarded<'_> {
         if self.interrupt.load(Ordering::Relaxed) {
             return Err(self.fail(Rejection::Interrupted));
         }
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(self.fail(Rejection::TimedOut));
         }
         let n = match self.inner.read(buf) {
@@ -417,13 +420,13 @@ impl Read for Guarded<'_> {
                     return Err(self.fail(Rejection::BadHeader));
                 }
                 let count = u32::from_be_bytes(self.header[8..12].try_into().expect("4 bytes"));
-                if count > self.limits.max_objects {
-                    return Err(self.fail(Rejection::TooManyObjects));
+                if count > self.limits.max_objects.unwrap_or(u32::MAX).min(limits::PACK_OBJECTS_HARD) {
+                    return Err(self.fail(Rejection::TooManyObjects { objects: count }));
                 }
             }
         }
-        if self.total > self.limits.max_bytes {
-            return Err(self.fail(Rejection::TooBig));
+        if self.limits.max_bytes.is_some_and(|m| self.total > m) {
+            return Err(self.fail(Rejection::TooBig { bytes: self.total }));
         }
         if self.total >= self.next_disk_check {
             self.next_disk_check = self
@@ -467,9 +470,7 @@ impl Repo {
         if let Some(why) = self.history_unavailable() {
             return Err(Error::Unavailable(why).into());
         }
-        let deadline = Instant::now()
-            .checked_add(limits.wall_clock)
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 3600));
+        let deadline = limits.wall_clock.and_then(|w| Instant::now().checked_add(w));
         let free = (limits.free_disk)(self.common_dir())?;
         if free < limits.disk_floor {
             return Err(IngestError::Refused(Rejection::LowDisk));
@@ -487,7 +488,7 @@ impl Repo {
             // flag, which gix checks while it resolves deltas.
             let watchdog = s.spawn(|| {
                 while !done.load(Ordering::Acquire) {
-                    if interrupt.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    if interrupt.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
                         stop.store(true, Ordering::Relaxed);
                         return;
                     }

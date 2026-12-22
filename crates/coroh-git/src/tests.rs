@@ -948,7 +948,7 @@ fn a_file_swapped_for_a_link_between_walk_and_read_is_left_out() {
     std::fs::remove_dir_all(fx.root.join("d")).unwrap();
     std::os::unix::fs::symlink(&secret_dir, fx.root.join("d")).unwrap();
 
-    let snap = r.snapshot_from(&room(), walk, None).unwrap();
+    let snap = r.snapshot_from(&room(), walk, NewFiles::default(), None).unwrap();
     let left: Vec<(String, LeftOutReason)> = snap
         .left_out
         .iter()
@@ -1135,11 +1135,18 @@ fn snapshot_leaves_out_large_new_files_and_reports_them() {
     assert_eq!(
         left,
         [
-            ("big/8.bin".to_owned(), LeftOutReason::TotalTooLarge),
+            (
+                "big/8.bin".to_owned(),
+                LeftOutReason::OverWarningTotal {
+                    size: (7 * mib + mib / 2) as u64,
+                    threshold: 64 * mib as u64,
+                }
+            ),
             (
                 "huge.bin".to_owned(),
-                LeftOutReason::TooLarge {
-                    size: 8 * mib as u64 + 1
+                LeftOutReason::OverWarning {
+                    size: 8 * mib as u64 + 1,
+                    threshold: 8 * mib as u64,
                 }
             ),
         ],
@@ -1152,7 +1159,40 @@ fn snapshot_leaves_out_large_new_files_and_reports_them() {
         assert!(tree.contains_key(format!("big/{i}.bin").as_bytes().as_bstr()));
     }
     assert!(tree.contains_key(BStr::new("edge.bin")));
-    assert_eq!(LeftOutReason::TotalTooLarge.text(), "left out: too large");
+}
+
+/// The person sharing can take larger new files into a snapshot; the bound
+/// on reading one file stays, and what is over it is listed.
+#[test]
+fn a_raised_warning_takes_larger_new_files_up_to_the_read_bound() {
+    let fx = fixture();
+    let mib = 1024 * 1024u64;
+    let sparse = |name: &str, size: u64| {
+        write(&fx.root, name, "");
+        std::fs::File::options().write(true).open(fx.root.join(name)).unwrap().set_len(size).unwrap();
+    };
+    write(&fx.root, "tracked.bin", "small\n");
+    commit(&fx.root, &["tracked.bin"]);
+    sparse("nine.bin", 9 * mib);
+    sparse("seventy.bin", 70 * mib);
+    sparse("tracked.bin", 65 * mib);
+    let r = op(&fx.root);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let left = |new_files| {
+        let snap = r.snapshot_interruptible(&room(), new_files, &stop).unwrap();
+        let has = flatten(&fx.root, snap.tree).contains_key(BStr::new("nine.bin"));
+        (has, snap.left_out.iter().map(|l| (l.path.to_string(), l.reason)).collect::<Vec<_>>())
+    };
+    let hard = [
+        ("seventy.bin".to_owned(), LeftOutReason::TooLarge { size: 70 * mib }),
+        ("tracked.bin".to_owned(), LeftOutReason::TooLarge { size: 65 * mib }),
+    ];
+    let nine = ("nine.bin".to_owned(), LeftOutReason::OverWarning { size: 9 * mib, threshold: 8 * mib });
+    let (has, got) = left(NewFiles::default());
+    assert!(!has);
+    assert_eq!(got, [&[nine][..], &hard].concat());
+    assert_eq!(left(NewFiles { one: 16 * mib, total: Some(64 * mib) }), (true, hard.to_vec()));
+    assert_eq!(left(NewFiles { one: u64::MAX, total: None }), (true, hard.to_vec()));
 }
 
 // ---- ledger and sweep ---------------------------------------------------
@@ -1585,7 +1625,7 @@ fn status_and_diff_stop_when_interrupted() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     assert_eq!(r.status_interruptible(&stop).unwrap(), r.status().unwrap());
     assert_eq!(
-        r.diff_interruptible(None, &stop).unwrap(),
+        r.diff_interruptible(None, limits::DIFF_BYTES, &stop).unwrap(),
         r.diff(None).unwrap()
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1594,11 +1634,11 @@ fn status_and_diff_stop_when_interrupted() {
         Err(Error::Interrupted)
     ));
     assert!(matches!(
-        r.diff_interruptible(None, &stop),
+        r.diff_interruptible(None, limits::DIFF_BYTES, &stop),
         Err(Error::Interrupted)
     ));
     assert!(matches!(
-        r.diff_interruptible(Some(b"a.txt"), &stop),
+        r.diff_interruptible(Some(b"a.txt"), limits::DIFF_BYTES, &stop),
         Err(Error::Interrupted)
     ));
 }
@@ -1610,14 +1650,14 @@ fn snapshot_stops_when_interrupted_and_writes_no_commit_or_ref() {
     let refs_before = all_refs(&fx.root);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     assert!(matches!(
-        r.snapshot_interruptible(&room(), &stop),
+        r.snapshot_interruptible(&room(), NewFiles::default(), &stop),
         Err(Error::Interrupted)
     ));
     assert_eq!(all_refs(&fx.root), refs_before);
     assert_eq!(r.wip(&room()).unwrap(), None);
     // Not set: the same snapshot as the plain call.
     stop.store(false, std::sync::atomic::Ordering::SeqCst);
-    let a = r.snapshot_interruptible(&room(), &stop).unwrap();
+    let a = r.snapshot_interruptible(&room(), NewFiles::default(), &stop).unwrap();
     let b = r.snapshot(&room()).unwrap();
     assert_eq!((a.tree, a.head, a.clean), (b.tree, b.head, b.clean));
     // The commit count counts commits only, the tips among them.

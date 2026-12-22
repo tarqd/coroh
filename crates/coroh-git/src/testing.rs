@@ -357,7 +357,7 @@ pub fn hostile_packs() -> Vec<HostilePack> {
     *trailer.last_mut().unwrap() ^= 1;
     add("a bad trailer", trailer, c, None, Rejection::Corrupt);
     add("fewer entries than claimed", p.finish_claiming(4), c, None, Rejection::Corrupt);
-    add("too many objects claimed", p.finish_claiming(4_000_000_000), c, None, Rejection::TooManyObjects);
+    add("too many objects claimed", p.finish_claiming(4_000_000_000), c, None, Rejection::TooManyObjects { objects: 4_000_000_000 });
     let mut magic = good.clone();
     magic[3] = b'X';
     add("bad magic", magic, c, None, Rejection::BadHeader);

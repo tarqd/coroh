@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use coroh_net::{CorohTicket, GuestConn, NetOptions, STREAM_PUSH, dial};
 use coroh_proto::crypto::SigningKey;
-use coroh_proto::offer::{OFFER_PACK_OBJECTS, OfferState, PUSH_HEAD_MAX};
+use coroh_proto::offer::{OfferState, PUSH_HEAD_MAX};
 use coroh_proto::{GuestMsg, HostMsg, IdentityProof, Kind, PROTO_VERSION, RoomKind};
 use coroh_room::{HostAction, HostActionError};
 use iroh::endpoint::{ReadError, RecvStream, SendStream, VarInt};
@@ -135,7 +135,6 @@ async fn room(fake: Option<Arc<Fake>>, push_limits: PushLimits) -> HostHandle {
         sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
         sync_server: None,
         sync_idle: coroh_proto::sync::IDLE,
-        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: crate::host::SYNC_MIN_RATE,
         fwd_limits: crate::host::FwdLimits::DEFAULT,
         fwd_notify: None,
@@ -193,7 +192,7 @@ async fn state(c: &mut GuestConn) -> (u32, OfferState) {
 }
 
 async fn offer(c: &mut GuestConn, n: u32) {
-    c.tx.send(&GuestMsg::Offer { n, tip: TIP, base: BASE, commits: 2 }).await.unwrap();
+    c.tx.send(&GuestMsg::Offer { n, tip: TIP, base: BASE, commits: 2, objects: 0 }).await.unwrap();
     assert_eq!(state(c).await, (n, OfferState::Listed));
 }
 
@@ -384,7 +383,7 @@ async fn bad_heads_are_bad_requests() {
         f.extend(std::iter::repeat_n(1u8, PUSH_HEAD_MAX + 1));
         f
     };
-    for bytes in [head(2, 3), head(1, OFFER_PACK_OBJECTS + 1), over, vec![0, 0, 0, 2, 0xff, 0xff]] {
+    for bytes in [head(2, 3), over, vec![0, 0, 0, 2, 0xff, 0xff]] {
         let fake = Fake::new(Mode::Keep);
         let h = room(Some(fake.clone()), PushLimits::DEFAULT).await;
         let mut c = asked(&h, 1).await;
@@ -550,7 +549,7 @@ async fn an_offers_flood_is_bounded() {
     act(&h, HostAction::AcceptOffers(true)).await.unwrap();
     let mut c = joined(&h, 1).await;
     for n in 1..=200 {
-        c.tx.send(&GuestMsg::Offer { n, tip: [n as u8; 20], base: BASE, commits: 1 }).await.unwrap();
+        c.tx.send(&GuestMsg::Offer { n, tip: [n as u8; 20], base: BASE, commits: 1, objects: 0 }).await.unwrap();
     }
     // Withdrawing the first (listed) offer marks the end of the answers.
     c.tx.send(&GuestMsg::OfferWithdraw { n: 1 }).await.unwrap();

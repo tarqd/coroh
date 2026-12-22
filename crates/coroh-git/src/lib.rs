@@ -64,12 +64,12 @@ pub use diff::Diff;
 pub use gix::ObjectId;
 pub use gix::bstr::{BStr, BString};
 pub use info::Info;
-pub use ingest::{FetchedRefs, IngestError, IngestLimits, Quarantined, Rejection};
+pub use ingest::{FetchedRefs, IngestError, IngestLimits, Quarantined, Rejection, free_disk};
 pub use ledger::{Role, Sweep, sweep_root};
 pub use open::{Checkout, Refusal, Repo, Unavailable, open, open_cut};
 pub use pack::PackBuild;
 pub use refs::{PeerId, RoomId};
-pub use snapshot::{LeftOut, LeftOutReason, Snapshot};
+pub use snapshot::{LeftOut, LeftOutReason, NewFiles, Snapshot};
 pub use status::{Entry, State, Status};
 pub use summary::{FetchSummary, OfferPlan, OfferRefusal, OwnWork, is_project_setting};
 
@@ -82,29 +82,27 @@ pub mod limits {
     /// Most bytes of paths a [`Status`](crate::Status) lists (each entry
     /// counts its path plus one).
     pub const STATUS_BYTES: usize = 256 * 1024;
-    /// Longest path listed or read, in bytes.
+    /// Longest path listed, read or written by a copy, in bytes.
     pub const PATH_BYTES: usize = 4096;
-    /// Largest new (untracked) file taken into a snapshot.
+    /// Largest new (untracked) file taken into a diff, and the default
+    /// warning for one in a snapshot ([`NewFiles`](crate::NewFiles)).
     pub const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
-    /// Largest total of new files taken into one snapshot.
+    /// Largest total of new files taken into one diff, and the default
+    /// warning for a snapshot's.
     pub const NEW_FILES_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-    /// Largest changed tracked file taken into a snapshot. The plan bounds
-    /// only new files; this keeps one huge tracked file from being read
-    /// whole into memory, and such a file is reported like a new one.
+    /// Largest one file taken into a snapshot, tracked or new, whatever the
+    /// warnings say: a file is read whole into memory. A larger one is
+    /// listed as left out.
     pub const TRACKED_FILE_BYTES: u64 = 64 * 1024 * 1024;
     /// Longest symbolic-link target read.
     pub const LINK_TARGET_BYTES: u64 = 4096;
     /// Most bytes of diff text in one [`Diff`](crate::Diff).
-    pub const DIFF_BYTES: usize = 256 * 1024;
-    /// Most bytes of diff text one file takes when every changed file is
-    /// asked for (a file asked for alone may use all of [`DIFF_BYTES`]).
-    pub const DIFF_FILE_BYTES: usize = 64 * 1024;
+    pub const DIFF_BYTES: usize = 16 * 1024 * 1024;
     /// Largest side of a file (HEAD's blob or the working-tree file) a
     /// diff reads and compares; a larger one is left out as too large (a
     /// snapshot still carries a changed tracked file up to
     /// [`TRACKED_FILE_BYTES`]). Comparing two such files line by line costs
-    /// several times their size in memory, and one diff's text is
-    /// [`DIFF_BYTES`] at most anyway.
+    /// several times their size in memory.
     pub const DIFF_FILE_READ_BYTES: u64 = 8 * 1024 * 1024;
     /// Most bytes one diff reads in all (both sides of every file); files
     /// after that are left out as too large together.
@@ -120,23 +118,33 @@ pub mod limits {
 
     /// Most `haves` a pack build looks at; the rest are ignored.
     pub const HAVES: usize = 256;
-    /// Most objects one pack may hold (its 12-byte header is checked before
-    /// anything else is read).
+    /// Default size warning: objects in a received pack (its 12-byte header
+    /// is checked before anything else is read). As every default below it,
+    /// the receiver's alone.
     pub const PACK_OBJECTS: u32 = 2_000_000;
-    /// Default byte cap of a received pack (fetch direction).
+    /// Most objects in any received pack, whatever the size warning says:
+    /// room is made for each before one is read, from the header's word
+    /// alone (32 bytes each, within [`ALLOC_BYTES`]).
+    pub const PACK_OBJECTS_HARD: u32 = 8_000_000;
+    /// Default size warning: bytes of a received pack (fetch direction).
     pub const PACK_BYTES: u64 = 512 * 1024 * 1024;
-    /// Byte cap of a guest's offered pack, on the host.
+    /// Default size warning: bytes of a guest's offered pack, on the host.
     pub const OFFER_PACK_BYTES: u64 = 256 * 1024 * 1024;
-    /// Most objects one offered pack may hold.
+    /// Default size warning: objects in one offered pack.
     pub const OFFER_PACK_OBJECTS: u32 = 200_000;
-    /// Most commits one offer may carry.
+    /// Default size warning: commits in one offer.
     pub const OFFER_COMMITS: u32 = 1000;
     /// Largest single allocation gix may make while indexing a pack.
     pub const ALLOC_BYTES: usize = 256 * 1024 * 1024;
-    /// Ingest plus walk, wall clock.
+    /// Ingest plus walk, wall clock, while the size warning is at its
+    /// default.
     pub const INGEST_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
     /// Tree entries and commit parent links the walk may visit in total.
     pub const TREE_ENTRIES: u64 = 5_000_000;
+    /// Most bytes of full paths a copy's files and folders may have in all:
+    /// its index holds every one, and a small pack can name long folders
+    /// over many files.
+    pub const TREE_PATH_BYTES: u64 = 256 * 1024 * 1024;
     /// Deepest nesting of trees (the root tree counts as 1).
     pub const TREE_DEPTH: usize = 1024;
     /// Longest tree entry name a received pack may carry, in bytes. No file
@@ -156,13 +164,14 @@ pub mod limits {
 
     // A guest's copy ([`clone`](crate::clone)); local to the guest, not on
     // the wire.
-    /// Most bytes (summed object sizes) a copy writes out.
+    /// Default size warning: bytes (summed object sizes) a copy writes out.
     pub const CLONE_TREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-    /// Most files a copy writes out.
+    /// Default size warning: files a copy writes out.
     pub const CLONE_TREE_FILES: usize = 200_000;
-    /// Most folders a copy's checkout makes.
+    /// Default size warning: folders a copy's checkout makes.
     pub const CLONE_TREE_FOLDERS: usize = 200_000;
-    /// A copy's checkout, wall clock.
+    /// A copy's checkout, wall clock, while the size warning is at its
+    /// default.
     pub const CLONE_CHECKOUT_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
     /// Largest marker file read.
     pub const CLONE_MARKER_BYTES: u64 = 4 * 1024;
@@ -183,9 +192,6 @@ pub enum Error {
     /// The interrupt flag was set.
     #[error("interrupted")]
     Interrupted,
-    /// A pack would hold more objects than [`limits::PACK_OBJECTS`].
-    #[error("the pack would be too big")]
-    TooBig,
     /// An id given to build a pack from is not a commit here.
     #[error("not a commit: {0}")]
     NotACommit(ObjectId),

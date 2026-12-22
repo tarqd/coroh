@@ -40,8 +40,8 @@
 //!   (`core.symlinks=false`); gitlinks become empty folders.
 //! - The files and folders are counted from the trees, each read once
 //!   however often it is named, before the index is built (a small pack can
-//!   name a huge tree), and sized before any file is
-//!   written ([`CloneLimits`]); a collision of names the file system cannot
+//!   name a huge tree, or long names over many files), and sized before
+//!   any file is written ([`CloneLimits`]); a collision of names the file system cannot
 //!   tell apart fails the copy.
 //! - Each file holds exactly its committed bytes: no `.gitattributes`
 //!   conversion (`ident`, `eol`, `working-tree-encoding`, a filter)
@@ -77,20 +77,24 @@ const STAGING_PREFIX: &str = ".making-coroh-";
 const REFLOG_MESSAGE: &str = "coroh: clone";
 
 /// The bounds a copy enforces on top of the ingest's. [`Default`] is
-/// [`limits`]; tests lower them.
+/// [`limits`]. The first four are the person's size warning (`None`: none);
+/// the free disk is checked whatever they are, and so is
+/// [`limits::TREE_ENTRIES`] on the files and folders in all, with
+/// [`limits::TREE_PATH_BYTES`] and [`limits::PATH_BYTES`] on their paths: a
+/// small pack can name a tree that expands without end.
 #[derive(Clone, Debug)]
 pub struct CloneLimits {
     /// Most files (index entries) written.
-    pub tree_files: usize,
+    pub tree_files: Option<usize>,
     /// Most folders the checkout makes (each distinct folder path the tree
     /// names, gitlinks included).
-    pub tree_folders: usize,
+    pub tree_folders: Option<usize>,
     /// Most bytes (the sum of those entries' object sizes) written.
-    pub tree_bytes: u64,
+    pub tree_bytes: Option<u64>,
     /// The checkout, wall clock.
-    pub checkout_wall_clock: Duration,
+    pub checkout_wall_clock: Option<Duration>,
     /// Free disk needed before starting; before the checkout, this plus
-    /// twice the bytes to write.
+    /// twice the bytes to write (the files', and their paths' in the index).
     pub disk_floor: u64,
     /// How free disk is measured. Replaceable for tests.
     pub free_disk: fn(&Path) -> io::Result<u64>,
@@ -105,15 +109,23 @@ fn device(folder: &Path) -> io::Result<u64> {
 impl Default for CloneLimits {
     fn default() -> Self {
         CloneLimits {
-            tree_files: limits::CLONE_TREE_FILES,
-            tree_folders: limits::CLONE_TREE_FOLDERS,
-            tree_bytes: limits::CLONE_TREE_BYTES,
-            checkout_wall_clock: limits::CLONE_CHECKOUT_WALL_CLOCK,
+            tree_files: Some(limits::CLONE_TREE_FILES),
+            tree_folders: Some(limits::CLONE_TREE_FOLDERS),
+            tree_bytes: Some(limits::CLONE_TREE_BYTES),
+            checkout_wall_clock: Some(limits::CLONE_CHECKOUT_WALL_CLOCK),
             disk_floor: limits::DISK_FLOOR,
             free_disk: crate::ingest::free_disk,
             device,
         }
     }
+}
+
+/// Which of [`CloneLimits`]' tree bounds a tree passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeOver {
+    Bytes,
+    Files,
+    Folders,
 }
 
 /// Why a copy was not made. Each has a fixed code; none carries peer bytes.
@@ -147,9 +159,15 @@ pub enum CloneError {
     /// bytes to write.
     #[error("there is not enough free disk space for the copy")]
     LowDisk,
-    /// More files or bytes to write than [`CloneLimits`] allows.
+    /// More to write than [`CloneLimits`] allows: `over` says of what,
+    /// `size` is all of it, `threshold` the bound passed.
     #[error("the host's files are more than coroh writes out")]
-    TreeTooBig,
+    TreeTooBig { over: TreeOver, size: TreeSize, threshold: u64 },
+    /// More files and folders than [`limits::TREE_ENTRIES`], more bytes of
+    /// their paths than [`limits::TREE_PATH_BYTES`], or one path over
+    /// [`limits::PATH_BYTES`].
+    #[error("the host's files expand to more than coroh can hold")]
+    TreeWithoutEnd,
     /// Names the file system cannot tell apart.
     #[error("the host's code has file names this file system cannot tell apart")]
     Collision,
@@ -177,7 +195,8 @@ impl CloneError {
             CloneError::OtherDisk => "other_disk",
             CloneError::NotEmpty => "not_empty",
             CloneError::LowDisk => "low_disk",
-            CloneError::TreeTooBig => "tree_too_big",
+            CloneError::TreeTooBig { .. } => "tree_too_big",
+            CloneError::TreeWithoutEnd => "tree_without_end",
             CloneError::Collision => "collision",
             CloneError::Cancelled => "cancelled",
             CloneError::Timeout => "timeout",
@@ -572,6 +591,8 @@ pub struct Made {
     pub objects: u32,
     /// Files written to the working tree.
     pub files: u64,
+    /// Their bytes in all.
+    pub bytes: u64,
 }
 
 /// Points a test can stop at.
@@ -655,28 +676,23 @@ impl Making {
         let tree = local.find_commit(tip).map_err(git)?.tree_id().map_err(git)?.detach();
         // Counted from the trees, each read once, before the index (which
         // holds every path) is built: a small pack can name a huge tree.
-        count_tree(&local, tree, &self.limits, interrupt)?;
-        let index = local.index_from_tree(&tree)?;
-
-        // The size of every file, before any is written.
-        let files = index.entries().len();
-        let mut bytes = 0u64;
-        let mut gitlinks = Vec::new();
-        for entry in index.entries() {
-            if entry.mode == gix::index::entry::Mode::COMMIT {
-                gitlinks.push(entry.path(&index).to_owned());
-                continue;
-            }
-            let size = local.find_header(entry.id).map_err(git)?.size();
-            bytes = bytes.saturating_add(size);
+        let Counted { size, paths, longest } = count_tree(&local, tree, interrupt)?;
+        if paths > limits::TREE_PATH_BYTES || longest > limits::PATH_BYTES as u64 {
+            return Err(CloneError::TreeWithoutEnd);
         }
-        if files > self.limits.tree_files || bytes > self.limits.tree_bytes {
-            return Err(CloneError::TreeTooBig);
-        }
+        size.check(&self.limits)?;
         let free = (self.limits.free_disk)(&self.layout.clone_dir).unwrap_or(0);
-        if free < self.limits.disk_floor.saturating_add(bytes.saturating_mul(2)) {
+        if free < self.limits.disk_floor.saturating_add(size.bytes.saturating_add(paths).saturating_mul(2)) {
             return Err(CloneError::LowDisk);
         }
+        let index = local.index_from_tree(&tree)?;
+        let files = index.entries().len();
+        let gitlinks: Vec<_> = index
+            .entries()
+            .iter()
+            .filter(|e| e.mode == gix::index::entry::Mode::COMMIT)
+            .map(|e| e.path(&index).to_owned())
+            .collect();
         if interrupt.load(Ordering::Relaxed) {
             return Err(CloneError::Cancelled);
         }
@@ -717,17 +733,15 @@ impl Making {
         // default can turn it on.
         opts.fs.symlink = false;
         let odb = local.objects.clone().into_arc()?;
-        let wall = self.limits.checkout_wall_clock;
-        let deadline = Instant::now()
-            .checked_add(wall)
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 3600));
+        let deadline = self.limits.checkout_wall_clock.and_then(|w| Instant::now().checked_add(w));
+        let late = || deadline.is_some_and(|d| Instant::now() >= d);
         let stop = AtomicBool::new(false);
         let done = AtomicBool::new(false);
         let staging = self.staging.clone();
         let outcome = std::thread::scope(|s| {
             let watchdog = s.spawn(|| {
                 while !done.load(Ordering::Acquire) {
-                    if interrupt.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    if interrupt.load(Ordering::Relaxed) || late() {
                         stop.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -756,7 +770,7 @@ impl Making {
         if interrupt.load(Ordering::Relaxed) {
             return Err(CloneError::Cancelled);
         }
-        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if stop.load(Ordering::Relaxed) || late() {
             return Err(CloneError::Timeout);
         }
         let outcome = match outcome {
@@ -813,6 +827,7 @@ impl Making {
             tip,
             objects,
             files: (files - gitlinks.len()) as u64,
+            bytes: size.bytes,
         })
     }
 
@@ -905,37 +920,75 @@ fn write_new_file(staging: &Path, path: &BStr, data: &[u8]) -> Result<PathBuf, C
 }
 
 /// What a tree holds once checked out.
-#[derive(Clone, Copy, Debug, Default)]
-struct Count {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeSize {
     /// Files written (gitlinks included).
-    files: u64,
+    pub files: u64,
     /// Folders made.
-    folders: u64,
+    pub folders: u64,
+    /// The files' object sizes, summed.
+    pub bytes: u64,
 }
 
-impl Count {
-    fn add(&mut self, o: &Count) {
+impl TreeSize {
+    fn add(&mut self, o: &TreeSize) {
         self.files = self.files.saturating_add(o.files);
         self.folders = self.folders.saturating_add(o.folders);
+        self.bytes = self.bytes.saturating_add(o.bytes);
     }
 
-    fn over(&self, l: &CloneLimits) -> bool {
-        self.files > l.tree_files as u64 || self.folders > l.tree_folders as u64
+    fn check(&self, l: &CloneLimits) -> Result<(), CloneError> {
+        if self.files.saturating_add(self.folders) > limits::TREE_ENTRIES {
+            return Err(CloneError::TreeWithoutEnd);
+        }
+        let bounds = [
+            (TreeOver::Bytes, self.bytes, l.tree_bytes),
+            (TreeOver::Files, self.files, l.tree_files.map(|n| n as u64)),
+            (TreeOver::Folders, self.folders, l.tree_folders.map(|n| n as u64)),
+        ];
+        match bounds.into_iter().find(|(_, n, max)| max.is_some_and(|m| *n > m)) {
+            Some((over, _, max)) => {
+                Err(CloneError::TreeTooBig { over, size: *self, threshold: max.expect("BUG: found over a bound") })
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// What [`count_tree`] counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Counted {
+    pub(crate) size: TreeSize,
+    /// Bytes of the full paths of all that `size` counts, from the tree
+    /// counted.
+    pub(crate) paths: u64,
+    /// Bytes of the longest of them.
+    pub(crate) longest: u64,
+}
+
+impl Counted {
+    /// Add a tree named `name` bytes long, with the folder it is.
+    fn add(&mut self, name: u64, o: &Counted) {
+        let inside = o.size.files.saturating_add(o.size.folders);
+        self.size.add(&o.size);
+        self.size.folders = self.size.folders.saturating_add(1);
+        self.paths = self.paths.saturating_add(name).saturating_add(o.paths).saturating_add((name + 1).saturating_mul(inside));
+        let below = if inside == 0 { 0 } else { o.longest.saturating_add(1) };
+        self.longest = self.longest.max(name.saturating_add(below));
     }
 }
 
 /// Count what the tree `root` expands to, without building it: each tree
-/// is read once however many times it is named, and its count reused.
-/// [`CloneError::TreeTooBig`] as soon as a part of it is over `limits` (a
-/// tree's count is never more than its parent's); the interrupt is checked
-/// at each tree. The ingest walk has bounded the trees' number, size and
-/// depth.
-fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt: &AtomicBool) -> Result<(), CloneError> {
+/// is read once however many times it is named, and its count reused. The
+/// interrupt is checked at each tree. The ingest walk has bounded the
+/// trees' number, size and depth.
+pub(crate) fn count_tree(repo: &gix::Repository, root: ObjectId, interrupt: &AtomicBool) -> Result<Counted, CloneError> {
     struct Frame {
         id: ObjectId,
-        subtrees: Vec<ObjectId>,
+        /// Each with its name's length.
+        subtrees: Vec<(ObjectId, u64)>,
         next: usize,
-        count: Count,
+        count: Counted,
     }
     let open = |id: ObjectId| -> Result<Frame, CloneError> {
         if interrupt.load(Ordering::Relaxed) {
@@ -945,34 +998,32 @@ fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt
         if obj.kind != gix::object::Kind::Tree {
             return Err(io::Error::other("a tree is not a tree").into());
         }
-        let mut f = Frame { id, subtrees: Vec::new(), next: 0, count: Count::default() };
+        let mut f = Frame { id, subtrees: Vec::new(), next: 0, count: Counted::default() };
         for entry in gix::objs::TreeRefIter::from_bytes(&obj.data, repo.object_hash()) {
             let entry = entry.map_err(git)?;
+            let name = entry.filename.len() as u64;
             if entry.mode.is_tree() {
-                f.count.folders += 1;
-                f.subtrees.push(entry.oid.to_owned());
-            } else {
-                f.count.files += 1;
-                if entry.mode.is_commit() {
-                    f.count.folders += 1;
-                }
+                f.subtrees.push((entry.oid.to_owned(), name));
+                continue;
             }
-        }
-        if f.count.over(l) {
-            return Err(CloneError::TreeTooBig);
+            let c = &mut f.count;
+            (c.size.files, c.paths, c.longest) = (c.size.files + 1, c.paths + name, c.longest.max(name));
+            if entry.mode.is_commit() {
+                (c.size.folders, c.paths) = (c.size.folders + 1, c.paths + name);
+            } else {
+                let size = repo.find_header(entry.oid).map_err(git)?.size();
+                c.size.bytes = c.size.bytes.saturating_add(size);
+            }
         }
         Ok(f)
     };
-    let mut done: std::collections::HashMap<ObjectId, Count> = std::collections::HashMap::new();
+    let mut done: std::collections::HashMap<ObjectId, Counted> = std::collections::HashMap::new();
     let mut stack = vec![open(root)?];
     while let Some(top) = stack.last_mut() {
-        if let Some(&id) = top.subtrees.get(top.next) {
+        if let Some(&(id, name)) = top.subtrees.get(top.next) {
             top.next += 1;
             if let Some(c) = done.get(&id) {
-                top.count.add(c);
-                if top.count.over(l) {
-                    return Err(CloneError::TreeTooBig);
-                }
+                top.count.add(name, c);
                 continue;
             }
             let frame = open(id)?;
@@ -980,15 +1031,16 @@ fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt
             continue;
         }
         let f = stack.pop().expect("BUG: the frame just looked at");
-        if let Some(parent) = stack.last_mut() {
-            parent.count.add(&f.count);
-            if parent.count.over(l) {
-                return Err(CloneError::TreeTooBig);
+        match stack.last_mut() {
+            Some(parent) => {
+                let (_, name) = parent.subtrees[parent.next - 1];
+                parent.count.add(name, &f.count);
             }
+            None => return Ok(f.count),
         }
         done.insert(f.id, f.count);
     }
-    Ok(())
+    unreachable!("BUG: the root is popped last")
 }
 
 /// The empty folder a gitlink at `path` becomes: its parents made as

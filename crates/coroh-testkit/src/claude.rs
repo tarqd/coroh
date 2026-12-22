@@ -22,10 +22,14 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
 use serde_json::json;
 use tempfile::TempDir;
+
+use crate::mock::MockApi;
+use crate::pty::Term;
 
 /// Dummy key; the mock never checks it.
 pub const API_KEY: &str = "sk-ant-api03-coroh-e2e-dummy-key-000000000000";
@@ -53,6 +57,39 @@ pub fn require() -> Option<PathBuf> {
     }
     b
 }
+
+/// Wait until `t`'s Claude has `tool`, which a mod registers in its own
+/// time: what the mod draws is no proof of it. A plain prompt is sent until
+/// a request of its turn lists the tool, so `mock` must answer
+/// [`TOOL_PROBE`] with text and `t` have its composer in front.
+#[track_caller]
+pub fn wait_for_tool(t: &mut Term, mock: &MockApi, tool: &str, timeout: Duration) {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        let from = mock.mark();
+        t.type_text(TOOL_PROBE);
+        t.pump(Duration::from_millis(300));
+        t.send(b"\r");
+        let turn = Instant::now() + Duration::from_secs(15).min(timeout);
+        while Instant::now() < turn {
+            t.pump(Duration::from_millis(100));
+            let Some(r) = mock.requests_since(from).into_iter().find(|r| r.is_messages() && r.has_tools() && r.raw.contains(TOOL_PROBE)) else {
+                continue;
+            };
+            let has = r.body["tools"].as_array().is_some_and(|l| l.iter().any(|d| d["name"] == tool));
+            // Its turn ends before anything else is typed.
+            t.settle(Duration::from_millis(500), Duration::from_secs(5));
+            if has {
+                return;
+            }
+            break;
+        }
+    }
+    t.fail(&format!("no request listed the tool {tool}"));
+}
+
+/// What [`wait_for_tool`] types.
+pub const TOOL_PROBE: &str = "just say hello";
 
 /// `$CLAUDE_CONFIG_DIR/settings.json`.
 pub const SETTINGS: &str = r#"{

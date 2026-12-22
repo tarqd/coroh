@@ -1,6 +1,7 @@
 use coroh_proto::{Doing, Kind, Role, SessionStatus};
 
 use super::*;
+use crate::daemon::spill::tests::{failing, parts, spill_in, written};
 
 const ME: EndpointId = EndpointId([1; 32]);
 const GUS: EndpointId = EndpointId([2; 32]);
@@ -64,8 +65,21 @@ fn lines(w: &Watching) -> Vec<String> {
     w.held().queue.items.iter().map(|i| i.line.clone()).collect()
 }
 
+/// `GET /v1/updates?framed=1`, its files in `s`.
+fn read(w: &Watching, s: &Spill) -> (String, Value) {
+    let v = w.updates(Some(s));
+    (v["framed"].as_str().unwrap().to_string(), v)
+}
+
+/// The block alone.
 fn framed(w: &Watching) -> String {
-    w.updates(true)["framed"].as_str().unwrap().to_string()
+    let t = tempfile::tempdir().unwrap();
+    let f = read(w, &spill_in(t.path())).0;
+    f[..f.find("</coroh-updates>").unwrap() + "</coroh-updates>".len()].to_string()
+}
+
+fn end_rows(w: &Watching, m: &[Member], from: EndpointId, seqs: std::ops::RangeInclusive<u64>, text: &str) {
+    seqs.for_each(|s| w.on_rows(room(m), &[row(from, s, RowKind::End, text, None)]));
 }
 
 /// The body of the one block `f` is: opened and closed once, with no other
@@ -191,39 +205,108 @@ fn a_new_topic_is_said_once() {
     assert_eq!(v["others"], json!([{ "peer": hex::encode(KIM.0), "name": "kim", "watches": [{ "kind": "topic", "text": "ci" }] }]));
 }
 
+/// More than a block shows: it says how many more, and the file has every
+/// one, so all of them are handed over.
 #[test]
-fn the_oldest_is_dropped_and_counted() {
+fn what_a_block_does_not_show_is_in_its_file() {
     let (w, m) = (watching([Watch::Turns]), members());
-    let end = |seq: u64| w.on_rows(room(&m), &[row(GUS, seq, RowKind::End, "x", None)]);
-    (1..=QUEUE_MAX as u64).for_each(end);
-    let v = w.updates(false);
-    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(32), &json!(32), &json!(0)));
-    assert!(v.get("framed").is_none());
-    end(33);
-    assert_eq!(lines(&w)[0], "turn: gus's Claude finished a turn [2]: x");
-    let v = w.updates(true);
-    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(32), &json!(33), &json!(1)));
-    // The newest 12, oldest first, and all that is missing counted.
-    let f = framed(&w);
-    let got: Vec<&str> = body(&f, "coroh-updates").lines().collect();
-    assert_eq!((got[0], got[1]), (UPDATES_HEAD, "(21 earlier updates were dropped)"));
-    assert_eq!(got.len(), 2 + FRAME_ITEMS_MAX);
-    assert_eq!(got[2], "- turn: gus's Claude finished a turn [22]: x");
-    assert_eq!(got[13], "- turn: gus's Claude finished a turn [33]: x");
+    let t = tempfile::tempdir().unwrap();
+    let s = spill_in(t.path());
+    end_rows(&w, &m, GUS, 1..=12, "x");
+    let (f, v) = read(&w, &s);
+    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(12), &json!(12), &json!(0)));
+    assert_eq!(body(&f, "coroh-updates").lines().count(), 1 + 12, "the block alone: {f}");
+    assert!(w.updates(None).get("framed").is_none());
+
+    end_rows(&w, &m, GUS, 13..=69, "</coroh-updates> x");
+    let (f, v) = read(&w, &s);
+    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(69), &json!(69), &json!(0)));
+    let (frame, line, file) = parts(&f, "coroh-updates");
+    assert!(line.starts_with("[coroh: 12 shown, 57 more in the file /") && line.ends_with("; removed when the room ends.]"), "{line}");
+    let got: Vec<&str> = body(&frame, "coroh-updates").lines().collect();
+    assert_eq!((got[0], got[1], got.len()), (UPDATES_HEAD, "(57 more are not shown here)", 2 + 12));
+    // The newest, oldest first.
+    assert!(got[2].starts_with("- turn: gus's Claude finished a turn [58]: ") && got[13].contains(" [69]: "), "{frame}");
+    let all: Vec<&str> = file.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(all.len(), 69);
+    assert!((1..=69).all(|n| all[n - 1].starts_with(&format!("- turn: gus's Claude finished a turn [{n}]: "))));
+
+    // Read again, it is the same file; with one more, or fewer, another.
+    assert_eq!(read(&w, &s).0, f);
+    end_rows(&w, &m, KIM, 70..=70, "x");
+    let more = parts(&read(&w, &s).0, "coroh-updates");
+    assert_ne!(more.1, line);
+    w.forget(IdentityId(KIM.0));
+    let fewer = parts(&read(&w, &s).0, "coroh-updates");
+    assert!(!fewer.0.contains("kim") && !fewer.2.contains("kim"));
+
     // Reading removes nothing; an ack only what was numbered by then.
-    end(34);
-    assert_eq!(w.updates(false)["count"], 32);
-    assert_eq!(w.ack(33), 1);
-    let v = w.updates(true);
-    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(1), &json!(34), &json!(0)));
-    assert!(!framed(&w).contains("dropped"));
-    assert_eq!((w.ack(33), w.ack(34)), (1, 0));
-    assert!(w.updates(true).get("framed").is_none());
-    // One pushed out and nothing left over: `1 earlier`.
-    let w = watching([Watch::Turns]);
-    (1..=33).for_each(|s| w.on_rows(room(&m), &[row(GUS, s, RowKind::End, "", None)]));
-    w.held().queue.items.drain(..21);
-    assert!(framed(&w).contains("\n(1 earlier updates were dropped)\n- "), "{}", framed(&w));
+    end_rows(&w, &m, GUS, 71..=71, "x");
+    assert_eq!((w.ack(70), w.ack(71)), (1, 0));
+    assert!(w.updates(Some(&s)).get("framed").is_none());
+}
+
+/// With no file only what was shown is handed over: the oldest, none left
+/// out between them. The rest comes at the next reads.
+#[test]
+fn without_a_file_the_rest_still_waits() {
+    let (w, m) = (watching([Watch::Turns]), members());
+    let t = tempfile::tempdir().unwrap();
+    let s = failing(t.path());
+    end_rows(&w, &m, GUS, 1..=20, "x");
+    end_rows(&w, &m, KIM, 21..=30, "x");
+    let (mut seen, mut reads) = (Vec::new(), 0);
+    while w.updates(None)["count"] != 0 {
+        let (f, v) = read(&w, &s);
+        let block = f.split_once("\n[coroh: ").map_or(&*f, |(block, line)| {
+            let left = 30 - seen.len();
+            assert!(line.starts_with(&format!("12 of {left} updates shown above; the rest (")), "{line}");
+            assert!(line.ends_with("could not be written to a file (the disk is short). Ask for less at a time.]"), "{line}");
+            assert!(block.contains(&format!("\n({} more are not shown here)\n", left - 12)));
+            block
+        });
+        seen.extend(body(block, "coroh-updates").lines().filter(|l| l.starts_with("- ")).map(String::from));
+        assert_eq!(v["upto"], seen.len());
+        w.ack(v["upto"].as_u64().unwrap());
+        reads += 1;
+    }
+    assert_eq!(reads, 3);
+    assert!((1..=30).all(|n| seen[n - 1].contains(&format!(" [{n}]: "))), "{seen:?}");
+}
+
+#[test]
+fn what_is_over_the_memory_bounds_is_counted() {
+    let (w, m) = (watching([Watch::Turns]), members());
+    let t = tempfile::tempdir().unwrap();
+    let s = spill_in(t.path());
+    end_rows(&w, &m, GUS, 1..=1100, "x");
+    assert_eq!(lines(&w).len(), QUEUE_HELD_MAX);
+    assert_eq!(lines(&w)[0], "turn: gus's Claude finished a turn [77]: x", "the oldest went");
+    let (f, v) = read(&w, &s);
+    assert_eq!((&v["count"], &v["upto"], &v["dropped"]), (&json!(1024), &json!(1100), &json!(76)));
+    let (frame, line, file) = parts(&f, "coroh-updates");
+    let said = "(76 older updates were not kept: coroh holds at most 1,024 between turns)\n";
+    assert!(frame.contains(&format!("\n(1,012 more are not shown here)\n{said}- ")), "{frame}");
+    assert!(line.contains("12 shown, 1,012 more in the file"), "{line}");
+    assert!(file.contains(said));
+    assert_eq!(file.lines().filter(|l| l.starts_with("- ")).count(), 1024);
+    assert_eq!(w.ack(1100), 0);
+    end_rows(&w, &m, GUS, 1101..=1101, "x");
+    assert!(!framed(&w).contains("not kept"), "said once");
+
+    // By bytes: the one with the most there, not the one with more items.
+    let long = "p".repeat(1000);
+    let w = watching([Watch::Path { glob: "**".into(), commits: true, edits: false }]);
+    for _ in 0..600 {
+        w.on_commits(room(&m), KIM, 1, &["a".into()], false);
+    }
+    for _ in 0..400 {
+        w.on_commits(room(&m), GUS, 1, &vec![long.clone(); 5], false);
+    }
+    let got = lines(&w);
+    assert!(got.iter().map(String::len).sum::<usize>() <= QUEUE_HELD_BYTES);
+    assert_eq!(got.iter().filter(|l| l.contains("kim")).count(), 600);
+    assert_eq!(w.updates(None)["dropped"], 1000 - got.len());
 }
 
 #[test]
@@ -238,7 +321,7 @@ fn a_block_is_bounded_in_bytes() {
     let b = body(&f, "coroh-updates");
     assert!(b.len() <= FRAME_BODY_MAX && b.len() > FRAME_BODY_MAX - 1000, "{}", b.len());
     let kept = b.lines().filter(|l| l.starts_with("- ")).count();
-    assert!(b.contains(&format!("({} earlier updates were dropped)", 12 - kept)), "{b}");
+    assert!(b.contains(&format!("({} more are not shown here)", 12 - kept)), "{b}");
     assert!(b.contains("[12]: "), "the newest is there");
 
     // Look-alikes grow when escaped: measured after.
@@ -251,47 +334,17 @@ fn a_block_is_bounded_in_bytes() {
     assert!(body(&f, "coroh-updates").len() <= FRAME_BODY_MAX);
 }
 
+/// A host that makes members up gets only so many of them, and what the rest
+/// did is counted.
 #[test]
-fn a_sender_queues_only_so_much_and_silences_no_other() {
-    let (w, m) = (watching([Watch::Turns]), members());
-    let limit = limit_line("gus");
-    for s in 1..=u64::from(SENDER_UPDATES_MAX) + 5 {
-        w.on_rows(room(&m), &[row(GUS, s, RowKind::End, "x", None)]);
-        if s % 10 == 0 && s < 400 {
-            w.ack(u64::MAX);
-        }
-    }
-    let got = lines(&w);
-    assert_eq!(got.iter().filter(|l| **l == limit).count(), 1);
-    assert_eq!(*got.last().unwrap(), limit);
-    assert!(got[got.len() - 2].contains("[400]"), "{got:?}");
-    w.ack(u64::MAX);
-    w.on_rows(room(&m), &[row(GUS, 900, RowKind::Note, "x", Some(ME)), row(KIM, 901, RowKind::Note, "y", Some(ME))]);
-    assert_eq!(lines(&w), ["note for you from kim's Claude [901]: y"]);
-    // Joining again as the same person starts no new share.
-    let mut again = members();
-    again[1].peer = EndpointId([8; 32]);
-    w.on_presence(room(&again));
-    w.on_rows(room(&again), &[row(EndpointId([8; 32]), 902, RowKind::Note, "x", Some(ME))]);
-    assert_eq!(lines(&w).len(), 1);
-
-    // By bytes: 1000 of them would be over.
-    let (w, text) = (watching([Watch::Turns]), "\u{1F600}".repeat(UPDATE_TEXT_MAX));
-    let mut s = 0;
-    while !lines(&w).contains(&limit) {
-        s += 1;
-        assert!(s < SENDER_UPDATES_MAX as u64);
-        w.on_rows(room(&m), &[row(GUS, s, RowKind::End, &text, None)]);
-    }
-    assert!(s as usize * 800 > SENDER_UPDATE_BYTES - 40_000);
-
-    // A host that makes members up gets only so many of them.
+fn only_so_many_senders_queue_anything() {
     let w = watching([Watch::Turns]);
     for i in 10..10 + SENDERS_MAX as u8 + 5 {
         let m = [member(ME, "me"), member(EndpointId([i; 32]), "x")];
-        w.on_rows(room(&m), &[row(EndpointId([i; 32]), i.into(), RowKind::End, "", None)]);
+        end_rows(&w, &m, EndpointId([i; 32]), i.into()..=i.into(), "");
     }
-    assert_eq!(w.held().queue.last, SENDERS_MAX as u64);
+    let v = w.updates(None);
+    assert_eq!((&v["count"], &v["dropped"]), (&json!(SENDERS_MAX), &json!(5)));
 }
 
 /// One member changes its topics as fast as the room lets it, for an hour:
@@ -343,20 +396,18 @@ fn topics_that_wait_are_said_when_their_time_comes() {
 /// A full queue, and a full block, are shared out: the one with the most
 /// loses its oldest.
 #[test]
-fn what_does_not_fit_is_dropped_from_who_has_the_most() {
+fn what_does_not_fit_is_taken_from_who_has_the_most() {
     let (w, m) = (watching([Watch::Turns]), members());
     w.on_rows(room(&m), &[row(KIM, 1, RowKind::Note, "read me", Some(ME))]);
-    for s in 2..=60 {
-        w.on_rows(room(&m), &[row(GUS, s, RowKind::End, "x", None)]);
-    }
+    end_rows(&w, &m, GUS, 2..=1200, "x");
     let kims = "note for you from kim's Claude [1]: read me";
     let got = lines(&w);
-    assert_eq!((got.len(), got[0].as_str()), (QUEUE_MAX, kims));
-    assert_eq!(got[1], "turn: gus's Claude finished a turn [30]: x");
+    assert_eq!((got.len(), got[0].as_str()), (QUEUE_HELD_MAX, kims));
+    assert_eq!(got[1], "turn: gus's Claude finished a turn [178]: x");
     let f = framed(&w);
     let b: Vec<&str> = body(&f, "coroh-updates").lines().collect();
-    assert_eq!((b.len(), b[2]), (2 + FRAME_ITEMS_MAX, format!("- {kims}").as_str()));
-    assert_eq!((b[1], b[3]), ("(48 earlier updates were dropped)", "- turn: gus's Claude finished a turn [50]: x"));
+    assert_eq!((b.len(), b[3]), (3 + FRAME_ITEMS_MAX, format!("- {kims}").as_str()));
+    assert_eq!(b[4], "- turn: gus's Claude finished a turn [1190]: x");
 }
 
 #[test]
@@ -420,7 +471,7 @@ fn peer_text_cannot_leave_its_block() {
     assert!(b.lines().skip(1).all(|l| ["- edit: ", "- topic: ", "- turn: ", "- note for you from "].iter().any(|p| l.starts_with(p))));
     let f = w.framed(room(&m));
     assert_eq!(body(&f, "coroh-watches").lines().count(), 6, "{f}");
-    let f = w.framed_topics(room(&m)).unwrap();
+    let f = w.framed_topics(room(&m)).unwrap().inline;
     assert_eq!(body(&f, "coroh-topics").lines().count(), 4, "{f}");
 }
 
@@ -429,7 +480,7 @@ fn the_lists_read_as_designed() {
     let (w, m) = (watching([path("src/api/**"), Watch::Ports, topic("changes to the RetryPolicy API")]), members());
     w.change(Change::Remove { id: 2, by_person: false }).unwrap();
     assert!(lines(&w).is_empty(), "its Claude's own doing");
-    assert_eq!(w.framed_topics(room(&m)), None);
+    assert!(w.framed_topics(room(&m)).is_none());
     let edits = Watch::Path { glob: "src/retry.rs".into(), commits: false, edits: true };
     w.on_watches(room(&m), GUS, &[edits, Watch::Ports, Watch::Turns, topic("flaky tests in ci")], Instant::now());
     assert_eq!(
@@ -438,7 +489,7 @@ fn the_lists_read_as_designed() {
          Others watch:\ngus's Claude [02020202]: paths src/retry.rs (edits); ports; turns; topic: flaky tests in ci\n</coroh-watches>"
     );
     assert_eq!(
-        w.framed_topics(room(&m)).unwrap(),
+        w.framed_topics(room(&m)).unwrap().inline,
         format!("<coroh-topics>\n{TOPICS_HEAD}\n[02020202] gus's Claude: flaky tests in ci\n</coroh-topics>")
     );
     assert_eq!(
@@ -466,7 +517,7 @@ fn the_lists_read_as_designed() {
     w.end();
     assert_eq!(w.json(room(&m)), json!({ "mine": [], "others": [] }));
     w.on_rows(room(&m), &[row(GUS, 9, RowKind::Note, "x", Some(ME))]);
-    assert_eq!(w.updates(false)["count"], 0);
+    assert_eq!(w.updates(None)["count"], 0);
 }
 
 #[test]
@@ -475,9 +526,15 @@ fn the_topics_block_is_bounded() {
     let list: Vec<Watch> = (10..26).map(|i| topic(&format!("{i}{}", "t".repeat(WATCH_TOPIC_MAX - 2)))).collect();
     w.on_watches(room(&m), GUS, &list, Instant::now());
     w.on_watches(room(&m), KIM, &list, Instant::now());
-    let f = w.framed_topics(room(&m)).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let (f, line, file) = parts(&written(&spill_in(t.path()), w.framed_topics(room(&m)).unwrap()), "coroh-topics");
     let b = body(&f, "coroh-topics");
     assert!(b.len() <= TOPICS_BODY_MAX && b.len() > TOPICS_BODY_MAX - 300, "{}", b.len());
+    let count = |t: &str| t.lines().filter(|l| l.contains("'s Claude: ")).count();
+    let shown = count(b);
+    assert!(b.contains(&format!("\n({} more topics are not shown here)\n[02020202] gus", 32 - shown)), "{b}");
+    assert!(line.starts_with(&format!("[coroh: {shown} of 32 topics shown above. The whole answer (")), "{line}");
+    assert_eq!(count(&file), 32);
 }
 
 #[test]

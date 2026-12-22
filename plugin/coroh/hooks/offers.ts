@@ -21,7 +21,7 @@
 //   unchanged. Every other answer is a fixed sentence of this file's plus
 //   own-machine values (ids, counts, hex ids, a ref the daemon built from its
 //   own values). The daemon's messages are never passed on: a code picks
-//   the sentence. The pane alone draws a guest's name, looked up by identity.
+//   the sentence (sizes.ts words the numbers of a stop at the size warning). The pane alone draws a guest's name, looked up by identity.
 // - The person's `Review` is the same copy, and only its own copy reads the
 //   summary for the card (`reviewing`): commit subjects are the guest's text,
 //   for a pane's Text alone. A copy their Claude made raises no card; its
@@ -32,12 +32,13 @@ import { call, errorCode, readState } from './daemon'
 import { person } from './events'
 import { ARMED_MS, FILLED, PRESS_AGAIN_MS, S, fillPrompt, getRoom, setPaneUi, setRoom } from './shared'
 import type { $T } from './shared'
+import { OVER_LIMIT, SIZE_NOTE, TOO_MANY_OBJECTS, bytesText, counted, failureText, noteRefused } from './sizes'
+import type { Press } from './sizes'
 import { recordTool } from './toolrows'
 import type { CorohOfferView, CorohOffersView, CorohRoomView } from '../types'
 
 /** The host's offer tools as registered, and as the model calls them. */
-export const OFFER_TOOL_NAMES = ['offers_list', 'offer_take', 'offer_drop'] as const
-export const OFFER_TOOL_IDS = OFFER_TOOL_NAMES.map(n => `mcp__coroh__${n}`)
+const OFFER_TOOL_NAMES = ['offers_list', 'offer_take', 'offer_drop'] as const
 type OfferName = (typeof OFFER_TOOL_NAMES)[number]
 
 // ---- Fixed texts ---------------------------------------------------------------------
@@ -51,7 +52,8 @@ export const TAKE_SENTENCES: Readonly<Record<string, string>> = {
   not_open: 'that offer was already taken',
   busy: 'another offer is being copied; try again when it has finished',
   guest_gone: 'the guest who made that offer is no longer connected; nothing was copied',
-  room_limit: "this room's taken offers have already kept as much on disk as coroh allows for one room; nothing was copied",
+  over_limit: OVER_LIMIT,
+  too_many_objects: TOO_MANY_OBJECTS,
   unavailable: "this session's repository can't take commits right now; nothing was copied",
   timeout: 'the guest did not send the offer in time, or the link was too slow; nothing was kept',
   connection: 'the connection to the guest failed during the copy; nothing was kept',
@@ -60,7 +62,6 @@ export const TAKE_SENTENCES: Readonly<Record<string, string>> = {
   unrelated: "the guest sent commits that do not build on this repository's history; nothing was kept",
   have_it: "this repository already has that offer's commits; nothing was copied",
   no_base: 'the offer builds on commits this repository does not have; nothing was kept',
-  too_big: "the offer is over coroh's bounds for one offer; nothing was kept",
   low_disk: 'there is not enough free disk space; nothing was kept',
   revoked: 'the offer was withdrawn or dropped, or code sharing went off, during the copy; nothing was kept',
   cancelled: 'the copy was cancelled; nothing was kept',
@@ -68,7 +69,12 @@ export const TAKE_SENTENCES: Readonly<Record<string, string>> = {
   local: 'the copy failed on this machine (its repository or disk); nothing was kept',
 }
 export const TAKE_OTHER = 'the offer could not be copied just now; try again'
-export const STILL_COPYING = 'the offer is still being copied; call mcp__coroh__offer_take again to wait for it (it goes on meanwhile)'
+/** The wait ran out while the copy still runs: an answer, not an error; its numbers once they are known. */
+export function stillCopying(take: any): string {
+  const [received, objects] = [count(take?.received), count(take?.objects)]
+  if (received === undefined || !objects) return 'the offer is still being copied; call mcp__coroh__offer_take again to wait for it (it goes on meanwhile)'
+  return `still copying: ${bytesText(received)} received so far of ${counted(objects, 'object')}; ask again`
+}
 export const OFFERS_READ_OTHER = 'the offers could not be read just now; try again'
 export const BAD_OFFER = 'give offer as the number mcp__coroh__offers_list shows (a whole number from 1)'
 /** What `→ Claude` puts in the prompt box: fixed words and the offer's number. */
@@ -89,6 +95,7 @@ export const LIST_DESCRIPTION =
 export const TAKE_DESCRIPTION =
   "Copy one guest's offer into this repository as refs/coroh/ROOM/from/GUEST/N and answer with what it holds (its commits and changed paths). " +
   'It only adds a ref under refs/coroh/ and the objects behind it: nothing is merged or checked out. It can take minutes; call it again if it says the copy is still running. ' +
+  `${SIZE_NOTE} ` +
   OFFER_NOTE
 export const DROP_DESCRIPTION =
   "Drop one offer: an open one leaves the list, and a taken one's ref under refs/coroh/ is deleted (its objects stay until git gc). " + OFFER_NOTE
@@ -178,10 +185,11 @@ export function offersFromState(o: any, kept?: CorohOffersView): CorohOffersView
   if (!o || typeof o !== 'object' || Array.isArray(o)) return undefined
   const reason = word(o.reason)
   const seen = new Set<number>()
-  const list = (Array.isArray(o.list) ? (o.list as unknown[]) : [])
+  const all = (Array.isArray(o.list) ? (o.list as unknown[]) : [])
     .map(offerOf)
     .filter((x): x is CorohOfferView => !!x && !seen.has(x.id) && (seen.add(x.id), true))
     .sort((a, b) => a.id - b.id)
+  const list = all
     .slice(-64)
     .map(x => {
       const summary = x.state === 'open' ? undefined : kept?.list.find(k => k.id === x.id)?.summary
@@ -193,6 +201,7 @@ export function offersFromState(o: any, kept?: CorohOffersView): CorohOffersView
     ...(reason ? { reason } : {}),
     accept: o.accept === true,
     list,
+    ...(all.length > list.length ? { older: all.length - list.length } : {}),
     keptBytes: count(o.kept_bytes) ?? 0,
     ...(take ? { take } : {}),
   }
@@ -218,6 +227,9 @@ export function applyOffersEvent(e: any): (v: CorohRoomView) => CorohRoomView {
 
 /** Offers whose copy the person's own `Review` started (this load's), until it finished or the room ended. */
 const reviewing = new Set<number>()
+
+/** Whether the person's own `Review` started the running copy of a feed `take` event. */
+export const isReview = (e: any): boolean => reviewing.has(e?.offer)
 
 /**
  * A finished copy's summary, read from the daemon unframed, and the part of
@@ -266,6 +278,9 @@ export function applyTakeEvent(e: any, summary?: CorohOfferView['summary']): (v:
 export function sentence(code: string | undefined): string {
   return code && Object.hasOwn(TAKE_SENTENCES, code) ? TAKE_SENTENCES[code]! : TAKE_OTHER
 }
+
+/** A failed take as a tool or the pane's notice says it. */
+const whyNot = (err: any, press?: Press): string => failureText(err, TAKE_SENTENCES, TAKE_OTHER, press)
 
 export function settingsLine(n: number): string {
   return `! changes project settings (${n === 1 ? '1 path' : `${n} paths`})`
@@ -371,45 +386,50 @@ async function syncOnce($: $T, opts: { end?: boolean; reload?: boolean }): Promi
 
 // ---- Taking an offer ----------------------------------------------------------------------
 
-/** `files`: the changed paths, once the daemon counted them. */
-type Taken = { framed: string; commits?: number; files?: number } | { fail: string } | { running: true }
+/** `files`: the changed paths, once the daemon counted them; `fail` and `running` are what to answer. */
+type Taken = { framed: string; commits?: number; files?: number } | { fail: string } | { running: string }
 
 /**
  * POST /v1/offers/take, then the take waited for up to `waitMs`: its result
- * (the daemon's take block), the failure's code, or still running.
+ * (the daemon's take block), why it failed, or how far it is.
  */
 async function takeAndWait($: $T, id: number, waitMs: number): Promise<Taken> {
   const conn = hostConn()
-  if (!conn) return { fail: 'not_accepting' }
+  if (!conn) return { fail: TAKE_SENTENCES.not_accepting! }
   let job: number
   try {
     const r = await call($, conn, 'POST', '/v1/offers/take', { id }, 30_000)
-    if (r.status !== 202 || typeof r.json?.take?.id !== 'number') return { fail: errorCode(r) }
+    if (r.status !== 202 || typeof r.json?.take?.id !== 'number') {
+      await noteRefused($, r.json?.error)
+      return { fail: whyNot(r.json?.error) }
+    }
     job = r.json.take.id
   } catch {
-    return { fail: 'other' }
+    return { fail: TAKE_OTHER }
   }
   await setRoom($, v => (v?.role === 'host' && v.offers ? { ...v, offers: { ...v.offers, take: { offer: id } } } : v)).catch(() => undefined)
   const began = await $.clock.now()
+  let last: any
   let misses = 0
   for (;;) {
-    if (hostConn() !== conn) return { fail: 'ended' }
+    if (hostConn() !== conn) return { fail: TAKE_SENTENCES.ended! }
     const left = waitMs - ((await $.clock.now()) - began)
-    if (left <= 0) return { running: true }
+    if (left <= 0) return { running: stillCopying(last) }
     const wait = Math.max(1, Math.min(JOB_WAIT_S, Math.ceil(left / 1000)))
     let r
     try {
       r = await call($, conn, 'GET', `/v1/offers/take?wait=${wait}&framed=1`, undefined, (wait + 15) * 1000)
     } catch {
-      if (++misses >= 3) return { fail: 'other' }
+      if (++misses >= 3) return { fail: TAKE_OTHER }
       await $.clock.sleep(1000)
       continue
     }
     misses = 0
-    if (!r.ok) return { fail: errorCode(r) }
+    if (!r.ok) return { fail: whyNot(r.json?.error) }
     const t = r.json?.take
-    if (!t || t.id !== job) return { fail: 'other' }
+    if (!t || t.id !== job) return { fail: TAKE_OTHER }
     if (t.state === 'running') {
+      last = t
       const received = count(t.received)
       if (received !== undefined) {
         await setRoom($, v =>
@@ -420,11 +440,11 @@ async function takeAndWait($: $T, id: number, waitMs: number): Promise<Taken> {
       continue
     }
     if (t.state === 'done') {
-      if (typeof r.json.framed !== 'string') return { fail: 'other' }
+      if (typeof r.json.framed !== 'string') return { fail: TAKE_OTHER }
       const s = t.result?.summary
       return { framed: r.json.framed, commits: count(s?.commits), files: count(s?.paths_total) }
     }
-    return { fail: typeof t.error?.code === 'string' ? t.error.code : 'other' }
+    return { fail: whyNot(t.error) }
   }
 }
 
@@ -458,8 +478,8 @@ export async function runHostOfferTool($: $T, e: { tool: string } & Record<strin
       const id = offerId(e.offer)
       if (id === undefined) return { deny: BAD_OFFER }
       const got = await takeAndWait($, id, TAKE_WAIT_MS)
-      if ('running' in got) return { result: STILL_COPYING }
-      if ('fail' in got) return { deny: sentence(got.fail) }
+      if ('running' in got) return { result: got.running }
+      if ('fail' in got) return { deny: got.fail }
       const members = v.members
       const by = v.offers?.list.find(o => o.id === id)?.identity ?? ''
       const { name, color } = person(members, by, nameOf(members, by))
@@ -521,7 +541,7 @@ export async function offerReviewPress($: $T, id: number): Promise<void> {
       copyBytes($, id).catch(() => undefined)
       return
     }
-    why = sentence(errorCode(r))
+    why = whyNot(r.json?.error, 'Review')
   } catch {
     // The daemon did not answer.
   }

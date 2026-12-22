@@ -50,8 +50,8 @@ pub(crate) trait SyncServer: Send + Sync + 'static {
     }
 }
 
-/// A SYNC answer: the response header and, for `SyncResp::Pack` only, the
-/// raw bytes that follow it.
+/// A SYNC answer: the response header and, for `SyncResp::Pack` and
+/// `SyncResp::Diff` only, the raw bytes that follow it.
 pub(crate) struct Answer {
     pub resp: SyncResp,
     pub body: Option<Body>,
@@ -130,8 +130,6 @@ pub(super) struct SyncLimits {
     pub(super) wait: Duration,
     /// For each write.
     pub(super) idle: Duration,
-    /// Of a body.
-    pub(super) pack_bytes: u64,
     /// Bytes a second of waiting on the guest, after `idle` of it.
     pub(super) min_rate: u64,
 }
@@ -283,18 +281,18 @@ enum Pumped {
     /// A write moved no byte for the idle bound, or the guest took the
     /// body more slowly than the minimum rate.
     Stalled,
-    /// The maker failed part way, or the body passed the byte cap.
+    /// The maker failed part way.
     Aborted,
     /// The stream or connection is gone.
     Gone,
 }
 
 /// Copy `body` into `send`: each write within `idle` of the last byte
-/// moving, the guest taking at least `min_rate` (see [`too_slow`]), at most
-/// `pack_bytes` in all. Waiting on the maker has no bound here (it is the
+/// moving, the guest taking at least `min_rate` (see [`too_slow`]). How much
+/// is too much is the guest's to say: it stops reading. Waiting on the maker has no bound here (it is the
 /// host's own work; revoke, kick and stop still end it).
 async fn pump(send: &mut iroh::endpoint::SendStream, body: &mut Body, limits: SyncLimits) -> Pumped {
-    let (mut taken, mut written) = (0u64, 0u64);
+    let mut written = 0u64;
     let mut waited = Duration::ZERO;
     loop {
         let chunk = match body.chunks.recv().await {
@@ -302,11 +300,6 @@ async fn pump(send: &mut iroh::endpoint::SendStream, body: &mut Body, limits: Sy
             Some(Chunk::End) => return Pumped::Done,
             None => return Pumped::Aborted,
         };
-        taken = taken.saturating_add(chunk.len() as u64);
-        if taken > limits.pack_bytes {
-            tracing::warn!(cap = limits.pack_bytes, "a SYNC answer passed the byte cap; cut");
-            return Pumped::Aborted;
-        }
         let mut rest = chunk.as_slice();
         while !rest.is_empty() {
             let t = tokio::time::Instant::now();
@@ -383,7 +376,8 @@ pub(super) async fn serve_sync(
             }
         }
     };
-    let (resp, body) = if resp.check().is_ok() && matches!(resp, SyncResp::Pack { .. }) == body.is_some() {
+    let has_tail = matches!(resp, SyncResp::Pack { .. } | SyncResp::Diff { .. });
+    let (resp, body) = if resp.check().is_ok() && has_tail == body.is_some() {
         (resp, body)
     } else {
         tracing::warn!("a SYNC answer out of bounds was not sent");
@@ -480,18 +474,7 @@ mod sync_tests {
         wait: Duration,
         sync_server: Option<Arc<dyn SyncServer>>,
     ) -> HostHandle {
-        room_bounded(join_code, allow, wait, sync_server, sync::IDLE, sync::PACK_BYTES_DEFAULT).await
-    }
-
-    async fn room_bounded(
-        join_code: bool,
-        allow: HashSet<IdentityId>,
-        wait: Duration,
-        sync_server: Option<Arc<dyn SyncServer>>,
-        sync_idle: Duration,
-        sync_pack_bytes: u64,
-    ) -> HostHandle {
-        room_limited(join_code, allow, wait, sync_server, sync_idle, sync_pack_bytes, SYNC_MIN_RATE).await
+        room_limited(join_code, allow, wait, sync_server, sync::IDLE, SYNC_MIN_RATE).await
     }
 
     async fn room_limited(
@@ -500,7 +483,6 @@ mod sync_tests {
         wait: Duration,
         sync_server: Option<Arc<dyn SyncServer>>,
         sync_idle: Duration,
-        sync_pack_bytes: u64,
         sync_min_rate: u64,
     ) -> HostHandle {
         let key = SigningKey::from_bytes(&[0x11; 32]);
@@ -520,7 +502,6 @@ mod sync_tests {
             sync_request_timeout: wait,
             sync_server,
             sync_idle,
-            sync_pack_bytes,
             sync_min_rate,
             fwd_limits: crate::host::FwdLimits::DEFAULT,
             fwd_notify: None,
@@ -628,9 +609,11 @@ mod sync_tests {
     /// One request, one answer.
     async fn ask_sync(c: &GuestConn, r: &SyncReq) -> SyncResp {
         let (resp, rest) = ask_sync_body(c, r).await;
-        // Nothing follows anything but a pack.
-        if !matches!(resp, SyncResp::Pack { .. }) {
-            assert_eq!(rest, b"");
+        // Nothing follows anything but a pack, or a diff's text.
+        match resp {
+            SyncResp::Pack { .. } => {}
+            SyncResp::Diff { text_len, .. } => assert_eq!(rest.len() as u64, text_len),
+            _ => assert_eq!(rest, b""),
         }
         resp
     }
@@ -930,7 +913,13 @@ mod sync_tests {
             });
             let done = self.done.clone();
             Answer {
-                resp: SyncResp::Pack { tip: [1; 20], wip: self.wip.then_some([2; 20]), objects: 1 },
+                resp: SyncResp::Pack {
+                    tip: [1; 20],
+                    wip: self.wip.then_some([2; 20]),
+                    objects: 1,
+                    left_out: vec![],
+                    left_out_more: 0,
+                },
                 body: Some(body.on_done(move || {
                     done.fetch_add(1, Ordering::SeqCst);
                 })),
@@ -957,9 +946,22 @@ mod sync_tests {
                 guard.1 = true;
                 match req {
                     SyncReq::Info { .. } => self.info.clone().into(),
-                    SyncReq::Status => SyncResp::Status { entries: vec![], truncated: false }.into(),
+                    SyncReq::Status => SyncResp::Status { entries: vec![], truncated: false, omitted: 0 }.into(),
                     SyncReq::Diff { .. } => {
-                        SyncResp::Diff { text: "d".into(), truncated: false, binary: vec![], left_out: vec![] }.into()
+                        let text: Arc<str> = "d".into();
+                        Answer {
+                            resp: SyncResp::Diff {
+                                text_len: text.len() as u64,
+                                truncated: false,
+                                not_sent_files: 0,
+                                not_sent_bytes: 0,
+                                binary: vec![],
+                                binary_more: 0,
+                                left_out: vec![],
+                                left_out_more: 0,
+                            },
+                            body: Some(Body::text(text)),
+                        }
                     }
                     SyncReq::Fetch { .. } => self.pack(),
                 }
@@ -1082,7 +1084,7 @@ mod sync_tests {
         let c = joined(&h, 1).await;
         set_grant(&h, COMMITS).await.unwrap();
         let (resp, rest) = ask_sync_body(&c, &SyncReq::Fetch { haves: vec![], uncommitted: false }).await;
-        assert_eq!(resp, SyncResp::Pack { tip: [1; 20], wip: None, objects: 1 });
+        assert_eq!(resp, SyncResp::Pack { tip: [1; 20], wip: None, objects: 1, left_out: vec![], left_out_more: 0 });
         assert_eq!(rest.len(), 300 * 1024 + 7);
         assert!(rest.iter().all(|b| *b == 0xab));
         reaches(&fake.done, 1).await;
@@ -1173,7 +1175,7 @@ mod sync_tests {
         let fake = Fake::packing(32 * 1024 * 1024, false, false);
         let server: Arc<dyn SyncServer> = fake.clone();
         let idle = Duration::from_millis(400);
-        let h = room_bounded(false, HashSet::new(), sync::REQUEST_TIMEOUT, Some(server), idle, u64::MAX).await;
+        let h = room_limited(false, HashSet::new(), sync::REQUEST_TIMEOUT, Some(server), idle, SYNC_MIN_RATE).await;
         let c = joined(&h, 1).await;
         set_grant(&h, COMMITS).await.unwrap();
         let start = Instant::now();
@@ -1185,24 +1187,20 @@ mod sync_tests {
         h.shutdown().await;
     }
 
-    /// A body past the byte cap, or one its maker abandons, ends with
-    /// `SYNC_ABORTED` after the header.
+    /// A body its maker abandons ends with `SYNC_ABORTED` after the header.
     #[tokio::test]
-    async fn a_pack_past_the_cap_or_abandoned_is_aborted() {
-        for (seed, len, fails, cap) in [(1, 1024 * 1024, false, 200_000u64), (2, 100_000, true, u64::MAX)] {
-            let fake = Fake::packing(len, fails, false);
-            let server: Arc<dyn SyncServer> = fake.clone();
-            let h = room_bounded(false, HashSet::new(), sync::REQUEST_TIMEOUT, Some(server), sync::IDLE, cap).await;
-            let c = joined(&h, seed).await;
-            set_grant(&h, COMMITS).await.unwrap();
-            let (mut send, mut recv) = open_sync(&c, &req(&SyncReq::Fetch { haves: vec![], uncommitted: false })).await;
-            send.finish().unwrap();
-            // (A reset may overtake the header, so it is not read alone.)
-            assert_eq!(reset_code(&mut recv).await, Some(SYNC_ABORTED), "{len} {fails} {cap}");
-            reaches(&fake.writers_ended, 1).await;
-            assert_eq!(fake.done.load(Ordering::SeqCst), 0);
-            h.shutdown().await;
-        }
+    async fn an_abandoned_pack_is_aborted() {
+        let fake = Fake::packing(100_000, true, false);
+        let h = serving(&fake).await;
+        let c = joined(&h, 2).await;
+        set_grant(&h, COMMITS).await.unwrap();
+        let (mut send, mut recv) = open_sync(&c, &req(&SyncReq::Fetch { haves: vec![], uncommitted: false })).await;
+        send.finish().unwrap();
+        // (A reset may overtake the header, so it is not read alone.)
+        assert_eq!(reset_code(&mut recv).await, Some(SYNC_ABORTED));
+        reaches(&fake.writers_ended, 1).await;
+        assert_eq!(fake.done.load(Ordering::SeqCst), 0);
+        h.shutdown().await;
     }
 
     /// A guest that reads a little now and then never meets the idle
@@ -1213,7 +1211,7 @@ mod sync_tests {
         let fake = Fake::packing(64 * 1024 * 1024, false, false);
         let server: Arc<dyn SyncServer> = fake.clone();
         let idle = Duration::from_millis(500);
-        let h = room_limited(false, HashSet::new(), sync::REQUEST_TIMEOUT, Some(server), idle, u64::MAX, 4 << 20).await;
+        let h = room_limited(false, HashSet::new(), sync::REQUEST_TIMEOUT, Some(server), idle, 4 << 20).await;
         let c = joined(&h, 1).await;
         set_grant(&h, COMMITS).await.unwrap();
         let (mut send, mut recv) = open_sync(&c, &req(&SyncReq::Fetch { haves: vec![], uncommitted: false })).await;

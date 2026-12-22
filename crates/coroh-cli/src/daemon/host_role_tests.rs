@@ -9,6 +9,7 @@ use std::process::Command;
 use super::*;
 use crate::daemon::feed;
 use crate::daemon::forward_host::tests::role_with;
+use crate::daemon::limit::SizeWarning;
 use crate::daemon::sync_host;
 
 fn git(root: &Path, args: &[&str]) -> bool {
@@ -39,7 +40,8 @@ fn repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
 
 async fn room(root: &Path, join_code: bool, allow: HashSet<IdentityId>) -> HostRole {
     let feed = Arc::new(Feed::new(feed::Limits::default()));
-    let code = sync_host::open(root.to_str(), None, feed.clone(), root.join(".git/lock"), Duration::ZERO);
+    let limit = SizeWarning::new(feed.clone());
+    let code = sync_host::open(root.to_str(), None, feed.clone(), root.join(".git/lock"), Default::default(), limit);
     role_with(feed, code, join_code, allow, RoomKind::CoClaude).await
 }
 

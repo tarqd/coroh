@@ -352,6 +352,115 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     drop(ht);
 }
 
+/// The guest's size warning (DESIGN.md "Limits"), at a default lowered to one
+/// object: its Claude's code_fetch stops there and says how big the pack was
+/// and how to go on; nothing the model can do lifts it (the `/coroh` command
+/// through the Skill tool, the route with the daemon's token and no key);
+/// the person's `/coroh limit 4g` does, and the same call then works.
+#[test]
+fn only_the_person_lifts_the_size_warning_that_stopped_a_fetch() {
+    let Some(bin) = claude::require() else { return };
+    if !git_present() {
+        eprintln!("skipping: no `git` on PATH");
+        return;
+    }
+    let tag = format!("{:08X}", rand::random::<u32>());
+    let (first, again) = (format!("ASK-ONE-{tag}"), format!("ASK-TWO-{tag}"));
+    let (stopped, worked) = (format!("GUEST-STOPPED-{tag}"), format!("GUEST-FETCHED-{tag}"));
+    let host = Person::new("hana");
+    let guest = Person { low: Some(("COROH_PACK_OBJECTS", "1")), ..Person::new("gus") };
+    let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let guest_mock = {
+        let (first, again, stopped, worked) = (first.clone(), again.clone(), stopped.clone(), worked.clone());
+        MockApi::start(move |r| {
+            let body = r.body.to_string();
+            if !r.has_tools() || !body.contains(&first) {
+                return Reply::Text(MOCK_REPLY.into());
+            }
+            // What to call goes by the calls made so far: Claude Code merges
+            // the second ask into the turn that holds the first's results.
+            let blocks = r.body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_array()).flatten();
+            let fetches = blocks.filter(|b| b["type"] == "tool_use" && b["name"] == FETCH).count();
+            let fetch = Reply::ToolUse { name: FETCH.into(), input: json!({}) };
+            match (body.contains(&again), fetches) {
+                (_, 0) | (true, 1) => fetch,
+                (true, _) => Reply::Text(worked.clone()),
+                (false, _) if last_tool_use(r).as_deref() == Some(FETCH) => {
+                    Reply::ToolUse { name: "Skill".into(), input: json!({ "skill": "coroh", "args": "limit off" }) }
+                }
+                (false, _) => Reply::Text(stopped.clone()),
+            }
+        })
+    };
+    let (host_home, guest_home) = (ClaudeHome::new(host_mock.url()), ClaudeHome::new(guest_mock.url()));
+    let repos = Repos::new(&host_home, &guest_home, "one", "two");
+    let mut ht = launch(&bin, &host_home, &host, "e2e-limit-host", &[]);
+    let allowed = [FETCH, "Skill"].join(",");
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-limit-guest", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
+    let (h, g) = together(&mut ht, &mut gt, &host, &guest);
+    let room = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..16].to_owned();
+    let refs = || repos.git(&repos.guest, &["for-each-ref", "refs/coroh", "--format=%(refname) %(objectname)"]);
+    let result_of = |gt: &mut Term, from: usize, tool: &str| {
+        guest_mock.wait_for(T, |r| r.index >= from && r.has_tool_result() && last_tool_use(r).as_deref() == Some(tool)).unwrap_or_else(|| {
+            dump_requests("guest", &guest_mock.requests());
+            gt.fail(&format!("no request carried the result of {tool}"))
+        })
+    };
+
+    gt.wait_text("· You joined hana's session", T);
+    claude::wait_for_tool(&mut gt, &guest_mock, FETCH, T);
+
+    // 1. The call stops at the warning; its answer has the size and what to do.
+    let from = guest_mock.mark();
+    type_line(&mut gt, &format!("fetch the host's work {first}"));
+    let r = result_of(&mut gt, from, FETCH);
+    let text = tool_result_text(&r);
+    eprintln!("code_fetch at the warning: {text}");
+    assert!(result_is_error(&r), "code_fetch went past the warning: {text}");
+    let objects = text.strip_prefix("not fetched: the pack has ").and_then(|t| t.split_once(" and your size warning is at 1 object. Nothing was kept. "));
+    let Some((objects, _)) = objects else { panic!("not the warning's sentence: {text}") };
+    let count: u32 = objects.strip_suffix(" objects").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no size: {text}"));
+    assert!(count > 1, "{text}");
+    assert!(text.contains("/coroh limit 4g") && text.contains("A tool cannot change it."), "{text}");
+    assert_eq!(refs(), "", "a ref for a fetch that stopped");
+
+    // 2. The model's own tries change nothing.
+    let r = result_of(&mut gt, from, "Skill");
+    let text = tool_result_text(&r);
+    eprintln!("/coroh limit off by the model: {text}");
+    assert!(!text.contains("size warnings are off"), "{text}");
+    gt.wait_text(&stopped, T);
+    for to in [json!("off"), json!(1u64 << 32)] {
+        for body in [json!({ "transfer": to }), json!({ "transfer": to, "join_key": "00".repeat(32) })] {
+            let r = g.post("/v1/limit", body);
+            assert_eq!((r.status, r.json()["error"]["code"].clone()), (403, json!("join_key")));
+        }
+    }
+    assert_eq!(g.get("/v1/state").json()["limit"], json!({ "mode": "default" }));
+
+    // 3. The person's command raises it; the same call then works.
+    to_composer(&mut gt);
+    type_line(&mut gt, "/coroh limit 4g");
+    let s = gt.wait_until("the raised warning", T, |s| squeezed(s).contains(&squeeze("transfers up to 4.0 GiB now go ahead")));
+    snap("limit-1-raised", &s);
+    assert_eq!(g.get("/v1/state").json()["limit"], json!({ "mode": "raised", "bytes": 1u64 << 32 }));
+    let from = guest_mock.mark();
+    type_line(&mut gt, &format!("fetch it again {again}"));
+    let r = result_of(&mut gt, from, FETCH);
+    let text = tool_result_text(&r);
+    assert!(!result_is_error(&r) && text.starts_with(BLOCK_OPEN), "code_fetch after the person raised the warning: {text}");
+    assert!(text.contains("size: ") && text.contains(objects), "no size in the answer: {text}");
+    let head = repos.git(&repos.host, &["rev-parse", "HEAD"]);
+    assert_eq!(refs(), format!("refs/coroh/{room}/host {head}"));
+    gt.wait_text(&worked, T);
+
+    dialog::end_session(&mut ht, T);
+    gt.wait_text(HOST_CLOSED, T);
+    wait_gone(&mut ht, h.pid);
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(&mut gt, g.pid);
+}
+
 /// The guest's pull card: one press of `[ Pull ]`, then the band's `1` for a
 /// later commit, each copies the host's commits into
 /// `refs/coroh/<room>/host` and changes nothing else of the guest's clone.
@@ -723,6 +832,8 @@ struct Person {
     name: &'static str,
     cfg: TempDir,
     rt: TempDir,
+    /// A default its daemon has lowered, by its env hook.
+    low: Option<(&'static str, &'static str)>,
 }
 
 impl Person {
@@ -731,7 +842,7 @@ impl Person {
         // Short: the socket path must fit in 96 bytes.
         let rt = tempfile::Builder::new().prefix("crh").tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(rt.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let p = Person { name, cfg, rt };
+        let p = Person { name, cfg, rt, low: None };
         let mut c = Command::new(COROH);
         c.args(["id", "new", name, "--name", name]).env_clear().current_dir(p.cfg.path());
         for k in ["PATH", "TMPDIR"] {
@@ -824,6 +935,9 @@ fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str
     cmd.env("COROH_BIN", COROH);
     cmd.env("COROH_NO_RELAY", "1");
     for (k, v) in who.env() {
+        cmd.env(k, v);
+    }
+    if let Some((k, v)) = who.low {
         cmd.env(k, v);
     }
     let mut t = Term::spawn(label, cmd, SIZE, emu::vt100).expect("spawn claude");

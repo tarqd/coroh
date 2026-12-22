@@ -64,7 +64,7 @@ pub(crate) enum GuestCmd {
     /// sender instead hangs up without a `Bye`.
     Leave,
     /// Offer the host a commit (`GuestMsg::Offer`); dropped until let in.
-    Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
+    Offer { n: u32, tip: Oid, base: Oid, commits: u32, objects: u32 },
     /// Withdraw an offer (`GuestMsg::OfferWithdraw`); dropped until let in.
     OfferWithdraw { n: u32 },
     /// Rows of this guest's own session (`GuestMsg::Rows`), already within
@@ -394,7 +394,9 @@ impl Session {
                             signed_chat(&self.setup.me_id.key, &self.room, &self.me, &mut client_ref, &text)
                         }
                         Some(GuestCmd::Code(_)) => None,
-                        Some(GuestCmd::Offer { n, tip, base, commits }) => Some(GuestMsg::Offer { n, tip, base, commits }),
+                        Some(GuestCmd::Offer { n, tip, base, commits, objects }) => {
+                            Some(GuestMsg::Offer { n, tip, base, commits, objects })
+                        }
                         Some(GuestCmd::OfferWithdraw { n }) => Some(GuestMsg::OfferWithdraw { n }),
                         Some(GuestCmd::Rows(rows)) => Some(GuestMsg::Rows(rows)),
                         Some(GuestCmd::Activity(a)) => Some(GuestMsg::Activity(a)),

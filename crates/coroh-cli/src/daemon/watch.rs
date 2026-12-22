@@ -10,17 +10,16 @@
 //!
 //! The queue holds peer text (names, paths, topics, the opening of a turn's
 //! last reply, notes) that a model will read without having asked in that
-//! turn, so it is bounded everywhere: each item is one clean line, cut; at
-//! most [`QUEUE_MAX`] wait; one read gives at most [`FRAME_ITEMS_MAX`] in
-//! [`FRAME_BODY_MAX`] bytes.
+//! turn, so it is bounded everywhere: each item is one clean line, cut; one
+//! read shows at most [`FRAME_ITEMS_MAX`] in [`FRAME_BODY_MAX`] bytes, and
+//! every item that waits is in a file when that is not all of them
+//! ([`super::spill`]). [`QUEUE_HELD_MAX`] and [`QUEUE_HELD_BYTES`] bound
+//! this daemon's memory.
 //!
 //! No member can use up another's part. Every item has its [`Sender`]; what
-//! does not fit is dropped from the sender with the most there, its oldest
-//! first ([`excess`]), and counted. Past [`SENDER_UPDATES_MAX`] items or
-//! [`SENDER_UPDATE_BYTES`] in one room a sender's last item says so and
-//! nothing more of that sender is queued. There is no such limit for all of
-//! them together, since reaching it would silence the others: each guest is
-//! one the host let in, and [`SENDERS_MAX`] bounds a host that makes them up.
+//! does not fit is taken from the sender with the most there, its oldest
+//! first ([`excess`]), and counted. [`SENDERS_MAX`] bounds a host that makes
+//! members up.
 //!
 //! What a member had waiting goes with it: all of it when the host here
 //! kicks it ([`Watching::forget`]), and when it leaves, what was only of use
@@ -41,20 +40,19 @@ use serde_json::{Map, Value, json};
 
 use super::feed::event;
 use super::guest_role::short;
-use super::store::{escape_body, topics_block, updates_block, watches_block};
+use super::spill::{self, Answer, Rest, Spill, not_written};
+use super::store::{count_text, escape_body, size_text, topics_block, updates_block, watches_block};
 
-/// Most items waiting.
-pub(crate) const QUEUE_MAX: usize = 32;
+/// Most items waiting...
+pub(crate) const QUEUE_HELD_MAX: usize = 1024;
+/// ...and most bytes of them.
+pub(crate) const QUEUE_HELD_BYTES: usize = 1024 * 1024;
 /// Most items in one block...
 pub(crate) const FRAME_ITEMS_MAX: usize = 12;
 /// ...and most bytes of its body.
 pub(crate) const FRAME_BODY_MAX: usize = 4096;
 /// Most characters of a turn end's text in its item.
 pub(crate) const UPDATE_TEXT_MAX: usize = 200;
-/// Most items one sender queues in one room...
-pub(crate) const SENDER_UPDATES_MAX: u32 = 400;
-/// ...and most bytes of them.
-pub(crate) const SENDER_UPDATE_BYTES: usize = 256 * 1024;
 /// Most senders that queue anything in one room.
 pub(crate) const SENDERS_MAX: usize = 32;
 /// A member's new topics are not queued again sooner.
@@ -86,14 +84,13 @@ enum Key {
     Overlap(EndpointId, String),
     /// The person removed the watch with this id.
     Removed(u32),
-    Limit(IdentityId),
 }
 
 /// Whose doing an item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sender {
     pub peer: EndpointId,
-    /// What the limits go by: joining again starts no new share.
+    /// What the bounds go by: joining again starts no new share.
     pub identity: IdentityId,
 }
 
@@ -106,57 +103,44 @@ struct Item {
     line: String,
 }
 
-/// What one sender has queued in this room.
-#[derive(Default)]
-struct Used {
-    count: u32,
-    bytes: usize,
-    /// Its limit was reached.
-    over: bool,
-}
-
 #[derive(Default)]
 struct Queue {
     items: VecDeque<Item>,
     /// The last item's number (they count from 1).
     last: u64,
-    /// Items pushed out unread since the last [`Watching::ack`].
+    /// Items not kept since the last [`Watching::ack`].
     dropped: u64,
-    used: HashMap<IdentityId, Used>,
+    /// Who has queued anything in this room.
+    senders: HashSet<IdentityId>,
     /// Kicked: nothing of theirs is queued again.
     kicked: HashSet<IdentityId>,
     /// The room is over.
     stopped: bool,
 }
 
-/// Which of these items (oldest first, by sender) goes when they are too
-/// many: the oldest of the sender with the most.
-fn excess(senders: impl Iterator<Item = Option<IdentityId>> + Clone) -> usize {
+/// Which of these items (oldest first, each its sender and what it takes)
+/// goes when they are too much: the oldest of the sender that takes most.
+fn excess(items: impl Iterator<Item = (Option<IdentityId>, usize)> + Clone) -> usize {
     let mut held: HashMap<Option<IdentityId>, usize> = HashMap::new();
-    for s in senders.clone() {
-        *held.entry(s).or_default() += 1;
+    for (s, n) in items.clone() {
+        *held.entry(s).or_default() += n;
     }
     let most = held.values().max().copied();
-    senders.into_iter().position(|s| held.get(&s).copied() == most).unwrap_or(0)
+    items.into_iter().position(|(s, _)| held.get(&s).copied() == most).unwrap_or(0)
 }
 
 impl Queue {
-    /// Queue `line`, which `name` (as an item writes it) caused as `from`.
-    fn push(&mut self, (from, name): (Sender, &str), key: Key, line: String) {
+    /// Queue `line`, which `from` caused.
+    fn push(&mut self, from: Sender, key: Key, line: String) {
         let who = from.identity;
-        if self.kicked.contains(&who) || (self.used.len() >= SENDERS_MAX && !self.used.contains_key(&who)) {
+        if self.stopped || self.kicked.contains(&who) {
             return;
         }
-        let used = self.used.entry(who).or_default();
-        if used.over {
+        if self.senders.len() >= SENDERS_MAX && !self.senders.contains(&who) {
+            self.dropped += 1;
             return;
         }
-        if used.count >= SENDER_UPDATES_MAX || used.bytes + line.len() > SENDER_UPDATE_BYTES {
-            used.over = true;
-            return self.put(Some(from), Key::Limit(who), limit_line(name));
-        }
-        used.count += 1;
-        used.bytes += line.len();
+        self.senders.insert(who);
         self.put(Some(from), key, line);
     }
 
@@ -167,8 +151,15 @@ impl Queue {
         self.items.retain(|i| i.key != key);
         self.last += 1;
         self.items.push_back(Item { n: self.last, key, from, line });
-        if self.items.len() > QUEUE_MAX {
-            self.items.remove(excess(self.items.iter().map(Item::sender)));
+        loop {
+            let i = if self.items.len() > QUEUE_HELD_MAX {
+                excess(self.items.iter().map(|i| (i.sender(), 1)))
+            } else if self.items.iter().map(|i| i.line.len()).sum::<usize>() > QUEUE_HELD_BYTES {
+                excess(self.items.iter().map(|i| (i.sender(), i.line.len())))
+            } else {
+                break;
+            };
+            self.items.remove(i);
             self.dropped += 1;
         }
     }
@@ -177,37 +168,66 @@ impl Queue {
         self.items.iter().find(|i| i.key == *key)
     }
 
-    /// The `<coroh-updates>` block: the items that fit, oldest first.
-    fn block(&self) -> String {
-        let mut shown: Vec<&Item> = self.items.iter().collect();
-        loop {
+    /// The `<coroh-updates>` block, oldest first, with where the items that
+    /// do not fit are, and the number up to which the two have every item.
+    fn block(&self, spill: &Spill) -> (String, u64) {
+        let all: Vec<&Item> = self.items.iter().collect();
+        let lost = match self.dropped {
+            0 => String::new(),
+            d => format!("({} older updates were not kept: coroh holds at most 1,024 between turns)\n", count_text(d as usize)),
+        };
+        let body = |shown: &[&Item]| {
             let mut body = format!("{UPDATES_HEAD}\n");
-            let missing = self.dropped + (self.items.len() - shown.len()) as u64;
-            if missing > 0 {
-                body.push_str(&format!("({missing} earlier updates were dropped)\n"));
+            if shown.len() < all.len() {
+                body.push_str(&format!("({} more are not shown here)\n", count_text(all.len() - shown.len())));
             }
-            for i in &shown {
-                body.push_str(&format!("- {}\n", i.line));
+            body.push_str(&lost);
+            body.extend(shown.iter().map(|i| i.bullet()));
+            body
+        };
+        // One always goes, or it would never be delivered (one item is far
+        // below the bound).
+        let fits = |shown: &[&Item]| {
+            shown.len() <= 1 || (shown.len() <= FRAME_ITEMS_MAX && escape_body(&body(shown)).len() <= FRAME_BODY_MAX)
+        };
+        if fits(&all) {
+            return (updates_block(&body(&all)), self.last);
+        }
+        let bullets: Vec<String> = all.iter().map(|i| i.bullet()).collect();
+        let whole = spill::whole(updates_block, &format!("{UPDATES_HEAD}\n{lost}"), bullets.iter().map(String::as_str));
+        let mut shown = all.clone();
+        match spill.write("updates", &whole) {
+            Ok(f) => {
+                while !fits(&shown) {
+                    shown.remove(excess(shown.iter().map(|i| (i.sender(), 1))));
+                }
+                let (k, m) = (count_text(shown.len()), count_text(all.len() - shown.len()));
+                let (path, size) = (f.path.display(), size_text(f.bytes));
+                let line = format!("[coroh: {k} shown, {m} more in the file {path} ({size}); removed when the room ends.]");
+                (format!("{}\n{line}", updates_block(&body(&shown))), self.last)
             }
-            // One always goes, or it would never be delivered (one item is
-            // far below the bound).
-            if shown.len() <= 1 || (shown.len() <= FRAME_ITEMS_MAX && escape_body(&body).len() <= FRAME_BODY_MAX) {
-                return updates_block(&body);
+            // Only the oldest, with none left out between them: what is
+            // acknowledged is what was shown, and the rest still waits.
+            Err(e) => {
+                while !fits(&shown) {
+                    shown.pop();
+                }
+                let block = updates_block(&body(&shown));
+                let line = not_written(shown.len(), all.len(), "updates", whole.len().saturating_sub(block.len()), e);
+                (format!("{block}\n{line}"), shown.last().map_or(self.last, |i| i.n))
             }
-            shown.remove(excess(shown.iter().map(|i| i.sender())));
         }
     }
 }
 
 impl Item {
+    fn bullet(&self) -> String {
+        format!("- {}\n", self.line)
+    }
+
     fn sender(&self) -> Option<IdentityId> {
         self.from.map(|f| f.identity)
     }
-}
-
-/// The last item of a sender that reached its limit.
-fn limit_line(name: &str) -> String {
-    format!("updates about {name} stopped: they reached coroh's limit for one member in one room")
 }
 
 /// What was said of one member's topics.
@@ -266,7 +286,7 @@ impl Held {
             t.due = Some((from, name.to_string()));
         } else {
             *t = Topics { said: list, at: Some(now), due: None };
-            self.queue.push((from, name), key, line);
+            self.queue.push(from, key, line);
         }
     }
 
@@ -438,7 +458,7 @@ impl Watching {
         }
         h.edits.insert(key, now);
         let line = format!("edit: {name}'s Claude is editing {} (you watch {glob})", d.path);
-        h.queue.push((sender, &name), Key::Edit(from, d.path.clone()), line);
+        h.queue.push(sender, Key::Edit(from, d.path.clone()), line);
     }
 
     /// The `commits` patterns of each other member that has any: what the
@@ -484,7 +504,7 @@ impl Watching {
             globs.join(", "),
         );
         let key = Key::Commits(h.queue.last + 1);
-        h.queue.push((sender, &name), key, line);
+        h.queue.push(sender, key, line);
     }
 
     /// The Claude of `editor` is editing `path`, in which `other` has
@@ -498,18 +518,18 @@ impl Watching {
         let item = if other == room.me {
             room.other(editor).map(|(s, n)| {
                 let line = format!("overlap: {n}'s Claude is editing {path}, which you have changed in this session");
-                (s, n, line)
+                (s, line)
             })
         } else if editor == room.me {
             room.other(other).map(|(s, n)| {
                 let line = format!("overlap: you are editing {path}, which {n} has changed in this session (uncommitted work or commits you may not have)");
-                (s, n, line)
+                (s, line)
             })
         } else {
             None
         };
-        if let Some((with, name, line)) = item {
-            self.held().queue.push((with, &name), Key::Overlap(with.peer, path.to_string()), line);
+        if let Some((with, line)) = item {
+            self.held().queue.push(with, Key::Overlap(with.peer, path.to_string()), line);
         }
         true
     }
@@ -533,7 +553,7 @@ impl Watching {
                     t => format!("turn: {name}'s Claude finished a turn [{}]: {t}", r.seq),
                 }
             };
-            h.queue.push((sender, &name), Key::Row(r.seq), line);
+            h.queue.push(sender, Key::Row(r.seq), line);
         }
     }
 
@@ -545,22 +565,25 @@ impl Watching {
         }
         for (of, not_in, what) in [(now, was, "started"), (was, now, "stopped")] {
             for p in of.iter().filter(|p| !not_in.contains(p)) {
-                h.queue.push((from, "the host"), Key::Port(*p), format!("port: the host {what} sharing port {p}"));
+                h.queue.push(from, Key::Port(*p), format!("port: the host {what} sharing port {p}"));
             }
         }
     }
 
     // ---- what the client reads ------------------------------------------
 
-    /// `GET /v1/updates`: how many wait, the newest's number, how many were
-    /// pushed out, and the block while there is one and it is asked for.
-    pub fn updates(&self, framed: bool) -> Value {
+    /// `GET /v1/updates`: how many wait, the number to acknowledge, how many
+    /// were not kept, and, given where to put what does not fit it, the block
+    /// while there is one.
+    pub fn updates(&self, framed: Option<&Spill>) -> Value {
         let mut h = self.held();
         h.say_due(Instant::now());
         let q = &h.queue;
         let mut v = json!({ "count": q.items.len(), "upto": q.last, "dropped": q.dropped });
-        if framed && !q.items.is_empty() {
-            v["framed"] = json!(q.block());
+        if let Some(spill) = framed.filter(|_| !q.items.is_empty()) {
+            let (block, upto) = q.block(spill);
+            v["framed"] = json!(block);
+            v["upto"] = json!(upto);
         }
         v
     }
@@ -613,20 +636,37 @@ impl Watching {
     }
 
     /// The `<coroh-topics>` block; `None` while no other member has a topic.
-    pub fn framed_topics(&self, room: Room<'_>) -> Option<String> {
+    pub fn framed_topics(&self, room: Room<'_>) -> Option<Answer> {
         let h = self.held();
-        let head = format!("{TOPICS_HEAD}\n");
-        let mut body = head.clone();
+        let mut all = Vec::new();
         for (peer, name) in room.others() {
             for w in h.others.get(&peer).into_iter().flatten() {
                 let Watch::Topic(t) = w else { continue };
-                let line = format!("[{}] {name}'s Claude: {t}\n", peer.short());
-                if escape_body(&format!("{body}{line}")).len() <= TOPICS_BODY_MAX {
-                    body.push_str(&line);
-                }
+                all.push(format!("[{}] {name}'s Claude: {t}\n", peer.short()));
             }
         }
-        (body != head).then(|| topics_block(&body))
+        if all.is_empty() {
+            return None;
+        }
+        let head = format!("{TOPICS_HEAD}\n");
+        let missing = |n: usize| format!("({} more topics are not shown here)\n", count_text(n));
+        let fits = |body: &str| escape_body(body).len() <= TOPICS_BODY_MAX;
+        let body = format!("{head}{}", all.concat());
+        if fits(&body) {
+            return Some(Answer { inline: topics_block(&body), rest: None });
+        }
+        // As many as fit under the longest that line can be.
+        let mark = missing(all.len());
+        let (mut body, mut shown) = (String::new(), 0);
+        for line in &all {
+            if fits(&format!("{head}{mark}{body}{line}")) {
+                body.push_str(line);
+                shown += 1;
+            }
+        }
+        let inline = topics_block(&format!("{head}{}{body}", missing(all.len() - shown)));
+        let whole = spill::whole(topics_block, &head, all.iter().map(String::as_str));
+        Some(Answer { inline, rest: Some(Rest { kind: "topics", unit: "topics", shown, total: all.len(), whole }) })
     }
 }
 

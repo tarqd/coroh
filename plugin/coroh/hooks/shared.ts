@@ -5,15 +5,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import { offersWaiting } from './cards'
-import { showPull } from './guestcode'
 import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohOpenNote, CorohPaneUi, CorohPlaced, CorohRoomView, CorohRowView, CorohToolRow } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-12' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-13' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
 const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-4' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
@@ -309,7 +307,7 @@ export const S: {
   /**
    * The key this load's share was made with (`grant_key` in POST
    * /v1/share): the daemon turns code sharing back on, allows full clones
-   * and shares a port only with it. Random per
+   * shares a port and lets bigger transfers in only with it. Random per
    * share, held here only, never in $.state or a file, so the daemon's
    * token (in its info file, readable by any process of this user, the
    * host's own Claude included) cannot. A reload loses it:
@@ -318,7 +316,7 @@ export const S: {
   grantKey: string | undefined
   /**
    * The key this load's join was made with (`join_key` in POST /v1/join,
-   * guestports.ts): the guest daemon opens a port, or clones, only with it. Random per
+   * guestports.ts): the guest daemon opens a port, clones, or lets bigger transfers in only with it. Random per
    * join, held here only, never in $.state or a file, so the daemon's token
    * (readable by the guest's own Claude through Bash) cannot do either. A
    * reload loses it: open ports can still be closed, and the rest needs a
@@ -391,10 +389,10 @@ export function dropPending(): void {
 
 /**
  * A room view with code sharing gone: no Repositories section (a
- * host's or a guest's), and no line about full clones. Every end path writes this, so no switch outlives its room.
+ * host's or a guest's) with its size warning, and no line about full clones. Every end path writes this, so no switch outlives its room.
  */
 export function codeOff(v: CorohRoomView): CorohRoomView {
-  const { code: _code, guestCode: _guestCode, ...rest } = v
+  const { code: _code, guestCode: _guestCode, limit: _limit, ...rest } = v
   return { ...rest, exposure: v.exposure.filter(x => x.code !== 'copy') }
 }
 
@@ -419,34 +417,14 @@ export function isLive(): boolean {
 
 // ---- The status row --------------------------------------------------------------
 
+/** What the row says for a room view (status.ts, which imports this file, not the other way round). */
+let statusText: (v: CorohRoomView, ui: CorohPaneUi) => string | undefined = () => undefined
+export function onStatusText(fn: typeof statusText): void {
+  statusText = fn
+}
+
 /** The status line shown last by this load (undefined: none). */
 let shownStatus: string | undefined
-
-/**
- * The status line for a room view: counts and fixed words only. The engine
- * writes the plugin's name before it. Work to review and commits to pull are
- * said for as long as the band asks about them.
- */
-export function statusText(v: CorohRoomView, ui: CorohPaneUi = PANE_UI): string {
-  const n = v.members.length
-  const people = `${n} ${n === 1 ? 'person' : 'people'}`
-  const parts: string[] = []
-  if (v.role === 'guest') {
-    if (v.state === 'joined') parts.push('joined', people)
-    else parts.push('asking to join')
-    if (showPull(v, ui)) parts.push('new commits to pull')
-  } else {
-    const alone = !v.members.some(m => m.role === 'guest')
-    const asking = v.requests.length
-    parts.push('sharing')
-    if (!alone) parts.push(people)
-    if (asking > 0) parts.push(`${asking} asking to join`)
-    else if (alone) parts.push('waiting for someone')
-    if (offersWaiting(v, ui).length) parts.push('work to review')
-  }
-  if (v.capture?.stopped) parts.push('your side is not shared')
-  return parts.join(' · ')
-}
 
 /** After every write of the room view or of the person's choices: the status row says how both stand (the room read last, so the newest wins). */
 async function followStatus($: $T): Promise<void> {

@@ -1,7 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { REPLY_LINES, clip } from '../hooks/notes'
-import { colorOf, statusText } from '../hooks/shared'
+import { colorOf } from '../hooks/shared'
+import { statusText } from '../hooks/status'
 import { EARLIER, PROMPT_CHARS, PROMPT_LINES, REPLY_SEGMENTS, TIMELINE_CHARS, TIMELINE_ITEMS, noteItems, replySegments, timelineItems } from '../hooks/timeline'
 import { doingWords, firstLine } from '../hooks/view'
 import type { CorohChatLine, CorohRoomView, CorohRowView } from '../types'
@@ -65,7 +66,7 @@ type Given = { room: CorohRoomView; rows?: CorohRowView[]; chat?: CorohChatLine[
 function world(on: On, given: Given) {
   mock.clock(on)
   const kv = new Map<string, unknown>([
-    ['coroh.room', { shape: 'room-12', value: given.room }],
+    ['coroh.room', { shape: 'room-13', value: given.room }],
     ['coroh.rows', { shape: 'rows-4', value: given.rows ?? [] }],
     ['coroh.chat', { shape: 'chat-1', value: given.chat ?? [] }],
     ['coroh.pane', { shape: 'pane-4', value: { tab: 'chat', hidden: [], ...(given.pane as object) } }],
@@ -201,7 +202,7 @@ for (const surface of SURFACES) {
     const drawn: Record<string, string[]> = {}
     const w = world(on, { room: room('host', { sessions: BUSY }), ...WORK })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-12', value: room(role, { sessions: BUSY }) })
+      w.set('room', { shape: 'room-13', value: room(role, { sessions: BUSY }) })
       const ui = await mount($, surface)
       drawn[role] = (await lines(ui))
         .filter(x => !/^Your Claude can read /.test(x))
@@ -237,7 +238,7 @@ for (const surface of SURFACES) {
       pane: { tab: 'chat', open: { seq: 2, state: 'ok', text: hostile, more: true } },
     })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-12', value: seen(role) })
+      w.set('room', { shape: 'room-13', value: seen(role) })
       for (const tab of ['chat', 'room']) {
         w.set('pane', { shape: 'pane-4', value: { ...w.pane(), tab } })
         const ui = await mount($, surface)
@@ -290,7 +291,7 @@ test('live lines: none for an idle Claude or someone who left; a short pane draw
   expect(await live(40)).toEqual(['gus', 'kit', 'hana'])
   // `sessions` holds the newest change last (feed.ts).
   expect(await live(6)).toEqual(['gus'])
-  w.set('room', { shape: 'room-12', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
+  w.set('room', { shape: 'room-13', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
   expect(await live(40)).toEqual(['hana'])
   expect(await live(6)).toEqual([])
 })
@@ -532,7 +533,7 @@ for (const surface of SURFACES) {
   test(`(${surface}) an ended room says why in one sentence, to its host and to a guest who was denied`, async ($, on) => {
     const w = world(on, { room: room('host', { state: 'ended' }) })
     const say = async (r: CorohRoomView) => {
-      w.set('room', { shape: 'room-12', value: r })
+      w.set('room', { shape: 'room-13', value: r })
       const ui = await mount($, surface)
       const t = (await lines(ui)).filter(x => !/^─+$/.test(x))
       await ui.unmount()
@@ -554,7 +555,7 @@ test('the end summary: numbers, what stays here, and the host\'s name as coloure
   const others = 1
   const w = world(on, { room: room('guest') })
   const say = async (v: CorohRoomView, rows?: number) => {
-    w.set('room', { shape: 'room-12', value: v })
+    w.set('room', { shape: 'room-13', value: v })
     const ui = await mount($, 'terminal', rows)
     const t = (await lines(ui)).filter(x => !/^─+$/.test(x))
     const name = await ui.find({ type: 'Text', text: /^hana$/ })
@@ -632,7 +633,7 @@ test("a short pane has no room for the first line but while no one has said anyt
   w.set('rows', { shape: 'rows-4', value: WORK.rows })
   expect(await drawn()).toBe(0)
   w.set('rows', { shape: 'rows-4', value: [] })
-  w.set('room', { shape: 'room-12', value: room('host') })
+  w.set('room', { shape: 'room-13', value: room('host') })
   expect(await drawn()).toBe(0)
 })
 
@@ -670,6 +671,6 @@ test('Room: everyone with their dot, Kick on guests for the host only, a bot nam
     return t.slice(t.indexOf('People') + 1).slice(0, 4)
   }
   expect(await people()).toEqual(['● hana (you)', '● gus [Kick]', '● kit (a bot) [Kick]', 'Unlocked: anyone with the ticket can ask. [Lock]'])
-  w.set('room', { shape: 'room-12', value: room('guest', { members }) })
+  w.set('room', { shape: 'room-13', value: room('guest', { members }) })
   expect((await people()).slice(0, 3)).toEqual(['● hana', '● gus (you)', '● kit (a bot)'])
 })

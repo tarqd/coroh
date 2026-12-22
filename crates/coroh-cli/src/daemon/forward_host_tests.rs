@@ -12,6 +12,7 @@ use coroh_proto::{CodeGrant, IdentityId, Kind, RoomKind};
 use super::*;
 use crate::daemon::feed::{self, Feed};
 use crate::daemon::host_role::{self, ADMITTED, ADMITTED_CODE};
+use crate::daemon::limit::SizeWarning;
 use crate::daemon::sync_host::Code;
 use crate::host::{self, FwdLimits, HostSetup};
 use crate::identity;
@@ -50,7 +51,6 @@ pub(crate) async fn role_with(
         sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
         sync_server: code.host().map(|h| h.clone() as Arc<dyn host::SyncServer>),
         sync_idle: coroh_proto::sync::IDLE,
-        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: host::SYNC_MIN_RATE,
         fwd_limits: FwdLimits::DEFAULT,
         fwd_notify: Some(notifier(feed.clone())),
@@ -59,8 +59,8 @@ pub(crate) async fn role_with(
     })
     .await
     .unwrap();
-    let offers = crate::daemon::offer_host::OfferHost::new(Default::default(), feed.clone(), code.clone());
-    let code = (code, Some("k".repeat(32)), offers);
+    let offers = crate::daemon::offer_host::OfferHost::new(Default::default(), feed.clone(), code.clone(), SizeWarning::new(feed.clone()));
+    let code = (code, Some("k".repeat(32)), offers, crate::daemon::spill::tests::spill());
     host_role::attach(feed, handle, (identity, "hana".into()), None, code, || {}).await.unwrap()
 }
 

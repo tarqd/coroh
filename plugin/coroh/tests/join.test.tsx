@@ -184,7 +184,7 @@ function world(on: On, opts: Opts = {}) {
   }
   const requests = (...list: object[]) => feed({ t: 'requests', requests: list })
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
-  const setRoom = (patch: object) => kv.set('coroh.room', { value: { shape: 'room-12', value: { ...room(), ...patch } }, version: 999 })
+  const setRoom = (patch: object) => kv.set('coroh.room', { value: { shape: 'room-13', value: { ...room(), ...patch } }, version: 999 })
   /** Everything a person or a model could be told outside a pane, and every kept value. */
   const outside = () => JSON.stringify([said.toasts, said.notices, said.statuses, said.answers, said.rows, said.fills, said.copies])
   const dialogs = () => said.opens.filter(o => o.id === 'coroh-join')

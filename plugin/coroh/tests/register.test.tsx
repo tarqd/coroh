@@ -37,9 +37,10 @@ function engine(on: On, env: Record<string, string> = {}) {
 const ANSWERS = [
   'not sharing (COROH-ANSWER-7Q)',
   'use the chat box in the coroh pane',
-  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | forward [<port> | off [<port>]] | stop | trust | install',
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | forward [<port> | off [<port>]] | limit [<size> | off | default] | stop | trust | install',
   'coroh is not installed: set COROH_BIN to a coroh binary',
   'coroh could not find its data folder; nothing was run',
+  'usage: /coroh limit [<size like 800m or 4g> | off | default]',
 ]
 
 test('session.start registers /coroh only, queued by default, and touches nothing else', async ($, on) => {
@@ -47,7 +48,7 @@ test('session.start registers /coroh only, queued by default, and touches nothin
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect(eng.registered.length).toBe(1)
   expect(eng.registered[0]?.name).toBe('coroh')
-  expect(eng.registered[0]?.argumentHint).toBe('share | join <ticket> | forward <port> | stop')
+  expect(eng.registered[0]?.argumentHint).toBe('share | join <ticket> | forward <port> | limit <size> | stop')
   expect(eng.registered[0]?.immediate).toBe(undefined)
   expect(eng.fetches).toEqual([])
   expect(eng.runs).toEqual([])

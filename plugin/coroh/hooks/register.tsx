@@ -1,5 +1,7 @@
 import type { Register } from 'claude-code'
 
+// First, for its side effect: it gives the status row its words.
+import './status'
 import { appendStored, armCapture, captureAppend, captureStatus, captureTurnEnd, resumeCapture, startCapture, stopCapture } from './capture'
 import { runCloneTool } from './clone'
 import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
@@ -12,6 +14,7 @@ import { runCodeTool } from './guestcode'
 import { runGuestOfferTool } from './guestoffer'
 import { clearLink, closeEnded, endRoom, kickByName, putInvite } from './host'
 import { install } from './install'
+import { LIMIT_USAGE, limitAnswer, parseLimit, setLimit } from './limit'
 import { drawBand, drawJoin } from './join'
 import { runHostOfferTool, syncHostOfferTools } from './offers'
 import { drawDots, drawPlaced } from './placed'
@@ -52,6 +55,7 @@ import { submitWithUpdates } from './watch'
 //   /coroh forward <port>   host: share a port on this machine's loopback (asks first)
 //   /coroh forward off [<port>]  host: stop sharing one port, or every port
 //   /coroh forward          host: list the ports shared
+//   /coroh limit [<size> | off | default]  this side's size warning for the room: say it, raise it, take it away, or put it back
 //   /coroh stop             end this session's room, or leave one (asks the person first when others would lose something)
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
@@ -68,8 +72,8 @@ import { submitWithUpdates } from './watch'
 // (isTextDisplayOnly, no context), a fixed sentence plus host-owned values,
 // never peer text and never the typed arguments: whatever is typed after
 // `/coroh` reaches the model anyway (DESIGN.md §12). share, join, trust,
-// install, unlock and forward (except `forward` and `forward off [<port>]`)
-// run only from the person's own Enter or Remote Control (`e.origin`), never
+// install, unlock, forward (except `forward` and `forward off [<port>]`) and
+// limit (except `limit` and `limit default`) run only from the person's own Enter or Remote Control (`e.origin`), never
 // from a channel, a peer, a schedule or a plugin. Sharing code, allowing
 // clones, offers and an agent's worktrees have no verb: each is a pane Button
 // or a tool of the Claude that needs it.
@@ -147,7 +151,7 @@ const SAY_OK = TYPED_SAY_OK.idle && TYPED_SAY_OK.busy
 export const NOT_SHARING = 'not sharing (COROH-ANSWER-7Q)'
 export const USE_PANE = 'use the chat box in the coroh pane'
 export const USAGE =
-  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | forward [<port> | off [<port>]] | stop | trust | install'
+  'usage: /coroh share [--as <identity>] | join <ticket> [--as <identity>] | lock | unlock | kick <name> | forward [<port> | off [<port>]] | limit [<size> | off | default] | stop | trust | install'
 export const SHARE_USAGE = 'usage: /coroh share [--as <identity>]'
 export const JOIN_USAGE = 'usage: /coroh join <ticket> [--as <identity>]'
 export const BAD_IDENTITY_NAME =
@@ -219,17 +223,18 @@ function attachPrefix(as: string | undefined, st: any): string {
 
 /**
  * The verbs that need PERSON_ORIGINS (they trust a binary, approve a
- * download, open, join or unlock a room, or share a port): from a channel
+ * download, open, join or unlock a room, share a port or raise the size warning): from a channel
  * message, a peer session, a schedule, another plugin's `$.command.run`, the
  * SDK or an unstamped line each gets FROM_PERSON_ONLY and changes nothing.
  * The rest only read, narrow or end a room. `forward` shares a port, save its forms bare (the list, which only
- * reads) and `off` with at most one word after it (which only narrows).
+ * reads) and `off` with at most one word after it (which only narrows). `limit` lets
+ * bigger transfers in, save bare (it says where it stands) and `default`.
  */
-const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'forward']
+const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'forward', 'limit']
 export const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 
 const DESCRIPTION = 'Share this session with people over iroh'
-const HINT = 'share | join <ticket> | forward <port> | stop'
+const HINT = 'share | join <ticket> | forward <port> | limit <size> | stop'
 
 /** `session.end` reasons that end the room (sharing is consent for one conversation). */
 const STOP_REASONS = ['clear', 'resume', 'logout', 'prompt_input_exit']
@@ -542,7 +547,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   const [verb = '', ...rest] = args.trim().split(/\s+/).filter(Boolean)
   // `kick` takes the rest of the line as the name (a name may hold spaces).
   const tail = args.trim().slice(verb.length).trim()
-  const narrowing = verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2))
+  const narrowing =
+    (verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2))) || (verb === 'limit' && ['', 'default'].includes(tail))
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
   // A question about a port is for the next thing the person does.
   if (verb !== 'forward') await dropPort($)
@@ -569,6 +575,11 @@ async function run($: $T, args: string, origin: string): Promise<string> {
       return kickByName($, tail)
     case 'forward':
       return forwardCommand($, rest, { origin })
+    case 'limit': {
+      const to = parseLimit(tail)
+      if (to === undefined) return LIMIT_USAGE
+      return to === 'show' ? limitAnswer($) : setLimit($, to, PERSON_ORIGINS.includes(origin) ? { person: true } : undefined)
+    }
     case 'stop':
       return endRoom($, { origin })
     case 'trust':

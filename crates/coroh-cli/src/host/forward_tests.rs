@@ -54,7 +54,6 @@ async fn room_with(limits: FwdLimits) -> HostHandle {
         sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
         sync_server: None,
         sync_idle: coroh_proto::sync::IDLE,
-        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: SYNC_MIN_RATE,
         fwd_limits: limits,
         fwd_notify: None,

@@ -1144,7 +1144,7 @@ test('the room ending under the pane: the Repositories section goes and no switc
 
 test('a reload into a live room: code sharing goes off but never on (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-12',
+    shape: 'room-13',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1193,7 +1193,7 @@ for (const key of ['clones:0', 'code-uncommitted']) {
 
 test('a reload into an ended room: the kept Repositories section goes', async ($, on) => {
   const keptRoom = {
-    shape: 'room-12',
+    shape: 'room-13',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1892,7 +1892,7 @@ test('/coroh forward while not sharing, and bare or off: not sharing, nothing as
 
 test('a reload into a live room: ports stop but are never added (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-12',
+    shape: 'room-13',
     value: {
       role: 'host',
       state: 'hosting',

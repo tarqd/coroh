@@ -7,8 +7,9 @@ use std::time::Duration;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-use super::{Reply, Resp, bad_request, code_unavailable, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state};
-use crate::daemon::Daemon;
+use super::{Reply, Resp, bad_request, code_unavailable, error, failure, guest_ctl, host_ctl, json_resp, ok_json, query_pairs, token_eq, wrong_state};
+use crate::daemon::limit::{Limit, RAISED_MAX};
+use crate::daemon::{Daemon, RoleState};
 use crate::daemon::clone_guest::{self, CloneFailure, Started};
 use crate::daemon::fetch_guest;
 use crate::daemon::guest_role::{GuestCtl, GuestState};
@@ -32,6 +33,61 @@ fn need_grant_key(ctl: &HostCtl, body: &Value, what: &str) -> std::result::Resul
         ));
     }
     Ok(())
+}
+
+/// Whether the body has the key the join was made with (never, for a join
+/// made without one).
+fn join_key_ok(ctl: &GuestCtl, body: &Value) -> bool {
+    let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
+    let held = ctl.join_key.as_deref().unwrap_or_default();
+    !held.is_empty() && token_eq(given.as_bytes(), held.as_bytes())
+}
+
+/// `POST /v1/limit {transfer: "default" | "off" | <bytes>, grant_key? |
+/// join_key?}` (host or guest): this person's size warning
+/// ([`Limit`]) for the room. Raising it or turning it off needs the
+/// key the share (403 `grant_key`) or the join (403 `join_key`) was made
+/// with; back to the default needs the token only. It widens nothing for
+/// anyone else, so a join the host let in by itself may too. Answers
+/// `{ok, limit}` as state shows it.
+pub(super) async fn limit(d: &Daemon, body: Value) -> Reply {
+    const WHAT: &str = "changing the size warning";
+    let guest = matches!(&*d.role.lock().await, RoleState::Guest(_));
+    let to = |body: &Value| match body.get("transfer") {
+        Some(Value::String(s)) if s == "default" => Ok(Limit::Default),
+        Some(Value::String(s)) if s == "off" => Ok(Limit::Off),
+        Some(v) if v.as_u64().is_some_and(|n| (1..=RAISED_MAX).contains(&n)) => {
+            Ok(Limit::Raised(v.as_u64().expect("looked at")))
+        }
+        _ => Err(bad_request("bad_request", "transfer: \"default\", \"off\" or a size of 1 to 2^50 bytes")),
+    };
+    let to = if guest {
+        let ctl = guest_ctl(d).await?;
+        if ctl.state() == GuestState::Ended {
+            return Err(wrong_state("the room has ended"));
+        }
+        let to = to(&body)?;
+        if to != Limit::Default && !join_key_ok(&ctl, &body) {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "join_key",
+                &format!("{WHAT} needs the key the join was made with; only the session that joined holds it"),
+            ));
+        }
+        ctl.fetch.limit.set(to);
+        to
+    } else {
+        let ctl = host_ctl(d).await?;
+        let to = to(&body)?;
+        if to != Limit::Default {
+            need_grant_key(&ctl, &body, WHAT)?;
+        }
+        ctl.offers.limit.set(to);
+        // Which open offers are over it has changed.
+        ctl.offers.push_offers();
+        to
+    };
+    Ok(ok_json(json!({ "ok": true, "limit": to.json() })))
 }
 
 /// `POST /v1/sync/grant` (host): `{commits?, uncommitted?, grant_key?}`,
@@ -121,9 +177,13 @@ pub(super) async fn sync_files(d: &Daemon, query: &str) -> Reply {
         }
     }
     let ctl = guest_ctl(d).await?;
-    let resp = sync_guest::ask(&ctl, &coroh_proto::SyncReq::Status, d.sync_timing).await.map_err(sync_failure)?;
+    let resp = sync_guest::ask(&ctl, &coroh_proto::SyncReq::Status, d.sync_timing).await.map_err(sync_failure)?.resp;
     let code = ctl.mirror.lock().unwrap().code.clone();
-    Ok(ok_json(sync_guest::files_answer(&host_name(&ctl), &code, &resp, want_framed)))
+    let mut v = sync_guest::files_answer(&code, &resp);
+    if want_framed {
+        v["framed"] = json!(d.spill.text(sync_guest::changes_frame(&host_name(&ctl), &code, &resp)).await);
+    }
+    Ok(ok_json(v))
 }
 
 /// `GET /v1/sync/diff[?path=<p>][&framed=1]` (guest): the host's
@@ -149,14 +209,22 @@ pub(super) async fn sync_diff(d: &Daemon, query: &str) -> Reply {
     }
     let ctl = guest_ctl(d).await?;
     let req = coroh_proto::SyncReq::Diff { path: path.as_ref().map(|p| p.as_bytes().to_vec()) };
-    let resp = sync_guest::ask(&ctl, &req, d.sync_timing).await.map_err(sync_failure)?;
-    Ok(ok_json(sync_guest::diff_answer(&host_name(&ctl), path.as_deref(), &resp, want_framed)))
+    let got = sync_guest::ask(&ctl, &req, d.sync_timing).await.map_err(sync_failure)?;
+    let (spill, host) = (d.spill.clone(), host_name(&ctl));
+    // Up to 16 MiB of text is cleaned, framed and written.
+    let answer = move || {
+        let mut v = sync_guest::diff_answer(&got);
+        if want_framed {
+            v["framed"] = json!(spill.text_now(sync_guest::diff_frame(&host, path.as_deref(), &got)));
+        }
+        ok_json(v)
+    };
+    Ok(tokio::task::spawn_blocking(answer).await.expect("BUG: framing a diff panicked"))
 }
 
 /// A fetch could not start: its fixed code and sentence.
 fn fetch_failure(f: fetch_guest::FetchFailure) -> Resp {
-    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
-    error(status, f.code(), f.message())
+    failure(f.status(), f.json())
 }
 
 /// `POST /v1/sync/fetch {uncommitted?}` (guest): start a fetch job (202),
@@ -199,8 +267,8 @@ pub(super) async fn sync_job(d: &Daemon, query: &str) -> Reply {
         job.wait(Duration::from_secs(wait)).await;
     }
     let mut v = json!({ "job": job.json() });
-    if want_framed && let Some(f) = job.frame(&host_name(&ctl)) {
-        v["framed"] = json!(f);
+    if want_framed && let Some(a) = job.frame(&host_name(&ctl)) {
+        v["framed"] = json!(d.spill.text(a).await);
     }
     Ok(ok_json(v))
 }
@@ -213,8 +281,7 @@ pub(super) async fn sync_cancel(d: &Daemon) -> Reply {
 
 /// A copy could not start: its fixed code and sentence.
 fn clone_failure(f: CloneFailure) -> Resp {
-    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
-    error(status, f.code(), f.message())
+    failure(f.status(), f.json())
 }
 
 /// An absolute path with no `.` or `..` part.
@@ -234,9 +301,7 @@ pub(super) fn folder_ok(p: &str) -> bool {
 /// [`clone_guest::start`]'s.
 pub(super) async fn sync_clone(d: &Daemon, body: Value) -> Reply {
     let ctl = guest_ctl(d).await?;
-    let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
-    let held = ctl.join_key.as_deref().unwrap_or_default();
-    if held.is_empty() || !token_eq(given.as_bytes(), held.as_bytes()) {
+    if !join_key_ok(&ctl, &body) {
         return Err(clone_failure(CloneFailure::JoinKey));
     }
     if ctl.state() != GuestState::Joined {

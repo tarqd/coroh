@@ -22,6 +22,16 @@
 //! constant time). It stops a blind request from another local client; a
 //! process running as the same user can read the info file.
 //!
+//! **Long answers** ([`spill`]). A `framed` block for Claude is bounded. When
+//! one (`/v1/rows`, its `search` and `turn`, `/v1/sync/*`, `/v1/offers/take`,
+//! `/v1/updates`, `framed=topics`) leaves something out or cuts it, the
+//! same block uncut is written to a file and one fixed line after the closing
+//! tag says how much is shown and names the file, or why there is none. The
+//! files are 0600 in `<sid>.spill/` (0700) in the runtime directory: 64 MiB
+//! each, 200 and 512 MiB in all, the oldest going first. The folder is
+//! removed when the room ends or the daemon exits, and by the next daemon to
+//! start when this one was killed.
+//!
 //! ## HTTP API (`api` 1)
 //!
 //! JSON bodies (at most 256 KiB, except `POST /v1/rows` at 1 MiB; empty
@@ -59,10 +69,11 @@
 //! | `GET /v1/rows/turn` | `?seq=<n>`, `&framed=1`, `&others=1` | `{turn: {from, who, mine, ended, first, last}, reply}`, plus `framed` when asked; host or guest; 404 `no_such_row` |
 //! | `GET /v1/feed` | `?after=<n>`, or `?after=<n>&wait=<s>` | a stream, or one long-poll answer |
 //! | `POST /v1/stop` | `{reason?}` | `{ok}`; then the room ends (`ended` event; a guest leaves politely first, also while pending) and the daemon exits |
+//! | `POST /v1/limit` | `{transfer: "default" \| "off" \| <bytes>, grant_key? \| join_key?}` | `{ok, limit: {mode, bytes?}}`; host or guest; 403 `grant_key` or `join_key` for anything but `"default"` without the share's or the join's key; 400 `bad_request` for a size outside 1 to 2^50; 409 with no room |
 //! | `POST /v1/sync/grant` | `{commits?, uncommitted?, grant_key?}` | `{ok, grant: {commits, uncommitted}, uncommitted_reason}`; host; 403 `grant_key` turning a level on without the share's key; 409 `code_unavailable` with a `reason` |
 //! | `POST /v1/sync/clones` | `{allow, grant_key?}` | `{ok, clones}`; host; 403 `grant_key` allowing without the share's key; 409 `code_unavailable` with a `reason` |
-//! | `GET /v1/sync/files` | `?framed=1` | `{host_head, host_branch, entries: [{state, path, alone}], truncated}`, plus `framed` when asked; guest |
-//! | `GET /v1/sync/diff` | `?path=<p>`, `&framed=1` | `{text, truncated, binary: [path], left_out: [{path, reason}]}`, plus `framed` when asked; guest |
+//! | `GET /v1/sync/files` | `?framed=1` | `{host_head, host_branch, entries: [{state, path, alone}], truncated, omitted}`, plus `framed` when asked; guest |
+//! | `GET /v1/sync/diff` | `?path=<p>`, `&framed=1` | `{text, bytes, truncated, not_sent_files, not_sent_bytes, binary: [path], binary_more, left_out: [{path, reason, size?, threshold?}], left_out_more}`, plus `framed` when asked; guest |
 //! | `POST /v1/sync/fetch` | `{uncommitted?}` | 202 `{job, new}` (a running job is answered, `new: false`); guest; 409/502/503 with a fixed code |
 //! | `GET /v1/sync/job` | `?wait=<s>` (at most 25), `&framed=1` | `{job}` (`null` before the first), plus `framed` once it is done; guest |
 //! | `POST /v1/sync/cancel` | | `{cancelled}`; guest |
@@ -75,7 +86,7 @@
 //! | `POST /v1/forward/open` | `{port, join_key, local}` | `{ok, port: <guest port>}`; guest; 403 `join_key` without the join's key; 403 `rejoin` for a join the host let in without its press; 409 `wrong_state` until let in; 409 `changed` with `local` when the press would take another number than `local` named; 404 `not_offered`; 503 `bind_failed`; 400 `bad_port`, `bad_request` (also without `local`) |
 //! | `POST /v1/forward/close` | `{port?}` | `{ok, opened}`; guest; every open port when `port` is absent or null |
 //! | `GET /v1/offers` | `?framed=1` | `{available, reason, root, accept, guests, offers: [offer], kept_bytes, room_bytes}`, plus `framed` (a `<coroh-offer kind="list">` block) when asked; host |
-//! | `POST /v1/offers/take` | `{id}` | 202 `{take, new}` (a running take of that offer is answered, `new: false`); host; 409 `not_accepting`, `not_open`, `busy`, `guest_gone`, `room_limit`, `unavailable`; 404 `no_such_offer`; 400 `bad_request` |
+//! | `POST /v1/offers/take` | `{id}` | 202 `{take, new}` (a running take of that offer is answered, `new: false`); host; 409 `not_accepting`, `not_open`, `busy`, `guest_gone`, `over_limit`, `unavailable`; 404 `no_such_offer`; 400 `bad_request` |
 //! | `GET /v1/offers/take` | `?wait=<s>` (at most 25), `&framed=1` | `{take}` (`null` before the first), plus `framed` (a `<coroh-offer kind="take">` block) once it is done; host |
 //! | `POST /v1/offers/take/cancel` | | `{cancelled}`; host |
 //! | `POST /v1/offers/drop` | `{id}` or `{all: true}` | `{ok, dropped}`; host; a taken offer's ref is deleted first; the token only; 404 `no_such_offer` |
@@ -165,15 +176,17 @@
 //!   git says so). That other member's daemon tells the room, at most once in
 //!   10 minutes for the same path and member; both sides get an item and
 //!   everyone an `overlap` event.
-//! - At most 32 wait, the oldest pushed out and counted in `dropped`; one
-//!   about the same thing replaces the one held. After 400, or 256 KiB, in
-//!   one room a last one says so and nothing more is queued.
-//! - `<coroh-updates>` is a fixed first line, `(N earlier updates were
-//!   dropped)` when some are missing, then one line each for the newest 12
-//!   that fit in 4096 bytes, oldest first. `POST /v1/updates/ack` takes away
-//!   those numbered up to `upto`, shown or not, and clears `dropped`.
+//! - At most 1024 wait, and 1 MiB of them; past that the oldest of whoever
+//!   has the most goes and is counted in `dropped`. One about the same thing
+//!   replaces the one held.
+//! - `<coroh-updates>` is a fixed first line, how many more there are than
+//!   it shows, how many were not kept, then one line each for the newest 12
+//!   that fit in 4096 bytes, oldest first; its file has every one. `upto`
+//!   then covers them all. With no file the block has the oldest instead, and
+//!   `upto` only those: the rest still waits. `POST /v1/updates/ack` takes
+//!   away those numbered up to `upto` and clears `dropped`.
 //!   `<coroh-topics>` is a fixed first line and one line a topic, at most
-//!   2048 bytes. All three blocks are built and escaped as `<coroh-session>`
+//!   2048 bytes, the rest counted and in its file. All three blocks are built and escaped as `<coroh-session>`
 //!   is. Nothing here starts a turn or puts text in a feed event but the
 //!   lists themselves.
 //!
@@ -294,8 +307,10 @@
 //! - A take (`POST /v1/offers/take`, one at a time) asks the offering
 //!   instance to push; its PUSH stream must come within 30 s, is checked
 //!   and bounded by the room loop (`host::push`), and its pack is ingested
-//!   in quarantine (256 MiB, or what the room's 1 GiB of taken packs has
-//!   left; 200,000 objects; 10 min; free disk; the full walk). Still in
+//!   in quarantine (the size warning, below; free disk; the full walk).
+//!   Each `offer` says `objects` (`null` when not known) and `over_limit`
+//!   (taking it now would stop at once); a take has `received` and
+//!   `objects`, its result `bytes` and `room_bytes`. Still in
 //!   quarantine it must be what was offered (the head's object count, the
 //!   tip carried and new, at most the offered commit count, all of them
 //!   new); then one ref is set, `refs/coroh/<room>/from/<guest16>/<id>`
@@ -316,8 +331,7 @@
 //!   `refs/coroh/<room>/host` there). With
 //!   none fetched yet the ordinary commits-only fetch runs first, and
 //!   `no_base` is the answer only when that gave none. It is refused when
-//!   it sends nothing new, more than 1000 commits, a root commit, or more
-//!   than 200,000 objects. Commits go as they are; nothing is checked for
+//!   it sends nothing new or a root commit, never for its size. Commits go as they are; nothing is checked for
 //!   secrets (`settings` counts the project-setting paths). A host's
 //!   `Take` is answered only for an offer of this table that is listed (or
 //!   failed before), the room joined, fewer than 3 pushes of it so far and
@@ -387,7 +401,7 @@
 //! (`clean_block`, lines cut to 2000 characters) after the binary and
 //! left-out files (40 of each named, then a count); cut at a line to
 //! 60,000 characters with a last line saying how much was left out and,
-//! for the whole diff, to ask for one path. Every failure is a fixed code
+//! for the whole diff, to ask for one path; its file has all of it. Every failure is a fixed code
 //! and sentence, never the host's text: 409 `wrong_state` until let in
 //! (and after the role ended), `not_granted`, `not_same` (this guest named
 //! no commit the host has, and full clones are not allowed there), `fetch_running` (a fetch
@@ -397,8 +411,37 @@
 //! were retried after 0.25, 0.5, 1 and 2 s; 502 `timeout` (30 s without a
 //! byte, or 60 s for the whole answer), `connection`, `bad_answer` (a
 //! header over 1 MiB, one that doesn't decode or breaks a bound, the wrong
-//! kind of answer, bytes after it, cut short). The daemon opens one SYNC
+//! kind of answer, bytes after it, cut short, a diff's text not as long as
+//! its header said). A diff's text is at most 16 MiB (its time grows with
+//! it); the frame's first line has its size, and what was not sent is
+//! counted in files and bytes. The daemon opens one SYNC
 //! stream at a time. 403 `guest_only` on a host.
+//!
+//! **The size warning** ([`limit`]): state and the feed's `limit` event
+//! have `{mode: "default"|"raised"|"off", bytes?}`. It holds for this side
+//! only, for the room, and is back at the default when that ends:
+//!
+//! | `what` | default |
+//! |---|---|
+//! | `pack_objects`, `pack_bytes` (a fetch or a clone) | 2,000,000; 512 MiB |
+//! | `room_bytes` (packs this room's fetches and clones keep) | 1 GiB |
+//! | `tree_bytes`, `tree_files`, `tree_folders` (what a clone writes) | 2 GiB; 200,000; 200,000 |
+//! | `offer_commits`, `offer_objects`, `offer_bytes` (one taken offer) | 1000; 200,000; 256 MiB |
+//! | `offers_kept_bytes` (taken offers of the room) | 1 GiB |
+//!
+//! and for the new files of a host's snapshot (8 MiB one, 64 MiB in all: a
+//! file over it is left out and listed; one over 64 MiB always is). Raised
+//! to a size, the byte thresholds are the larger of it and the default;
+//! raised or off, the counts and the wall clocks (10 min) do not hold. A
+//! transfer over one keeps nothing and answers `error: {code: "over_limit",
+//! message, what, size, threshold, known, ...}` (`known: false`: `size` is
+//! what had arrived; `kept`, `objects`, `offer`, or a clone's `bytes`,
+//! `files` and `folders` where they apply), or a refused start 409 with the
+//! same; the `job`, `clone` and `take` events carry it without `message`.
+//! A pack of more than 8,000,000 objects is `too_many_objects` with the same
+//! numbers (`what: "hard_objects"`), whatever the setting.
+//! A `timeout` that ran into a wall clock has `wall_clock: true`.
+//! The sender never refuses for its receiver.
 //!
 //! **The guest's fetch** (guest; [`fetch_guest`]): the host's commits copied
 //! into the guest's repository (the one `POST /v1/join` named as
@@ -409,20 +452,23 @@
 //! `POST /v1/sync/fetch` starts a job; it runs on when the client hangs
 //! up, and while it runs the code reads answer `fetch_running`. Refused at
 //! the start: 409 `wrong_state`, `not_granted` (needs `commits`),
-//! `no_repository`, `shallow`, `partial`, `room_limit`, `clone_running` (a
+//! `no_repository`, `shallow`, `partial`, `over_limit`, `clone_running` (a
 //! clone is being made). Job: `{id, state: "running"|
-//! "done"|"failed", phase, received, uncommitted, result?, error?}`;
+//! "done"|"failed", phase, received, objects, bytes, room_bytes,
+//! uncommitted, result?, error?}` (`objects` `null` until the host has
+//! counted them, `bytes` until the pack is all here, `room_bytes` what the
+//! room has kept);
 //! `result` is `{host_ref, head, wip_ref, wip, uncommitted: "fetched"|
 //! "none"|"not_granted"|"not_asked", summary: {commits, commits_complete,
 //! subjects: [{id, subject}], paths, paths_total, paths_complete,
-//! settings, settings_total} | null}` (subjects and paths cleaned to one
-//! line); `error` is `{code, message}`, a fixed sentence: `not_same` (the
+//! settings, settings_total} | null, bytes, objects, room_bytes, left_out:
+//! [{path, reason, size?, threshold?}], left_out_more}` (subjects and paths
+//! cleaned to one line; `left_out`: what the host's snapshot does not
+//! carry); `error` is `{code, message}`, a fixed sentence: `not_same` (the
 //! host doesn't count this guest as in its repository), `different_repo`
 //! (it answered, but shares no history: full clones are allowed; both
 //! checked with `Info` before any pack is asked for), `busy`,
-//! `unavailable`, `too_big`, `room_limit` (the packs this room's fetches
-//! kept reached 1 GiB in all; also refused at the start once nothing is
-//! left), `revoked`, `timeout`, `connection`, `bad_answer`, `bad_pack`,
+//! `unavailable`, `over_limit` and `too_many_objects` (above), `revoked`, `timeout`, `connection`, `bad_answer`, `bad_pack`,
 //! `low_disk`, `cancelled`, `ended`, `local`, and the start's codes.
 //! `framed` is `<coroh-code host="NAME" kind="fetch">`: fixed sentences,
 //! the ref names and ids, how many commits are new (counted from the base
@@ -459,25 +505,25 @@
 //!   `no_parent`: `folder`'s parent is not a folder; `in_repo`: it is in a
 //!   repository; `other_disk`: it is not on `data_dir`'s disk), a clone this
 //!   room made there (200 `{exists: true, path, tip}`), anything else but an
-//!   empty folder there (409 `not_empty`; never touched), the room's byte
-//!   budget used up (409 `room_limit`), then the start (202 `{clone, new:
+//!   empty folder there (409 `not_empty`; never touched), the size
+//!   warning reached by what the room keeps (409 `over_limit`), then the start (202 `{clone, new:
 //!   true}`). `path` is `folder` with its parent folders resolved.
 //! - The job is its own, in a slot of its own: never state's `job`, the
 //!   `job` event or `GET /v1/sync/job`. One clone or one fetch at a time;
 //!   while a clone runs the code reads answer `fetch_running` and a fetch
 //!   start `clone_running`. Job: `{id, state: "running"|"done"|"failed",
-//!   phase, received, path, tip?, objects?, files?, error?: {code,
-//!   message}}`; `phase` `starting`, `checking` (a guest whose own
+//!   phase, received, objects, bytes, room_bytes, path, tip?, files?,
+//!   disk_bytes?, error?: {code, message}}` (the sizes as a fetch's); `phase` `starting`, `checking` (a guest whose own
 //!   repository opened asks `Info`: sharing the host's history is
 //!   `same_repo`), `preparing`, `waiting`, `receiving`, `storing`,
 //!   `finished`. `error` codes: the start's, `not_allowed` (full clones are
 //!   not allowed; the host's person was told that this guest asked),
 //!   `clone_busy` (another coroh is making a clone for this room), `busy`,
-//!   `unavailable`, `too_big` (the pack), `tree_too_big` (2 GiB, 200,000
-//!   files or 200,000 folders to write), `collision`, `revoked`, `timeout`,
+//!   `unavailable`, `over_limit` (the pack, the room, or the files, counted
+//!   before one is written), `too_many_objects`, `collision`, `revoked`, `timeout`,
 //!   `connection`, `bad_answer` (also a snapshot named in the header),
 //!   `bad_pack`, `low_disk`, `cancelled`, `ended`, `local`. An accepted pack
-//!   counts against the room's 1 GiB with the fetches'; the host's fetch
+//!   counts for the room with the fetches'; the host's fetch
 //!   notice counts it like a fetch.
 //! - A failure, a cancel, a revoke, the room's end or the daemon's exit
 //!   deletes the staging folder (`<data_dir>/clone/.making-…`) before the
@@ -543,7 +589,9 @@
 //! format and escaping, one builder), one entry per row returned, each
 //! row's text cut to 2000 characters (`…` where cut), the whole block at
 //! most 60,000 characters (`store::FRAMED_ROWS_MAX_CHARS`) with the oldest
-//! rows left out first; the newest row returned is always in it.
+//! rows left out first and counted; the newest is always in it. The 1 MiB
+//! does not bound the block's rows. It says when older rows asked for are
+//! no longer held, and when `limit` left some out, from where to ask again.
 //! `to=<seq>` leaves out the rows after that one, `others=1` this daemon's
 //! own and `view=pane` the `reply` rows; `limit` and `tail` count what is left, `first` and `last` stay the
 //! store's.
@@ -556,7 +604,8 @@
 //! first match, with `excerpt: true` when cut. `framed` is the model-facing
 //! block: `<coroh-session host="NAME">`, one entry per row (`[seq] WHO kind:
 //! text`, `WHO` the author's name, later lines of the text indented two
-//! spaces, `…` where cut; a turn's end is `[seq] WHO end` alone),
+//! spaces, `…` where cut; a turn's end is `[seq] WHO end` alone) after a
+//! line saying how many of the matches these are,
 //! `</coroh-session>`; the host name attribute-escaped (`&`, `"`, `<`, `>`)
 //! and every `<coroh…`/`</coroh…` look-alike between the tags escaped, so
 //! no row text or author's name can close the block or open a look-alike.
@@ -617,7 +666,8 @@
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
 //!   host_head, has_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
 //!   repo, job, clone, copy: {path, tip} | null}, offer: {host_open, list:
-//!   [mine]}, watches}`. `watches` is as `GET /v1/watches` gives it. `mine` is `{n, tip, base, commits, settings, state:
+//!   [mine]}, watches}`. `watches` is as `GET /v1/watches` gives it; `limit` (host and guest) as
+//!   `POST /v1/limit` answers. `mine` is `{n, tip, base, commits, objects, settings, state:
 //!   "sent"|"listed"|"pushing"|"taken"|"failed"|"dropped"|"refused"|
 //!   "withdrawn", code?}` (oldest first). A guest port is `{port, local, opened, loopback, links,
 //!   conns, bytes_sent, bytes_received, last_error}`, one per port the
@@ -827,10 +877,14 @@
 //! `host::GUEST_QUEUE_BYTES`), `COROH_SYNC_DELAY_MS` (a pause before each
 //! granted SYNC answer), `COROH_SYNC_IDLE_MS` (a guest's idle bound on its
 //! own SYNC calls; the whole answer gets twice it), `COROH_FETCH_WAIT_MS`,
-//! `COROH_PACK_BYTES`, `COROH_INGEST_WALL_MS` and `COROH_ROOM_FETCH_BYTES`
-//! (lower a guest's wait for the `Pack` header, its pack byte cap, its
-//! ingest wall clock and what one room's fetches and clones may keep;
-//! never raise them), `COROH_FETCH_READ_DELAY_MS` (a pause after each chunk a
+//! `COROH_INGEST_WALL_MS` (lower a guest's wait for the `Pack` header and
+//! its ingest wall clock), the size warning's defaults, each only ever
+//! lowered: `COROH_PACK_OBJECTS`, `COROH_PACK_BYTES`,
+//! `COROH_ROOM_FETCH_BYTES`, `COROH_CLONE_TREE_BYTES` (a guest's),
+//! `COROH_NEW_FILE_BYTES`, `COROH_OFFER_COMMITS`, `COROH_OFFER_OBJECTS`,
+//! `COROH_OFFER_PACK_BYTES`, `COROH_OFFER_ROOM_BYTES` (a host's);
+//! `COROH_DIFF_BYTES` (lowers the 16 MiB of diff text a host sends),
+//! `COROH_FETCH_READ_DELAY_MS` (a pause after each chunk a
 //! guest's fetch reads), `COROH_NO_RELAY=1` (every `share` and `join`
 //! as if it asked `no_relay: true`: direct and loopback addresses only, so
 //! a test can run the mod, which never asks for it, on loopback; it can
@@ -849,9 +903,11 @@ mod forward_host;
 mod guest_role;
 mod host_role;
 pub(crate) mod http;
+mod limit;
 mod offer_guest;
 mod offer_host;
 mod paths;
+mod spill;
 mod store;
 mod sync_guest;
 mod sync_host;
@@ -1083,7 +1139,7 @@ struct Config {
     share_delay: Duration,
     guest_queue_bytes: usize,
     no_relay: bool,
-    sync_delay: Duration,
+    code: sync_host::CodeConfig,
     sync_idle: Duration,
     fetch: fetch_guest::FetchConfig,
     fwd_guest: forward_guest::PortsConfig,
@@ -1126,23 +1182,25 @@ impl Config {
                 .filter(|v| *v > 0)
                 .unwrap_or(crate::host::GUEST_QUEUE_BYTES),
             no_relay: std::env::var("COROH_NO_RELAY").is_ok_and(|v| v == "1"),
-            sync_delay: std::env::var("COROH_SYNC_DELAY_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(Duration::ZERO, Duration::from_millis),
+            code: {
+                let delay = std::env::var("COROH_SYNC_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .map_or(Duration::ZERO, Duration::from_millis);
+                let mut c = sync_host::CodeConfig { delay, ..Default::default() };
+                c.new_files.one = lower_n("COROH_NEW_FILE_BYTES", c.new_files.one);
+                c.diff_bytes = lower_n("COROH_DIFF_BYTES", c.diff_bytes as u64) as usize;
+                c
+            },
             sync_idle: ms("COROH_SYNC_IDLE_MS", coroh_proto::sync::IDLE.as_millis() as u64),
             fetch: {
-                // Test overrides that can only lower a bound.
-                let lower = |k: &str, default: u64| {
-                    std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0).map_or(default, |v| v.min(default))
-                };
                 let mut f = fetch_guest::FetchConfig::default();
-                let wait = lower("COROH_FETCH_WAIT_MS", f.header_wait.as_millis() as u64);
-                f.header_wait = Duration::from_millis(wait);
-                f.limits.max_bytes = lower("COROH_PACK_BYTES", f.limits.max_bytes);
-                f.room_bytes = lower("COROH_ROOM_FETCH_BYTES", f.room_bytes);
-                let wall = lower("COROH_INGEST_WALL_MS", f.limits.wall_clock.as_millis() as u64);
-                f.limits.wall_clock = Duration::from_millis(wall);
+                f.header_wait = lower_ms("COROH_FETCH_WAIT_MS", f.header_wait);
+                f.limits.max_bytes = f.limits.max_bytes.map(|n| lower_n("COROH_PACK_BYTES", n));
+                f.limits.max_objects = f.limits.max_objects.map(|n| lower_n("COROH_PACK_OBJECTS", n.into()) as u32);
+                f.limits.wall_clock = f.limits.wall_clock.map(|w| lower_ms("COROH_INGEST_WALL_MS", w));
+                f.room_bytes = lower_n("COROH_ROOM_FETCH_BYTES", f.room_bytes);
+                f.clone.tree_bytes = f.clone.tree_bytes.map(|n| lower_n("COROH_CLONE_TREE_BYTES", n));
                 f.read_delay = std::env::var("COROH_FETCH_READ_DELAY_MS")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -1176,7 +1234,9 @@ impl Config {
                 let mut t = offer_host::TakeConfig::default();
                 t.push_wait = lower_ms("COROH_PUSH_WAIT_MS", t.push_wait);
                 t.room_bytes = lower_n("COROH_OFFER_ROOM_BYTES", t.room_bytes);
-                t.limits.max_bytes = lower_n("COROH_OFFER_PACK_BYTES", t.limits.max_bytes);
+                t.commits = lower_n("COROH_OFFER_COMMITS", t.commits.into()) as u32;
+                t.limits.max_bytes = t.limits.max_bytes.map(|n| lower_n("COROH_OFFER_PACK_BYTES", n));
+                t.limits.max_objects = t.limits.max_objects.map(|n| lower_n("COROH_OFFER_OBJECTS", n.into()) as u32);
                 t.store_delay = std::env::var("COROH_TAKE_STORE_DELAY_MS")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -1345,9 +1405,10 @@ pub(crate) struct Daemon {
     pub guest_queue_bytes: usize,
     /// Test only (`COROH_NO_RELAY=1`): every share and join without relays.
     pub no_relay: bool,
-    /// Test only (`COROH_SYNC_DELAY_MS`): a pause before each granted SYNC
-    /// answer.
-    pub sync_delay: Duration,
+    /// What a host's SYNC answers are made with (test overrides:
+    /// `COROH_SYNC_DELAY_MS`, a pause before each granted one, and, lower
+    /// only, `COROH_NEW_FILE_BYTES` and `COROH_DIFF_BYTES`).
+    pub code_cfg: sync_host::CodeConfig,
     /// A guest's bounds on its own SYNC calls (`COROH_SYNC_IDLE_MS` in
     /// tests).
     pub sync_timing: sync_guest::Timing,
@@ -1364,7 +1425,8 @@ pub(crate) struct Daemon {
     pub push_host: crate::host::PushLimits,
     /// A host's bounds on taking an offer (test overrides, lower only:
     /// `COROH_PUSH_WAIT_MS`, `COROH_OFFER_ROOM_BYTES`,
-    /// `COROH_OFFER_PACK_BYTES`; and `COROH_TAKE_STORE_DELAY_MS`, a pause
+    /// `COROH_OFFER_PACK_BYTES`, `COROH_OFFER_COMMITS`,
+    /// `COROH_OFFER_OBJECTS`; and `COROH_TAKE_STORE_DELAY_MS`, a pause
     /// once a taken offer's ref is written).
     pub take: offer_host::TakeConfig,
     /// A guest's bounds on pushing an offer (test overrides, lower only:
@@ -1373,6 +1435,10 @@ pub(crate) struct Daemon {
     /// The lock file this daemon holds for its whole life (a snapshot
     /// ref's ledger entry names it, for the stale sweep).
     pub lock_path: std::path::PathBuf,
+    /// The answers that were too long to show whole.
+    pub spill: Arc<spill::Spill>,
+    /// This person's size warning for the room.
+    pub limit: Arc<limit::SizeWarning>,
 }
 
 async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
@@ -1381,16 +1447,19 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
     let lock = paths::lock(&paths)?;
     // We hold the lock, so a socket file here is a dead daemon's.
     let _ = std::fs::remove_file(&paths.sock);
+    spill::sweep(&paths);
     let listener = tokio::net::UnixListener::bind(&paths.sock)
         .with_context(|| format!("binding {}", paths.sock.display()))?;
     std::fs::set_permissions(&paths.sock, std::fs::Permissions::from_mode(0o600))?;
     let token = hex::encode(rand::random::<[u8; 32]>());
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    let feed = Arc::new(feed::Feed::new(feed::Limits::from_env()));
     let d = Arc::new(Daemon {
         session: session.clone(),
         token: token.clone(),
         pid: std::process::id(),
-        feed: Arc::new(feed::Feed::new(feed::Limits::from_env())),
+        limit: limit::SizeWarning::new(feed.clone()),
+        feed,
         role: tokio::sync::Mutex::new(RoleState::None),
         has_role: AtomicBool::new(false),
         closing: AtomicBool::new(false),
@@ -1399,7 +1468,7 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
         share_delay: cfg.share_delay,
         guest_queue_bytes: cfg.guest_queue_bytes,
         no_relay: cfg.no_relay,
-        sync_delay: cfg.sync_delay,
+        code_cfg: cfg.code,
         sync_timing: sync_guest::Timing::new(cfg.sync_idle),
         fetch_cfg: cfg.fetch.clone(),
         fwd_guest: cfg.fwd_guest,
@@ -1408,6 +1477,7 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
         take: cfg.take.clone(),
         push_guest: cfg.push_guest,
         lock_path: paths.lock.clone(),
+        spill: Arc::new(spill::Spill::new(&paths)),
     });
     let mut sigint = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
     let mut sigterm = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
@@ -1515,6 +1585,7 @@ async fn serve(session: String, claude_pid: Option<i32>) -> Result<()> {
     server.abort();
     let _ = std::fs::remove_file(&paths.sock);
     let _ = std::fs::remove_file(&paths.json);
+    d.spill.clear();
     drop(lock);
     Ok(())
 }

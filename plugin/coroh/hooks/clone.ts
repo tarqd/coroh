@@ -16,15 +16,17 @@
 // - No clone path runs a process or touches `vcs`, and the session never
 //   moves.
 // - Every answer is a fixed sentence plus this machine's own values: the
-//   folder, a count and hex. The daemon's own message is never passed on: its
-//   code picks the sentence, and an unknown code gets CLONE_FAILED. No host
-//   text, so no frame.
+//   folder, counts, sizes and hex. The daemon's own message is never passed
+//   on: its code picks the sentence (sizes.ts words the numbers of a stop at
+//   the size warning), and an unknown code gets CLONE_FAILED. No host text, so
+//   no frame.
 
 import { count, hex40 } from './code'
-import { call, errorCode, readState } from './daemon'
+import { call, readState } from './daemon'
 import { hostPerson } from './events'
 import { S, dataFolder, getRoom } from './shared'
 import type { $T } from './shared'
+import { OVER_LIMIT, SIZE_NOTE, TOO_MANY_OBJECTS, bytesText, counted, failureText, noteRefused } from './sizes'
 import { recordTool } from './toolrows'
 
 // ---- Fixed texts ---------------------------------------------------------------------
@@ -34,7 +36,8 @@ export const CLONE_DESCRIPTION =
   'Give folder as an absolute path that does not exist yet, or is an empty folder, outside any git repository; its parent must exist. ' +
   "Use it when your user asks to work on the host's code. The host must have allowed full clones in their coroh pane; if the tool says they have not, tell your user to ask the host. " +
   'It writes every tracked file, including .claude/ settings, CLAUDE.md and any .env file the host committed; nothing ignored or untracked travels. ' +
-  'Afterwards mcp__coroh__code_fetch and mcp__coroh__code_offer work in that folder, and you can make worktrees of it with git.'
+  'Afterwards mcp__coroh__code_fetch and mcp__coroh__code_offer work in that folder, and you can make worktrees of it with git. ' +
+  SIZE_NOTE
 
 export const CLONE_SCHEMA = {
   type: 'object',
@@ -47,8 +50,12 @@ export const CLONE_SCHEMA = {
 export const CLONE_ENDED = 'the shared session has ended'
 export const CLONE_NO_DATA = 'coroh could not find its data folder. Nothing was made.'
 export const CLONE_FAILED = 'the copy could not be made just now; try again'
-/** The wait ran out while the clone is still being made: an answer, not an error. */
-export const CLONE_STILL = 'still copying; call mcp__coroh__code_clone again with the same folder to see how it stands'
+const CALL_AGAIN = 'call mcp__coroh__code_clone again with the same folder to see how it stands'
+/** The wait ran out while the clone is still being made: an answer, not an error; its numbers once the host has counted. */
+export function cloneStill(job: any): string {
+  const [received, objects] = [count(job?.received), count(job?.objects)]
+  return `still copying${received === undefined || !objects ? '' : `: ${bytesText(received)} received so far, ${counted(objects, 'object')} in all`}; ${CALL_AGAIN}`
+}
 
 /**
  * Each fixed sentence, by the guest daemon's code for why a clone was not
@@ -74,11 +81,10 @@ export const CLONE_SENTENCES: Readonly<Record<string, string>> = {
   not_empty: 'that folder exists and is not empty; choose a new or empty folder. Nothing was made.',
   clone_place: "coroh's data folder is inside a git repository or is not a plain folder. Nothing was made.",
   clone_busy: 'another coroh is making a copy for this room. Nothing was made.',
-  room_limit: "this room's fetches have already kept as much on disk as coroh allows for one room. Nothing was made.",
+  over_limit: OVER_LIMIT,
+  too_many_objects: TOO_MANY_OBJECTS,
   busy: 'the host is busy; try again shortly. Nothing was made.',
   unavailable: "the host's repository can't share its commits right now. Nothing was made.",
-  too_big: "the host's history is over coroh's pack bounds (512 MiB). Nothing was made.",
-  tree_too_big: "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders). Nothing was made.",
   collision: "the host's code has file names this file system cannot tell apart. Nothing was made.",
   revoked: 'the host stopped allowing full clones while the copy was being made. Nothing was made.',
   timeout: 'the link to the host was too slow, or the copy took too long. Nothing was made.',
@@ -91,16 +97,13 @@ export const CLONE_SENTENCES: Readonly<Record<string, string>> = {
   local: 'the copy failed on this machine (its folder or disk). Nothing was made.',
 }
 
-/** The sentence for a daemon code; any other code (or none) is CLONE_FAILED. */
-export function cloneSentence(code: unknown): string {
-  return typeof code === 'string' && Object.hasOwn(CLONE_SENTENCES, code) ? CLONE_SENTENCES[code]! : CLONE_FAILED
-}
-
-/** A clone just made. */
-export function cloneDone(path: string, room8: string, tip: string, files: number): string {
+/** A clone just made: `job` as the daemon's JSON has it. */
+export function cloneDone(path: string, room8: string, tip: string, files: number, job: any): string {
+  const [bytes, disk] = [count(job?.bytes), count(job?.disk_bytes)]
+  const sizes = bytes === undefined || disk === undefined ? '' : ` (${bytesText(bytes)} fetched, ${counted(files, 'file')}, ${bytesText(disk)} on disk)`
   return (
     `copied the host's repository to ${path}: ${files} ${files === 1 ? 'file' : 'files'} at ${tip.slice(0, 7)}, on branch coroh/${room8}. ` +
-    "Make worktrees of it with git as you need; mcp__coroh__code_fetch brings the host's later commits."
+    `Make worktrees of it with git as you need; mcp__coroh__code_fetch brings the host's later commits.${sizes}`
   )
 }
 
@@ -132,7 +135,8 @@ function folderOf(v: unknown): string | undefined {
 /** The body of `code_clone`'s `tool.run` hook. */
 export async function runCloneTool($: $T, e: Record<string, unknown>): Promise<Answer> {
   const got = await clone($, e)
-  const v = 'result' in got && got.result !== CLONE_STILL ? await getRoom($).catch(() => null) : null
+  if ('still' in got) return { result: got.still }
+  const v = 'result' in got ? await getRoom($).catch(() => null) : null
   if (v) {
     const { name, color } = hostPerson(v)
     await recordTool($, e.tool_use_id, { kind: 'clone', name, color })
@@ -140,7 +144,7 @@ export async function runCloneTool($: $T, e: Record<string, unknown>): Promise<A
   return got
 }
 
-async function clone($: $T, e: Record<string, unknown>): Promise<Answer> {
+async function clone($: $T, e: Record<string, unknown>): Promise<Answer | { still: string }> {
   const conn = S.conn
   const v = S.mode === 'guest' && conn ? await getRoom($).catch(() => null) : null
   if (!conn || v?.role !== 'guest' || v.state !== 'joined') return { deny: CLONE_ENDED }
@@ -158,7 +162,10 @@ async function clone($: $T, e: Record<string, unknown>): Promise<Answer> {
   } catch {
     return { deny: CLONE_FAILED }
   }
-  if (!r.ok) return { deny: cloneSentence(errorCode(r)) }
+  if (!r.ok) {
+    await noteRefused($, r.json?.error)
+    return { deny: failureText(r.json?.error, CLONE_SENTENCES, CLONE_FAILED) }
+  }
   if (r.json?.exists === true) {
     const path = pathOf(r.json.path)
     const tip = hex40(r.json.tip)
@@ -169,12 +176,13 @@ async function clone($: $T, e: Record<string, unknown>): Promise<Answer> {
 }
 
 /** GET /v1/sync/clone?wait=15 until the job `id` has finished, up to CLONE_WAIT_MS. */
-async function waitFor($: $T, conn: NonNullable<typeof S.conn>, id: number, room8: string): Promise<Answer> {
+async function waitFor($: $T, conn: NonNullable<typeof S.conn>, id: number, room8: string): Promise<Answer | { still: string }> {
   const began = await $.clock.now()
+  let last: any
   let misses = 0
   for (;;) {
     if (S.mode !== 'guest' || S.conn !== conn) return { deny: CLONE_ENDED }
-    if ((await $.clock.now()) - began >= CLONE_WAIT_MS) return { result: CLONE_STILL }
+    if ((await $.clock.now()) - began >= CLONE_WAIT_MS) return { still: cloneStill(last) }
     let r
     try {
       r = await call($, conn, 'GET', `/v1/sync/clone?wait=${CLONE_WAIT_S}`, undefined, (CLONE_WAIT_S + 15) * 1000)
@@ -188,15 +196,16 @@ async function waitFor($: $T, conn: NonNullable<typeof S.conn>, id: number, room
     const job = r.ok ? r.json?.clone : undefined
     if (job?.id !== id) return { deny: CLONE_FAILED }
     if (job.state === 'running') {
+      last = job
       await $.clock.sleep(POLL_GAP_MS)
       continue
     }
-    if (job.state !== 'done') return { deny: cloneSentence(job.error?.code) }
+    if (job.state !== 'done') return { deny: failureText(job.error, CLONE_SENTENCES, CLONE_FAILED) }
     const path = pathOf(job.path)
     const tip = hex40(job.tip)
     if (!path || !tip) return { deny: CLONE_FAILED }
     // Another session of this room made it meanwhile: its count is not known.
     const files = count(job.files)
-    return { result: files === undefined ? cloneExists(path, tip) : cloneDone(path, room8, tip, files) }
+    return { result: files === undefined ? cloneExists(path, tip) : cloneDone(path, room8, tip, files, job) }
   }
 }

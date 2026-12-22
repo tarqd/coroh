@@ -8,7 +8,8 @@
 //   (`<coroh-code host="…" kind="changes"|"diff"|"fetch">` … `</coroh-code>`),
 //   unchanged, or a fixed sentence of this file's as the call's error
 //   (`{ deny }`). The daemon's own error text is never passed on: an error
-//   code picks the sentence, and an unknown code gets a generic one.
+//   code picks the sentence (sizes.ts words the numbers of a stop at the size
+//   warning), and an unknown code gets a generic one.
 // - Registration takes no step of anyone's: it follows what the host shares
 //   and what this guest is to the host's repository (`relation`, the guest
 //   daemon's own check at join), and only while this session is a joined
@@ -44,6 +45,7 @@ import { call, errorCode, readState } from './daemon'
 import { hostPerson } from './events'
 import { FILLED, S, fillPrompt, getRoom, setPaneUi, setRoom } from './shared'
 import type { $T } from './shared'
+import { OVER_LIMIT, SIZE_NOTE, TOO_MANY_OBJECTS, bytesText, counted, failureText, noteRefused } from './sizes'
 import { recordTool } from './toolrows'
 import type { CorohGuestCodeView, CorohPaneUi, CorohRoomView } from '../types'
 
@@ -102,8 +104,8 @@ export const FETCH_SENTENCES: Readonly<Record<string, string>> = {
   different_repo: "this folder is a different repository from the host's; nothing was fetched",
   busy: 'the host is busy; try again shortly',
   unavailable: "the host's repository can't share its commits right now; try again later",
-  too_big: "the host's history is over coroh's pack bounds; nothing was fetched",
-  room_limit: "this room's fetches have already kept as much on disk as coroh allows for one room; nothing was fetched",
+  over_limit: OVER_LIMIT,
+  too_many_objects: TOO_MANY_OBJECTS,
   revoked: 'the host stopped sharing its code during the fetch; nothing was kept',
   timeout: 'the link to the host was too slow, or the fetch took too long; nothing was kept',
   connection: 'the connection to the host failed during the fetch; nothing was kept',
@@ -119,9 +121,13 @@ export const FETCH_SENTENCES: Readonly<Record<string, string>> = {
 }
 /** A fetch that failed for any other reason. */
 export const FETCH_OTHER = 'the fetch could not be done just now; try again'
-/** The wait ran out while the job still runs: an answer, not an error. */
-export const STILL_RUNNING =
-  'the fetch from the host is still running; call mcp__coroh__code_fetch again to wait for it (it goes on meanwhile)'
+const CALL_AGAIN = 'call mcp__coroh__code_fetch again to wait for it (it goes on meanwhile)'
+/** The wait ran out while the job still runs: an answer, not an error; its numbers once the host has counted. */
+export function stillFetching(job: any): string {
+  const [received, objects] = [count(job?.received), count(job?.objects)]
+  if (received === undefined || !objects) return `the fetch from the host is still running; ${CALL_AGAIN}`
+  return `still fetching: ${bytesText(received)} received so far of a pack of ${counted(objects, 'object')} (its whole size is known only when it has arrived); ${CALL_AGAIN}`
+}
 /** The job waited on was replaced by a newer one. */
 export const FETCH_REPLACED = 'another fetch from the host started meanwhile; call mcp__coroh__code_fetch again to wait for it'
 
@@ -141,6 +147,7 @@ export const DIFF_DESCRIPTION =
 export const FETCH_DESCRIPTION =
   "Copy the host's commits into this session's own git repository, or into the clone mcp__coroh__code_clone made, as refs/coroh/ROOM/host, and with uncommitted: true also the host's uncommitted changes, as one commit under refs/coroh/ROOM/host-wip, when the host shares them. " +
   "Nothing is merged or checked out: that repository's HEAD, index, branches and files stay as they are. It can take minutes; call it again if it says the fetch is still running. " +
+  `${SIZE_NOTE} ` +
   CODE_NOTE
 
 const CHANGES_SCHEMA = { type: 'object', properties: {}, additionalProperties: false }
@@ -294,6 +301,12 @@ export function applyJobEvent(e: any): (v: CorohRoomView) => CorohRoomView {
     const settings = job === 'failed' ? v.guestCode.settings : undefined
     return { ...v, guestCode: { ...rest, job, ...(head ? { fetchedHead: head } : {}), ...(settings ? { settings } : {}), ...(pull ? { pull } : {}) } }
   }
+}
+
+/** Whether the fetch of a feed `job` event is the person's own pull, which has not ended. */
+export function isPull(v: CorohRoomView, e: any): boolean {
+  const pull = v.guestCode?.pull
+  return pull?.state === 'running' && pull.job !== undefined && pull.job === count(e?.id)
 }
 
 /** A guest feed `clone` event (clone.ts) applied to the view: one being made, or the one there is. */
@@ -531,18 +544,22 @@ async function fetchHost($: $T, uncommitted: boolean, callId: unknown): Promise<
   let id: number
   try {
     const r = await call($, conn, 'POST', '/v1/sync/fetch', { uncommitted }, 30_000)
-    if (r.status !== 202 || typeof r.json?.job?.id !== 'number') return { deny: sentence(FETCH_SENTENCES, FETCH_OTHER, errorCode(r)) }
+    if (r.status !== 202 || typeof r.json?.job?.id !== 'number') {
+      await noteRefused($, r.json?.error)
+      return { deny: failureText(r.json?.error, FETCH_SENTENCES, FETCH_OTHER) }
+    }
     id = r.json.job.id
   } catch {
     return { deny: FETCH_OTHER }
   }
   const began = await $.clock.now()
+  let last: any
   let misses = 0
   for (;;) {
     const v = await joinedView($)
     if (!v || S.conn !== conn) return { deny: CODE_ENDED }
     const left = FETCH_WAIT_MS - ((await $.clock.now()) - began)
-    if (left <= 0) return { result: STILL_RUNNING }
+    if (left <= 0) return { result: stillFetching(last) }
     const wait = Math.max(1, Math.min(JOB_WAIT_S, Math.ceil(left / 1000)))
     let r
     try {
@@ -559,6 +576,7 @@ async function fetchHost($: $T, uncommitted: boolean, callId: unknown): Promise<
     if (!job || typeof job.id !== 'number') return { deny: FETCH_OTHER }
     if (job.id !== id) return { deny: FETCH_REPLACED }
     if (job.state === 'running') {
+      last = job
       await $.clock.sleep(POLL_GAP_MS)
       continue
     }
@@ -568,7 +586,7 @@ async function fetchHost($: $T, uncommitted: boolean, callId: unknown): Promise<
       await recordTool($, callId, { kind: 'fetch', ...hostNamed(v), ...row })
       return { result: r.json.framed }
     }
-    return { deny: sentence(FETCH_SENTENCES, FETCH_OTHER, typeof job.error?.code === 'string' ? job.error.code : '') }
+    return { deny: failureText(job.error, FETCH_SENTENCES, FETCH_OTHER) }
   }
 }
 
@@ -596,6 +614,7 @@ export async function pullPress($: $T): Promise<void> {
       const r = await call($, conn, 'POST', '/v1/sync/fetch', { uncommitted: false }, 30_000)
       const job = r.status === 202 ? count(r.json?.job?.id) : undefined
       if (job !== undefined) return await setPull($, p => (p?.state === 'running' && p.job === undefined ? { ...p, job } : p))
+      await noteRefused($, r.json?.error, 'Pull')
       code = word(errorCode(r)) ?? 'other'
     } catch {
       code = 'other'

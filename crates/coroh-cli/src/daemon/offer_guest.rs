@@ -24,7 +24,8 @@
 //!   The pack is built again from the recorded tip and base (a different
 //!   count withdraws the offer, state `withdrawn`, code `local`), sent on a PUSH stream with
 //!   [`PushConfig::idle`] per write, and the host's clean finish is the
-//!   only success.
+//!   only success. How long the host may take over a pack it has whole is
+//!   the host's to bound (`verdict`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,8 +52,6 @@ pub(crate) struct PushConfig {
     pub idle: Duration,
     /// For the PUSH stream to open (the host's stream limit).
     pub open_wait: Duration,
-    /// For the host's verdict once the pack was sent whole.
-    pub verdict: Duration,
     /// For the host's first answer to an offer: one still `sent` after it
     /// (the room dropped it over the rate, or never got it) is withdrawn.
     pub answer_wait: Duration,
@@ -63,7 +62,6 @@ impl Default for PushConfig {
         PushConfig {
             idle: offer::PUSH_IDLE,
             open_wait: offer::PUSH_HEAD_TIMEOUT,
-            verdict: offer::PUSH_WALL_CLOCK,
             answer_wait: Duration::from_secs(60),
         }
     }
@@ -84,9 +82,7 @@ pub(crate) enum OfferFail {
     NoBase,
     BadCommit,
     NothingNew,
-    TooMany,
     Unrelated,
-    TooBig,
     OffersFull,
     NotOnBranch,
     OtherFolder,
@@ -105,9 +101,7 @@ impl OfferFail {
             OfferFail::NoBase => "no_base",
             OfferFail::BadCommit => "bad_commit",
             OfferFail::NothingNew => "nothing_new",
-            OfferFail::TooMany => "too_many",
             OfferFail::Unrelated => "unrelated",
-            OfferFail::TooBig => "too_big",
             OfferFail::OffersFull => "offers_full",
             OfferFail::NotOnBranch => "not_on_branch",
             OfferFail::OtherFolder => "other_folder",
@@ -132,9 +126,7 @@ impl OfferFail {
                 "that is not a commit in this repository; give the full 40-character id, or leave it out for the current HEAD"
             }
             OfferFail::NothingNew => "the host already has that commit; nothing was offered",
-            OfferFail::TooMany => "that would send more than 1000 commits the host does not have; nothing was offered",
             OfferFail::Unrelated => "that commit does not build on the host's history; nothing was offered",
-            OfferFail::TooBig => "that offer is over coroh's bounds for one offer; nothing was offered",
             OfferFail::OffersFull => "four of your offers are still open; withdraw one first",
             OfferFail::NotOnBranch => {
                 "that commit is not on a branch here (a stash, or a commit no branch holds); only committed work on a branch is offered, so commit it first"
@@ -162,9 +154,7 @@ impl From<OfferRefusal> for OfferFail {
             OfferRefusal::BadCommit => OfferFail::BadCommit,
             OfferRefusal::NoBase => OfferFail::NoBase,
             OfferRefusal::NothingNew => OfferFail::NothingNew,
-            OfferRefusal::TooMany => OfferFail::TooMany,
             OfferRefusal::Unrelated => OfferFail::Unrelated,
-            OfferRefusal::TooBig => OfferFail::TooBig,
             OfferRefusal::NotOnBranch => OfferFail::NotOnBranch,
             OfferRefusal::Interrupted | OfferRefusal::Local(_) => OfferFail::Local,
         }
@@ -249,6 +239,7 @@ impl GuestOffers {
                     "tip": hex::encode(m.tip),
                     "base": hex::encode(m.base),
                     "commits": m.commits,
+                    "objects": m.objects,
                     "settings": m.settings,
                     "state": m.state,
                 });
@@ -431,7 +422,7 @@ pub(crate) async fn offer(
         GuestOffers::trim(&mut g);
         n
     };
-    let sent = ctl.send(GuestCmd::Offer { n, tip: plan.tip, base: plan.base, commits: plan.commits }).await;
+    let sent = ctl.send(GuestCmd::Offer { n, tip: plan.tip, base: plan.base, commits: plan.commits, objects: plan.objects }).await;
     if !sent {
         ctl.offers.inner.lock().unwrap().table.remove(&n);
         return Err(OfferFail::WrongState);
@@ -572,6 +563,7 @@ pub(crate) fn on_state(ctl: &GuestCtl, feed: &Arc<Feed>, n: u32, state: OfferSta
 }
 
 /// How a push ended.
+#[derive(Debug, PartialEq, Eq)]
 enum Pushed {
     Taken,
     /// The pack built here differs from the offer, or failed: withdrawn.
@@ -666,20 +658,24 @@ async fn push(ctl: &GuestCtl, n: u32, (repo, tip, base, commits, objects): (Arc<
     if call.finish().is_err() {
         return Pushed::Failed("connection");
     }
-    let verdict = tokio::select! {
-        r = tokio::time::timeout(cfg.verdict, call.ended()) => r,
-        () = async { while !stop.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(50)).await } } => {
-            call.cancel();
-            return Pushed::Stopped;
-        }
-    };
-    match verdict {
-        Ok(Ok(())) => Pushed::Taken,
-        Ok(Err(e)) => Pushed::Failed(push_code(&e)),
-        Err(_) => {
-            call.cancel();
-            Pushed::Failed("timeout")
-        }
+    let out = verdict(call.ended(), &stop).await;
+    if matches!(out, Pushed::Stopped) {
+        call.cancel();
+    }
+    out
+}
+
+/// The host's answer to a pack it has whole, however long it checks and
+/// stores it: its own ten minutes hold while its size warning is at the
+/// default, which this side is not told. The connection's end or `stop`
+/// ends the wait.
+async fn verdict(ended: impl Future<Output = Result<(), PushError>>, stop: &AtomicBool) -> Pushed {
+    tokio::select! {
+        r = ended => match r {
+            Ok(()) => Pushed::Taken,
+            Err(e) => Pushed::Failed(push_code(&e)),
+        },
+        () = async { while !stop.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(50)).await } } => Pushed::Stopped,
     }
 }
 
@@ -738,8 +734,8 @@ mod tests {
     fn offer_failures_have_fixed_distinct_codes() {
         use OfferFail::*;
         let all = [
-            WrongState, HostClosed, NoRepository, Shallow, Partial, NoBase, BadCommit, NothingNew, TooMany,
-            Unrelated, TooBig, OffersFull, NotOnBranch, OtherFolder, AlreadyTaken, Local,
+            WrongState, HostClosed, NoRepository, Shallow, Partial, NoBase, BadCommit, NothingNew,
+            Unrelated, OffersFull, NotOnBranch, OtherFolder, AlreadyTaken, Local,
         ];
         let codes: std::collections::HashSet<_> = all.iter().map(|f| f.code()).collect();
         assert_eq!(codes.len(), all.len());
@@ -749,6 +745,24 @@ mod tests {
         assert!(NoBase.message().contains("mcp__coroh__code_fetch"));
         assert_eq!(OfferFail::from(OfferRefusal::Unrelated), Unrelated);
         assert_eq!(OfferFail::from(OfferRefusal::NotOnBranch), NotOnBranch);
+    }
+
+    /// A host with its warning off may take hours over a big pack.
+    #[tokio::test(start_paused = true)]
+    async fn a_verdict_is_waited_for_until_it_comes_or_the_push_ends() {
+        let after = |r| async move {
+            tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
+            r
+        };
+        let stop = AtomicBool::new(false);
+        assert_eq!(verdict(after(Ok(())), &stop).await, Pushed::Taken);
+        assert_eq!(verdict(after(Err(PushError::Closed)), &stop).await, Pushed::Failed("connection"));
+        let stopped = async {
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            stop.store(true, Ordering::SeqCst);
+        };
+        let (out, ()) = tokio::join!(verdict(std::future::pending(), &stop), stopped);
+        assert_eq!(out, Pushed::Stopped);
     }
 
     #[test]

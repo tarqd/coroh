@@ -29,17 +29,18 @@ import { call, helloOk, readState } from './daemon'
 import { announce, hostPerson, person } from './events'
 import type { RoomEvent } from './events'
 import { guestEnded, guestJoined, sayEntered } from './guest'
-import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, newCommits, refreshGuestCode, syncCodeTools } from './guestcode'
+import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, isPull, newCommits, refreshGuestCode, syncCodeTools } from './guestcode'
 import { endedEvent, summaryOf } from './host'
 import { closeJoin, requestCame } from './join'
 import { closeNote } from './notes'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, dropPort, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
 import { applyGuestOfferEvent, guestOfferFromState, setNoBase, syncGuestOfferTools } from './guestoffer'
-import { applyOffersEvent, applyTakeEvent, finishedCopy, offersFromState, syncHostOfferTools, tookNow } from './offers'
+import { applyOffersEvent, applyTakeEvent, finishedCopy, isReview, offersFromState, syncHostOfferTools, tookNow } from './offers'
 import { syncSessionTools } from './session'
 import { DENY_CODES, KEEP, PANE_OPEN, S, codeOff, dropPending, exposureLine, exposureLines, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, peopleNow, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
+import { applyLimit, limitOf, overNotice } from './sizes'
 import { watchesOf } from './watch'
 import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView, CorohSessionView, CorohWatch } from '../types'
 
@@ -430,6 +431,8 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   // A host's offers (offers.ts) and a guest's own (guestoffer.ts); the running take, the copies' summaries, the no-base note carried over.
   const offers = guest || st?.state === 'ended' ? undefined : offersFromState(st?.offers, kept?.role === 'host' ? kept.offers : undefined)
   const guestOffer = guest && st?.state !== 'ended' ? guestOfferFromState(st?.offer, kept?.role === 'guest' ? kept.guestOffer : undefined) : undefined
+  // Where this side's size warning stands (sizes.ts).
+  const limit = st?.state === 'ended' ? undefined : limitOf(st?.limit)
   const ended = guest ? endedOf(st?.ended) : undefined
   // Of this same room: when it began, who was in it and what was taken, unless what was kept is of one that ended.
   const live = kept?.role === (guest ? 'guest' : 'host') && kept.state !== 'ended' ? kept : undefined
@@ -462,6 +465,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     ...(canOpenPorts !== undefined ? { canOpenPorts } : {}),
     ...(offers ? { offers } : {}),
     ...(guestOffer ? { guestOffer } : {}),
+    ...(limit ? { limit } : {}),
     ...(!guest && kept?.role === 'host' && kept.invite ? { invite: kept.invite } : {}),
     ...(!guest && kept?.role === 'host' && kept.joinUi && st?.requests?.length ? { joinUi: kept.joinUi } : {}),
     ...(!guest && kept?.role === 'host' && kept.offersTold ? { offersTold: true } : {}),
@@ -523,6 +527,12 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let fetched = false
   for (const e of fresh) {
     F.cursor = e.n
+    // A fetch, clone or take that stopped at this side's size warning.
+    // How to go on is by what started it: the person's own press, or their Claude.
+    if (e.state === 'failed' && overNotice(e)) {
+      const review = e.t === 'take' && isReview(e)
+      edits.push(v => ({ ...v, notice: overNotice(e, review ? 'Review' : e.t === 'job' && isPull(v, e) ? 'Pull' : undefined) }))
+    }
     switch (e.t) {
       case 'chat': {
         const line = chatLine(e)
@@ -725,6 +735,9 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
       }
       case 'watches':
         edits.push(applyWatches(e))
+        break
+      case 'limit':
+        edits.push(applyLimit(e))
         break
       case 'join': {
         joinSeen = true

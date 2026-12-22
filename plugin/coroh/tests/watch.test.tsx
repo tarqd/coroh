@@ -169,7 +169,7 @@ function world(on: On, role: Role, opts: Opts = {}) {
   }
   const to = (path: string) => calls.filter(c => c.path.startsWith(path))
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
-  const patch = (extra: object) => kv.set('coroh.room', { value: { shape: 'room-12', value: { ...room(), ...extra } }, version: 999 })
+  const patch = (extra: object) => kv.set('coroh.room', { value: { shape: 'room-13', value: { ...room(), ...extra } }, version: 999 })
   /** The chat lines held, as if they had come `ms` earlier (advancing the clock that far ends the feed's stream). */
   const age = (ms: number) => {
     const held: any = kv.get('coroh.chat')!.value

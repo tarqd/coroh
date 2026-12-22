@@ -699,7 +699,7 @@ fn colliding_names_fail() {
 
 /// Copy `rows` with `l`, failing with `want` before any file is written.
 #[track_caller]
-fn refused_before_checkout(rows: &[Row<'_>], l: &CloneLimits, want: &str) {
+fn refused_before_checkout(rows: &[Row<'_>], l: &CloneLimits, want: &str) -> CloneError {
     let cx = cx();
     HOOK.with(|h| {
         *h.borrow_mut() = Some(Box::new(|stage, _, _| {
@@ -711,36 +711,54 @@ fn refused_before_checkout(rows: &[Row<'_>], l: &CloneLimits, want: &str) {
     HOOK.with(|h| *h.borrow_mut() = None);
     assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some(want), "{r:?}");
     nothing_left(&cx);
+    r.unwrap_err()
+}
+
+/// `l` with no size warning.
+fn off(l: &CloneLimits) -> CloneLimits {
+    CloneLimits { tree_files: None, tree_folders: None, tree_bytes: None, checkout_wall_clock: None, ..l.clone() }
+}
+
+/// The measured tree of a refusal, and which bound it passed.
+fn measured(e: CloneError) -> (TreeOver, TreeSize) {
+    match e {
+        CloneError::TreeTooBig { over, size, .. } => (over, size),
+        e => panic!("{e:?}"),
+    }
 }
 
 #[test]
 fn tree_bytes_cap() {
     let rows = [file("a.txt", "0123456789"), file("CLAUDE.md", "0123456789")];
     let l = CloneLimits {
-        tree_bytes: 20,
+        tree_bytes: Some(20),
         ..lim()
     };
-    assert!(clone_rows_with(&rows, &l).is_ok());
+    assert_eq!(clone_rows_with(&rows, &l).unwrap().bytes, 20);
     let l = CloneLimits {
-        tree_bytes: 19,
+        tree_bytes: Some(19),
         ..lim()
     };
-    refused_before_checkout(&rows, &l, "tree_too_big");
+    let e = refused_before_checkout(&rows, &l, "tree_too_big");
+    assert_eq!(measured(e), (TreeOver::Bytes, TreeSize { files: 2, folders: 0, bytes: 20 }));
+    assert!(clone_rows_with(&rows, &off(&l)).is_ok());
 }
 
 #[test]
 fn tree_files_cap() {
     let rows = [file("a", "a"), file("b", "b"), file("c/d", "d"), file(".claude/x", "x")];
     let l = CloneLimits {
-        tree_files: 4,
+        tree_files: Some(4),
         ..lim()
     };
     assert!(clone_rows_with(&rows, &l).is_ok());
     let l = CloneLimits {
-        tree_files: 3,
+        tree_files: Some(3),
         ..lim()
     };
-    refused_before_checkout(&rows, &l, "tree_too_big");
+    let e = refused_before_checkout(&rows, &l, "tree_too_big");
+    assert_eq!(measured(e), (TreeOver::Files, TreeSize { files: 4, folders: 2, bytes: 4 }));
+    assert!(clone_rows_with(&rows, &off(&l)).is_ok());
 }
 
 fn clone_rows_with(rows: &[Row<'_>], l: &CloneLimits) -> Result<Made, CloneError> {
@@ -759,16 +777,21 @@ fn no_measure(_: &Path) -> io::Result<u64> {
 
 #[test]
 fn low_disk() {
-    // 1000 free, a floor of 500: 250 bytes fit (500 + 2 * 250), 251 do not.
+    // 1000 free, a floor of 500: 249 bytes in a file named by one fit
+    // (500 + 2 * 250), 250 do not.
     let l = CloneLimits {
         disk_floor: 500,
         free_disk: free_1000,
         ..lim()
     };
-    let fits = "x".repeat(250);
+    let fits = "x".repeat(249);
     assert!(clone_rows_with(&[file("a", &fits)], &l).is_ok());
-    let over = "x".repeat(251);
+    let over = "x".repeat(250);
     refused_before_checkout(&[file("a", &over)], &l, "low_disk");
+    refused_before_checkout(&[file("a", &over)], &off(&l), "low_disk");
+    // The paths count too: a folder of 125 bytes and an empty file in it.
+    let long = format!("{}/f", "d".repeat(125));
+    refused_before_checkout(&[file(&long, "")], &off(&l), "low_disk");
     // Below the floor at the start: refused by `begin`, nothing made.
     let cx = cx();
     let l = CloneLimits {
@@ -827,6 +850,7 @@ fn deep_fan(fan: usize, depth: usize) -> (Vec<u8>, ObjectId) {
 fn a_tree_bomb_is_refused_before_anything_is_built() {
     // 10 ^ 7 paths from a 3 KB pack: the ingest walk reads each tree once
     // and accepts it; the copy counts it the same way, before the index.
+    // No size warning lets it through.
     let (pack, tip) = fan_bomb(10, 7);
     assert!(pack.len() < 4096, "{}", pack.len());
     let cx = cx();
@@ -835,13 +859,73 @@ fn a_tree_bomb_is_refused_before_anything_is_built() {
             assert_ne!(stage, Stage::BeforeCheckout, "the checkout was reached");
         }))
     });
-    let t = std::time::Instant::now();
-    let r = clone_with(&cx, &pack, tip, &lim(), &AtomicBool::new(false));
-    let took = t.elapsed();
+    for l in [lim(), off(&lim())] {
+        let t = std::time::Instant::now();
+        let r = clone_with(&cx, &pack, tip, &l, &AtomicBool::new(false));
+        let took = t.elapsed();
+        assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some("tree_without_end"), "{r:?}");
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+        nothing_left(&cx);
+    }
     HOOK.with(|h| *h.borrow_mut() = None);
-    assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some("tree_too_big"), "{r:?}");
-    assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
-    nothing_left(&cx);
+}
+
+/// `depth` folders in one another, each with a name `name` bytes long, over
+/// `files` empty files named by 8.
+fn long_paths(depth: usize, name: usize, files: usize) -> (Vec<u8>, ObjectId) {
+    use crate::testing::{RawPack, commit_bytes, tree_bytes};
+    use gix::object::Kind;
+    let mut p = RawPack::default();
+    let blob = p.obj(Kind::Blob, b"");
+    let names: Vec<String> = (0..files).map(|i| format!("f{i:07}")).collect();
+    let rows: Vec<(&str, &[u8], ObjectId)> = names.iter().map(|n| ("100644", n.as_bytes(), blob)).collect();
+    let mut t = p.obj(Kind::Tree, &tree_bytes(&rows));
+    let folder = "d".repeat(name);
+    for _ in 0..depth {
+        t = p.obj(Kind::Tree, &tree_bytes(&[("40000", folder.as_bytes(), t)]));
+    }
+    let c = p.obj(Kind::Commit, &commit_bytes(t, &[]));
+    (p.finish(), c)
+}
+
+/// A small pack of long folder names over many files: the index would hold
+/// every path whole. Refused before it is built, whatever the warning.
+#[test]
+fn paths_without_end_are_refused_before_anything_is_built() {
+    HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|stage, _, _| {
+            assert_ne!(stage, Stage::BeforeCheckout, "the checkout was reached");
+        }))
+    });
+    // One path over the bound (100 KB each, 1 GB in all); and none over it
+    // (4004 bytes at most), but 400 MB in all.
+    for (depth, name, files) in [(100, 1000, 10_000), (4, 998, 100_000)] {
+        let (pack, tip) = long_paths(depth, name, files);
+        for l in [lim(), off(&lim())] {
+            let cx = cx();
+            let r = clone_with(&cx, &pack, tip, &l, &AtomicBool::new(false));
+            assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some("tree_without_end"), "{depth} x {name}: {r:?}");
+            nothing_left(&cx);
+        }
+    }
+    HOOK.with(|h| *h.borrow_mut() = None);
+}
+
+#[test]
+fn the_paths_are_counted_whole() {
+    let link = "1".repeat(40);
+    let rows: &[Row<'_>] = &[file("a", "x"), file("bb/c", "x"), file("bb/dd/eee", "x"), ("160000", b"sub", link.as_bytes())];
+    let (pack, tip) = pack_of(rows);
+    let cx = cx();
+    let m = making(&cx, &lim());
+    let q = m.repo().ingest(&mut &pack[..], tip, None, &ingest_limits(), &AtomicBool::new(false)).unwrap();
+    m.repo().set_fetched_refs(&room(), &cx.layout.clone_dir, q).unwrap();
+    let local = m.repo().local();
+    let tree = local.find_commit(tip).unwrap().tree_id().unwrap().detach();
+    let c = count_tree(&local, tree, &AtomicBool::new(false)).unwrap();
+    assert_eq!(c.size, TreeSize { files: 4, folders: 3, bytes: 3 });
+    // a, bb, bb/c, bb/dd, bb/dd/eee, and sub as a file and as a folder.
+    assert_eq!((c.paths, c.longest), (1 + 2 + 4 + 5 + 9 + 3 + 3, 9));
 }
 
 #[test]
@@ -851,7 +935,7 @@ fn the_tree_count_is_exact_and_can_be_interrupted() {
     for (cap, ok) in [(999, false), (1000, true)] {
         let cx = cx();
         let l = CloneLimits {
-            tree_files: cap,
+            tree_files: Some(cap),
             ..lim()
         };
         let r = clone_with(&cx, &pack, tip, &l, &AtomicBool::new(false));
@@ -874,7 +958,7 @@ fn folders_are_counted_before_the_checkout() {
     let (pack, tip) = deep_fan(20, 49);
     let cx1 = cx();
     let l = CloneLimits {
-        tree_folders: 999,
+        tree_folders: Some(999),
         ..lim()
     };
     HOOK.with(|h| {
@@ -888,7 +972,7 @@ fn folders_are_counted_before_the_checkout() {
     nothing_left(&cx1);
     let cx2 = cx();
     let l = CloneLimits {
-        tree_folders: 1000,
+        tree_folders: Some(1000),
         ..lim()
     };
     let made = clone_with(&cx2, &pack, tip, &l, &AtomicBool::new(false)).unwrap();
@@ -950,7 +1034,7 @@ fn the_checkout_writes_the_blobs_as_they_are() {
         let blobs: u64 = rows.iter().map(|r| r.2.len() as u64).sum();
         let cx = cx();
         let l = CloneLimits {
-            tree_bytes: blobs,
+            tree_bytes: Some(blobs),
             ..lim()
         };
         let (pack, tip) = pack_of(&rows);
@@ -963,7 +1047,7 @@ fn the_checkout_writes_the_blobs_as_they_are() {
             .collect();
         assert_eq!(on_disk, want, "{attrs:?}");
         let total: u64 = on_disk.values().map(|v| v.len() as u64).sum();
-        assert!(total <= l.tree_bytes, "{attrs:?}: {total} > {}", l.tree_bytes);
+        assert!(total <= blobs, "{attrs:?}: {total} > {blobs}");
         assert_eq!(index_paths(&made.path).len(), rows.len(), "{attrs:?}");
     }
 }
@@ -1063,7 +1147,7 @@ fn interrupt_timeout_and_drop_leave_nothing() {
 
     let cx3 = cx();
     let l = CloneLimits {
-        checkout_wall_clock: std::time::Duration::ZERO,
+        checkout_wall_clock: Some(std::time::Duration::ZERO),
         ..lim()
     };
     let r = clone_with(&cx3, &pack, tip, &l, &AtomicBool::new(false));
@@ -1128,11 +1212,7 @@ fn the_watchdog_stops_a_running_checkout() {
             }))
         });
         let l = CloneLimits {
-            checkout_wall_clock: if interrupting {
-                std::time::Duration::from_secs(600)
-            } else {
-                std::time::Duration::from_millis(30)
-            },
+            checkout_wall_clock: (!interrupting).then_some(std::time::Duration::from_millis(30)),
             ..lim()
         };
         let t = std::time::Instant::now();
@@ -1153,7 +1233,7 @@ fn a_failed_try_finish_hands_the_staging_folder_back() {
     let cx = cx();
     let (pack, tip) = pack_of(&[file("a", "a"), file("b", "b")]);
     let l = CloneLimits {
-        tree_files: 1,
+        tree_files: Some(1),
         ..lim()
     };
     let m = making(&cx, &l);

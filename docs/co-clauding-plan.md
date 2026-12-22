@@ -317,6 +317,19 @@ and `plugin/coroh/README.md`. Decisions taken:
    prompt, or when the Claude calls `updates`; they are bounded and marked as
    data.
 
+## Sizes as warnings (built, protocol v15)
+
+Details in `DESIGN.md` §8 "Limits" and `plugin/coroh/README.md`. Done:
+
+1. Sizes are said in every answer, and a limit on a transfer is a warning at the
+   end that receives, which its person lifts for the room (`/coroh limit`, one
+   row in the pane) and no model can.
+2. What does not fit a model's context is a private file in the same frame,
+   gone when the room ends.
+
+Left: the desktop app, transfers at real size, and whether chat and note
+sizes should change too.
+
 ## Later
 
 - The socket writer: connecting a Claude session to a remote sender over

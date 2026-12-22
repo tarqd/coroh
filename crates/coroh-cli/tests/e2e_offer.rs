@@ -698,6 +698,128 @@ fn review_copies_into_one_ref_and_an_arriving_button_never_lands_on_drop() {
     wait_gone(&mut gt, g.pid);
 }
 
+/// The host's size warning (DESIGN.md "Limits"), at a default lowered to one
+/// commit: its Claude's offer_take of two stops there and says so; nothing
+/// the model can do lifts it (the `/coroh` command through the Skill tool,
+/// the route with the daemon's token and no key); the pane's `Allow bigger`
+/// and the person's `/coroh limit 4g` do, and the same call then works.
+#[test]
+fn only_the_person_lifts_the_size_warning_that_stopped_a_take() {
+    let Some(bin) = claude::require() else { return };
+    if !git_present() {
+        eprintln!("skipping: no `git` on PATH");
+        return;
+    }
+    let tag = format!("{:08X}", rand::random::<u32>());
+    let (first, again) = (format!("ASK-ONE-{tag}"), format!("ASK-TWO-{tag}"));
+    let (stopped, worked) = (format!("HOST-STOPPED-{tag}"), format!("HOST-TOOK-{tag}"));
+    let host = Person { low: Some(("COROH_OFFER_COMMITS", "1")), ..Person::new("hana", "hana".into()) };
+    let guest = Person::new("gus", "gus".into());
+    let bases: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+    let host_mock = {
+        let (first, again, stopped, worked) = (first.clone(), again.clone(), stopped.clone(), worked.clone());
+        MockApi::start(move |r| {
+            if !r.has_tools() {
+                return Reply::Text(MOCK_REPLY.into());
+            }
+            let take = Reply::ToolUse { name: TAKE.into(), input: json!({ "offer": 1 }) };
+            if let Some(since) = calls_since(r, &again, &bases) {
+                return if since.is_empty() { take } else { Reply::Text(worked.clone()) };
+            }
+            match calls_since(r, &first, &bases).as_deref() {
+                Some([]) => take,
+                Some([_]) => Reply::ToolUse { name: "Skill".into(), input: json!({ "skill": "coroh", "args": "limit off" }) },
+                Some(_) => Reply::Text(stopped.clone()),
+                None => Reply::Text(MOCK_REPLY.into()),
+            }
+        })
+    };
+    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let (host_home, guest_home) = (ClaudeHome::new(host_mock.url()), ClaudeHome::new(guest_mock.url()));
+    let repos = Repos::new(&host_home, &guest_home, "one", "two");
+    let allowed = [TAKE, "Skill"].join(",");
+    let mut ht = launch(&bin, &host_home, &host, "e2e-offer-limit-host", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-offer-limit-guest", &[]);
+    let (h, g) = together(&mut ht, &mut gt, &host, &guest);
+
+    let host_head = repos.git(&repos.host, &["rev-parse", "HEAD"]);
+    let r = g.post("/v1/sync/fetch", json!({ "uncommitted": false }));
+    assert!(matches!(r.status, 200 | 202), "the guest's fetch: {}", r.json());
+    g.wait_state(&mut gt, "the fetch", |v| v["code"]["fetched"]["head"] == host_head.as_str());
+    let work = repos.tmp.path().join("guest-work");
+    repos.git(&repos.guest, &["worktree", "add", "-q", "-b", "offer-work", work.to_str().unwrap(), &host_head]);
+    for n in 1..=2 {
+        repos.git(&work, &["commit", "-q", "--allow-empty", "-m", &format!("work {n}")]);
+    }
+    let tip = repos.git(&work, &["rev-parse", "HEAD"]);
+    let r = g.post("/v1/offer", json!({ "commit": tip }));
+    assert!(matches!(r.status, 200 | 201), "the offer: {}", r.json());
+    // Over the warning, it is still there to be taken.
+    h.wait_state(&mut ht, "the offer", |v| v["offers"]["list"][0]["over_limit"] == true);
+    let refs = || repos.git(&repos.host, &["for-each-ref", "refs/coroh", "--format=%(objectname)"]);
+
+    ht.wait_text("Review copies them into a coroh ref.", T);
+
+    // 1. The call stops at the warning.
+    to_composer(&mut ht);
+    claude::wait_for_tool(&mut ht, &host_mock, TAKE, T);
+    let from = host_mock.mark();
+    type_line(&mut ht, &format!("take the guest's work {first}"));
+    let r = result_since(&mut ht, &host_mock, "host", from, TAKE);
+    let text = tool_result_text(&r);
+    eprintln!("offer_take at the warning: {text}");
+    assert!(result_is_error(&r), "offer_take went past the warning: {text}");
+    assert!(text.contains("not taken: offer 1 has 2 commits and your size warning is at 1 commit. Nothing was kept."), "{text}");
+    assert!(text.contains("/coroh limit 4g") && text.contains("A tool cannot change it."), "{text}");
+    assert_eq!(refs(), "", "a ref for a take that stopped");
+
+    // 2. The model's own tries change nothing.
+    let r = result_since(&mut ht, &host_mock, "host", from, "Skill");
+    let text = tool_result_text(&r);
+    eprintln!("/coroh limit off by the model: {text}");
+    assert!(!text.contains("size warnings are off"), "{text}");
+    ht.wait_text(&stopped, T);
+    for to in [json!("off"), json!(1u64 << 32)] {
+        for body in [json!({ "transfer": to }), json!({ "transfer": to, "grant_key": "00".repeat(32) })] {
+            let r = h.post("/v1/limit", body);
+            assert_eq!((r.status, r.json()["error"]["code"].clone()), (403, json!("grant_key")));
+        }
+    }
+    assert_eq!(h.get("/v1/state").json()["limit"], json!({ "mode": "default" }));
+
+    // 3. The pane tells the person, whose press or command lifts it.
+    let s = ht.wait_until("the notice", T, |s| squeezed(s).contains(&squeeze("A transfer stopped at your size warning (1 commit).")));
+    snap("offer-limit-1-notice", &s);
+    click_text(&mut ht, "[ Room ]");
+    ht.wait_text("Size warnings: defaults", T);
+    let s = press(&mut ht, "[ Allow bigger ]", "Size warnings: off");
+    snap("offer-limit-2-off", &s);
+    assert_eq!(h.get("/v1/state").json()["limit"], json!({ "mode": "off" }));
+    to_composer(&mut ht);
+    type_line(&mut ht, "/coroh limit default");
+    ht.wait_text("Size warnings: defaults", T);
+    type_line(&mut ht, "/coroh limit 4g");
+    ht.wait_text("Size warnings: up to 4.0 GiB", T);
+    assert_eq!(h.get("/v1/state").json()["limit"], json!({ "mode": "raised", "bytes": 1u64 << 32 }));
+
+    // 4. The same call works.
+    let from = host_mock.mark();
+    type_line(&mut ht, &format!("take it again {again}"));
+    let r = result_since(&mut ht, &host_mock, "host", from, TAKE);
+    let text = tool_result_text(&r);
+    assert!(!result_is_error(&r) && text.starts_with(OFFER_OPEN), "offer_take after the person raised the warning: {text}");
+    assert!(text.contains("size: "), "no size in the answer: {text}");
+    assert_eq!(refs(), tip);
+    ht.wait_text(&worked, T);
+
+    // (`dontAsk` refuses the end's own dialog.)
+    let _ = h.post("/v1/stop", json!({}));
+    gt.wait_text(HOST_CLOSED, T);
+    wait_gone(&mut ht, h.pid);
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(&mut gt, g.pid);
+}
+
 /// What a guest does never turns the host's Enter into a share or a drop. In
 /// the Room view a terminal pane keeps the keys on its nth control, so an
 /// offer that arrives, whose Buttons stand above the Ports row, moves them from
@@ -1251,6 +1373,8 @@ struct Person {
     name: String,
     cfg: TempDir,
     rt: TempDir,
+    /// A default its daemon has lowered, by its env hook.
+    low: Option<(&'static str, &'static str)>,
 }
 
 impl Person {
@@ -1259,7 +1383,7 @@ impl Person {
         // Short: the socket path must fit in 96 bytes.
         let rt = tempfile::Builder::new().prefix("crh").tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(rt.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let p = Person { name, cfg, rt };
+        let p = Person { name, cfg, rt, low: None };
         let mut c = Command::new(COROH);
         c.args(["id", "new", id, "--name", &p.name]).env_clear().current_dir(p.cfg.path());
         for k in ["PATH", "TMPDIR"] {
@@ -1370,6 +1494,9 @@ fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str
     cmd.env("COROH_BIN", COROH);
     cmd.env("COROH_NO_RELAY", "1");
     for (k, v) in who.env() {
+        cmd.env(k, v);
+    }
+    if let Some((k, v)) = who.low {
         cmd.env(k, v);
     }
     let mut t = Term::spawn(label, cmd, SIZE, emu::vt100).expect("spawn claude");

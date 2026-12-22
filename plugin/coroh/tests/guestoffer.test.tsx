@@ -51,7 +51,7 @@ type D = {
   /** This session's side of the daemon's `code`: its repository, what it is to the host's, its clone. */
   code: { repo: string; same_repo: string | null; clone: object | null; copy?: object }
   /** What POST /v1/offer answers next: a new offer, the open one again, or a refusal. */
-  make: { ok: true; settings?: number; isNew?: boolean } | { ok: false; code: string }
+  make: { ok: true; settings?: number; commits?: number; objects?: number; isNew?: boolean } | { ok: false; code: string }
   feeds: object[][]
   wake?: () => void
 }
@@ -176,7 +176,7 @@ function world(on: On, opts: Opts = {}) {
         const m = d.make
         if (!m.ok) return reply(m.code === 'bad_commit' ? 400 : 409, { error: { code: m.code, message: 'MARKER-DAEMON-MESSAGE' } })
         if (m.isNew === false) return reply(200, { ok: true, offer: d.offer.list[0], new: false })
-        const o = mine(d.offer.list.length + 1, { settings: m.settings ?? 0, state: 'sent' })
+        const o = mine(d.offer.list.length + 1, { settings: m.settings ?? 0, objects: m.objects, state: 'sent', ...(m.commits ? { commits: m.commits } : {}) })
         d.offer.list = [o, ...d.offer.list]
         return reply(200, { ok: true, offer: o, new: true })
       }
@@ -322,7 +322,7 @@ test('an offer with no base outside the host\'s repository never names code_fetc
 })
 
 const keptRoom = {
-  shape: 'room-12',
+  shape: 'room-13',
   value: {
     role: 'guest',
     state: 'joined',
@@ -485,10 +485,10 @@ test('code_offer: ids, counts and fixed words only; the body names the session f
   const r = await call($, IDS[0]!)
   expect(r.result).toBe("offered commit def5678 to the host as offer 1: 3 commits on top of the host's abc1234. The host decides whether to take it; nothing was sent yet.")
   expect(w.posts('/v1/offer')).toEqual([{ work_tree: ROOT }])
-  w.d.make = { ok: true, settings: 2 }
+  w.d.make = { ok: true, settings: 2, objects: 2140 }
   const s = await call($, IDS[0]!, { commit: TIP })
   expect(s.result).toBe(
-    "offered commit def5678 to the host as offer 2: 3 commits on top of the host's abc1234. The host decides whether to take it; nothing was sent yet. 2 of the changed paths are project settings or .env files; they go with the commits.",
+    "offered commit def5678 to the host as offer 2: 3 commits, 2,140 objects on top of the host's abc1234. The host decides whether to take it; nothing was sent yet. 2 of the changed paths are project settings or .env files; they go with the commits.",
   )
   expect(w.posts('/v1/offer')[1]).toEqual({ commit: TIP, work_tree: ROOT })
   w.d.make = { ok: true, isNew: false }
@@ -507,13 +507,38 @@ test('code_offer: a commit that is not 40 lowercase hex is refused before any ca
     expect(r.text).toBe(OFFER_SENTENCES.bad_commit)
     expect(w.calls.length).toBe(n)
   }
-  for (const code of ['too_many', 'offers_full', 'no_base', 'brand_new']) {
+  for (const code of ['offers_full', 'no_base', 'brand_new']) {
     w.d.make = { ok: false, code }
     const r = await call($, IDS[0]!)
     expect(r.text).toBe(code === 'brand_new' ? OFFER_OTHER : code === 'no_base' ? NO_BASE_SAME : OFFER_SENTENCES[code])
   }
   expect(w.room().guestOffer.noBase).toBe(true)
   nothingOfPeers(w)
+})
+
+test("code_offer over the host's default size warning is still offered, and says the host's person may have to allow it", async ($, on) => {
+  const w = world(on)
+  await joined($, w)
+  const over = "this is over the default size warning for taking work (1,000 commits, 200,000 objects): the host's person may have to allow it before it can be taken"
+  for (const [commits, objects, says] of [[1000, 200_000, false], [1001, 5, true], [3, 200_001, true]] as const) {
+    w.d.make = { ok: true, commits, objects }
+    const r = await call($, IDS[0]!)
+    expect(r.isError).toBe(undefined)
+    expect(r.result.endsWith(` nothing was sent yet. ${over}`)).toBe(says)
+    expect(r.result.includes('size warning')).toBe(says)
+  }
+})
+
+test('code_offer_status and Work you sent say how many older offers they leave out', async ($, on) => {
+  const w = world(on, { offer: { list: Array.from({ length: 70 }, (_, i) => mine(i + 1)) } })
+  await joined($, w)
+  const lines = (await call($, IDS[1]!)).result.split('\n')
+  expect([lines.length, lines[0], lines.at(-1)]).toEqual([33, 'offer 39 · def5678 · 3 commits · offered', '38 older not listed'])
+  const ui = await roomTab($, 'terminal')
+  expect(await texts(ui)).toContain('6 older not listed')
+  await ui.unmount()
+  w.d.offer.list = w.d.offer.list.slice(0, 32)
+  expect((await call($, IDS[1]!)).result).not.toContain('not listed')
 })
 
 test('code_offer_status with nothing offered, and each state in words', async ($, on) => {

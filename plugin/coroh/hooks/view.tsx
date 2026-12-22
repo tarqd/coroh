@@ -36,7 +36,8 @@
 // for `failed` only).
 //
 // The Room view, each a titled section: People (`Kick`, `Lock` for the
-// host), Repositories (code.ts, guestcode.ts), Watching (what every Claude
+// host), Repositories (code.ts, guestcode.ts; under either, this side's size
+// warning, limit.ts), Watching (what every Claude
 // asked to hear about, with `Remove` on one's own), Work from guests or Work
 // you sent, Ports, Invite (the whole `/coroh join` line), Details (one's own identity, an override's
 // path, and under `What is shared` the daemon's standing sentences). Every
@@ -76,10 +77,12 @@ import {
   isOpen,
   mineSettingsLine,
   offerWithdrawPress,
+  olderLine,
   stateWords,
 } from './guestoffer'
 import { closeEnded, copyInvite, endPress, forward, inviteLine, kick, say, setLock } from './host'
 import { drawJoinFields, openJoin } from './join'
+import { ALLOW_BIGGER, BACK_TO_DEFAULTS, limitLine, limitPress } from './limit'
 import { toggleNote } from './notes'
 import { PORTS_EMPTY, PORTS_TITLE, dropPort, portActivityText, portLine, portSharePress, portStopPress, portYes, portYesNow, theGuests } from './ports'
 import { PANE_UI, S, colorOf, everyone, getChat, getPaneUi, getRoom, getRows, scrollPane, setPaneUi } from './shared'
@@ -580,9 +583,9 @@ function drawRoomView($: $T, e: RenderInput<'Pane'>, d: Drawn, open: boolean) {
   const ticket = host && open ? S.ticket : undefined
   const gc = view.guestCode
   const repos = view.code
-    ? section($, e, REPOS_TITLE, drawRepos($, e, view.code, view.members))
+    ? section($, e, REPOS_TITLE, drawRepos($, e, view.code, view))
     : !host && open && gc && (gc.grant.commits || gc.grant.uncommitted)
-      ? section($, e, REPOS_TITLE, drawGuestRepos($, e, gc, view, d.ui))
+      ? section($, e, REPOS_TITLE, [drawGuestRepos($, e, gc, view, d.ui), drawLimit($, e, view)])
       : null
   // A short pane leads with what someone asked for.
   const first = isShort(e) && cloneAsked(view.code)
@@ -788,15 +791,27 @@ function activityLine($: $T, e: RenderInput<'Pane'>, members: readonly CorohMemb
   )
 }
 
+/** Where this side's size warning stands, and its Button (limit.ts). */
+function drawLimit($: $T, e: RenderInput<'Pane'>, view: CorohRoomView) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  return (
+    <Box flexDirection="row" gap={1}>
+      <Text>{limitLine(view)}</Text>
+      <Button key="limit" label={view.limit ? BACK_TO_DEFAULTS : ALLOW_BIGGER} onPress={() => limitPress($, view.limit ? 'default' : 'off')} />
+    </Box>
+  )
+}
+
 /**
  * The host's Repositories section: the session's one repository, the box
  * `allow full clones` for everyone in the room, who asked for a clone or
- * took one, the two switches (one press either way each) and the newest
+ * took one, the two switches (one press either way each), the size warning and the newest
  * things guests did. A guest's name is looked up by identity among the
  * members now.
  */
-function drawRepos($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: readonly CorohMember[]) {
+function drawRepos($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, view: CorohRoomView) {
   const { Box, Text, Button } = $.ui.resolve(e)
+  const { members } = view
   if (!code.available) return <Text dimColor>Code sharing is not available: {reasonText(code.reason)}.</Text>
   const { commits, uncommitted } = code.grant
   const line = isShort(e) ? { wrap: 'truncate-end' as const } : {}
@@ -840,6 +855,7 @@ function drawRepos($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: 
         </Box>
       ) : null}
       {refused ? <Text dimColor>{reasonText(refused)}</Text> : null}
+      {drawLimit($, e, view)}
       {code.activity.slice(-ACTIVITY_SHOWN).map(a => activityLine($, e, members, a.identity, activityText(a)))}
     </Box>
   )
@@ -907,6 +923,7 @@ function drawWork($: $T, e: RenderInput<'Pane'>, offers: CorohOffersView, view: 
   return (
     <Box flexDirection="column">
       {offers.list.map(o => drawOfferItem($, e, view, o, 'row'))}
+      {offers.older ? <Text dimColor>{olderLine(offers.older)}</Text> : null}
       {offers.accept ? null : <Text dimColor>{OFFERS_CLOSED}</Text>}
       <Text dimColor>{WORK_NOTE}</Text>
     </Box>
@@ -964,6 +981,7 @@ function drawSent($: $T, e: RenderInput<'Pane'>, go: CorohGuestOfferView, v: Cor
           {m.settings > 0 ? <Text color="warning">{mineSettingsLine(m.settings)}</Text> : null}
         </Box>
       ))}
+      {go.older ? <Text dimColor>{olderLine(go.older)}</Text> : null}
       {open > 1 ? (
         <Box flexDirection="row">
           <Button key="offer-withdraw-all" label="Withdraw all" onPress={() => offerWithdrawPress($, 'all')} />

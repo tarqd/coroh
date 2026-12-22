@@ -8,7 +8,6 @@ import {
   HOST_OFFER_ROW,
   OFFERS_OFF,
   OFFER_TO_CLAUDE,
-  STILL_COPYING,
   TAKE_OTHER,
   TAKE_SENTENCES,
 } from '../hooks/offers'
@@ -106,6 +105,8 @@ type D = {
   /** A refused take start: its code (and HTTP status). */
   refuse?: { status: number; code: string }
   job: any
+  /** The pack's objects, once the guest said. */
+  objects?: number
   /** A finished take's summary. */
   summary: any
   /** What prompt.fill answers (absent: filled). */
@@ -249,7 +250,7 @@ function world(on: On, opts: Opts = {}) {
         const o = offerOf(c.body?.id)
         if (!o) return reply(404, { error: { code: 'no_such_offer', message: 'MARKER-DAEMON-MESSAGE' } })
         o.state = 'taking'
-        d.job = { id: (d.job?.id ?? 0) + 1, offer: o.id, state: 'running', phase: 'receiving', received: 1_048_576 }
+        d.job = { id: (d.job?.id ?? 0) + 1, offer: o.id, state: 'running', phase: 'receiving', received: 1_048_576, objects: d.objects ?? null }
         return reply(202, { take: d.job, new: true })
       }
       case 'GET /v1/offers/take': {
@@ -352,7 +353,7 @@ function nothingOfPeers(w: W, extra: string[] = []) {
 }
 
 const keptRoom = (extra: object = {}) => ({
-  shape: 'room-12',
+  shape: 'room-13',
   value: {
     role: 'host',
     state: 'hosting',
@@ -472,14 +473,26 @@ test('offer_take answers the take block byte for byte; a failure is the mod\'s s
   nothingOfPeers(w, [bad.text, other.text, none.text])
 })
 
-test('offer_take past its five minutes answers STILL_COPYING (the copy goes on)', async ($, on) => {
+test('Work from guests says how many older offers it leaves out', async ($, on) => {
+  const w = world(on, { offers: { list: Array.from({ length: 66 }, (_, i) => offer(i + 1)) } })
+  await shared($, w)
+  const ui = await roomTab($, 'terminal')
+  expect(await texts(ui)).toContain('2 older not listed')
+  await ui.unmount()
+})
+
+test('offer_take past its five minutes answers how far it is (the copy goes on)', async ($, on) => {
   const w = world(on, { offers: { list: [offer(3)] } })
   await shared($, w)
   w.d.take = { finish: 'running' }
-  const r = call($, IDS[1]!, { offer: 3 })
-  for (let i = 0; i < 20; i++) await w.clock.advance(21_000)
-  const got = await r
-  expect(got.result).toBe(STILL_COPYING)
+  const late = async () => {
+    const r = call($, IDS[1]!, { offer: 3 })
+    for (let i = 0; i < 20; i++) await w.clock.advance(21_000)
+    return (await r).result
+  }
+  expect(await late()).toBe('the offer is still being copied; call mcp__coroh__offer_take again to wait for it (it goes on meanwhile)')
+  w.d.objects = 2140
+  expect(await late()).toBe('still copying: 1.0 MiB received so far of 2,140 objects; ask again')
   expect(w.posts('/v1/offers/take/cancel')).toEqual([])
 })
 

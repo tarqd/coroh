@@ -43,6 +43,20 @@ impl Body {
         (body, BodyWriter { tx, buf: Vec::with_capacity(BODY_CHUNK) })
     }
 
+    /// A body of `text`, handed on as the guest takes it.
+    pub fn text(text: Arc<str>) -> Body {
+        let (tx, chunks) = mpsc::channel(BODY_CHUNKS);
+        tokio::spawn(async move {
+            for piece in text.as_bytes().chunks(BODY_CHUNK) {
+                if tx.send(Chunk::Bytes(piece.to_vec())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Chunk::End).await;
+        });
+        Body { chunks, stop: Arc::default(), done: None, _kept: Vec::new() }
+    }
+
     /// Call `f` once the whole body was handed to the guest's stream.
     pub fn on_done(mut self, f: impl FnOnce() + Send + 'static) -> Body {
         self.done = Some(Box::new(f));

@@ -34,9 +34,9 @@
 
 import { count } from './code'
 import { call, errorCode, readState } from './daemon'
-import { bytesText } from './ports'
 import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
+import { bytesText } from './sizes'
 import type { CorohGuestPortView, CorohRoomView } from '../types'
 
 /** The most ports a room offers (coroh_proto::forward::PORTS_MAX). */

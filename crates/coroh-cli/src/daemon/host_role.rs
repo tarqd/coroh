@@ -61,6 +61,8 @@ use super::feed::{Feed, event};
 use super::forward_host;
 use super::changes::{Changes, May, Tips};
 use super::offer_host::{OfferHost, TakeConfig};
+use super::limit::SizeWarning;
+use super::spill::Spill;
 use super::store::{ChatStore, RowStore, activity_event, keep_rows};
 use super::watch::{Room, Watching, overlap_event, watches_event};
 use super::sync_host::{Code, CodeHost, Head, Relation};
@@ -233,6 +235,8 @@ pub(crate) struct HostCtl {
     pub watching: Arc<Watching>,
     /// What this session changed in the repository.
     pub changes: Arc<Changes>,
+    /// This daemon's files: they go with the room.
+    spill: Arc<Spill>,
 }
 
 impl HostCtl {
@@ -281,11 +285,11 @@ pub(crate) async fn start(
     anchor: Option<String>,
     no_relay: bool,
     (guest_queue_bytes, fwd_limits, push_limits, take_cfg): (usize, host::FwdLimits, host::PushLimits, TakeConfig),
-    (code, grant_key): (Code, Option<String>),
+    (code, grant_key, spill, limit): (Code, Option<String>, Arc<Spill>, Arc<SizeWarning>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
     let identity = me_id.id();
-    let offers = OfferHost::new(take_cfg, feed.clone(), code.clone());
+    let offers = OfferHost::new(take_cfg, feed.clone(), code.clone(), limit);
     let identity_name = me_id.name.clone();
     let host_name = name.unwrap_or_else(|| me_id.display.clone());
     let known: HashMap<IdentityId, KnownPeer> = identity::peers()?
@@ -317,7 +321,6 @@ pub(crate) async fn start(
             .host()
             .map(|h| h.clone() as Arc<dyn SyncServer>),
         sync_idle: coroh_proto::sync::IDLE,
-        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: host::SYNC_MIN_RATE,
         fwd_limits,
         fwd_notify: Some(forward_host::notifier(feed.clone())),
@@ -325,7 +328,7 @@ pub(crate) async fn start(
         push_limits,
     })
     .await?;
-    attach(feed, handle, (identity, identity_name), anchor, (code, grant_key, offers), on_end).await
+    attach(feed, handle, (identity, identity_name), anchor, (code, grant_key, offers, spill), on_end).await
 }
 
 /// The rest of [`start`] once the room is open: the mirror, the pump and
@@ -336,7 +339,7 @@ pub(crate) async fn attach(
     mut handle: HostHandle,
     (identity, identity_name): (IdentityId, String),
     anchor: Option<String>,
-    (code, grant_key, offers): (Code, Option<String>, Arc<OfferHost>),
+    (code, grant_key, offers, spill): (Code, Option<String>, Arc<OfferHost>, Arc<Spill>),
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<HostRole> {
     if let Some(h) = code.host() {
@@ -395,9 +398,10 @@ pub(crate) async fn attach(
         offers: offers.clone(),
         watching: watching.clone(),
         changes: changes.clone(),
+        spill: spill.clone(),
     };
     let host_rx = handle.take_host_rx();
-    let pump = tokio::spawn(pump(host_rx, (feed, mirror), (chat, row_store), (watching, changes, ctl.loop_tx.clone()), (handle.fwd.clone(), offers, code.clone()), handle.me, on_end));
+    let pump = tokio::spawn(pump(host_rx, (feed, mirror), (chat, row_store), (watching, changes, ctl.loop_tx.clone()), (handle.fwd.clone(), offers, code.clone(), spill), handle.me, on_end));
     let head_poll = code.host().is_some().then(|| tokio::spawn(poll_code(ctl.clone())));
     Ok(HostRole {
         ctl,
@@ -682,6 +686,8 @@ impl HostRole {
             p.abort();
         }
         self.ctl.changes.end();
+        self.ctl.spill.clear();
+        self.ctl.offers.limit.reset();
         // A running take stops and sets no ref; taken refs stay.
         self.ctl.offers.end_room();
         if let Some(h) = self.handle.take() {
@@ -784,7 +790,7 @@ async fn pump(
     (feed, mirror): (Arc<Feed>, Arc<Mutex<Mirror>>),
     (chat, rows): (Arc<Mutex<ChatStore>>, Arc<Mutex<RowStore>>),
     (watching, changes, loop_tx): (Arc<Watching>, Arc<Changes>, mpsc::UnboundedSender<LoopIn>),
-    (fwd, offers, code): (Arc<FwdShared>, Arc<OfferHost>, Code),
+    (fwd, offers, code, spill): (Arc<FwdShared>, Arc<OfferHost>, Code, Arc<Spill>),
     me: EndpointId,
     on_end: impl FnOnce(),
 ) {
@@ -895,6 +901,8 @@ async fn pump(
     offers.end_room();
     watching.end();
     changes.end();
+    spill.clear();
+    offers.limit.reset();
     // The room loop ended by itself.
     let first = {
         let mut m = mirror.lock().unwrap();

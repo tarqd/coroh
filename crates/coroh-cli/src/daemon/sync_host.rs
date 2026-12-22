@@ -35,7 +35,9 @@
 //!   room's [`READS`] permits for as long as it is made (a status walk, and
 //!   for a diff the files it reads), else it is answered `Refused(busy)`:
 //!   guests together can't make the host walk the tree, or hold files in
-//!   memory, more than [`READS`] times at once.
+//!   memory, more than [`READS`] times at once. A diff's text follows its
+//!   header as a body, up to `sync::DIFF_TEXT_HARD`; the cache holds at most
+//!   [`DIFF_CACHE_BYTES`] of it.
 //! - **Who is answered** ([`Relation`]): the room's grant says what is
 //!   shared, this says with whom. A guest that named a commit with history
 //!   in common with HEAD (`Info { ids }`, `coroh_git::Repo::related`; one
@@ -64,14 +66,18 @@
 //! - The snapshot is written, and `refs/coroh/<room>/wip` pointed at it
 //!   (the ledger entry first, coroh-git's `set_wip`), under one mutex per
 //!   repository: two guests fetching at once would otherwise race the
-//!   ref's compare-and-set. The grant is read again, and the interrupt flag
+//!   ref's compare-and-set. It takes in new files up to the host's own size
+//!   warning ([`super::limit`]) and one file up to 64 MiB; the header lists
+//!   what it left out, with sizes (also when that left nothing to
+//!   snapshot). The grant is read again, and the interrupt flag
 //!   looked at, just before the ref is set. Room end deletes the ref and
 //!   the ledger entry under the same mutex, and no ref is set after it.
 //! - At most [`PACK_BUILDS`] builds run at once in a room; another `Fetch`
 //!   meanwhile is answered `Refused(busy)`. The permit is held until the
 //!   build thread has returned and its body was sent whole or cut, so the
 //!   memory a build holds is bounded by the permits even when a guest
-//!   takes the last bytes slowly.
+//!   takes the last bytes slowly. How big a pack may be is its receiver's
+//!   to say: nothing here bounds it.
 //! - The build runs in `spawn_blocking`, writing through the room's
 //!   [`Body`] bridge, with an interrupt flag set when the answer is dropped
 //!   (revoke, kick, stop, lease, a stalled guest): the snapshot, the count
@@ -86,7 +92,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use coroh_git::{Refusal, Repo, RoomId, Unavailable};
+use coroh_git::{NewFiles, Refusal, Repo, RoomId, Unavailable};
 use coroh_proto::sync::{
     self, ChangeState, LeftOut, LeftOutReason, StatusEntry, SyncRefusal, STATUS_BYTES_MAX, STATUS_ENTRIES_MAX,
 };
@@ -96,6 +102,7 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use super::feed::{Feed, event};
+use super::limit::SizeWarning;
 use crate::host::{Answer, Body, BodyWriter, SyncAnswer, SyncServer, TakenBack};
 
 /// Pack builds that may run at once in one room.
@@ -105,6 +112,8 @@ pub(crate) const PACK_BUILDS: usize = 2;
 pub(crate) const READS: usize = 2;
 /// `Diff` answers kept in the cache.
 const DIFF_CACHE: usize = 8;
+/// Most bytes of diff text the cache holds.
+const DIFF_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The feed notice a read puts up (activity, not exposure).
 pub(crate) const READ_NOTICE: &str = "a guest read your uncommitted changes";
@@ -195,15 +204,35 @@ impl People {
 /// whether one asked for a clone or took one, or the box, has changed.
 type OnChange = Box<dyn Fn(&CodeHost) + Send + Sync>;
 
+/// What a host's answers are made with.
+#[derive(Clone, Debug)]
+pub(crate) struct CodeConfig {
+    /// Test only (`COROH_SYNC_DELAY_MS`): a pause before each answer.
+    pub delay: Duration,
+    /// The default warning for a snapshot's new files (tests may lower one
+    /// file's).
+    pub new_files: NewFiles,
+    /// Most bytes of one diff's text (tests may lower it).
+    pub diff_bytes: usize,
+}
+
+impl Default for CodeConfig {
+    fn default() -> Self {
+        CodeConfig { delay: Duration::ZERO, new_files: NewFiles::default(), diff_bytes: sync::DIFF_TEXT_HARD }
+    }
+}
+
 /// Open the folder the share named (blocking). Never fails the share.
 /// `lock` is the daemon's lock file, held for its whole life: the ledger
-/// entry written before a snapshot ref names it.
+/// entry written before a snapshot ref names it. `limit` is the daemon's
+/// size warning.
 pub(crate) fn open(
     repo_root: Option<&str>,
     work_tree: Option<&str>,
     feed: Arc<Feed>,
     lock: PathBuf,
-    delay: Duration,
+    cfg: CodeConfig,
+    limit: Arc<SizeWarning>,
 ) -> Code {
     let Some(root) = repo_root.map(Path::new).filter(|p| p.is_absolute()) else {
         return Code::Unavailable(Unavailable::NoRepo);
@@ -234,7 +263,8 @@ pub(crate) fn open(
         diff_cache: Mutex::new(Vec::new()),
         reads: tokio::sync::Semaphore::new(READS),
         uncommitted_reason: Mutex::new(reason),
-        delay,
+        cfg,
+        limit,
         lock,
         room: OnceLock::new(),
         snapshots: Mutex::new(Snapshots::default()),
@@ -261,8 +291,9 @@ pub(crate) struct CodeHost {
     reads: tokio::sync::Semaphore,
     /// Why the uncommitted level is refused, as last found.
     uncommitted_reason: Mutex<Option<Refusal>>,
-    /// Test only (`COROH_SYNC_DELAY_MS`): a pause before each answer.
-    delay: Duration,
+    cfg: CodeConfig,
+    /// This person's size warning (a snapshot's new files).
+    limit: Arc<SizeWarning>,
     /// The daemon's lock file (named in the ledger).
     lock: PathBuf,
     /// The room, once it is open (its snapshot ref's name).
@@ -310,7 +341,28 @@ struct CachedDiff {
     path: Option<Vec<u8>>,
     at: Instant,
     /// A `Diff` or `Refused(not_changed)`.
+    made: Made,
+}
+
+/// An answer and, of a `Diff`, its text.
+#[derive(Clone)]
+struct Made {
     resp: SyncResp,
+    text: Option<Arc<str>>,
+}
+
+impl From<SyncResp> for Made {
+    fn from(resp: SyncResp) -> Made {
+        Made { resp, text: None }
+    }
+}
+
+/// A snapshot for a `Fetch`: its HEAD and commit (`None`: nothing to
+/// carry), and what it left out.
+#[derive(Default)]
+struct Snapped {
+    at: Option<(coroh_git::ObjectId, coroh_git::ObjectId)>,
+    left_out: Vec<coroh_git::LeftOut>,
 }
 
 /// Sets its flag when dropped: the answer is no longer wanted.
@@ -355,8 +407,12 @@ fn change_state(s: coroh_git::State) -> ChangeState {
 
 fn left_out_reason(r: coroh_git::LeftOutReason) -> LeftOutReason {
     match r {
-        coroh_git::LeftOutReason::TooLarge { .. } => LeftOutReason::TooLarge,
-        coroh_git::LeftOutReason::TotalTooLarge => LeftOutReason::TotalTooLarge,
+        coroh_git::LeftOutReason::TooLarge { size } => LeftOutReason::TooLarge { size },
+        coroh_git::LeftOutReason::TotalTooLarge { size } => LeftOutReason::TotalTooLarge { size },
+        coroh_git::LeftOutReason::OverWarning { size, threshold } => LeftOutReason::OverWarning { size, threshold },
+        coroh_git::LeftOutReason::OverWarningTotal { size, threshold } => {
+            LeftOutReason::OverWarningTotal { size, threshold }
+        }
         coroh_git::LeftOutReason::ChangedWhileReading => LeftOutReason::ChangedWhileReading,
         coroh_git::LeftOutReason::Unreadable => LeftOutReason::Unreadable,
     }
@@ -581,53 +637,51 @@ impl CodeHost {
 
     /// The `Diff` answer, from the cache as a `Status` is; else made under
     /// a read permit (`Refused(busy)` without one).
-    fn diff(&self, repo: &Repo, path: Option<&[u8]>, stop: &Arc<AtomicBool>) -> coroh_git::Result<SyncResp> {
+    fn diff(&self, repo: &Repo, path: Option<&[u8]>, stop: &Arc<AtomicBool>) -> coroh_git::Result<Made> {
         let key = Self::read_key(repo)?;
         {
             let mut cache = self.diff_cache.lock().unwrap();
             cache.retain(|c| c.at.elapsed() < STATUS_CACHE);
             if let Some(c) = cache.iter().find(|c| c.key == key && c.path.as_deref() == path) {
-                return Ok(c.resp.clone());
+                return Ok(c.made.clone());
             }
         }
         let Ok(_permit) = self.reads.try_acquire() else {
-            return Ok(SyncResp::Refused(SyncRefusal::Busy));
+            return Ok(SyncResp::Refused(SyncRefusal::Busy).into());
         };
-        let resp = match repo.diff_interruptible(path, stop) {
+        let made: Made = match repo.diff_interruptible(path, self.cfg.diff_bytes, stop) {
             Ok(d) => diff_resp(d),
-            Err(coroh_git::Error::NotChanged) => SyncResp::Refused(SyncRefusal::NotChanged),
+            Err(coroh_git::Error::NotChanged) => SyncResp::Refused(SyncRefusal::NotChanged).into(),
             Err(e) => return Err(e),
         };
         let mut cache = self.diff_cache.lock().unwrap();
         cache.retain(|c| !(c.key == key && c.path.as_deref() == path));
-        if cache.len() >= DIFF_CACHE {
-            cache.remove(0);
-        }
-        cache.push(CachedDiff { key, path: path.map(<[u8]>::to_vec), at: Instant::now(), resp: resp.clone() });
-        Ok(resp)
+        cache.push(CachedDiff { key, path: path.map(<[u8]>::to_vec), at: Instant::now(), made: made.clone() });
+        trim(&mut cache);
+        Ok(made)
     }
 
     /// Answer one granted request (blocking). Anything that goes wrong is
     /// `Refused(unavailable)`; no error text reaches the guest.
-    fn serve(&self, guest: IdentityId, req: &SyncReq, stop: &Arc<AtomicBool>) -> SyncResp {
+    fn serve(&self, guest: IdentityId, req: &SyncReq, stop: &Arc<AtomicBool>) -> Made {
         let repo = match self.current() {
             Ok(r) => r,
-            Err(_) => return unavailable(),
+            Err(_) => return unavailable().into(),
         };
         let out = match req {
-            SyncReq::Info { ids } => self.info(&repo, guest, ids, stop),
-            SyncReq::Status => self.status(&repo, stop),
+            SyncReq::Info { ids } => self.info(&repo, guest, ids, stop).map(Made::from),
+            SyncReq::Status => self.status(&repo, stop).map(Made::from),
             SyncReq::Diff { path } => self.diff(&repo, path.as_deref(), stop),
             // Served by `fetch`.
-            SyncReq::Fetch { .. } => return unavailable(),
+            SyncReq::Fetch { .. } => return unavailable().into(),
         };
         match out {
-            Ok(resp) => {
+            Ok(made) => {
                 let read = matches!(req, SyncReq::Status | SyncReq::Diff { .. });
-                if read && !matches!(resp, SyncResp::Refused(SyncRefusal::Busy)) {
+                if read && !matches!(made.resp, SyncResp::Refused(SyncRefusal::Busy)) {
                     self.set_reason(None);
                 }
-                resp
+                made
             }
             // Unmerged entries clear by themselves: the guest is told to
             // ask again later. Any other refusal stands until the
@@ -635,16 +689,16 @@ impl CodeHost {
             Err(coroh_git::Error::Refused(r)) => {
                 self.set_reason(Some(r));
                 match r {
-                    Refusal::Unmerged => SyncResp::Refused(SyncRefusal::Unmerged),
-                    _ => unavailable(),
+                    Refusal::Unmerged => SyncResp::Refused(SyncRefusal::Unmerged).into(),
+                    _ => unavailable().into(),
                 }
             }
             Err(coroh_git::Error::NoHead | coroh_git::Error::Interrupted | coroh_git::Error::Unavailable(_)) => {
-                unavailable()
+                unavailable().into()
             }
             Err(e) => {
                 tracing::warn!("serving a SYNC request: {e}");
-                unavailable()
+                unavailable().into()
             }
         }
     }
@@ -704,14 +758,16 @@ impl CodeHost {
             }
         };
         let both = |g: CodeGrant| g.commits && g.uncommitted;
-        let mut wip = None;
+        let (mut wip, mut left) = (None, Vec::new());
         if uncommitted && both(*grant.borrow()) {
             match self.snapshot(&repo, &room, grant, stop) {
-                Ok(Some(s)) => {
-                    tip = s.head;
-                    wip = Some(s.commit);
+                Ok(s) => {
+                    if let Some((head, commit)) = s.at {
+                        tip = head;
+                        wip = Some(commit);
+                    }
+                    left = s.left_out;
                 }
-                Ok(None) => {}
                 Err(coroh_git::Error::Interrupted) => return Err(None),
                 Err(e) => {
                     tracing::warn!("snapshot for a fetch: {e}");
@@ -724,53 +780,55 @@ impl CodeHost {
         let build = match repo.build_pack(&wants, &haves, stop) {
             Ok(b) => b,
             Err(coroh_git::Error::Interrupted) => return Err(None),
-            Err(coroh_git::Error::TooBig) => return Err(Some(SyncRefusal::TooBig)),
             Err(e) => {
                 tracing::warn!("counting a pack: {e}");
                 return Err(Some(SyncRefusal::Unavailable));
             }
         };
         let commits = build.commits().saturating_sub(u32::from(wip.is_some()));
-        let resp = SyncResp::Pack { tip: oid(tip), wip: wip.map(oid), objects: build.objects() };
+        let (left_out, left_out_more) = list_left_out(left, &mut PathRoom::default());
+        let resp = SyncResp::Pack { tip: oid(tip), wip: wip.map(oid), objects: build.objects(), left_out, left_out_more };
         Ok((build, resp, commits))
     }
 
     /// The snapshot for a fetch and its ref, under the repository's mutex:
-    /// `None` when there is nothing uncommitted, the level is refused here
-    /// now, or the grant lost a level before the ref was set.
+    /// none when there is nothing uncommitted it can carry (what it left out
+    /// is told all the same), the level is refused here now, or the grant
+    /// lost a level before the ref was set.
     fn snapshot(
         &self,
         repo: &Repo,
         room: &RoomId,
         grant: &watch::Receiver<CodeGrant>,
         stop: &Arc<AtomicBool>,
-    ) -> coroh_git::Result<Option<coroh_git::Snapshot>> {
+    ) -> coroh_git::Result<Snapped> {
         let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if snaps.ended {
             return Err(coroh_git::Error::Interrupted);
         }
-        let snap = match repo.snapshot_interruptible(room, stop) {
+        let new_files = self.limit.get().new_files(&self.cfg.new_files);
+        let snap = match repo.snapshot_interruptible(room, new_files, stop) {
             Ok(s) => s,
             Err(coroh_git::Error::Refused(r)) => {
                 self.set_reason(Some(r));
-                return Ok(None);
+                return Ok(Snapped::default());
             }
             Err(e) => return Err(e),
         };
-        if snap.clean {
-            return Ok(None);
-        }
         // Looked at again just before the ref moves.
         if stop.load(Ordering::SeqCst) {
             return Err(coroh_git::Error::Interrupted);
         }
         let g = *grant.borrow();
         if !(g.commits && g.uncommitted) {
-            return Ok(None);
+            return Ok(Snapped::default());
+        }
+        if snap.clean {
+            return Ok(Snapped { at: None, left_out: snap.left_out });
         }
         repo.set_wip(room, &self.lock, snap.commit)?;
         snaps.set = true;
-        Ok(Some(snap))
+        Ok(Snapped { at: Some((snap.head, snap.commit)), left_out: snap.left_out })
     }
 
     /// Put up the notice a served `Fetch` earns.
@@ -881,54 +939,90 @@ fn fetch_text(commits: u32, wip: bool) -> String {
     }
 }
 
+/// Drop the oldest diffs until the cache is within its bounds.
+fn trim(cache: &mut Vec<CachedDiff>) {
+    let bytes = |c: &[CachedDiff]| c.iter().filter_map(|c| c.made.text.as_ref()).map(|t| t.len()).sum::<usize>();
+    while cache.len() > DIFF_CACHE || bytes(cache) > DIFF_CACHE_BYTES {
+        cache.remove(0);
+    }
+}
+
 fn status_resp(s: &coroh_git::Status) -> SyncResp {
+    let omitted = s.total.saturating_sub(s.entries.len());
     SyncResp::Status {
         entries: s
             .entries
             .iter()
             .map(|e| StatusEntry { state: change_state(e.state), path: e.path.to_vec() })
             .collect(),
-        truncated: s.truncated || s.omitted > 0,
+        truncated: omitted > 0,
+        omitted: count(omitted),
     }
 }
 
-/// The diff as the wire carries it: the binary and left-out lists cut to
-/// the bounds of a path list (marked `truncated`).
-fn diff_resp(d: coroh_git::Diff) -> SyncResp {
-    let mut truncated = d.truncated || d.omitted > 0;
-    let (mut n, mut bytes) = (0usize, 0usize);
-    let mut fits = |p: &[u8]| {
-        let ok = sync::check_path(p).is_ok() && n < STATUS_ENTRIES_MAX && bytes + p.len() < STATUS_BYTES_MAX;
+/// A count for the wire.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// What is left of a path list's two bounds.
+#[derive(Default)]
+struct PathRoom {
+    n: usize,
+    bytes: usize,
+}
+
+impl PathRoom {
+    fn fits(&mut self, p: &[u8]) -> bool {
+        let ok = sync::check_path(p).is_ok() && self.n < STATUS_ENTRIES_MAX && self.bytes + p.len() < STATUS_BYTES_MAX;
         if ok {
-            n += 1;
-            bytes += p.len() + 1;
+            self.n += 1;
+            self.bytes += p.len() + 1;
         }
         ok
+    }
+}
+
+/// The left-out files there is room for, and how many more.
+fn list_left_out(all: Vec<coroh_git::LeftOut>, room: &mut PathRoom) -> (Vec<LeftOut>, u32) {
+    let total = all.len();
+    let listed: Vec<LeftOut> = all
+        .into_iter()
+        .filter(|l| room.fits(&l.path))
+        .map(|l| LeftOut { path: l.path.to_vec(), reason: left_out_reason(l.reason) })
+        .collect();
+    let more = count(total - listed.len());
+    (listed, more)
+}
+
+/// The diff as the wire carries it: the binary and left-out lists cut to
+/// the bounds of a path list, with how many more there are of each. A
+/// changed path that can't be named counts as left out.
+fn diff_resp(d: coroh_git::Diff) -> Made {
+    let mut room = PathRoom::default();
+    let binaries = d.binary.len();
+    let binary: Vec<Vec<u8>> = d.binary.into_iter().filter(|p| room.fits(p)).map(|p| p.to_vec()).collect();
+    let binary_more = count(binaries - binary.len());
+    let (left_out, more) = list_left_out(d.left_out, &mut room);
+    let left_out_more = more.saturating_add(count(d.omitted));
+    let resp = SyncResp::Diff {
+        text_len: d.text.len() as u64,
+        truncated: d.not_sent_bytes > 0 || binary_more > 0 || left_out_more > 0,
+        not_sent_files: count(d.not_sent_files),
+        not_sent_bytes: d.not_sent_bytes,
+        binary,
+        binary_more,
+        left_out,
+        left_out_more,
     };
-    let mut binary = Vec::new();
-    for p in d.binary {
-        if fits(&p) {
-            binary.push(p.to_vec());
-        } else {
-            truncated = true;
-        }
-    }
-    let mut left_out = Vec::new();
-    for l in d.left_out {
-        if fits(&l.path) {
-            left_out.push(LeftOut { path: l.path.to_vec(), reason: left_out_reason(l.reason) });
-        } else {
-            truncated = true;
-        }
-    }
-    SyncResp::Diff { text: d.text, truncated, binary, left_out }
+    Made { resp, text: Some(d.text.into()) }
 }
 
 impl SyncServer for CodeHost {
     fn answer(self: Arc<Self>, guest: IdentityId, req: SyncReq, grant: watch::Receiver<CodeGrant>) -> SyncAnswer {
         Box::pin(async move {
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
+            if !self.cfg.delay.is_zero() {
+                tokio::time::sleep(self.cfg.delay).await;
             }
             // `Info` is where a guest proves itself, so it goes on.
             if !matches!(req, SyncReq::Info { .. }) && self.relation(&guest) == Relation::Other {
@@ -944,17 +1038,17 @@ impl SyncServer for CodeHost {
             let _stop = StopOnDrop(stop.clone());
             let host = self.clone();
             let is_read = matches!(req, SyncReq::Status | SyncReq::Diff { .. });
-            let resp = match tokio::task::spawn_blocking(move || host.serve(guest, &req, &stop)).await {
-                Ok(r) => r,
+            let Made { resp, text } = match tokio::task::spawn_blocking(move || host.serve(guest, &req, &stop)).await {
+                Ok(m) => m,
                 Err(e) => {
                     tracing::warn!("a SYNC answer failed: {e}");
-                    unavailable()
+                    unavailable().into()
                 }
             };
             if is_read && !matches!(resp, SyncResp::Refused(_)) {
                 self.read_notice(guest);
             }
-            resp.into()
+            Answer { resp, body: text.map(Body::text) }
         })
     }
 
@@ -1025,6 +1119,7 @@ impl CodeHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::Chunk;
     use std::process::Command;
 
     /// A repository made with git in a temp folder (`None` without git):
@@ -1066,9 +1161,23 @@ mod tests {
         h.clone().answer(who, req, grant).await.resp
     }
 
+    /// The text after a diff's header, or the answer that is none.
+    async fn ask_diff(h: &Arc<CodeHost>, path: &str) -> Result<String, SyncResp> {
+        let (_tx, grant) = watch::channel(CodeGrant::ALL);
+        let a = h.clone().answer(GUEST, SyncReq::Diff { path: Some(path.into()) }, grant).await;
+        let SyncResp::Diff { text_len, .. } = a.resp else { return Err(a.resp) };
+        let (mut body, mut text) = (a.body.expect("a diff has a body"), Vec::new());
+        while let Some(Chunk::Bytes(b)) = body.chunks.recv().await {
+            text.extend(b);
+        }
+        assert_eq!(text.len() as u64, text_len);
+        Ok(String::from_utf8(text).unwrap())
+    }
+
     fn opened(root: &Path) -> (Arc<Feed>, Arc<CodeHost>) {
         let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
-        let code = open(root.to_str(), None, feed.clone(), root.join("lock"), Duration::ZERO);
+        let limit = SizeWarning::new(feed.clone());
+        let code = open(root.to_str(), None, feed.clone(), root.join("lock"), CodeConfig::default(), limit);
         let h = code.host().expect("available").clone();
         h.set_room(EndpointId([7; 32]));
         (feed, h)
@@ -1199,13 +1308,6 @@ mod tests {
         assert!(tokio::time::timeout(soon, h.taken_back(GUEST)).await.is_err());
     }
 
-    fn diff_text(r: &SyncResp) -> &str {
-        match r {
-            SyncResp::Diff { text, .. } => text,
-            other => panic!("{other:?}"),
-        }
-    }
-
     /// A read the cache can't answer needs one of the room's permits, and
     /// is `busy` without one; the same read again within the cache's time
     /// is answered from it, with or without a permit.
@@ -1214,34 +1316,49 @@ mod tests {
         let Some((_tmp, root)) = repo() else { return };
         let (_feed, h) = opened(&root);
         h.set_clones(true);
-        let one = SyncReq::Diff { path: Some(b"a.txt".to_vec()) };
-        let first = ask(&h, one.clone()).await;
-        assert!(diff_text(&first).contains("+two"), "{first:?}");
+        let first = ask_diff(&h, "a.txt").await.unwrap();
+        assert!(first.contains("+two"), "{first}");
         // Changed on disk (the index is as it was): the cache answers.
         std::fs::write(root.join("a.txt"), "three\n").unwrap();
-        assert_eq!(ask(&h, one.clone()).await, first);
+        assert_eq!(ask_diff(&h, "a.txt").await.unwrap(), first);
         assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
 
         // Every permit taken: what the cache has is served, the rest is busy.
         let held = h.reads.try_acquire_many(READS as u32).unwrap();
-        assert_eq!(ask(&h, one.clone()).await, first);
+        assert_eq!(ask_diff(&h, "a.txt").await.unwrap(), first);
         assert!(matches!(ask(&h, SyncReq::Status).await, SyncResp::Status { .. }));
         let busy = SyncResp::Refused(SyncRefusal::Busy);
         assert_eq!(ask(&h, SyncReq::Diff { path: None }).await, busy);
-        assert_eq!(ask(&h, SyncReq::Diff { path: Some(b"nope".to_vec()) }).await, busy);
+        assert_eq!(ask_diff(&h, "nope").await, Err(busy.clone()));
         drop(held);
-        assert_eq!(
-            ask(&h, SyncReq::Diff { path: Some(b"nope".to_vec()) }).await,
-            SyncResp::Refused(SyncRefusal::NotChanged)
-        );
+        assert_eq!(ask_diff(&h, "nope").await, Err(SyncResp::Refused(SyncRefusal::NotChanged)));
 
         // Past the cache's time, made afresh.
         tokio::time::sleep(STATUS_CACHE + Duration::from_millis(100)).await;
         let held = h.reads.try_acquire_many(READS as u32).unwrap();
-        assert_eq!(ask(&h, one.clone()).await, busy);
+        assert_eq!(ask_diff(&h, "a.txt").await, Err(busy.clone()));
         assert_eq!(ask(&h, SyncReq::Status).await, busy);
         drop(held);
-        assert!(diff_text(&ask(&h, one).await).contains("+three"));
+        assert!(ask_diff(&h, "a.txt").await.unwrap().contains("+three"));
+    }
+
+    /// The cache is bounded in answers and in bytes, the oldest going
+    /// first.
+    #[test]
+    fn the_diff_cache_is_bounded_in_bytes_too() {
+        let cached = |n: u8, bytes: usize| CachedDiff {
+            key: ReadKey { head: None, index: None },
+            path: Some(vec![n]),
+            at: Instant::now(),
+            made: Made { resp: unavailable(), text: Some("x".repeat(bytes).into()) },
+        };
+        let left = |c: &[CachedDiff]| c.iter().map(|c| c.path.as_ref().unwrap()[0]).collect::<Vec<_>>();
+        let mut c: Vec<_> = (0..10).map(|n| cached(n, 1)).collect();
+        trim(&mut c);
+        assert_eq!(left(&c), (2..10).collect::<Vec<_>>());
+        c.push(cached(10, DIFF_CACHE_BYTES - 2));
+        trim(&mut c);
+        assert_eq!(left(&c), [8, 9, 10]);
     }
 
     #[test]
@@ -1264,14 +1381,16 @@ mod tests {
 
     #[test]
     fn a_diff_with_too_many_named_files_is_cut_to_fit() {
-        let many = (0..STATUS_ENTRIES_MAX + 10).map(|i| format!("bin/{i:05}").into_bytes().into()).collect();
-        let d = coroh_git::Diff { text: "x".into(), truncated: false, binary: many, left_out: vec![], omitted: 0 };
-        let resp = diff_resp(d);
-        assert_eq!(resp.check(), Ok(()));
-        match resp {
-            SyncResp::Diff { binary, truncated, .. } => {
-                assert!(truncated);
-                assert_eq!(binary.len(), STATUS_ENTRIES_MAX);
+        let many: Vec<_> = (0..STATUS_ENTRIES_MAX + 10).map(|i| format!("bin/{i:05}").into_bytes().into()).collect();
+        let left_out = vec![coroh_git::LeftOut { path: "big".into(), reason: coroh_git::LeftOutReason::Unreadable }];
+        let d = coroh_git::Diff { text: "x".into(), binary: many, left_out, omitted: 4, ..Default::default() };
+        let made = diff_resp(d);
+        assert_eq!(made.resp.check(), Ok(()));
+        match made.resp {
+            SyncResp::Diff { binary, binary_more, left_out, left_out_more, truncated, text_len, .. } => {
+                assert_eq!((truncated, text_len, made.text.as_deref()), (true, 1, Some("x")));
+                assert_eq!((binary.len(), binary_more), (STATUS_ENTRIES_MAX, 10));
+                assert_eq!((left_out.len(), left_out_more), (0, 5));
             }
             other => panic!("{other:?}"),
         }

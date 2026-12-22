@@ -116,11 +116,11 @@ fn diff_formats_each_kind_of_change() {
         "diff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\n"
     );
     assert_eq!(d.binary, ["bin.dat"]);
-    assert!(!d.truncated);
+    assert!(!d.truncated());
 
     // The whole diff is every file's, in path order, and lists the binary.
     let all = op(&fx.root).diff(None).unwrap();
-    assert!(!all.truncated);
+    assert!(!all.truncated());
     assert!(all.left_out.is_empty());
     assert_eq!(all.binary, ["bin.dat"]);
     let headers: Vec<&str> = all
@@ -297,64 +297,44 @@ fn staged_files_and_gitlinks_are_diffed_against_head() {
 }
 
 #[test]
-fn diff_cuts_are_marked_and_bounded() {
+fn diff_cuts_are_counted_and_bounded() {
     let fx = fixture();
     let old: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
     let new: String = (0..20_000).map(|i| format!("LINE {i}\n")).collect();
     write(&fx.root, "big.txt", &old);
+    write(&fx.root, "a.txt", "a\n");
     write(&fx.root, "small.txt", "s\n");
-    commit(&fx.root, &["big.txt", "small.txt"]);
+    commit(&fx.root, &["a.txt", "big.txt", "small.txt"]);
+    write(&fx.root, "a.txt", "A\n");
     write(&fx.root, "big.txt", &new);
     write(&fx.root, "small.txt", "S\n");
+    let r = op(&fx.root);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let diff = |path: Option<&[u8]>, max| r.diff_interruptible(path, max, &stop).unwrap();
 
-    // Every file: the big one stops at its share, marked, and the next file
-    // still shows.
-    let all = op(&fx.root).diff(None).unwrap();
-    assert!(all.truncated);
-    assert!(all.text.len() <= limits::DIFF_FILE_BYTES + 1024);
-    let mark = all
-        .text
-        .lines()
-        .find(|l| l.starts_with("[coroh: cut"))
-        .expect("a cut mark");
-    assert!(
-        mark.contains("more lines of this file's diff not shown; ask for this path alone"),
-        "{mark}"
-    );
-    assert!(all.text.contains("diff --git a/small.txt b/small.txt"));
-    assert!(all.text.ends_with("+S\n"));
+    // At the default bound all of it comes: a diff over the 256 KiB coroh
+    // once sent.
+    let all = diff(None, limits::DIFF_BYTES);
+    assert!(!all.truncated() && all.not_sent_files == 0);
+    assert!(all.text.len() > 256 * 1024, "{}", all.text.len());
+    let (one, last) = (diff(Some(b"a.txt"), limits::DIFF_BYTES), diff(Some(b"small.txt"), limits::DIFF_BYTES));
+    let big = diff(Some(b"big.txt"), limits::DIFF_BYTES);
+    assert_eq!(all.text, format!("{}{}{}", one.text, big.text, last.text));
 
-    // Alone, it may use the whole response bound.
-    let alone = op(&fx.root).diff(Some(b"big.txt")).unwrap();
-    assert!(alone.truncated);
-    assert!(alone.text.len() > limits::DIFF_FILE_BYTES);
-    assert!(alone.text.len() <= limits::DIFF_BYTES);
-    let last = alone.text.lines().last().unwrap();
-    assert!(
-        last.starts_with("[coroh: cut, ")
-            && last.ends_with("more lines of this file's diff not shown]"),
-        "{last}"
-    );
-    // The cut is at a line: everything before the mark is whole lines.
-    let body = alone.text.strip_suffix(&format!("{last}\n")).unwrap();
-    assert!(body.ends_with('\n'));
+    // Under it the text ends with the last file that fits whole, and what
+    // follows is counted, a small file after the large one too.
+    let cut = diff(None, all.text.len() - last.text.len() - 1);
+    assert_eq!(cut.text, one.text);
+    assert_eq!((cut.not_sent_files, cut.not_sent_bytes), (2, (big.text.len() + last.text.len()) as u64));
+    assert!(cut.truncated());
+    // Exactly the bound fits.
+    assert!(!diff(None, all.text.len()).truncated());
 
-    // Many files: the response stops, and says how many files are left.
-    let fx = fixture();
-    write(&fx.root, "k", "k\n");
-    commit(&fx.root, &["k"]);
-    let chunk: String = (0..1500).map(|i| format!("n{i}\n")).collect();
-    for i in 0..40 {
-        write(&fx.root, &format!("f{i:02}.txt"), &chunk);
-    }
-    let d = op(&fx.root).diff(None).unwrap();
-    assert!(d.truncated);
-    assert!(d.text.len() <= limits::DIFF_BYTES, "{}", d.text.len());
-    let last = d.text.lines().last().unwrap();
-    assert!(
-        last.starts_with("[coroh: cut, ") && last.ends_with("more changed files not shown]"),
-        "{last}"
-    );
+    // Alone, a file is cut at a line, and the rest of it counted.
+    let alone = diff(Some(b"big.txt"), 10_000);
+    assert!(alone.text.len() <= 10_000 && alone.text.len() > 9_900, "{}", alone.text.len());
+    assert!(alone.text.ends_with('\n') && big.text.starts_with(&alone.text));
+    assert_eq!((alone.not_sent_files, alone.not_sent_bytes), (0, (big.text.len() - alone.text.len()) as u64));
 }
 
 #[test]
@@ -477,7 +457,7 @@ fn diff_reads_are_bounded_per_file_and_in_all() {
     }];
     want.push(LeftOut {
         path: bins[n - 1].as_str().into(),
-        reason: LeftOutReason::TotalTooLarge,
+        reason: LeftOutReason::TotalTooLarge { size: each as u64 },
     });
     assert_eq!(d.left_out, want);
     assert_eq!(d.binary.len(), n - 1, "{:?}", d.binary);

@@ -10,8 +10,8 @@
 //!   its person's press ([`GuestCtl::can_widen`]); the route checks both, the
 //!   state and the body's shape, then [`start`] checks the rest in a fixed
 //!   order (the grant, a running clone, a running fetch, a folder known to
-//!   share the host's history, the place, what is at the folder, the room's
-//!   budget). Nothing is created before the last check passes. The folder is
+//!   share the host's history, the place, what is at the folder, whether
+//!   the room has room left under the size warning). Nothing is created before the last check passes. The folder is
 //!   the one the caller names: this guest's own Claude, whose person the
 //!   engine asks about the call.
 //! - **The job is its own type in its own slot** ([`Fetcher::clone`]), so
@@ -27,11 +27,11 @@
 //!   the room's lock), `waiting` (one `Fetch` with no haves and never the
 //!   uncommitted snapshot: a header naming one is `bad_answer`; `not_allowed`
 //!   at once when the host does not allow full clones, whose person that
-//!   `Fetch` told), `receiving` (the fetch's own receive, byte cap the smaller
-//!   of the pack cap and what the room may still keep), `storing` (refused
+//!   `Fetch` told), `receiving` (the fetch's own receive), `storing` (refused
 //!   once the room ended or on a cancel, then the checkout and the one rename
-//!   into place). An accepted pack counts against the room's budget, shared
-//!   with fetches.
+//!   into place). An accepted pack counts for the room with the fetches'. The
+//!   size warning ([`super::limit`]) holds for the pack as for a fetch's and
+//!   for the files, counted before one is written ([`CloneFailure::Over`]).
 //! - **A finished clone, or one of this room's found at the folder, is this
 //!   join's code repository** ([`Fetcher::copy`]): while the session's own
 //!   folder is not the host's repository, fetches go into it and offers come
@@ -45,6 +45,7 @@
 //!   path, counts, hex ids and fixed codes and sentences ([`CloneFailure`]):
 //!   no host text, no branch, no summary, and no frame, ever.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,7 @@ use super::fetch_guest::{
     look_for_head, relate, relate_soon, room_id, stopped,
 };
 use super::guest_role::{GuestCtl, GuestState};
+use super::limit::{Over, failure_json, wall_clock_message};
 
 /// Why a copy was not made: a fixed code and sentence each, none carrying
 /// a byte of the host's.
@@ -83,14 +85,17 @@ pub(crate) enum CloneFailure {
     NotEmpty,
     ClonePlace,
     CloneBusy,
-    RoomLimit,
     Busy,
     Unavailable,
-    TooBig,
-    TreeTooBig,
+    /// It stopped at this person's size warning, or has more objects than
+    /// any may.
+    Over(Over),
     Collision,
     Revoked,
     Timeout,
+    /// The ingest's or the checkout's wall clock, which hold at the default
+    /// warning only.
+    WallClock,
     Connection,
     BadAnswer,
     BadPack,
@@ -101,10 +106,10 @@ pub(crate) enum CloneFailure {
 }
 
 impl CloneFailure {
-    /// Every failure (the mod's
-    /// `CLONE_SENTENCES` holds the same codes).
+    /// One failure of every code (the mod's `CLONE_SENTENCES` holds the same
+    /// codes).
     #[cfg(test)]
-    pub const ALL: [CloneFailure; 31] = [
+    pub const ALL: [CloneFailure; 30] = [
         CloneFailure::JoinKey,
         CloneFailure::Rejoin,
         CloneFailure::BadRequest,
@@ -121,11 +126,10 @@ impl CloneFailure {
         CloneFailure::NotEmpty,
         CloneFailure::ClonePlace,
         CloneFailure::CloneBusy,
-        CloneFailure::RoomLimit,
         CloneFailure::Busy,
         CloneFailure::Unavailable,
-        CloneFailure::TooBig,
-        CloneFailure::TreeTooBig,
+        CloneFailure::Over(Over::RoomBytes { size: 0, kept: 1, threshold: 1 }),
+        CloneFailure::Over(Over::HardObjects { offer: None, objects: u32::MAX }),
         CloneFailure::Collision,
         CloneFailure::Revoked,
         CloneFailure::Timeout,
@@ -156,14 +160,12 @@ impl CloneFailure {
             CloneFailure::NotEmpty => "not_empty",
             CloneFailure::ClonePlace => "clone_place",
             CloneFailure::CloneBusy => "clone_busy",
-            CloneFailure::RoomLimit => "room_limit",
             CloneFailure::Busy => "busy",
             CloneFailure::Unavailable => "unavailable",
-            CloneFailure::TooBig => "too_big",
-            CloneFailure::TreeTooBig => "tree_too_big",
+            CloneFailure::Over(o) => o.code(),
             CloneFailure::Collision => "collision",
             CloneFailure::Revoked => "revoked",
-            CloneFailure::Timeout => "timeout",
+            CloneFailure::Timeout | CloneFailure::WallClock => "timeout",
             CloneFailure::Connection => "connection",
             CloneFailure::BadAnswer => "bad_answer",
             CloneFailure::BadPack => "bad_pack",
@@ -176,8 +178,10 @@ impl CloneFailure {
 
     /// A fixed sentence (the mod's, without its advice). The mod shows its
     /// own sentence for the code, never this one.
-    pub fn message(self) -> &'static str {
-        match self {
+    pub fn message(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            CloneFailure::Over(o) => return o.message().into(),
+            CloneFailure::WallClock => return wall_clock_message(&CloneFailure::Timeout.message()).into(),
             CloneFailure::JoinKey => {
                 "making a copy needs the key the join was made with; only the session that joined holds it; nothing was made"
             }
@@ -200,15 +204,8 @@ impl CloneFailure {
                 "coroh's data folder is inside a git repository or is not a plain folder; nothing was made"
             }
             CloneFailure::CloneBusy => "another coroh is making this copy; nothing was made",
-            CloneFailure::RoomLimit => {
-                "this room's fetches have already kept as much on disk as coroh allows for one room; nothing was made"
-            }
             CloneFailure::Busy => "the host is busy; try again shortly",
             CloneFailure::Unavailable => "the host's repository can't share its commits right now; nothing was made",
-            CloneFailure::TooBig => "the host's history is over coroh's pack bounds (512 MiB); nothing was made",
-            CloneFailure::TreeTooBig => {
-                "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders); nothing was made"
-            }
             CloneFailure::Collision => "the host's code has file names this file system cannot tell apart; nothing was made",
             CloneFailure::Revoked => "the host stopped the copy; nothing was made",
             CloneFailure::Timeout => "the link to the host was too slow, or the copy took too long; nothing was made",
@@ -219,7 +216,16 @@ impl CloneFailure {
             CloneFailure::Cancelled => "the copy was cancelled; nothing was made",
             CloneFailure::Ended => "the room ended during the copy; nothing was made",
             CloneFailure::Local => "the copy failed on this machine (its folder or disk); nothing was made",
-        }
+        })
+    }
+
+    /// `error` of a job or a refused start.
+    pub fn json(self) -> Value {
+        let (over, late) = match self {
+            CloneFailure::Over(o) => (Some(o), false),
+            f => (None, matches!(f, CloneFailure::WallClock)),
+        };
+        failure_json(self.code(), &self.message(), over, late)
     }
 
     /// The HTTP status of a refused start.
@@ -243,10 +249,10 @@ impl From<FetchFailure> for CloneFailure {
             FetchFailure::NotSame => CloneFailure::NotAllowed,
             FetchFailure::Busy => CloneFailure::Busy,
             FetchFailure::Unavailable => CloneFailure::Unavailable,
-            FetchFailure::TooBig => CloneFailure::TooBig,
-            FetchFailure::RoomLimit => CloneFailure::RoomLimit,
+            FetchFailure::Over(o) => CloneFailure::Over(o),
             FetchFailure::Revoked => CloneFailure::Revoked,
             FetchFailure::Timeout => CloneFailure::Timeout,
+            FetchFailure::WallClock => CloneFailure::WallClock,
             FetchFailure::Connection => CloneFailure::Connection,
             FetchFailure::BadAnswer => CloneFailure::BadAnswer,
             FetchFailure::BadPack => CloneFailure::BadPack,
@@ -276,10 +282,12 @@ impl From<CloneError> for CloneFailure {
             CloneError::OtherDisk => CloneFailure::OtherDisk,
             CloneError::NotEmpty => CloneFailure::NotEmpty,
             CloneError::LowDisk => CloneFailure::LowDisk,
-            CloneError::TreeTooBig => CloneFailure::TreeTooBig,
+            CloneError::TreeTooBig { over, size, threshold } => CloneFailure::Over(Over::Tree { over, size, threshold }),
+            // A small pack whose trees name each other over and over.
+            CloneError::TreeWithoutEnd => CloneFailure::BadPack,
             CloneError::Collision => CloneFailure::Collision,
             CloneError::Cancelled => CloneFailure::Cancelled,
-            CloneError::Timeout => CloneFailure::Timeout,
+            CloneError::Timeout => CloneFailure::WallClock,
             // Their text can name a path of the host's tree: logged by
             // kind only.
             CloneError::Io(e) => {
@@ -299,10 +307,8 @@ impl From<CloneError> for CloneFailure {
 struct Done {
     path: PathBuf,
     tip: ObjectId,
-    /// Objects in the pack it was made from, and files written (`None`:
-    /// another run made it).
-    objects: Option<u32>,
-    files: Option<u64>,
+    /// Files written and their bytes (`None`: another run made it).
+    files: Option<(u64, u64)>,
 }
 
 struct CloneState {
@@ -323,10 +329,10 @@ pub(crate) struct CloneJob {
 }
 
 impl CloneJob {
-    fn new(id: u64, path: PathBuf) -> Self {
+    fn new(id: u64, path: PathBuf, xfer: Xfer) -> Self {
         CloneJob {
             id,
-            xfer: Arc::new(Xfer::new()),
+            xfer: Arc::new(xfer),
             path,
             done_tx: watch::channel(false).0,
             state: Mutex::new(CloneState { phase: "starting", outcome: None }),
@@ -348,24 +354,25 @@ impl CloneJob {
     }
 
     /// `code.clone` in `/v1/state` and `GET /v1/sync/clone`: `{id, state,
-    /// phase, received, path, tip?, objects?, files?, error?}`.
+    /// phase, path, tip?, files?, disk_bytes?, error?}` and
+    /// [`Xfer::sizes`].
     pub fn json(&self) -> Value {
         let st = self.state.lock().unwrap();
         let mut v = json!({
             "id": self.id,
             "state": match &st.outcome { None => "running", Some(Ok(_)) => "done", Some(Err(_)) => "failed" },
             "phase": st.phase,
-            "received": self.xfer.received(),
             "path": self.path,
         });
+        self.xfer.sizes(&mut v, matches!(&st.outcome, Some(Ok(d)) if d.files.is_some()));
         match &st.outcome {
             Some(Ok(d)) => {
                 v["path"] = json!(d.path);
                 v["tip"] = json!(d.tip.to_string());
-                v["objects"] = json!(d.objects);
-                v["files"] = json!(d.files);
+                v["files"] = json!(d.files.map(|f| f.0));
+                v["disk_bytes"] = json!(d.files.map(|f| f.1));
             }
-            Some(Err(f)) => v["error"] = json!({ "code": f.code(), "message": f.message() }),
+            Some(Err(f)) => v["error"] = f.json(),
             None => {}
         }
         v
@@ -453,10 +460,10 @@ pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, folder: &Path) -> Res
         }
         return Ok(Started::Exists { path: layout.path, tip });
     }
-    if f.room_left() == 0 {
-        return Err(CloneFailure::RoomLimit);
-    }
-    let job = Arc::new(CloneJob::new(f.next_id.fetch_add(1, Ordering::Relaxed), layout.path.clone()));
+    let limit = f.limit.get();
+    f.room_full(limit)?;
+    let xfer = Xfer::new(limit, f.kept.load(Ordering::SeqCst));
+    let job = Arc::new(CloneJob::new(f.next_id.fetch_add(1, Ordering::Relaxed), layout.path.clone(), xfer));
     *slot = Some(job.clone());
     drop(slot);
     drop(fetch);
@@ -551,7 +558,7 @@ async fn steps(
     }
 
     job.phase("preparing");
-    let (l, limits) = (layout.clone(), f.cfg.clone.clone());
+    let (l, limits) = (layout.clone(), xfer.limit.clone_tree(&f.cfg.clone));
     let begun = tokio::task::spawn_blocking(move || clone::begin(&l, &limits))
         .await
         .map_err(|_| CloneFailure::Local)??;
@@ -564,7 +571,7 @@ async fn steps(
             if let Some(c) = copy {
                 f.found_copy(c, &ctl.mirror);
             }
-            return Ok(Done { path: layout.path.clone(), tip, objects: None, files: None });
+            return Ok(Done { path: layout.path.clone(), tip, files: None });
         }
     }
     if xfer.interrupted() {
@@ -574,8 +581,8 @@ async fn steps(
     // The host's HEAD with its whole history, never the snapshot.
     job.phase("waiting");
     let req = SyncReq::Fetch { haves: vec![], uncommitted: false };
-    let (call, tip, wip, objects) = or_cancel(&xfer, open_fetch(ctl, &f.cfg, t, &req, false)).await?;
-    if wip.is_some() {
+    let (call, pack) = or_cancel(&xfer, open_fetch(ctl, &f.cfg, t, &req, false)).await?;
+    if pack.wip.is_some() {
         // `open_fetch` refuses a snapshot not asked for; never reached.
         drop(call);
         return Err(CloneFailure::BadAnswer);
@@ -583,7 +590,7 @@ async fn steps(
 
     job.phase("receiving");
     let m = making.take().expect("BUG: preparing left the staging repository");
-    let (m, q) = receive(&f.cfg, t, &xfer, m, call, tip, None, objects, f.room_left()).await?;
+    let (m, q) = receive(&f, &xfer, m, call, &pack).await?;
 
     // Only now is the copy written and moved into place: not after the
     // room ended or a cancel.
@@ -613,7 +620,7 @@ async fn steps(
             if let Some(c) = open(&m.path, &room, m.tip) {
                 f2.found_copy(c, &mirror);
             }
-            f2.kept.fetch_add(x2.received(), Ordering::SeqCst);
+            x2.keep(&f2);
         }
         drop(refs);
         // A failed copy's staging folder is deleted with the refs let go.
@@ -624,7 +631,7 @@ async fn steps(
     })
     .await
     .map_err(|_| CloneFailure::Local)??;
-    Ok(Done { path: made.path, tip: made.tip, objects: Some(made.objects), files: Some(made.files) })
+    Ok(Done { path: made.path, tip: made.tip, files: Some((made.files, made.bytes)) })
 }
 
 /// Run a copy's work and record how it ended: the outcome, the flag reads
@@ -663,10 +670,14 @@ impl Drop for Unfinished<'_> {
 /// Record a job's outcome (once: a job that already has one is left alone).
 fn finish(job: &CloneJob, running: &AtomicBool, feed: &Feed, outcome: Result<Done, CloneFailure>) {
     let mut ev = match &outcome {
-        Ok(d) => done_event(&d.path, d.tip, d.files),
+        Ok(d) => done_event(&d.path, d.tip, d.files.map(|f| f.0)),
         Err(e) => {
             tracing::info!(code = e.code(), "the copy of the host's code failed");
-            json!({ "state": "failed", "code": e.code() })
+            // The error's numbers, for the person; its sentence is in state.
+            let mut ev = e.json();
+            ev.as_object_mut().expect("an object").remove("message");
+            ev["state"] = json!("failed");
+            ev
         }
     };
     ev["id"] = json!(job.id);
@@ -690,10 +701,15 @@ pub(crate) const END_WAIT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::limit::Limit;
+
+    fn job(id: u64, path: &str) -> CloneJob {
+        CloneJob::new(id, PathBuf::from(path), Xfer::new(Limit::Default, 0))
+    }
 
     #[tokio::test]
     async fn a_copy_whose_work_panics_still_finishes_as_local() {
-        let job = Arc::new(CloneJob::new(3, PathBuf::from("/work/copy")));
+        let job = Arc::new(job(3, "/work/copy"));
         let running = Arc::new(AtomicBool::new(true));
         let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
         let t = tokio::spawn(drive(job.clone(), running.clone(), feed.clone(), async {
@@ -716,7 +732,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_records_one_outcome_only() {
-        let job = CloneJob::new(1, PathBuf::from("/p"));
+        let job = job(1, "/p");
         let running = AtomicBool::new(true);
         let feed = Feed::new(super::super::feed::Limits::default());
         finish(&job, &running, &feed, Err(CloneFailure::Cancelled));
@@ -733,9 +749,11 @@ mod tests {
             assert!(seen.insert(f.code()), "{} twice", f.code());
             assert!(f.code().bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{}", f.code());
             let m = f.message();
-            assert!(m.is_ascii() && !m.contains('<') && !m.contains('\n'), "{m}");
-            if f != CloneFailure::Busy {
-                assert!(m.ends_with("nothing was made"), "{}: {m}", f.code());
+            assert!(m.is_ascii() && !m.contains("<coroh") && !m.contains('\n'), "{m}");
+            match f {
+                CloneFailure::Busy => {}
+                CloneFailure::Over(_) => assert!(m.contains(". Nothing was kept. "), "{m}"),
+                _ => assert!(m.ends_with("nothing was made"), "{}: {m}", f.code()),
             }
         }
         assert_eq!(seen.len(), CloneFailure::ALL.len());
@@ -766,16 +784,16 @@ mod tests {
 
     #[test]
     fn a_done_job_shows_only_the_guests_own_values() {
-        let job = CloneJob::new(9, PathBuf::from("/work/copy"));
+        let job = job(9, "/work/copy");
         let tip = ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
         let running = AtomicBool::new(true);
         let feed = Feed::new(super::super::feed::Limits::default());
-        let done = Done { path: PathBuf::from("/work/copy"), tip, objects: Some(12), files: Some(3) };
+        let done = Done { path: PathBuf::from("/work/copy"), tip, files: Some((3, 40)) };
         finish(&job, &running, &feed, Ok(done));
         let v = job.json();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["files", "id", "objects", "path", "phase", "received", "state", "tip"], "{v}");
+        assert_eq!(keys, ["bytes", "disk_bytes", "files", "id", "objects", "path", "phase", "received", "room_bytes", "state", "tip"], "{v}");
         assert_eq!(v["tip"], "0123456789abcdef0123456789abcdef01234567");
     }
 }

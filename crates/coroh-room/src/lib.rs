@@ -1198,7 +1198,9 @@ impl Room {
                 fx.push(Effect::Disconnect(peer));
             }
             GuestMsg::Typing(t) => self.on_typing(Sender::Guest(peer), t, now_ms, fx),
-            GuestMsg::Offer { n, tip, base, commits } => self.on_offer(peer, n, tip, base, commits, now_ms, fx),
+            GuestMsg::Offer { n, tip, base, commits, objects } => {
+                self.on_offer(peer, n, (tip, base), (commits, objects), now_ms, fx)
+            },
             GuestMsg::OfferWithdraw { n } => self.on_offer_withdraw(peer, n, fx),
             GuestMsg::Rows(_) | GuestMsg::Activity(_) if self.cfg.kind != RoomKind::CoClaude => {
                 Self::notice(fx, Target::Peer(peer), NOT_COCLAUDE);
@@ -1811,9 +1813,8 @@ impl Room {
         &mut self,
         peer: EndpointId,
         n: u32,
-        tip: Oid,
-        base: Oid,
-        commits: u32,
+        (tip, base): (Oid, Oid),
+        (commits, objects): (u32, u32),
         now_ms: TimestampMs,
         fx: &mut Vec<Effect>,
     ) {
@@ -1841,7 +1842,7 @@ impl Room {
         self.offer_last_n.insert(peer, n);
         let id = self.next_offer;
         self.next_offer += 1;
-        self.offers.push(OfferEntry { id, peer, identity, n, tip, base, commits, phase: OfferPhase::Open, fails: 0 });
+        self.offers.push(OfferEntry { id, peer, identity, n, tip, base, commits, objects, phase: OfferPhase::Open, fails: 0 });
         Self::offer_state(fx, peer, n, OfferState::Listed);
         self.offer_list(fx);
     }

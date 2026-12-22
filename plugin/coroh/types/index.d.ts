@@ -237,6 +237,8 @@ export type CorohOffersView = {
   /** Whether offers are taken now: exactly while code is shared. */
   accept: boolean
   list: CorohOfferView[]
+  /** How many older ones `list` leaves out. */
+  older?: number
   /** Pack bytes this room's taken offers kept. */
   keptBytes: number
   /** The take running now: its offer and the bytes received when last read. */
@@ -262,6 +264,8 @@ export type CorohGuestOfferView = {
   hostOpen: boolean
   /** Oldest first. */
   list: CorohMineView[]
+  /** How many older ones `list` leaves out. */
+  older?: number
   /** The last offer was not made: the fetch of the host's commits it needed failed. */
   noBase?: boolean
 }
@@ -392,6 +396,11 @@ export type CorohRoomView = {
   offersKept?: number
   /** Guest only: offering work to the host. Gone on every end path. */
   guestOffer?: CorohGuestOfferView
+  /**
+   * This side's size warning for the room (limit.ts): raised to `bytes`, or
+   * off. Absent at the defaults, and gone on every end path.
+   */
+  limit?: { mode: 'raised'; bytes: number } | { mode: 'off' }
   /** The offer tools this load holds (host's or guest's), sorted: a name stays until its dispose resolved. */
   offerTools?: string[]
 }

@@ -8,8 +8,8 @@
 //! The text is git's own format (`diff --git`, mode lines, `---`/`+++`,
 //! hunks with three lines of context, `\ No newline at end of file`, paths
 //! quoted as git quotes them), so `git apply` takes it. Binary files get
-//! git's one line. A file whose diff is longer than its share is cut at a
-//! line, and the cut is marked in the text with a line starting `[coroh:`.
+//! git's one line. Text past the bound is cut between two files (a path asked
+//! for alone: at a line); what was cut is counted, not marked in the text.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,20 +30,18 @@ use crate::{Error, Result, limits};
 const CONTEXT: u32 = 3;
 /// git's rule: a NUL in the first 8000 bytes makes a file binary.
 const BINARY_PROBE: usize = 8000;
-/// Room kept for cut marks, so a mark always fits.
-const MARK_ROOM: usize = 160;
-/// Below this much room, no further file is started.
-const MIN_FILE_ROOM: usize = 1024;
-
 /// What [`Repo::diff`] made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diff {
-    /// Unified-diff text, at most [`limits::DIFF_BYTES`]. File contents that
+    /// Unified-diff text, at most the bound asked for
+    /// ([`limits::DIFF_BYTES`]). File contents that
     /// are not UTF-8 are shown lossily; paths are quoted as git quotes them.
     pub text: String,
-    /// Something was cut: a file's diff (marked in the text), or whole files
-    /// after the response bound (counted in a last marked line).
-    pub truncated: bool,
+    /// Changed files after the last whole one that fits.
+    pub not_sent_files: usize,
+    /// Bytes of diff text not in `text`: those files', or, of a path asked
+    /// for alone, what follows its last line that fits.
+    pub not_sent_bytes: u64,
     /// Paths shown as "Binary files ... differ".
     pub binary: Vec<BString>,
     /// Paths whose current content was not read, and why.
@@ -86,6 +84,13 @@ fn gitlink_text(id: &gix::oid) -> Vec<u8> {
     format!("Subproject commit {id}\n").into_bytes()
 }
 
+impl Diff {
+    /// Something was cut.
+    pub fn truncated(&self) -> bool {
+        self.not_sent_bytes > 0
+    }
+}
+
 impl Repo {
     /// The uncommitted changes relative to HEAD as unified-diff text: every
     /// changed path, or only `path` (matched byte for byte against the list
@@ -93,20 +98,21 @@ impl Repo {
     /// nothing to the repository. Refused (with the reason) when the
     /// uncommitted level is.
     pub fn diff(&self, path: Option<&[u8]>) -> Result<Diff> {
-        self.diff_with(path, None)
+        self.diff_with(path, limits::DIFF_BYTES, None)
     }
 
-    /// [`Repo::diff`], stopping with [`Error::Interrupted`] once `interrupt`
+    /// [`Repo::diff`] with at most `max` bytes of text, stopping with [`Error::Interrupted`] once `interrupt`
     /// is set (looked at during the status walk and before each file).
     pub fn diff_interruptible(
         &self,
         path: Option<&[u8]>,
+        max: usize,
         interrupt: &Arc<AtomicBool>,
     ) -> Result<Diff> {
-        self.diff_with(path, Some(interrupt))
+        self.diff_with(path, max, Some(interrupt))
     }
 
-    fn diff_with(&self, path: Option<&[u8]>, interrupt: Option<&Arc<AtomicBool>>) -> Result<Diff> {
+    fn diff_with(&self, path: Option<&[u8]>, max: usize, interrupt: Option<&Arc<AtomicBool>>) -> Result<Diff> {
         let stopped = || interrupt.is_some_and(|f| f.load(Ordering::Relaxed));
         let walk = status::walk(self, interrupt)?;
         let mut changes = walk.changes();
@@ -144,41 +150,36 @@ impl Repo {
         let mut new_total = 0u64;
         // Both sides of every file read so far.
         let mut read_total = 0u64;
-        let total = changes.len();
-        for (i, entry) in changes.iter().enumerate() {
+        for entry in &changes {
             if stopped() {
                 return Err(Error::Interrupted);
             }
-            if read_total >= limits::DIFF_READ_BYTES {
-                out.left_out.push(LeftOut {
-                    path: entry.path.clone(),
-                    reason: LeftOutReason::TotalTooLarge,
-                });
-                continue;
-            }
-            let room = limits::DIFF_BYTES.saturating_sub(out.text.len() + MARK_ROOM);
-            if room < MIN_FILE_ROOM {
-                out.truncated = true;
-                push_mark(
-                    &mut out.text,
-                    &format!("[coroh: cut, {} more changed files not shown]", total - i),
-                );
-                break;
-            }
-            let cap = if single {
-                room
-            } else {
-                room.min(limits::DIFF_FILE_BYTES)
-            };
             let p = entry.path.as_bstr();
-
-            // HEAD's side.
-            let old = match head_tree
+            let head_entry = head_tree
                 .as_ref()
                 .map(|t| t.lookup_entry(p.split_str("/")))
                 .transpose()?
-                .flatten()
-            {
+                .flatten();
+            if read_total >= limits::DIFF_READ_BYTES {
+                // Its size alone: a cap of 0 reads no content.
+                let now = match read::read(self.work_tree(), p, Expect::File, 0) {
+                    Ok(Read::TooLarge { size }) => Some(size),
+                    _ => None,
+                };
+                let size = match (now, &head_entry) {
+                    (Some(size), _) => size,
+                    (None, Some(e)) if e.mode().is_blob_or_symlink() => repo.find_header(e.oid())?.size(),
+                    _ => 0,
+                };
+                out.left_out.push(LeftOut {
+                    path: entry.path.clone(),
+                    reason: LeftOutReason::TotalTooLarge { size },
+                });
+                continue;
+            }
+
+            // HEAD's side.
+            let old = match head_entry {
                 None => None,
                 Some(e) => {
                     let kind = e.mode().kind();
@@ -228,7 +229,7 @@ impl Repo {
                                 mode: MODE_GITLINK,
                                 bytes: gitlink_text(&e.id),
                             };
-                            self.render_into(&mut out, p, old, Some(side), cap, single);
+                            render_into(&mut out, p, old, Some(side), max, single);
                             continue;
                         }
                         let expect = match mode {
@@ -282,7 +283,7 @@ impl Repo {
                             if new_total + size > limits::NEW_FILES_TOTAL_BYTES {
                                 out.left_out.push(LeftOut {
                                     path: entry.path.clone(),
-                                    reason: LeftOutReason::TotalTooLarge,
+                                    reason: LeftOutReason::TotalTooLarge { size },
                                 });
                                 continue;
                             }
@@ -297,61 +298,39 @@ impl Repo {
                 .flatten()
                 .map(|s| s.bytes.len() as u64)
                 .sum::<u64>();
-            self.render_into(&mut out, p, old, new, cap, single);
+            render_into(&mut out, p, old, new, max, single);
         }
         Ok(out)
     }
-
-    fn render_into(
-        &self,
-        out: &mut Diff,
-        path: &BStr,
-        old: Option<Side>,
-        new: Option<Side>,
-        cap: usize,
-        single: bool,
-    ) {
-        let mut text = Bounded::new(cap);
-        let binary = render(&mut text, path, old.as_ref(), new.as_ref());
-        if text.buf.is_empty() && text.dropped == 0 {
-            return;
-        }
-        if binary {
-            out.binary.push(path.to_owned());
-        }
-        out.text.push_str(&text.buf);
-        if text.dropped > 0 {
-            out.truncated = true;
-            let hint = if single {
-                ""
-            } else {
-                "; ask for this path alone to see more"
-            };
-            push_mark(
-                &mut out.text,
-                &format!(
-                    "[coroh: cut, {} more lines of this file's diff not shown{hint}]",
-                    text.dropped
-                ),
-            );
-        }
-    }
 }
 
-fn push_mark(text: &mut String, mark: &str) {
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+/// Add one path's diff to `out`, or count it once something was cut.
+fn render_into(out: &mut Diff, path: &BStr, old: Option<Side>, new: Option<Side>, max: usize, single: bool) {
+    let room = if out.truncated() { 0 } else { max.saturating_sub(out.text.len()) };
+    let mut text = Bounded::new(room);
+    let binary = render(&mut text, path, old.as_ref(), new.as_ref());
+    if text.buf.is_empty() && text.dropped == 0 {
+        return;
     }
-    text.push_str(mark);
-    text.push('\n');
+    if text.dropped > 0 && !single {
+        // Cut between two files: none of this one.
+        out.not_sent_files += 1;
+        out.not_sent_bytes += text.dropped + text.buf.len() as u64;
+        return;
+    }
+    if binary {
+        out.binary.push(path.to_owned());
+    }
+    out.text.push_str(&text.buf);
+    out.not_sent_bytes = text.dropped;
 }
 
-/// Text that stops growing at `cap` bytes, at a line, and counts the lines
+/// Text that stops growing at `cap` bytes, at a line, and counts the bytes
 /// it dropped.
 struct Bounded {
     buf: String,
     cap: usize,
-    dropped: usize,
+    dropped: u64,
 }
 
 impl Bounded {
@@ -366,7 +345,7 @@ impl Bounded {
     /// Push one whole line (it must end with `\n`).
     fn line(&mut self, line: &str) {
         if self.dropped > 0 || self.buf.len() + line.len() > self.cap {
-            self.dropped += 1;
+            self.dropped += line.len() as u64;
         } else {
             self.buf.push_str(line);
         }

@@ -22,8 +22,8 @@ fn plenty(_: &Path) -> std::io::Result<u64> {
 /// What the host's take uses (plan section 5.1).
 fn offer_limits() -> IngestLimits {
     IngestLimits {
-        max_bytes: limits::OFFER_PACK_BYTES,
-        max_objects: limits::OFFER_PACK_OBJECTS,
+        max_bytes: Some(limits::OFFER_PACK_BYTES),
+        max_objects: Some(limits::OFFER_PACK_OBJECTS),
         free_disk: plenty,
         ..IngestLimits::default()
     }
@@ -180,7 +180,7 @@ fn offer_plan_nothing_new_for_the_base_or_behind_it() {
 }
 
 #[test]
-fn offer_plan_too_many_past_the_bound() {
+fn offer_plan_counts_past_the_default_warning() {
     let p = pair();
     let repo = raw(&p.guest.root);
     let tree = repo.find_commit(p.base).unwrap().tree_id().unwrap().detach();
@@ -197,15 +197,13 @@ fn offer_plan_too_many_past_the_bound() {
         repo.write_object(&c).unwrap().detach()
     };
     let mut tip = p.base;
-    for i in 0..limits::OFFER_COMMITS {
+    for i in 0..=limits::OFFER_COMMITS {
         tip = mk(tip, i);
     }
     branch(&p.guest, "many", tip);
     let got = plan(&p.guest, tip, p.base).unwrap();
-    assert_eq!(got.commits, limits::OFFER_COMMITS);
-    let over = mk(tip, limits::OFFER_COMMITS);
-    branch(&p.guest, "over", over);
-    assert!(matches!(plan(&p.guest, over, p.base), Err(OfferRefusal::TooMany)));
+    assert_eq!(got.commits, limits::OFFER_COMMITS + 1);
+    assert!(got.objects > limits::OFFER_COMMITS, "{got:?}");
 }
 
 #[test]
@@ -241,17 +239,6 @@ fn offer_plan_refuses_unknown_commits() {
     assert!(matches!(plan(&p.guest, tip, rand_id(2)), Err(OfferRefusal::NoBase)));
     let blob = raw(&p.guest.root).write_blob(b"blob").unwrap().detach();
     assert!(matches!(plan(&p.guest, blob, p.base), Err(OfferRefusal::BadCommit)));
-}
-
-#[test]
-fn offer_plan_too_big_past_the_object_bound() {
-    // Past PACK_OBJECTS (which is above OFFER_PACK_OBJECTS) the pack build
-    // itself refuses; between the two the plan does. Building 200,001 real
-    // objects is slow, so the code mapping is what is checked here.
-    const { assert!(limits::OFFER_PACK_OBJECTS < limits::PACK_OBJECTS) };
-    assert!(matches!(OfferRefusal::from(Error::TooBig), OfferRefusal::TooBig));
-    assert_eq!(OfferRefusal::TooBig.code(), "too_big");
-    assert_eq!(OfferRefusal::from(Error::Interrupted).code(), "interrupted");
 }
 
 #[test]
@@ -504,17 +491,17 @@ fn a_refused_offer_pack_leaves_nothing() {
 
     // Bytes over the cap; an object count over the cap.
     let small = IngestLimits {
-        max_bytes: (pack.len() - 1) as u64,
+        max_bytes: Some((pack.len() - 1) as u64),
         ..offer_limits()
     };
-    refused_with(h, &pack, tip, &small, Rejection::TooBig);
+    refused_with(h, &pack, tip, &small, Rejection::TooBig { bytes: pack.len() as u64 });
     let (rp, c) = one_file("100644", b"a", b"a");
     refused_with(
         h,
         &rp.finish_claiming(limits::OFFER_PACK_OBJECTS + 1),
         c,
         &offer_limits(),
-        Rejection::TooManyObjects,
+        Rejection::TooManyObjects { objects: limits::OFFER_PACK_OBJECTS + 1 },
     );
 }
 

@@ -61,7 +61,7 @@ pub use watch::{
 };
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 14;
+pub const PROTO_VERSION: u16 = 15;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -258,9 +258,9 @@ pub enum GuestMsg {
     /// `CoClaude` rooms (protocol v11): offer the host one commit. `n` is
     /// this guest's own number for it (each above the last), `tip` the
     /// commit, `base` the host commit it builds on, `commits` how many the
-    /// pack would carry ([`offer::check_offer`]). Ids and a count only: no
-    /// text.
-    Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
+    /// pack would carry ([`offer::check_offer`]) and `objects` how many
+    /// objects (0: unknown). Ids and counts only: no text.
+    Offer { n: u32, tip: Oid, base: Oid, commits: u32, objects: u32 },
     /// Take back offer `n`.
     OfferWithdraw { n: u32 },
     /// `CoClaude` rooms (protocol v13): rows of this guest's own session, in
@@ -816,8 +816,8 @@ mod tests {
         let mut want = vec![4, 7];
         want.extend_from_slice(&[0xaa; 20]);
         want.extend_from_slice(&[0xbb; 20]);
-        want.push(2);
-        assert_eq!(g(&GuestMsg::Offer { n: 7, tip: [0xaa; 20], base: [0xbb; 20], commits: 2 }), want);
+        want.extend_from_slice(&[2, 0x80, 0x01]);
+        assert_eq!(g(&GuestMsg::Offer { n: 7, tip: [0xaa; 20], base: [0xbb; 20], commits: 2, objects: 128 }), want);
         assert_eq!(g(&GuestMsg::OfferWithdraw { n: 300 }), [5, 0xac, 0x02]);
         assert_eq!(g(&GuestMsg::Typing(Typing::Room)), [3, 1], "Typing keeps 3");
         assert_eq!(g(&GuestMsg::Bye), [2]);
@@ -847,6 +847,7 @@ mod tests {
             tip: [4; 20],
             base: [5; 20],
             commits: 6,
+            objects: 7,
             phase: OfferPhase::Taking,
             fails: 2,
         };
@@ -856,7 +857,7 @@ mod tests {
         want.push(3);
         want.extend_from_slice(&[4; 20]);
         want.extend_from_slice(&[5; 20]);
-        want.extend_from_slice(&[6, 1, 2]);
+        want.extend_from_slice(&[6, 7, 1, 2]);
         assert_eq!(h(&HostMsg::OfferList(vec![entry])), want);
         assert_eq!(h(&HostMsg::OfferList(vec![])), [19, 0]);
         // Everything before them keeps its v10 number.
@@ -873,7 +874,7 @@ mod tests {
             let b = codec::encode(&m).unwrap();
             assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
         }
-        for m in [GuestMsg::Offer { n: 1, tip: [9; 20], base: [8; 20], commits: 1000 }, GuestMsg::OfferWithdraw { n: 0 }] {
+        for m in [GuestMsg::Offer { n: 1, tip: [9; 20], base: [8; 20], commits: 1001, objects: 0 }, GuestMsg::OfferWithdraw { n: 0 }] {
             let b = codec::encode(&m).unwrap();
             assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
         }
@@ -884,7 +885,7 @@ mod tests {
     /// `Activity` (7).
     #[test]
     fn v13_frames_are_pinned() {
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let g = |m: &GuestMsg| {
             let b = codec::encode(m).unwrap();
             assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
@@ -944,7 +945,7 @@ mod tests {
     /// Appended after `OfferList` (19), still v13.
     #[test]
     fn rows_ack_frame_is_pinned() {
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let m = HostMsg::RowsAck { taken: 64, duplicates: 300 };
         let b = codec::encode(&m).unwrap();
         assert_eq!(&b[4..], &[20, 64, 0xac, 0x02]);
@@ -956,7 +957,7 @@ mod tests {
     /// `GuestMsg` 8 and `Watches` `HostMsg` 21, still v13.
     #[test]
     fn watch_frames_and_addressed_notes_are_pinned() {
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let g = |m: &GuestMsg| {
             let b = codec::encode(m).unwrap();
             assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
@@ -1013,7 +1014,7 @@ mod tests {
     /// host, still v13.
     #[test]
     fn commits_and_overlap_frames_are_pinned() {
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let peer = EndpointId([7; 32]);
         let g = |m: GuestMsg| {
             let b = codec::encode(&m).unwrap();

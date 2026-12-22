@@ -94,15 +94,17 @@ fn refused(
     limits: &IngestLimits,
     want: Rejection,
 ) {
-    refused_from(
-        fx,
-        &mut &pack[..],
-        tip,
-        wip,
-        limits,
-        &AtomicBool::new(false),
-        want,
-    );
+    let no = AtomicBool::new(false);
+    refused_from(fx, &mut &pack[..], tip, wip, limits, &no, want);
+    // What is not a size warning is refused without one too.
+    if !matches!(want, Rejection::TooManyObjects { .. } | Rejection::TooBig { .. } | Rejection::TimedOut) {
+        refused_from(fx, &mut &pack[..], tip, wip, &off(limits), &no, want);
+    }
+}
+
+/// `limits` with no size warning.
+fn off(limits: &IngestLimits) -> IngestLimits {
+    IngestLimits { max_objects: None, max_bytes: None, wall_clock: None, ..limits.clone() }
 }
 
 #[track_caller]
@@ -509,13 +511,20 @@ fn the_header_is_checked_before_gix_reads_on() {
         c,
         None,
         &lim(),
-        Rejection::TooManyObjects,
+        Rejection::TooManyObjects { objects: 4_000_000_000 },
     );
     let tight = IngestLimits {
-        max_objects: 2,
+        max_objects: Some(2),
         ..lim()
     };
-    refused(&rx, &good, c, None, &tight, Rejection::TooManyObjects);
+    refused(&rx, &good, c, None, &tight, Rejection::TooManyObjects { objects: 3 });
+    let _ = ingest(&rx, &good, c, None, &off(&tight)).unwrap();
+    // Without a warning the hard bound is left, for a count gix would make
+    // room for as for one it would not.
+    for claimed in [limits::PACK_OBJECTS_HARD + 1, u32::MAX] {
+        refused(&rx, &p.finish_claiming(claimed), c, None, &off(&lim()), Rejection::TooManyObjects { objects: claimed });
+    }
+    refused(&rx, &p.finish_claiming(limits::PACK_OBJECTS_HARD), c, None, &off(&lim()), Rejection::Corrupt);
     let mut magic = good.clone();
     magic[3] = b'X';
     refused(&rx, &magic, c, None, &lim(), Rejection::BadHeader);
@@ -544,12 +553,13 @@ fn a_pack_over_the_byte_cap_is_refused() {
     let (p, c) = one_file("100644", b"a.txt", &noise(10_000, 5));
     let pack = p.finish();
     let cap = IngestLimits {
-        max_bytes: 5_000,
+        max_bytes: Some(5_000),
         ..lim()
     };
-    refused(&rx, &pack, c, None, &cap, Rejection::TooBig);
+    refused(&rx, &pack, c, None, &cap, Rejection::TooBig { bytes: pack.len() as u64 });
+    let _ = ingest(&rx, &pack, c, None, &off(&cap)).unwrap();
     let exact = IngestLimits {
-        max_bytes: pack.len() as u64,
+        max_bytes: Some(pack.len() as u64),
         ..lim()
     };
     let _ = ingest(&rx, &pack, c, None, &exact).unwrap();
@@ -635,7 +645,7 @@ fn a_delta_chain_bomb_is_stopped_by_the_wall_clock() {
     let pack = p.finish();
     assert!(pack.len() < 1024 * 1024, "{}", pack.len());
     let budget = IngestLimits {
-        wall_clock: Duration::from_millis(1500),
+        wall_clock: Some(Duration::from_millis(1500)),
         ..lim()
     };
     let started = Instant::now();
@@ -727,7 +737,7 @@ fn an_ingest_over_the_wall_clock_is_refused() {
     let (p, c) = one_file("100644", b"a.txt", &noise(2000, 1));
     let pack = p.finish();
     let budget = IngestLimits {
-        wall_clock: Duration::from_millis(300),
+        wall_clock: Some(Duration::from_millis(300)),
         ..lim()
     };
     refused_from(
@@ -739,6 +749,8 @@ fn an_ingest_over_the_wall_clock_is_refused() {
         &AtomicBool::new(false),
         Rejection::TimedOut,
     );
+    let repo = op(&rx.root);
+    let _ = repo.ingest(&mut Slow(&pack), c, None, &off(&budget), &AtomicBool::new(false)).unwrap();
 }
 
 #[test]
@@ -872,7 +884,7 @@ fn a_stream_that_breaks_is_not_called_corrupt() {
         disk_check_every: 1024,
         ..lim()
     };
-    refused(&rx, &pack, c, None, &unmeasurable, Rejection::LowDisk);
+    refused_from(&rx, &mut &pack[..], c, None, &unmeasurable, &AtomicBool::new(false), Rejection::LowDisk);
 }
 
 #[test]

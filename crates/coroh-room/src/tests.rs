@@ -3264,7 +3264,7 @@ fn act(r: &mut Room, a: HostAction) -> (Result<(), HostActionError>, Vec<Effect>
 }
 
 fn offer_msg(n: u32, commits: u32) -> GuestMsg {
-    GuestMsg::Offer { n, tip: [n as u8; 20], base: [0xba; 20], commits }
+    GuestMsg::Offer { n, tip: [n as u8; 20], base: [0xba; 20], commits, objects: 7 }
 }
 
 fn offer(r: &mut Room, p: EndpointId, n: u32, commits: u32, now: TimestampMs) -> Vec<Effect> {
@@ -3365,7 +3365,7 @@ fn an_offer_is_listed_with_the_next_id() {
     let list = list_of(&fx).unwrap();
     assert_eq!(list.len(), 1);
     let e = list[0];
-    assert_eq!((e.id, e.peer, e.identity, e.n, e.tip, e.base, e.commits), (1, a, id(a), 1, [1; 20], [0xba; 20], 2));
+    assert_eq!((e.id, e.peer, e.identity, e.n, e.tip, e.base, (e.commits, e.objects)), (1, a, id(a), 1, [1; 20], [0xba; 20], (2, 7)));
     assert_eq!((e.phase, e.fails), (OfferPhase::Open, 0));
     let fx = offer(&mut r, a, 5, 1, 3);
     assert_eq!(states_to(&fx, a), [(5, OfferState::Listed)]);
@@ -3375,12 +3375,12 @@ fn an_offer_is_listed_with_the_next_id() {
 #[test]
 fn bad_counts_and_numbers_that_do_not_go_up_are_refused() {
     let (mut r, a) = offering_room();
-    for commits in [0, 1001, u32::MAX] {
-        let fx = offer(&mut r, a, 1, commits, 2);
-        assert_eq!(states_to(&fx, a), [(1, OfferState::Refused(OfferRefusal::Bad))], "{commits}");
-    }
+    let fx = offer(&mut r, a, 1, 0, 2);
+    assert_eq!(states_to(&fx, a), [(1, OfferState::Refused(OfferRefusal::Bad))]);
     assert!(r.offers().is_empty());
-    assert_eq!(states_to(&offer(&mut r, a, 3, 1000, 100_000), a), [(3, OfferState::Listed)]);
+    // However many commits: the host's person decides about those.
+    assert_eq!(states_to(&offer(&mut r, a, 3, 1001, 100_000), a), [(3, OfferState::Listed)]);
+    assert_eq!(r.offers()[0].commits, 1001);
     for n in [3, 2, 0] {
         let fx = offer(&mut r, a, n, 1, 200_000);
         assert_eq!(states_to(&fx, a), [(n, OfferState::Refused(OfferRefusal::Bad))], "{n}");

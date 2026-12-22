@@ -63,10 +63,7 @@ fn count_offer(repo: &gix::Repository, tip: ObjectId, base: ObjectId, interrupt:
         if info.parent_ids.is_empty() {
             return Err(OfferRefusal::Unrelated);
         }
-        commits += 1;
-        if commits > limits::OFFER_COMMITS {
-            return Err(OfferRefusal::TooMany);
-        }
+        commits = commits.saturating_add(1);
     }
     if commits == 0 {
         return Err(OfferRefusal::NothingNew);
@@ -209,9 +206,6 @@ pub enum OfferRefusal {
     /// The tip is the base, or behind it: nothing to send.
     #[error("nothing new to offer")]
     NothingNew,
-    /// More than [`limits::OFFER_COMMITS`] commits to send.
-    #[error("too many commits")]
-    TooMany,
     /// A commit to send has no parent: the tip's history does not build on
     /// the host's.
     #[error("unrelated history")]
@@ -220,9 +214,6 @@ pub enum OfferRefusal {
     /// branch holds any more): only work on a branch is offered.
     #[error("not on a branch")]
     NotOnBranch,
-    /// The pack would hold more than [`limits::OFFER_PACK_OBJECTS`] objects.
-    #[error("too big")]
-    TooBig,
     /// The interrupt flag was set.
     #[error("interrupted")]
     Interrupted,
@@ -239,10 +230,8 @@ impl OfferRefusal {
             OfferRefusal::BadCommit => "bad_commit",
             OfferRefusal::NoBase => "no_base",
             OfferRefusal::NothingNew => "nothing_new",
-            OfferRefusal::TooMany => "too_many",
             OfferRefusal::Unrelated => "unrelated",
             OfferRefusal::NotOnBranch => "not_on_branch",
-            OfferRefusal::TooBig => "too_big",
             OfferRefusal::Interrupted => "interrupted",
             OfferRefusal::Local(Error::Unavailable(u)) => u.code(),
             OfferRefusal::Local(_) => "local",
@@ -254,7 +243,6 @@ impl From<Error> for OfferRefusal {
     fn from(e: Error) -> Self {
         match e {
             Error::Interrupted => OfferRefusal::Interrupted,
-            Error::TooBig => OfferRefusal::TooBig,
             e => OfferRefusal::Local(e),
         }
     }
@@ -262,12 +250,11 @@ impl From<Error> for OfferRefusal {
 
 impl Repo {
     /// What offering `tip` to a host that has `base` would send: the commits
-    /// reachable from `tip` and not from `base`, at most
-    /// [`limits::OFFER_COMMITS`] (past it [`OfferRefusal::TooMany`]), none
-    /// of them a root commit ([`OfferRefusal::Unrelated`]), at least one
-    /// ([`OfferRefusal::NothingNew`]), and a pack of at most
-    /// [`limits::OFFER_PACK_OBJECTS`] objects ([`OfferRefusal::TooBig`];
-    /// never thin). The tip must be HEAD or on a local branch
+    /// reachable from `tip` and not from `base`, none of them a root commit
+    /// ([`OfferRefusal::Unrelated`]), at least one
+    /// ([`OfferRefusal::NothingNew`]), and the objects of their pack (never
+    /// thin). Whether that is too much is for the host to say, when it
+    /// takes the offer. The tip must be HEAD or on a local branch
     /// ([`OfferRefusal::NotOnBranch`]: never a stash or a commit no branch
     /// holds). Reads only.
     pub fn offer_plan(&self, tip: ObjectId, base: ObjectId, interrupt: &AtomicBool) -> Result<OfferPlan, OfferRefusal> {
@@ -285,9 +272,6 @@ impl Repo {
         }
         let commits = count_offer(&self.local(), tip, base, interrupt)?;
         let objects = self.build_pack(&[tip], &[base], interrupt)?.objects();
-        if objects > limits::OFFER_PACK_OBJECTS {
-            return Err(OfferRefusal::TooBig);
-        }
         let settings = self.fetch_summary(&[tip], &[base], interrupt)?.settings_total;
         Ok(OfferPlan { commits, objects, settings })
     }
@@ -295,8 +279,7 @@ impl Repo {
     /// The host's side of [`Repo::offer_plan`]'s count, on a pack still in
     /// quarantine (its objects seen together with this repository's): the
     /// commits reachable from the pack's tip and not from `base`, with the
-    /// same refusals (no base here, a root commit among them, past
-    /// [`limits::OFFER_COMMITS`], none). An honest guest counted exactly
+    /// same refusals (no base here, a root commit among them, none). An honest guest counted exactly
     /// this on its side, so a different count is not what was offered.
     pub fn offer_count(&self, q: &crate::Quarantined, base: ObjectId, interrupt: &AtomicBool) -> Result<u32, OfferRefusal> {
         if !self.has_commit(base) {

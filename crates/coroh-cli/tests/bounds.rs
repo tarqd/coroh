@@ -13,7 +13,7 @@ fn coroh_git_limits_equal_the_protocol_bounds() {
     assert_eq!(git::PATH_BYTES, proto::PATH_MAX);
     assert_eq!(git::NEW_FILE_BYTES, proto::NEW_FILE_MAX);
     assert_eq!(git::NEW_FILES_TOTAL_BYTES, proto::NEW_FILES_TOTAL_MAX);
-    assert_eq!(git::DIFF_BYTES, proto::DIFF_TEXT_MAX);
+    assert_eq!(git::DIFF_BYTES, proto::DIFF_TEXT_HARD);
     assert_eq!(git::HAVES, proto::HAVES_MAX);
     assert_eq!(git::INFO_ROOTS, proto::INFO_ROOTS_MAX);
     assert_eq!(git::INFO_ANCESTORS, proto::INFO_ANCESTORS_MAX);
@@ -42,7 +42,5 @@ fn coroh_git_offer_limits_equal_the_protocol_bounds() {
 /// coroh-git's own extra bounds sit inside the protocol's.
 #[test]
 fn coroh_git_extra_limits_fit_inside_the_protocol() {
-    // One file's share of a full diff is coroh-git's alone.
-    const { assert!(git::DIFF_FILE_BYTES <= proto::DIFF_TEXT_MAX) };
     const { assert!(git::LINK_TARGET_BYTES as usize <= proto::PATH_MAX) };
 }

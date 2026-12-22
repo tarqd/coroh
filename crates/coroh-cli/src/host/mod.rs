@@ -66,9 +66,8 @@
 //! never wait on it. Every write to the guest has [`HostSetup::sync_idle`]
 //! ([`coroh_proto::sync::IDLE`] outside tests) without a byte moving, and the guest must
 //! take the body at [`HostSetup::sync_min_rate`] or better once it has had
-//! that long (both `SYNC_TIMEOUT`); a body is cut at
-//! [`HostSetup::sync_pack_bytes`] (`SYNC_ABORTED`, as when the build fails
-//! part way).
+//! that long (both `SYNC_TIMEOUT`). A body whose build fails part way is cut
+//! (`SYNC_ABORTED`); how large it may be is the guest's to say.
 //!
 //! **Forward streams** (port forwarding, protocol v10) arrive the same way
 //! ([`HostEndpoint::accept_fwd`]) as [`LoopIn::Fwd`] and are let in or
@@ -250,9 +249,6 @@ pub(crate) struct HostSetup {
     /// How long a write to a guest's SYNC stream may go without a byte
     /// moving ([`coroh_proto::sync::IDLE`] outside tests).
     pub sync_idle: Duration,
-    /// The most bytes of one answer's body (a pack) sent to a guest
-    /// ([`coroh_proto::sync::PACK_BYTES_DEFAULT`] outside tests).
-    pub sync_pack_bytes: u64,
     /// The slowest a guest may take a body, in bytes a second of time spent
     /// waiting on it, once it has had `sync_idle` of such time
     /// ([`SYNC_MIN_RATE`] outside tests).
@@ -357,7 +353,6 @@ pub async fn run(a: HostArgs) -> Result<()> {
         sync_request_timeout: coroh_proto::sync::REQUEST_TIMEOUT,
         sync_server: None,
         sync_idle: coroh_proto::sync::IDLE,
-        sync_pack_bytes: coroh_proto::sync::PACK_BYTES_DEFAULT,
         sync_min_rate: SYNC_MIN_RATE,
         fwd_limits: FwdLimits::DEFAULT,
         fwd_notify: None,
@@ -402,7 +397,6 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         sync_request_timeout,
         sync_server,
         sync_idle,
-        sync_pack_bytes,
         sync_min_rate,
         fwd_limits,
         fwd_notify,
@@ -459,7 +453,6 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
         sync_limits: SyncLimits {
             wait: sync_request_timeout,
             idle: sync_idle,
-            pack_bytes: sync_pack_bytes,
             min_rate: sync_min_rate,
         },
         fwd: FwdCtx { shared: fwd.clone(), rate: FwdRate::default(), limits: fwd_limits, notify: fwd_notify },

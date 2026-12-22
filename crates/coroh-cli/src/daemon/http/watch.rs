@@ -71,8 +71,8 @@ pub(super) async fn watches(d: &Daemon, query: &str) -> Reply {
     if framed {
         out["framed"] = json!(w.framed(room));
     }
-    if topics && let Some(block) = w.framed_topics(room) {
-        out["framed"] = json!(block);
+    if topics && let Some(a) = w.framed_topics(room) {
+        out["framed"] = json!(d.spill.text(a).await);
     }
     Ok(ok_json(out))
 }
@@ -123,7 +123,8 @@ pub(super) async fn change(d: &Daemon, body: Value) -> Reply {
 }
 
 /// `GET /v1/updates[?framed=1]`: what waits for this session's Claude. It
-/// removes nothing: [`ack`] does.
+/// removes nothing: [`ack`] does, given this answer's `upto` (with `framed`,
+/// the last update that the block or its file has).
 pub(super) async fn updates(d: &Daemon, query: &str) -> Reply {
     let role = sharing(d).await?;
     let mut framed = false;
@@ -132,7 +133,7 @@ pub(super) async fn updates(d: &Daemon, query: &str) -> Reply {
             framed = framed_flag(&v)?;
         }
     }
-    Ok(ok_json(role.watching().updates(framed)))
+    Ok(ok_json(role.watching().updates(framed.then_some(&*d.spill))))
 }
 
 /// `POST /v1/updates/ack {upto}`: the items up to `upto` were handed over.

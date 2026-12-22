@@ -4,7 +4,7 @@
 //!
 //! On the control stream:
 //! - guest to host: [`crate::GuestMsg::Offer`] (`n`, `tip`, `base`,
-//!   `commits`: ids and a count, no text) and
+//!   `commits`, `objects`: ids and counts, no text) and
 //!   [`crate::GuestMsg::OfferWithdraw`];
 //! - host to guest: [`crate::HostMsg::Offers`] (whether the host takes
 //!   offers now) and [`crate::HostMsg::OfferState`] (what became of one of
@@ -35,13 +35,15 @@ use crate::{EndpointId, IdentityId};
 
 // ---------------------------------------------------------------- bounds
 
-/// Most commits one offer may carry.
+/// Default size warning: commits in one offer. The host's alone when it
+/// takes one, as the three after it: a guest offers whatever it has.
 pub const OFFER_COMMITS_MAX: u32 = 1000;
-/// Byte cap of one offer's pack.
+/// Default size warning: bytes of one offer's pack.
 pub const OFFER_PACK_BYTES: u64 = 256 * 1024 * 1024;
-/// Most objects one offer's pack may hold.
+/// Default size warning: objects in one offer's pack.
 pub const OFFER_PACK_OBJECTS: u32 = 200_000;
-/// What the packs a room's taken offers kept may add up to.
+/// Default size warning: what the packs a room's taken offers kept add up
+/// to.
 pub const OFFER_ROOM_BYTES: u64 = 1024 * 1024 * 1024;
 /// Open offers one guest identity may hold in a room.
 pub const OFFERS_PER_GUEST: usize = 4;
@@ -63,7 +65,8 @@ pub const PUSH_WAIT: Duration = Duration::from_secs(30);
 pub const PUSH_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// A PUSH stream with no byte arriving for this long is reset.
 pub const PUSH_IDLE: Duration = Duration::from_secs(30);
-/// The whole pack, received and checked, wall clock.
+/// The whole pack, received and checked, wall clock, while the host's size
+/// warning is at its default.
 pub const PUSH_WALL_CLOCK: Duration = Duration::from_secs(10 * 60);
 
 // ---------------------------------------------------------------- reset codes
@@ -79,8 +82,7 @@ pub const PUSH_NOT_ASKED: u32 = 23;
 /// A second PUSH stream, another push already running in the room, or the
 /// host's queue of new PUSH streams is full.
 pub const PUSH_BUSY: u32 = 24;
-/// The head was too big, did not decode, named another offer, or claimed
-/// more objects than the cap.
+/// The head was too big, did not decode, or named another offer.
 pub const PUSH_BAD_REQUEST: u32 = 25;
 /// The head was late, the stream sat idle, or the wall clock ran out.
 pub const PUSH_TIMEOUT: u32 = 26;
@@ -101,16 +103,6 @@ pub struct PushHead {
     pub objects: u32,
 }
 
-impl PushHead {
-    /// The bounds: at most [`OFFER_PACK_OBJECTS`] objects.
-    pub fn check(&self) -> Result<(), OutOfBounds> {
-        if self.objects > OFFER_PACK_OBJECTS {
-            return Err(OutOfBounds("objects"));
-        }
-        Ok(())
-    }
-}
-
 /// Why the host refused an offer. A fixed set: the guest learns nothing
 /// else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,8 +115,8 @@ pub enum OfferRefusal {
     /// Over the per-identity offer rate. Not sent: an offer over the rate
     /// is dropped silently. Kept for the wire's sake.
     Rate,
-    /// Out of bounds: a commit count outside 1 to [`OFFER_COMMITS_MAX`], or
-    /// an offer number not above this guest's last one.
+    /// Out of bounds: no commits, or an offer number not above this guest's
+    /// last one.
     Bad,
 }
 
@@ -180,14 +172,16 @@ pub struct OfferEntry {
     pub tip: Oid,
     pub base: Oid,
     pub commits: u32,
+    /// Objects the guest says its pack has; 0: unknown.
+    pub objects: u32,
     pub phase: OfferPhase,
     /// Failed take attempts.
     pub fails: u8,
 }
 
-/// An offer's commit count: 1 to [`OFFER_COMMITS_MAX`].
+/// An offer's commit count: at least 1.
 pub fn check_offer(commits: u32) -> Result<(), OutOfBounds> {
-    if commits == 0 || commits > OFFER_COMMITS_MAX {
+    if commits == 0 {
         return Err(OutOfBounds("commits"));
     }
     Ok(())
@@ -210,18 +204,10 @@ mod tests {
     }
 
     #[test]
-    fn push_head_bounds() {
-        assert_eq!(PushHead { n: 1, objects: 0 }.check(), Ok(()));
-        assert_eq!(PushHead { n: 1, objects: OFFER_PACK_OBJECTS }.check(), Ok(()));
-        assert_eq!(PushHead { n: 1, objects: OFFER_PACK_OBJECTS + 1 }.check(), Err(OutOfBounds("objects")));
-    }
-
-    #[test]
     fn offer_bounds() {
         assert_eq!(check_offer(0), Err(OutOfBounds("commits")));
         assert_eq!(check_offer(1), Ok(()));
-        assert_eq!(check_offer(OFFER_COMMITS_MAX), Ok(()));
-        assert_eq!(check_offer(OFFER_COMMITS_MAX + 1), Err(OutOfBounds("commits")));
+        assert_eq!(check_offer(u32::MAX), Ok(()), "what is many is the host's to say, at the take");
     }
 
     #[test]
@@ -260,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_hold_together() {
+    fn defaults_and_bounds_hold_together() {
         assert_eq!((OFFER_COMMITS_MAX, OFFER_PACK_OBJECTS), (1000, 200_000));
         assert_eq!((OFFER_PACK_BYTES, OFFER_ROOM_BYTES), (256 << 20, 1 << 30));
         assert_eq!((OFFERS_PER_GUEST, OFFERS_PER_ROOM, OFFERS_TAKEN_MAX, OFFER_TAKES_MAX), (4, 16, 32, 3));

@@ -44,6 +44,7 @@ import { CONSENT_TTL_MS, count, roomKey } from './code'
 import { call, errorCode, readState } from './daemon'
 import { ARMED_MS, PRESS_AGAIN_MS, S, getRoom, setRoom, showPane } from './shared'
 import type { $T } from './shared'
+import { bytesText } from './sizes'
 import type { CorohPortActivity, CorohPortView, CorohPortsView, CorohRoomView } from '../types'
 
 /** The lowest port that can be shared (the daemon's PORT_MIN). */
@@ -149,19 +150,6 @@ export function alreadyShared(port: number, address: CorohPortView['address'] | 
 
 export function portStopped(port: number): string {
   return `port ${port} is not shared now: guests can no longer reach it, and its open connections were cut`
-}
-
-/** A byte count as the pane draws it. */
-export function bytesText(n: number): string {
-  if (n < 1024) return `${n} B`
-  const units = ['KiB', 'MiB', 'GiB', 'TiB']
-  let v = n / 1024
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(1)} ${units[i]}`
 }
 
 /** A port's line in the Ports section: host-owned values only. */

@@ -48,8 +48,8 @@ impl Repo {
     ///
     /// `haves` come from the peer: only the first [`limits::HAVES`] are
     /// looked at, and of those only ids that name a commit here are used.
-    /// Unknown ids, blobs, trees and tags are ignored. Refused with
-    /// [`Error::TooBig`] past [`limits::PACK_OBJECTS`] objects.
+    /// Unknown ids, blobs, trees and tags are ignored. A pack of any count
+    /// is built: whether to take it is the receiver's.
     pub fn build_pack(
         &self,
         wants: &[ObjectId],
@@ -83,13 +83,11 @@ impl Repo {
                 return Err(Error::Interrupted);
             }
             commits.push(info.map_err(Error::git)?.id);
-            if commits.len() > limits::PACK_OBJECTS as usize {
-                return Err(Error::TooBig);
-            }
         }
 
-        // At most PACK_OBJECTS (checked in the loop above).
-        let commit_count = commits.len() as u32;
+        // A pack's header counts its objects in 32 bits.
+        let count = |n: usize| u32::try_from(n).map_err(|_| Error::Io(std::io::Error::other("more objects than a pack can hold")));
+        let commit_count = count(commits.len())?;
         let mut store = gix::odb::at(self.common_dir().join("objects"), gix::hash::Kind::Sha1)?;
         store.prevent_pack_unload();
         let db = store.into_arc()?;
@@ -106,10 +104,7 @@ impl Repo {
             },
         )
         .map_err(|e| interrupted_or(e, interrupt))?;
-        let objects = u32::try_from(counts.len()).map_err(|_| Error::TooBig)?;
-        if objects > limits::PACK_OBJECTS {
-            return Err(Error::TooBig);
-        }
+        let objects = count(counts.len())?;
         Ok(PackBuild {
             counts,
             db,

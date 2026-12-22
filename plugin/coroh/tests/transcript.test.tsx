@@ -46,7 +46,7 @@ function world(on: On, v: CorohRoomView | null = room('host'), place: () => Plac
   freshRows()
   let now = 1_000
   type Kept = { value: unknown; version: number }
-  const kv = new Map<string, Kept>([['coroh.room', { value: { shape: 'room-12', value: v }, version: 1 }]])
+  const kv = new Map<string, Kept>([['coroh.room', { value: { shape: 'room-13', value: v }, version: 1 }]])
   const get_ = (e: { plugin: string; key: string }) => {
     const x = kv.get(`${e.plugin}.${e.key}`)
     return { value: x?.value, version: x?.version ?? 0 }
@@ -99,7 +99,7 @@ function world(on: On, v: CorohRoomView | null = room('host'), place: () => Plac
     chat: (): CorohChatLine[] => get('chat') ?? [],
     placed: (): CorohPlaced => get('placed') ?? { next: 1, rows: {} },
     toolrows: (): CorohToolRow[] => get('toolrows') ?? [],
-    setRoom: (x: CorohRoomView | null) => kv.set('coroh.room', { value: { shape: 'room-12', value: x }, version: (kv.get('coroh.room')?.version ?? 0) + 1 }),
+    setRoom: (x: CorohRoomView | null) => kv.set('coroh.room', { value: { shape: 'room-13', value: x }, version: (kv.get('coroh.room')?.version ?? 0) + 1 }),
   }
 }
 

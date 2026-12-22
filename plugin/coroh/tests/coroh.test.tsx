@@ -468,13 +468,13 @@ const NOT_PERSON = [
 ] as const
 
 for (const origin of NOT_PERSON) {
-  test(`origin ${origin.kind}: trust, install, share, join and unlock do nothing`, async ($, on) => {
+  test(`origin ${origin.kind}: trust, install, share, join, unlock and a raised size warning do nothing`, async ($, on) => {
     const w = world(on, { env: { COROH_BIN: '/home/me/bin/coroh' }, partDigest: DIGEST })
     await $.session.start(START)
     // The person typed share: the override is named, waiting for /coroh trust.
     expect(await w.run($, 'share')).toContain('/coroh trust')
     const before = w.runs.length
-    for (const args of ['trust', 'install', 'share', 'join TICKET-XYZ', 'unlock']) {
+    for (const args of ['trust', 'install', 'share', 'join TICKET-XYZ', 'unlock', 'limit off', 'limit 4g', 'limit rubbish']) {
       const out = await $.command.run({ command: 'coroh', args, ...CMD, origin: origin as any })
       expect(out.isTextDisplayOnly).toBe(true)
       expect(out.context).toBe(undefined)
@@ -1325,7 +1325,7 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-12',
+  shape: 'room-13',
   value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
 })
 

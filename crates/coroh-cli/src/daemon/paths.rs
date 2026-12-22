@@ -8,7 +8,8 @@
 //! - `<sid>.sock`: the HTTP socket (0600),
 //! - `<sid>.json`: pid, version, socket, token, start time (0600),
 //! - `<sid>.log`: the daemon's stderr,
-//! - `<sid>.lock`: flocked by the daemon for its whole life.
+//! - `<sid>.lock`: flocked by the daemon for its whole life,
+//! - `<sid>.spill/`: answers too long to show whole ([`super::spill`]).
 
 use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -28,6 +29,7 @@ pub(crate) struct Paths {
     pub json: PathBuf,
     pub log: PathBuf,
     pub lock: PathBuf,
+    pub spill: PathBuf,
 }
 
 impl Paths {
@@ -51,6 +53,7 @@ impl Paths {
             json: dir.join(format!("{sid}.json")),
             log: dir.join(format!("{sid}.log")),
             lock: dir.join(format!("{sid}.lock")),
+            spill: dir.join(format!("{sid}.spill")),
         })
     }
 }
@@ -85,7 +88,7 @@ pub(crate) fn runtime_dir() -> Result<PathBuf> {
 }
 
 /// A real directory, ours, mode exactly 0700 (`lstat`, so a symlink fails).
-fn check_dir(dir: &Path) -> Result<()> {
+pub(super) fn check_dir(dir: &Path) -> Result<()> {
     let md =
         std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
     let what = "coroh's runtime directory";
@@ -159,6 +162,14 @@ const LOCK_TRIES: u32 = 20;
 pub(crate) fn lock_held(paths: &Paths) -> Result<bool> {
     let f = open_lock(paths)?;
     Ok(f.try_lock().is_err())
+}
+
+/// The lock file `lock`, locked, if it is there and no daemon holds it. Not
+/// made when missing: that says nothing about a daemon.
+pub(super) fn free_lock(lock: &Path) -> Option<File> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(lock).ok()?;
+    f.try_lock().ok()?;
+    Some(f)
 }
 
 fn open_lock(paths: &Paths) -> Result<File> {

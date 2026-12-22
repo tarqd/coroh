@@ -123,11 +123,11 @@ fn fold(c: char) -> char {
 /// tag — `<coroh…`, `</coroh…`, with any spaces or slash look-alikes between
 /// and any case or full-width letters — as `&lt;`. Nothing else changes.
 pub fn escape_tags(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
         if is_lt_like(c) {
-            let rest = chars[i + 1..].iter().copied().skip_while(|&d| d.is_whitespace() || is_slash_like(d));
+            let rest = chars.clone().skip_while(|&d| d.is_whitespace() || is_slash_like(d));
             if rest.take(5).map(fold).eq("coroh".chars()) {
                 out.push_str("&lt;");
                 continue;

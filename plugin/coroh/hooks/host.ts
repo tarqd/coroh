@@ -204,7 +204,7 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   // No code, port or offer section outlives the room.
   await setRoom($, v => {
     if (!v) return v
-    const n = v.code || v.guestCode ? codeOff(v) : v
+    const n = v.code || v.guestCode || v.limit ? codeOff(v) : v
     const p = n.ports || n.portAsk || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
     return p.offers || p.guestOffer ? offersOff(p) : p
   }).catch(() => undefined)

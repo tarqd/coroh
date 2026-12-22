@@ -21,12 +21,12 @@ import { call, errorCode, readState } from './daemon'
 import { announce, commitsText, hostPerson } from './events'
 import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
+import { countText, counted } from './sizes'
 import { recordTool } from './toolrows'
 import type { CorohGuestOfferView, CorohMineView, CorohRoomView } from '../types'
 
 /** The guest's offer tools as registered, and as the model calls them. */
-export const GUEST_OFFER_TOOL_NAMES = ['code_offer', 'code_offer_status'] as const
-export const GUEST_OFFER_TOOL_IDS = GUEST_OFFER_TOOL_NAMES.map(n => `mcp__coroh__${n}`)
+const GUEST_OFFER_TOOL_NAMES = ['code_offer', 'code_offer_status'] as const
 type GuestOfferName = (typeof GUEST_OFFER_TOOL_NAMES)[number]
 
 // ---- Fixed texts ---------------------------------------------------------------------
@@ -43,9 +43,7 @@ export const OFFER_SENTENCES: Readonly<Record<string, string>> = {
     "An offer works only from the host's repository, or from a clone of it",
   bad_commit: 'that is not a commit in this repository; give the full 40-character id, or leave it out for the current HEAD',
   nothing_new: 'the host already has that commit; nothing was offered',
-  too_many: 'that would send more than 1000 commits the host does not have; nothing was offered',
   unrelated: "that commit does not build on the host's history; nothing was offered",
-  too_big: "that offer is over coroh's bounds for one offer; nothing was offered",
   offers_full: 'four of your offers are still open; withdraw one first',
   not_on_branch:
     'that commit is not on a branch here (a stash, or a commit no branch holds); only committed work on a branch is offered, so commit it first',
@@ -94,6 +92,14 @@ export const GUEST_OFFER_ROW =
 export const OFFER_DESCRIPTION =
   "Offer a commit of this session's repository to the host of the shared session, with the commits under it that the host does not have. " +
   'Use it only when your user asks. The host decides whether to copy it. Only committed work is offered; commit first.'
+/** Where the host's size warning for taking work is by default (coroh_proto::offer). */
+const HOST_COMMITS = 1000
+const HOST_OBJECTS = 200_000
+export const OVER_HOSTS =
+  `this is over the default size warning for taking work (${countText(HOST_COMMITS)} commits, ${countText(HOST_OBJECTS)} objects): ` +
+  "the host's person may have to allow it before it can be taken"
+/** After a list that was cut: how many it leaves out. */
+export const olderLine = (n: number) => `${countText(n)} older not listed`
 export const STATUS_DESCRIPTION =
   'How the commits this session offered to the host of the shared session stand: each offer\'s number, commit, size and state. Use it only when your user asks.'
 
@@ -135,14 +141,15 @@ function mineOf(v: any): CorohMineView | undefined {
 export function guestOfferFromState(o: any, kept?: CorohGuestOfferView): CorohGuestOfferView | undefined {
   if (!o || typeof o !== 'object' || Array.isArray(o)) return undefined
   const seen = new Set<number>()
-  const list = (Array.isArray(o.list) ? (o.list as unknown[]) : [])
+  const all = (Array.isArray(o.list) ? (o.list as unknown[]) : [])
     .map(mineOf)
     .filter((x): x is CorohMineView => !!x && !seen.has(x.n) && (seen.add(x.n), true))
     .sort((a, b) => a.n - b.n)
-    .slice(-64)
+  const list = all.slice(-64)
   return {
     hostOpen: o.host_open === true,
     list,
+    ...(all.length > list.length ? { older: all.length - list.length } : {}),
     ...(kept?.noBase ? { noBase: true } : {}),
   }
 }
@@ -365,6 +372,7 @@ async function makeOffer($: $T, commit: string | undefined, callId: unknown): Pr
   const tip = hex40(o?.tip)
   const base = hex40(o?.base)
   const commits = count(o?.commits)
+  const objects = count(o?.objects) ?? 0
   const settings = count(o?.settings) ?? 0
   if (n === undefined || !tip || !base || commits === undefined) return { deny: OFFER_OTHER }
   const v = await getRoom($).catch(() => null)
@@ -378,18 +386,23 @@ async function makeOffer($: $T, commit: string | undefined, callId: unknown): Pr
     return { answer: `that commit is already offered as offer ${n} (${m ? stateWords(m) : OFFER_STATES.listed})` }
   }
   const more = settings > 0 ? ` ${settings} of the changed paths are project settings or .env files; they go with the commits.` : ''
+  const size = `${commitsText(commits)}${objects ? `, ${counted(objects, 'object')}` : ''}`
+  const over = commits > HOST_COMMITS || objects > HOST_OBJECTS ? ` ${OVER_HOSTS}` : ''
   return {
     answer:
-      `offered commit ${tip.slice(0, 7)} to the host as offer ${n}: ${commitsText(commits)} on top of the host's ${base.slice(0, 7)}. ` +
-      `The host decides whether to take it; nothing was sent yet.${more}`,
+      `offered commit ${tip.slice(0, 7)} to the host as offer ${n}: ${size} on top of the host's ${base.slice(0, 7)}. ` +
+      `The host decides whether to take it; nothing was sent yet.${more}${over}`,
   }
 }
 
 /** The status lines, from the view after a fresh read. */
 async function statusAnswer($: $T): Promise<string> {
   await refreshGuestOffer($).catch(() => undefined)
-  const list = (await getRoom($).catch(() => null))?.guestOffer?.list ?? []
-  return list.length ? list.slice(-32).map(mineLine).join('\n') : NOTHING_OFFERED_MINE
+  const go = (await getRoom($).catch(() => null))?.guestOffer
+  const list = go?.list ?? []
+  const shown = list.slice(-32)
+  const older = (go?.older ?? 0) + list.length - shown.length
+  return shown.length ? [...shown.map(mineLine), ...(older ? [olderLine(older)] : [])].join('\n') : NOTHING_OFFERED_MINE
 }
 
 // ---- The tools -----------------------------------------------------------------------

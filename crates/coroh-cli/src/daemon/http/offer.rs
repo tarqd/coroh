@@ -10,14 +10,13 @@ use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use super::sync::{folder_ok, framed_flag};
-use super::{Reply, Resp, bad_request, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs};
+use super::{Reply, Resp, bad_request, error, failure, guest_ctl, host_ctl, json_resp, ok_json, query_pairs};
 use crate::daemon::Daemon;
 use crate::daemon::offer_guest::{self, OfferFail};
 use crate::daemon::offer_host::{self, TAKE_WAIT_MAX_S, TakeFailure};
 
 fn take_failure(f: TakeFailure) -> Resp {
-    let status = StatusCode::from_u16(f.status()).unwrap_or(StatusCode::CONFLICT);
-    error(status, f.code(), f.message())
+    failure(f.status(), f.json())
 }
 
 fn offer_failure(f: OfferFail) -> Resp {
@@ -117,8 +116,8 @@ pub(super) async fn offers_take_job(d: &Daemon, query: &str) -> Reply {
     let mut v = json!({ "take": job.json() });
     if framed {
         let members = ctl.mirror.lock().unwrap().members.clone();
-        if let Some(f) = job.frame(&members) {
-            v["framed"] = json!(f);
+        if let Some(a) = job.frame(&members) {
+            v["framed"] = json!(d.spill.text(a).await);
         }
     }
     Ok(ok_json(v))

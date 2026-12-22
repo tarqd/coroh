@@ -37,10 +37,12 @@ const TOOL = 'mcp__coroh__code_clone'
 const ENDED = 'the shared session has ended'
 const NO_DATA = 'coroh could not find its data folder. Nothing was made.'
 const FAILED = 'the copy could not be made just now; try again'
-const STILL = 'still copying; call mcp__coroh__code_clone again with the same folder to see how it stands'
+const STILL = 'still copying: 1.2 KiB received so far, 42 objects in all; call mcp__coroh__code_clone again with the same folder to see how it stands'
+const STILL_UNCOUNTED = 'still copying; call mcp__coroh__code_clone again with the same folder to see how it stands'
 const done = (p: string, files: string) =>
   `copied the host's repository to ${p}: ${files} at ${TIP.slice(0, 7)}, on branch coroh/${ROOM8}. ` +
-  "Make worktrees of it with git as you need; mcp__coroh__code_fetch brings the host's later commits."
+  "Make worktrees of it with git as you need; mcp__coroh__code_fetch brings the host's later commits." +
+  ` (612.4 MiB fetched, ${files}, 3.1 GiB on disk)`
 const exists = (p: string) =>
   `a copy of this session's repository is already at ${p} (${TIP.slice(0, 7)}); mcp__coroh__code_fetch brings the host's later commits.`
 
@@ -61,11 +63,10 @@ const SENTENCES: [string, string][] = [
   ['not_empty', 'that folder exists and is not empty; choose a new or empty folder. Nothing was made.'],
   ['clone_place', "coroh's data folder is inside a git repository or is not a plain folder. Nothing was made."],
   ['clone_busy', 'another coroh is making a copy for this room. Nothing was made.'],
-  ['room_limit', "this room's fetches have already kept as much on disk as coroh allows for one room. Nothing was made."],
+  ['over_limit', 'it is over your size warning. Allow bigger under Room in the coroh pane, then try again. Nothing was kept.'],
+  ['too_many_objects', 'it has more objects than the 8,000,000 coroh takes in at once, which /coroh limit cannot change. Nothing was kept.'],
   ['busy', 'the host is busy; try again shortly. Nothing was made.'],
   ['unavailable', "the host's repository can't share its commits right now. Nothing was made."],
-  ['too_big', "the host's history is over coroh's pack bounds (512 MiB). Nothing was made."],
-  ['tree_too_big', "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders). Nothing was made."],
   ['collision', "the host's code has file names this file system cannot tell apart. Nothing was made."],
   ['revoked', 'the host stopped allowing full clones while the copy was being made. Nothing was made.'],
   ['timeout', 'the link to the host was too slow, or the copy took too long. Nothing was made.'],
@@ -111,7 +112,7 @@ function job(state: 'running' | 'done' | 'failed', extra: Record<string, unknown
     phase: state === 'running' ? 'receiving' : 'finished',
     received: 1234,
     path: FOLDER,
-    ...(state === 'done' ? { tip: TIP, objects: 42, files: 9 } : {}),
+    ...(state === 'done' ? { tip: TIP, objects: 42, files: 9, bytes: 642_147_942, disk_bytes: 3_328_599_655 } : {}),
     ...extra,
   }
 }
@@ -386,10 +387,12 @@ test('a copy there already is named with its commit, and nothing is waited for',
 test('a copy still being made after ten minutes answers so, not as an error', { timeoutMs: 60_000 }, async ($, on) => {
   const w = world($, on)
   await joined($, w)
-  w.wait = () => ({ status: 200, body: { clone: job('running') } })
-  const p = call($)
-  await w.clock.advance(601_000)
-  expect((await p).result).toBe(STILL)
+  for (const [objects, answer] of [[42, STILL], [null, STILL_UNCOUNTED]] as const) {
+    w.wait = () => ({ status: 200, body: { clone: job('running', { objects }) } })
+    const p = call($)
+    await w.clock.advance(601_000)
+    expect((await p).result).toBe(answer)
+  }
 })
 
 test('each daemon code answers its own sentence as the call\'s error, at the post and from the job; the daemon\'s message never shows', { timeoutMs: 60_000 }, async ($, on) => {
@@ -449,7 +452,7 @@ test('not joined, before or after the room: the ended sentence, and nothing is p
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const KEPT_ROOM = {
-  shape: 'room-12',
+  shape: 'room-13',
   value: {
     role: 'guest',
     state: 'joined',

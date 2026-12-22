@@ -10,6 +10,24 @@ beside your own next prompt; nothing they do starts a turn. People you let in
 who are in the same repository can also read your code (its commits and your uncommitted changes, only through
 your daemon, which decides what is served) and offer you commits of their own.
 
+## Try it
+
+From the root of the repository:
+
+1. Build the daemon: `cargo build --release -p coroh-cli`
+2. Point the mod at it: `export COROH_BIN=$PWD/target/release/coroh` (or set the plugin's `bin_path` option).
+3. Make your identity, if you have none: `target/release/coroh id new <name>`
+4. Start Claude Code with the mod: `claude --plugin-dir plugin/coroh`
+5. In the session: `/coroh share`. The first time, it names the binary and runs nothing.
+6. Trust it: `/coroh trust`
+7. `/coroh share` again, and send the invite it copied (a `/coroh join <ticket>` line) to the other person.
+8. The other session runs that line; its pane shows a 4-character code. Read it to the host, who types it under `Enter code`.
+
+To try both sides on one machine, make a second identity
+(`target/release/coroh id new second`), start the second session with steps 2
+and 4 and join with `/coroh join <ticket> --as second` (if that answers that the
+binary is not trusted, `/coroh trust` and join again).
+
 **Trust.** Letting someone in is the decision that matters. Whom you admit
 can read this conversation from the share on and, in the same repository,
 your code and your uncommitted changes, and can offer you commits; none of
@@ -34,14 +52,17 @@ Linux only.
 | `/coroh forward <port>` | Host: share one of your local TCP ports (a dev server) with the people you let in. Asks first. |
 | `/coroh forward off [<port>]` | Host: stop sharing one port, or all of them. |
 | `/coroh forward` | Host: list the shared ports. |
+| `/coroh limit <size>`, `/coroh limit off` | Let bigger transfers in for this room (`4g`, `800m`), or any size. See [Sizes and warnings](#sizes-and-warnings). |
+| `/coroh limit`, `/coroh limit default` | Say where your size warnings stand, or put them back. |
 | `/coroh stop` | Ends this session's room, or leaves one. Asks first when that disconnects guests, or when the host has not taken work you sent. |
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
-`share`, `join`, `trust`, `install`, `unlock` and `forward <port>` run only
-when you type them (or from your Remote Control), never from another plugin,
-a channel or a schedule. `lock`, `kick`, `stop`, `forward off` and the bare
-`forward` list only narrow, end or read, so they run from anywhere.
+`share`, `join`, `trust`, `install`, `unlock`, `forward <port>`, `limit <size>`
+and `limit off` run only when you type them (or from your Remote Control),
+never from another plugin, a channel or a schedule. `lock`, `kick`, `stop`,
+`forward off`, `limit default` and the bare `forward` and `limit` only narrow,
+end or read, so they run from anywhere.
 
 Everything about code is a button in the pane's Room view or something you
 ask your Claude for: there is no command for sharing code, cloning, or
@@ -331,7 +352,8 @@ others wrote or did reaches it in two ways:
   says whose it is.
 - **Beside your next prompt**, when something it watches happened or someone's
   Claude addressed a note to it: a short `<coroh-updates>` block (12 items at
-  most) goes in with what you typed. Nothing ever starts a turn: until you
+  most, and the name of a file with all of them when there are more) goes in
+  with what you typed. Nothing ever starts a turn: until you
   type, it waits. You do not see the block, but the notes and watches it comes
   from are in the pane. To stop what a watch brings, press `Remove` beside it;
   a note addressed to your Claude needs no watch, and neither does the news
@@ -356,10 +378,9 @@ Ask your Claude to keep an eye on something, or let it decide:
 
 Everyone in the room sees what each Claude watches, under Watching in the Room
 view. A Claude can hold 16 watches. What they bring waits for your next
-prompt, as above, and is kept short: 32 items wait at most, and when there are
-more, whoever caused the most loses the oldest of theirs. One person's topics
-are one item, at most every five minutes, and someone who reaches the limit for
-one room (400 items) is not heard of again there; the others are.
+prompt, as above: 1,024 items wait at most, and when there are more, whoever
+caused the most loses the oldest of theirs, and your Claude is told how many.
+One person's topics are one item, at most every five minutes.
 
 **Two Claudes in one file.** Nobody has to ask for this one. When a Claude
 starts editing a file that someone else in the room has changed too (their
@@ -423,9 +444,10 @@ either way:
   (at most 2000 are listed) and read those changes, including **new files
   that are not tracked yet: they are sent unless an ignore rule
   (`.gitignore` and the like) excludes them.** A new file over 8 MiB
-  is left out of the snapshot (64 MiB of new files in all), a diff compares
+  is left out of the snapshot (64 MiB of new files in all; `/coroh limit`
+  raises both), a diff compares
   files up to 8 MiB a side and reads at most 64 MiB in all, and one answer
-  carries at most 256 KiB of diff text. Ignored files never appear. Some repositories
+  carries at most 16 MiB of diff text. Ignored files never appear. Some repositories
   refuse this level (line-ending or filter settings such as
   `core.autocrlf` or a `filter=lfs` attribute, a sparse index, unmerged
   files); the pane says why, the commits are still shared, and the changes
@@ -556,13 +578,44 @@ by a stopped Claude Code or daemon (a `.making-` folder under
 `plugins/data/<plugin>/clone/` in Claude Code's configuration folder) is
 removed when a later clone starts.
 
+### Sizes and warnings
+
+Your Claude is told how big everything it brings in was, and what is unusually
+big stops first and asks you: nothing of it is kept, and Claude's answer (and
+the pane) says how big it was, where your warning stands and what you can do.
+Type `/coroh limit 4g` (any size) or `/coroh limit off`, or press `Allow
+bigger` in the Room view, then ask Claude again. It holds for this room only.
+Your Claude cannot do it for you. `/coroh limit default` or `Back to defaults`
+puts the warnings back:
+
+| What | Warns at |
+| --- | --- |
+| The host's code: one fetch or clone, and all of them in a room | 512 MiB (or 2,000,000 objects), 1 GiB |
+| A clone's files on disk | 2 GiB, 200,000 files, 200,000 folders |
+| An offer you take, and all of them in a room | 256 MiB (or 1000 commits, 200,000 objects), 1 GiB |
+| New files in your own uncommitted work, sent to guests | 8 MiB a file, 64 MiB in all; one over that is left out and listed |
+| Any transfer's time | 10 minutes |
+
+Only the side that receives decides (protocol v15), so both people need a coroh
+of the same version. With a raised size the counts and the ten minutes go too,
+whatever the size. It only ever raises: after `/coroh limit 100m` a fetch still
+warns at 512 MiB, and the answer names the defaults that stay.
+Whatever you set, a transfer stops when the disk runs short, one pack has at
+most 8,000,000 objects, and a file over 64 MiB is never in the copy of
+uncommitted work (commit it to share it). A reload of the mod loses the key
+this takes, so then the warnings can only go back to their defaults until you
+share or join again.
+
+An answer too long to show your Claude (a large diff, many changed files, a
+long read of the session) is cut, and the whole of it is a private file in
+coroh's runtime folder, which the answer names and Claude can read. It is
+removed when the room ends.
+
 ### Limits
 
 - **Pack size.** coroh makes packs without searching for new deltas, so a pack
-  can be several times the size git would make for a long history. A pack
-  over 512 MiB is refused ("too big"), and the packs one room's fetches keep
-  add up to at most 1 GiB per room on the guest's disk; past that a fetch
-  answers that the room's limit is reached. A very large history may not fit.
+  can be several times the size git would make for a long history. One that
+  stops at your size warning part way is sent again from the start.
   An accepted pack stays on disk until the guest runs `git gc`, even once a
   later fetch leaves it unused.
 - **Slow links.** A guest that takes a pack slower than 16 KiB a second (after
@@ -582,8 +635,7 @@ removed when a later clone starts.
   committed text; the objects are not sent). A guest whose session has no folder in the host's history
   joins, chats and reads the host's changes, but cannot fetch commits: its
   Claude can clone instead (above). A clone holds one history (the host's HEAD; no other branch, no
-  depth), at most 200,000 files, 200,000 folders
-  and 2 GiB written out, and shares the room's 1 GiB with fetches.
+  depth).
 - **Your repository's own settings.** coroh reads your repository's
   configuration when you share and again when `.git/config` (or your user or
   system git config) changes. A change in a file that config pulls in with
@@ -628,9 +680,8 @@ works in is on: the repository's main checkout or one of its own linked
 worktrees (a session folder in neither must name the commit). **Only
 committed work is offered: commit first.** A stash, or a commit no branch
 holds, is refused. An offer is
-refused if the host's commits could not be fetched, or if it sends nothing new, more than 1000 commits, a commit with no
-parent (history that does not build on the host's), a pack over 200,000
-objects, or a commit the host already took. An offer the host never
+refused if the host's commits could not be fetched, or if it sends nothing new, a commit with no
+parent (history that does not build on the host's), or a commit the host already took. An offer the host never
 answers is withdrawn after a minute. An offer sends ids and a count, nothing else; your commits move
 only if the host takes it. **Commits go as they are:** `.env` files,
 `CLAUDE.md`, `.claude/` and anything else committed go with them, and
@@ -644,8 +695,8 @@ guest has at most four open offers.
 `<guest16>`: the first 16 hex digits of the guest's identity, `<n>` the
 room's offer number). The pack is held aside and checked first: what the
 guest offered (counted again here: exactly the commits the guest named,
-building on your history), at most 256 MiB and 200,000 objects, at most
-1 GiB a room, the full walk of every tree. Then the pack is kept and one
+building on your history), its size (see [Sizes and
+warnings](#sizes-and-warnings)), the full walk of every tree. Then the pack is kept and one
 ref is written; if the offer was withdrawn or dropped, or code sharing went off, while
 it was copied, that ref is deleted again. **Nothing else in
 your repository changes:** no branch, HEAD, index, file, config or hook,
@@ -693,7 +744,7 @@ push --mirror` would send them.
 - Turning code sharing off drops open offers but keeps taken refs.
 
 Not tried: the desktop app (see `docs/desktop-checklist.md`), Linux,
-a relay, and packs at the real size limits.
+a relay, and packs near the default size warnings.
 
 ## Sharing a port
 
@@ -841,7 +892,7 @@ This repository is a marketplace (`.claude-plugin/marketplace.json` at its
 root). At the prompt of a terminal session:
 
 ```
-/plugin install coroh --marketplace <owner>/<repo>
+/plugin install coroh --marketplace tarqd/coroh
 ```
 
 For development, run Claude Code with `--plugin-dir plugin/coroh`.

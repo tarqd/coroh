@@ -28,26 +28,35 @@ pub struct LeftOut {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftOutReason {
-    /// Larger than the per-file cap. A tracked file keeps its staged
-    /// version; a new file is not in the snapshot.
+    /// Larger than the bound on reading one file. In a snapshot a tracked
+    /// file keeps its staged version; a new file is not in it.
     TooLarge { size: u64 },
-    /// A new file that would take the new files past their shared cap.
-    TotalTooLarge,
+    /// Would take a diff past what it reads in all.
+    TotalTooLarge { size: u64 },
     /// Gone, or swapped for another kind of file (or a folder above it for
     /// a link), between the walk and the read.
     ChangedWhileReading,
     /// The read failed (permissions, say).
     Unreadable,
+    /// A new file over a snapshot's [`NewFiles::one`].
+    OverWarning { size: u64, threshold: u64 },
+    /// A new file that would take a snapshot past its [`NewFiles::total`].
+    OverWarningTotal { size: u64, threshold: u64 },
 }
 
-impl LeftOutReason {
-    /// A short fixed phrase for the frames.
-    pub fn text(self) -> &'static str {
-        match self {
-            LeftOutReason::TooLarge { .. } | LeftOutReason::TotalTooLarge => "left out: too large",
-            LeftOutReason::ChangedWhileReading => "changed while reading",
-            LeftOutReason::Unreadable => "left out: unreadable",
-        }
+/// How much a snapshot takes of new (untracked) files: the size warning of
+/// the person sharing. [`Default`] is [`limits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewFiles {
+    /// Largest one file; never above [`limits::TRACKED_FILE_BYTES`].
+    pub one: u64,
+    /// Largest total (`None`: any).
+    pub total: Option<u64>,
+}
+
+impl Default for NewFiles {
+    fn default() -> Self {
+        NewFiles { one: limits::NEW_FILE_BYTES, total: Some(limits::NEW_FILES_TOTAL_BYTES) }
     }
 }
 
@@ -68,32 +77,34 @@ pub struct Snapshot {
 
 impl Repo {
     /// Write the working tree (tracked changes and new files that are not
-    /// ignored, with the caps of [`limits`]) as blobs, trees and one commit
+    /// ignored, up to [`NewFiles`]' defaults) as blobs, trees and one commit
     /// whose only parent is HEAD. No ref is moved: see [`Repo::set_wip`].
     /// If the room's `wip` commit already has the same tree on the same
     /// HEAD, it is returned and nothing is written but blobs and trees.
     pub fn snapshot(&self, room: &RoomId) -> Result<Snapshot> {
         let walk = status::walk(self, None)?;
-        self.snapshot_from(room, walk, None)
+        self.snapshot_from(room, walk, NewFiles::default(), None)
     }
 
-    /// [`Repo::snapshot`], stopping with [`Error::Interrupted`] once
+    /// [`Repo::snapshot`] with new files up to `new_files`, stopping with [`Error::Interrupted`] once
     /// `interrupt` is set (looked at during the status walk and before each
     /// file is read). Stopped part way, it may leave blobs and trees in the
     /// object store, never a commit or a ref.
     pub fn snapshot_interruptible(
         &self,
         room: &RoomId,
+        new_files: NewFiles,
         interrupt: &Arc<AtomicBool>,
     ) -> Result<Snapshot> {
         let walk = status::walk(self, Some(interrupt))?;
-        self.snapshot_from(room, walk, Some(interrupt))
+        self.snapshot_from(room, walk, new_files, Some(interrupt))
     }
 
     pub(crate) fn snapshot_from(
         &self,
         room: &RoomId,
         mut walk: Walk,
+        new_files: NewFiles,
         interrupt: Option<&AtomicBool>,
     ) -> Result<Snapshot> {
         let stopped = || interrupt.is_some_and(|f| f.load(Ordering::Relaxed));
@@ -125,6 +136,7 @@ impl Repo {
             let removed = |f: &Found| !matches!(f, Found::Removed);
             (removed(fa), pa).cmp(&(removed(fb), pb))
         });
+        let one = new_files.one.min(limits::TRACKED_FILE_BYTES);
         let mut left_out = Vec::new();
         let mut new_total = 0u64;
         for (path, found, index_mode) in walk.found {
@@ -142,7 +154,7 @@ impl Repo {
             let cap = match (expect, new) {
                 (Expect::Link, _) => limits::LINK_TARGET_BYTES,
                 (Expect::File, false) => limits::TRACKED_FILE_BYTES,
-                (Expect::File, true) => limits::NEW_FILE_BYTES,
+                (Expect::File, true) => one,
             };
             let got = match read::read(self.work_tree(), path.as_bstr(), expect, cap) {
                 Ok(r) => r,
@@ -170,9 +182,14 @@ impl Repo {
                 }
                 Read::Link(target) => (target, EntryKind::Link),
                 Read::TooLarge { size } => {
+                    let warning = new && expect == Expect::File && size <= limits::TRACKED_FILE_BYTES;
                     left_out.push(LeftOut {
                         path,
-                        reason: LeftOutReason::TooLarge { size },
+                        reason: if warning {
+                            LeftOutReason::OverWarning { size, threshold: one }
+                        } else {
+                            LeftOutReason::TooLarge { size }
+                        },
                     });
                     continue;
                 }
@@ -186,10 +203,12 @@ impl Repo {
             };
             if new {
                 let size = bytes.len() as u64;
-                if new_total + size > limits::NEW_FILES_TOTAL_BYTES {
+                if let Some(threshold) = new_files.total
+                    && new_total + size > threshold
+                {
                     left_out.push(LeftOut {
                         path,
-                        reason: LeftOutReason::TotalTooLarge,
+                        reason: LeftOutReason::OverWarningTotal { size, threshold },
                     });
                     continue;
                 }
