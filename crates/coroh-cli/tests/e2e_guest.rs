@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
 use coroh_testkit::mock::{MockApi, Reply, Request};
-use coroh_testkit::{Screen, Term, emu, norm, uds};
+use coroh_testkit::{Screen, Term, dialog, emu, norm, uds};
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -71,7 +71,7 @@ const SHARE_ROW_HEAD: &str = "[coroh] This user is sharing this Claude Code sess
 const LEAVE_ROW: &str = "[coroh] The shared session ended. The coroh tools are gone.";
 /// The pane's fixed notice before the guest is let in, as far as one 71-column pane line holds it.
 const ONCE_IN_HEAD: &str = "Once you're in, everyone in the session sees your prompts";
-const HOST_CLOSED: &str = "The host closed the room.";
+const HOST_CLOSED: &str = "hana ended the session.";
 /// What a coroh tool answers once the room ended (hooks/session.ts).
 const ENDED: &str = "the shared session has ended";
 /// How the engine answers a call of a tool no longer on its list.
@@ -273,8 +273,7 @@ fn guest_watches_asks_its_claude_and_is_told_of_the_end() {
     snap("5-guest-answered", &gt.wait_text(&answered, T));
 
     // 6. The host stops; the guest's pane says so; the tools are taken off.
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
+    dialog::end_session(&mut ht, T);
     let s = gt.wait_text(HOST_CLOSED, T);
     snap("6-guest-ended", &s);
     wait_gone(&mut ht, h.pid);
@@ -566,8 +565,7 @@ fn notes_and_replies_cross_only_inside_frames() {
     }
     assert!(leaks.is_empty(), "reached a model request:\n{}\nrequests: {}", leaks.join("\n"), artifacts_dir().display());
 
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
+    dialog::end_session(&mut ht, T);
     wait_gone(&mut ht, h.pid);
     gt.wait_text(HOST_CLOSED, T);
     let _ = g.post("/v1/stop", json!({}));

@@ -61,7 +61,7 @@ pub use watch::{
 };
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 13;
+pub const PROTO_VERSION: u16 = 14;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -884,7 +884,7 @@ mod tests {
     /// `Activity` (7).
     #[test]
     fn v13_frames_are_pinned() {
-        assert_eq!(PROTO_VERSION, 13);
+        assert_eq!(PROTO_VERSION, 14);
         let g = |m: &GuestMsg| {
             let b = codec::encode(m).unwrap();
             assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
@@ -944,7 +944,7 @@ mod tests {
     /// Appended after `OfferList` (19), still v13.
     #[test]
     fn rows_ack_frame_is_pinned() {
-        assert_eq!(PROTO_VERSION, 13);
+        assert_eq!(PROTO_VERSION, 14);
         let m = HostMsg::RowsAck { taken: 64, duplicates: 300 };
         let b = codec::encode(&m).unwrap();
         assert_eq!(&b[4..], &[20, 64, 0xac, 0x02]);
@@ -956,7 +956,7 @@ mod tests {
     /// `GuestMsg` 8 and `Watches` `HostMsg` 21, still v13.
     #[test]
     fn watch_frames_and_addressed_notes_are_pinned() {
-        assert_eq!(PROTO_VERSION, 13);
+        assert_eq!(PROTO_VERSION, 14);
         let g = |m: &GuestMsg| {
             let b = codec::encode(m).unwrap();
             assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
@@ -1013,7 +1013,7 @@ mod tests {
     /// host, still v13.
     #[test]
     fn commits_and_overlap_frames_are_pinned() {
-        assert_eq!(PROTO_VERSION, 13);
+        assert_eq!(PROTO_VERSION, 14);
         let peer = EndpointId([7; 32]);
         let g = |m: GuestMsg| {
             let b = codec::encode(&m).unwrap();

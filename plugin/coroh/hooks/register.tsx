@@ -4,21 +4,24 @@ import { appendStored, armCapture, captureAppend, captureStatus, captureTurnEnd,
 import { runCloneTool } from './clone'
 import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
 import type { Bin } from './daemon'
+import { announce, freshRows } from './events'
 import { roomFromState, startFeed } from './feed'
 import type { Transport } from './feed'
 import { guestJoined, loadTail } from './guest'
 import { runCodeTool } from './guestcode'
 import { runGuestOfferTool } from './guestoffer'
-import { clearLink, kickByName, putInvite, stop } from './host'
+import { clearLink, closeEnded, endRoom, kickByName, putInvite } from './host'
 import { install } from './install'
 import { drawBand, drawJoin } from './join'
 import { runHostOfferTool, syncHostOfferTools } from './offers'
-import { forwardCommand } from './ports'
+import { drawDots, drawPlaced } from './placed'
+import { dropPort, forwardCommand } from './ports'
 import { READ_FAILED, allowTool, inRoom, runSessionTool, syncSessionTools } from './session'
 import {
   IDENTITY_NAME,
   PANE_OPEN,
   PANE_UI,
+  PERSON_ORIGINS,
   S,
   dropPending,
   getLink,
@@ -34,6 +37,7 @@ import {
   setRows,
 } from './shared'
 import type { $T, Conn } from './shared'
+import { drawToolRow } from './toolrows'
 import { drawPane } from './view'
 import { submitWithUpdates } from './watch'
 
@@ -45,10 +49,10 @@ import { submitWithUpdates } from './watch'
 //   /coroh join <ticket> [--as <identity>]  ask to join someone's room (the pane shows the code)
 //   /coroh lock | unlock    host: refuse or allow new requests
 //   /coroh kick <name>      host: remove the one guest of that name
-//   /coroh forward <port>   host: share a port on this machine's loopback (asks first, then a second run shares it)
+//   /coroh forward <port>   host: share a port on this machine's loopback (asks first)
 //   /coroh forward off [<port>]  host: stop sharing one port, or every port
 //   /coroh forward          host: list the ports shared
-//   /coroh stop             end this session's room, or leave one
+//   /coroh stop             end this session's room, or leave one (asks the person first when others would lose something)
 //   /coroh trust            trust the binary override the last share or join answer named
 //   /coroh install          download the pinned coroh binary (asks twice)
 //   /coroh say <text>       refused: chat goes through the pane
@@ -77,8 +81,8 @@ import { submitWithUpdates } from './watch'
 // repository gets nothing of it until the person ticks the pane's one box,
 // `allow full clones`, for the whole room.
 //
-// Shared ports (ports.ts): `/coroh forward <port>` shares one in two runs,
-// both the person's own, in one room, with the share's key; the pane's
+// Shared ports (ports.ts): `/coroh forward <port>` of the person's asks in a
+// dialog (ask.ts) and shares on their yes, with the share's key; the pane's
 // Ports section lists them, each with a one-press Stop (`port-stop:<port>`),
 // and `/coroh forward off [<port>]` stops them from any origin. Unrelated to
 // the pane's `→ Claude` button for a chat line (`fwd:<seq>`, host.ts).
@@ -214,16 +218,11 @@ function attachPrefix(as: string | undefined, st: any): string {
 }
 
 /**
- * Where a run may come from to trust a binary, approve a download, open or
- * join a room, or unlock one: the person's own Enter (`composer`) or their
- * Remote Control client (`bridge`). A channel message, a peer session, a
- * schedule, another plugin's `$.command.run`, the SDK or an unstamped line
- * gets FROM_PERSON_ONLY and changes nothing.
- */
-const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
-/**
- * The verbs that need PERSON_ORIGINS; the rest only read, narrow or end a
- * room. `forward` shares a port, save its forms bare (the list, which only
+ * The verbs that need PERSON_ORIGINS (they trust a binary, approve a
+ * download, open, join or unlock a room, or share a port): from a channel
+ * message, a peer session, a schedule, another plugin's `$.command.run`, the
+ * SDK or an unstamped line each gets FROM_PERSON_ONLY and changes nothing.
+ * The rest only read, narrow or end a room. `forward` shares a port, save its forms bare (the list, which only
  * reads) and `off` with at most one word after it (which only narrows).
  */
 const PERSON_VERBS: readonly string[] = ['share', 'join', 'trust', 'install', 'unlock', 'forward']
@@ -330,11 +329,12 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   S.mode = role
   dropPending()
   keepTicket(st)
-  const view = roomFromState(st, bin.path)
+  const view = { ...roomFromState(st, bin.path), since: await $.clock.now() }
   await setRoom($, () => view)
   await setChat($, () => [])
   await setRows($, () => [])
   await setPaneUi($, () => PANE_UI)
+  freshRows()
   const sid = await $.session.id()
   await setLink($, () => ({ socket: conn.socket, session: sid, cursor: 0, transport: 'stream' as const }))
   try {
@@ -467,7 +467,9 @@ async function share($: $T, as?: string): Promise<string> {
     throw err
   }
   await startCapture($).catch(() => undefined)
-  return (await putInvite($)) ? SHARING_COPIED : SHARING_NOT_COPIED
+  const copied = await putInvite($)
+  await announce($, { kind: 'shared', ...(copied ? { copied: true } : {}) }).catch(() => undefined)
+  return copied ? SHARING_COPIED : SHARING_NOT_COPIED
 }
 
 async function join($: $T, ticket: string, as?: string): Promise<string> {
@@ -515,7 +517,9 @@ async function join($: $T, ticket: string, as?: string): Promise<string> {
 }
 
 export const JOINING =
-  "Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies."
+  'Asking to join. Read the code in the coroh pane to the host. Once you are in, ' +
+  "everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, " +
+  'and each Claude is told when both change the same file.'
 
 export const LOCKED = 'the room is locked: no one new can ask to join'
 /** Locking stops new joins only (plan §2.4 rule 3). */
@@ -540,8 +544,8 @@ async function run($: $T, args: string, origin: string): Promise<string> {
   const tail = args.trim().slice(verb.length).trim()
   const narrowing = verb === 'forward' && (rest.length === 0 || (rest[0] === 'off' && rest.length <= 2))
   if (PERSON_VERBS.includes(verb) && !narrowing && !PERSON_ORIGINS.includes(origin)) return FROM_PERSON_ONLY
-  // The pending first step of `/coroh forward <port>` is for the very next run.
-  if (verb !== 'forward') S.pendingPort = undefined
+  // A question about a port is for the next thing the person does.
+  if (verb !== 'forward') await dropPort($)
   switch (verb) {
     case 'say':
       return SAY_OK ? NOT_SHARING : USE_PANE
@@ -564,9 +568,9 @@ async function run($: $T, args: string, origin: string): Promise<string> {
     case 'kick':
       return kickByName($, tail)
     case 'forward':
-      return forwardCommand($, rest)
+      return forwardCommand($, rest, { origin })
     case 'stop':
-      return stop($)
+      return endRoom($, { origin })
     case 'trust':
       return trust($)
     case 'install':
@@ -605,6 +609,8 @@ export const register: Register = (on, options) => {
         // Best effort: the lease closes it.
       }
       await clearLink($).catch(() => undefined)
+      // The next thread is in no room: no pane that looks live.
+      await closeEnded($).catch(() => undefined)
     }
     return next(e)
   })
@@ -734,4 +740,29 @@ export const register: Register = (on, options) => {
     if (S.mode === undefined) await init($)
     return (await drawBand($, e)) ?? next(e)
   })
+
+  // Outside the panes, for the person alone: the rows placed in the
+  // transcript and the dots beside the prompt (placed.tsx), and one line
+  // under the row of a coroh tool that has something to say (toolrows.tsx).
+  // Each reads $.state and nothing else, and none is in a model request.
+  on('ui.render', { component: 'Placed' }, async ($, e, next) => (await drawPlaced($, e)) ?? next(e)).catch(($, e, next) => next(e))
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    return (await drawDots($, e)) ?? next(e)
+  }).catch(($, e, next) => next(e))
+  on('ui.render', {
+      component: 'ToolUse',
+      props: {
+        tool: [
+          'mcp__coroh__session_search',
+          'mcp__coroh__session_read',
+          'mcp__coroh__code_changes',
+          'mcp__coroh__code_diff',
+          'mcp__coroh__code_fetch',
+          'mcp__coroh__code_clone',
+          'mcp__coroh__code_offer',
+          'mcp__coroh__offer_take',
+        ],
+      },
+    }, async ($, e, next) => (await drawToolRow($, e, () => next(e))) ?? next(e)).catch(($, e, next) => next(e))
 }

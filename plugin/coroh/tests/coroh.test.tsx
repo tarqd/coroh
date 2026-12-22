@@ -503,7 +503,7 @@ test('lock and stop still run from any origin (they only narrow or end a room)',
   await shared($, w)
   const peer = (args: string) => $.command.run({ command: 'coroh', args, ...CMD, origin: { kind: 'peer' } })
   expect((await peer('lock')).text).toContain('locked')
-  expect((await peer('stop')).text).toContain('stopped sharing')
+  expect((await peer('stop')).text).toBe('Session ended · 1 min')
 })
 
 // ---- Install ------------------------------------------------------------------
@@ -928,7 +928,7 @@ for (const args of ['join TICKET-J2 --as work', 'join --as work TICKET-J2', 'joi
     const text = await w.run($, args)
     const body = keyless(w.calls.find(c => c.path === '/v1/join')?.body)
     expect(body).toEqual({ ticket: 'TICKET-J2', as: 'work' })
-    expect(text).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.\nYou are joining as the coroh identity work.")
+    expect(text).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.\nYou are joining as the coroh identity work.")
     expect(text.includes('TICKET-J2')).toBe(false)
     expect(w.value('room')?.identity).toBe('work')
   })
@@ -957,7 +957,7 @@ for (const bad of ['a b', 'x'.repeat(40), 'work\nmore', '.dot', 5]) {
     await w.run($, 'stop')
     w.d.state = { role: null, state: 'idle', cursor: 0 }
     const joinText = await w.run($, 'join TICKET-XYZ')
-    expect(joinText).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
+    expect(joinText).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.")
     expect(w.value('room')?.identity).toBe(undefined)
   })
 }
@@ -1004,6 +1004,9 @@ const chat = (n: number, seq: number, text: string) => ({
   verified: true,
 })
 
+/** The chat as the daemon gave it, without the lines the mod makes itself. */
+const said = (w: ReturnType<typeof world>): any[] => w.value('chat').filter((l: any) => l.kind !== 'event')
+
 test('feed: first attach is after=0; events land in state; reopen re-attaches from the cursor', async ($, on) => {
   const w = world(on, TRUSTED)
   w.d.feed.push(feedLines({ t: 'open', cursor: 0 }, chat(1, 1, 'one'), chat(2, 2, 'two'), { t: 'reopen' }))
@@ -1011,7 +1014,7 @@ test('feed: first attach is after=0; events land in state; reopen re-attaches fr
   await shared($, w)
   await w.clock.settle()
   expect(paths(w, '/v1/feed').slice(0, 2)).toEqual(['/v1/feed?after=0', '/v1/feed?after=2'])
-  expect(w.value('chat').map((l: any) => l.text)).toEqual(['one', 'two', 'three'])
+  expect(said(w).map((l: any) => l.text)).toEqual(['one', 'two', 'three'])
   expect(w.value('link')?.cursor).toBe(3)
   const stream = w.calls.find(c => c.path === '/v1/feed?after=0')
   expect(stream?.timeoutMs).toBe(540_000)
@@ -1024,7 +1027,7 @@ test('feed: an event at or below the cursor, or a chat seq already held, is appl
   w.d.feed.push(feedLines({ t: 'open', cursor: 1 }, chat(1, 1, 'one'), chat(2, 1, 'one again'), chat(3, 2, 'two')))
   await shared($, w)
   await w.clock.settle()
-  expect(w.value('chat').map((l: any) => l.seq)).toEqual([1, 2])
+  expect(said(w).map((l: any) => l.seq)).toEqual([1, 2])
 })
 
 test('feed: a dropped stream backs off 0.5 s, doubling to 5 s (hello silent: no switch)', async ($, on) => {
@@ -1073,7 +1076,7 @@ test('feed: a stream refused at once three times while hello answers switches to
   // The third refusal, at 1.5 s: hello answers, so long-poll, at once.
   expect(streams(w).length).toBe(3)
   expect(paths(w, '/v1/feed?after=0&wait=25').length).toBe(1)
-  expect(w.value('chat').map((l: any) => l.text)).toEqual(['polled'])
+  expect(said(w).map((l: any) => l.text)).toEqual(['polled'])
   expect(w.value('link')?.transport).toBe('poll')
 })
 
@@ -1183,7 +1186,7 @@ test('feed: reset recovers in order: state, chat until last, rows, then re-attac
   await w.clock.settle()
   const after = w.calls.map(c => c.path).slice(w.calls.findIndex(c => c.path === '/v1/feed?after=0') + 1)
   expect(after.slice(0, 5)).toEqual(['/v1/state', '/v1/chat?after=1', '/v1/chat?after=2', '/v1/rows?after=0&view=pane', '/v1/feed?after=50'])
-  expect(w.value('chat').map((l: any) => l.seq)).toEqual([1, 2, 3])
+  expect(said(w).map((l: any) => l.seq)).toEqual([1, 2, 3])
 })
 
 test('feed: a guest reset also pages rows before re-attaching', async ($, on) => {
@@ -1216,7 +1219,7 @@ test('feed: no open within 4 s while hello answers switches to long-poll', async
   await w.clock.settle()
   expect(paths(w, '/v1/hello').length).toBeGreaterThan(0)
   expect(paths(w, '/v1/feed?after=0&wait=25').length).toBe(1)
-  expect(w.value('chat').map((l: any) => l.text)).toEqual(['polled'])
+  expect(said(w).map((l: any) => l.text)).toEqual(['polled'])
   expect(w.value('link')?.transport).toBe('poll')
 })
 
@@ -1241,7 +1244,7 @@ test('feed: three long-poll failures while hello answers switch to bridge watch'
   expect(w.spawns).toEqual([
     ['/opt/coroh', 'bridge', 'watch', '--socket', SOCK, '--token-file', '/run/coroh/sess-1.json', '--after', '0'],
   ])
-  expect(w.value('chat').map((l: any) => l.text)).toEqual(['from child'])
+  expect(said(w).map((l: any) => l.text)).toEqual(['from child'])
   expect(w.value('link')?.transport).toBe('child')
 })
 
@@ -1322,7 +1325,7 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-11',
+  shape: 'room-12',
   value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
 })
 

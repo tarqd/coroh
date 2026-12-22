@@ -57,10 +57,8 @@ export const UNCOMMITTED_ON = 'guests in this repository can read your uncommitt
 export const UNCOMMITTED_OFF = 'guests can no longer read your uncommitted changes'
 /** The uncommitted switch went on while commits are not shared. */
 export const UNCOMMITTED_LATER = 'commits are not shared, so nothing is shared now; turn commits on first'
-/** How long a first step stays good. */
+/** How long an unanswered question can still be answered in the pane (ports.ts). */
 export const CONSENT_TTL_MS = 5 * 60_000
-/** The least time from a first step to its second: sooner, it was not read. */
-export const CONSENT_GAP_MS = 1000
 /** Turning sharing on, or allowing full clones, without the share's key (this load did not make the share: a reload). */
 export const NO_KEY =
   "that can't be turned on in this room: coroh was reloaded since you shared, and the key that does it is kept only in the memory of the load that shared. " +
@@ -180,27 +178,20 @@ export function clonedText(who: string): string {
   return `${who}'s Claude cloned this`
 }
 
-/** An activity line as the pane draws it: `who` is the guest's name when the pane knows it. */
-export function activityText(a: CorohCodeActivity, who: string): string {
-  if (a.kind === 'read') return `${who} read your uncommitted changes`
+/** What a guest did, as the pane says it after their name. */
+export function activityText(a: CorohCodeActivity): string {
+  if (a.kind === 'read') return `read your uncommitted changes`
   const n = a.commits ?? 0
   const commits = n === 0 ? 'no new commits' : n === 1 ? '1 commit' : `${n} commits`
-  if (a.uncommitted) return n === 0 ? `${who} copied your uncommitted changes` : `${who} copied ${commits} and your uncommitted changes`
-  return `${who} copied ${commits}`
-}
-
-/** Where a first step stands at `now`: too soon for its second, good, or gone. */
-export function age(at: number, now: number): 'soon' | 'ok' | 'stale' {
-  const d = now - at
-  if (d < 0 || d > CONSENT_TTL_MS) return 'stale'
-  return d < CONSENT_GAP_MS ? 'soon' : 'ok'
+  if (a.uncommitted) return n === 0 ? `copied your uncommitted changes` : `copied ${commits} and your uncommitted changes`
+  return `copied ${commits}`
 }
 
 function hostConn() {
   return S.mode === 'host' ? S.conn : undefined
 }
 
-/** This room's key for a pending first step (ports.ts's `S.pendingPort`): its ticket, else the daemon it runs in. */
+/** This room's key for a pending question (ports.ts's `S.pendingPort`): its ticket, else the daemon it runs in. */
 export function roomKey(): string {
   return S.ticket ?? (S.conn ? `${S.conn.socket}#${S.conn.pid}` : '')
 }

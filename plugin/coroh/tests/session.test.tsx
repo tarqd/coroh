@@ -277,7 +277,7 @@ both('the same allow-list: no other door, origin, subagent or isMeta row', async
 const KEPT = (role: Role, extra: object = {}) => ({
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-11',
+    shape: 'room-12',
     value: {
       ...{ role, state: role === 'host' ? 'hosting' : 'joined', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
       tools: true,

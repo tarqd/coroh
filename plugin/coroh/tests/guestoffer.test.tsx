@@ -9,8 +9,10 @@ import {
   OFFER_SENTENCES,
   OFFER_TOOLS_HOLD_MS,
 } from '../hooks/guestoffer'
+import { eventText } from '../hooks/events'
+import { WORK_TAKEN } from '../hooks/feed'
 import { USAGE } from '../hooks/register'
-import { OFFERS_NEED } from '../hooks/view'
+import { OFFERS_NEED, SENT_TITLE } from '../hooks/view'
 
 // Offering work to the host, guest side (hooks/guestoffer.ts, the Offer
 // section in view.tsx), against a stand-in guest daemon: nothing turns it on,
@@ -88,6 +90,7 @@ function world(on: On, opts: Opts = {}) {
   const calls: Call[] = []
   const regs: any[] = []
   const answers: string[] = []
+  const places: any[] = []
   const kv = new Map<string, { value: unknown; version: number }>()
   for (const [k, v] of Object.entries(opts.kept ?? {})) kv.set(k, { value: v, version: 1 })
   const d: D = {
@@ -111,6 +114,10 @@ function world(on: On, opts: Opts = {}) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }))
+  on('ui.place', (_, e) => {
+    places.push(e)
+    return { value: { isPlaced: true, requestId: `r-${places.length}` } } as any
+  })
   on('tool.register', (_, e) => {
     regs.push(e)
     return { value: { tool: `mcp__coroh__${e.name}` } }
@@ -200,7 +207,16 @@ function world(on: On, opts: Opts = {}) {
     await clock.advance(10)
     await clock.settle()
   }
-  return { clock, d, calls, regs, answers, session, run, posts, room, appended, feed }
+  /** The rows placed in the transcript, as they are drawn; their ids alone were given to the engine. */
+  const placed = (): string[] => {
+    const { rows } = (kv.get('coroh.placed')?.value as any)?.value ?? { rows: {} }
+    expect(places.map(p => p.id)).toEqual(Object.keys(rows))
+    expect(JSON.stringify(places).includes(HOST)).toBe(false)
+    return Object.values(rows).map(r => eventText(r as any))
+  }
+  const timeline = (): any[] => (kv.get('coroh.chat')?.value as any)?.value ?? []
+  const toolrows = (): any[] => (kv.get('coroh.toolrows')?.value as any)?.value ?? []
+  return { clock, d, calls, regs, answers, placed, timeline, toolrows, session, run, posts, room, appended, feed }
 }
 
 type W = ReturnType<typeof world>
@@ -231,7 +247,7 @@ async function joined($: Engine, w: W) {
     { n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST },
     { n: 2, t: 'join', state: 'joined' },
   ])
-  expect(await w.run($, `join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
+  expect(await w.run($, `join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.")
   await w.clock.settle()
   await w.clock.advance(10)
   await w.clock.settle()
@@ -306,7 +322,7 @@ test('an offer with no base outside the host\'s repository never names code_fetc
 })
 
 const keptRoom = {
-  shape: 'room-11',
+  shape: 'room-12',
   value: {
     role: 'guest',
     state: 'joined',
@@ -534,27 +550,29 @@ test('code_offer_status with nothing offered, and each state in words', async ($
 // ---- The pane ----------------------------------------------------------------------------------
 
 for (const surface of SURFACES) {
-  test(`pane (${surface}): whether the host takes offers, and no switch`, async ($, on) => {
+  test(`Room (${surface}): no section with nothing sent and nothing in the way; the host not taking work says so`, async ($, on) => {
     const w = world(on)
     await joined($, w)
     let ui = await roomTab($, surface)
-    expect(await texts(ui)).toContain('The host is taking offers.')
+    expect(await texts(ui)).not.toContain(SENT_TITLE)
     expect((await keysOf(ui)).filter(k => k.startsWith('offer'))).toEqual([])
     await ui.unmount()
     w.d.offer.host_open = false
     await w.feed([{ n: 3, t: 'offer', ...w.d.offer }])
     ui = await roomTab($, surface)
-    expect(await texts(ui)).toContain('The host is not taking offers.')
+    const t = await texts(ui)
+    expect(t).toContain(SENT_TITLE)
+    expect(t).toContain(`${w.room().hostName} is not taking work right now.`)
     expect((await keysOf(ui)).filter(k => k.startsWith('offer'))).toEqual([])
     await ui.unmount()
   })
 
-  test(`pane (${surface}): with nothing to offer from, what an offer needs`, async ($, on) => {
+  test(`Room (${surface}): with nothing to offer from, what an offer needs`, async ($, on) => {
     const w = world(on, { code: { same_repo: 'other' } })
     await joined($, w)
     const drawn = async () => {
       const ui = await roomTab($, surface)
-      const t = (await texts(ui)).filter(x => /offers/i.test(x))
+      const t = (await texts(ui)).filter(x => /offers|taking work/i.test(x))
       await ui.unmount()
       return t
     }
@@ -562,28 +580,40 @@ for (const surface of SURFACES) {
     expect(OFFERS_NEED).toBe("Offers need the host's repository, or a clone of it.")
     w.d.offer.host_open = false
     await w.feed([{ n: 3, t: 'offer', ...w.d.offer }])
-    expect(await drawn()).toEqual(['The host is not taking offers.'])
+    expect(await drawn()).toEqual([`${w.room().hostName} is not taking work right now.`])
     w.d.offer.host_open = true
     await w.feed([{ n: 4, t: 'offer', ...w.d.offer }, { n: 5, t: 'same_repo', relation: 'same' }])
-    expect(await drawn()).toEqual(['The host is taking offers.'])
+    expect(await drawn()).toEqual([])
   })
 
-  test(`pane (${surface}): each of my offers, Withdraw on the open ones, the settings warning, keys with numbers only`, async ($, on) => {
+  test(`Room (${surface}): each thing I sent by its state, Withdraw on the open ones, the settings warning, keys with numbers only`, async ($, on) => {
     const w = world(on, {
       offer: {
-        list: [mine(4, { settings: 2 }), mine(3, { state: 'taken' }), mine(2, { state: 'refused', code: 'closed' }), mine(1, { state: 'withdrawn' })],
+        list: [
+          mine(4, { settings: 2 }),
+          mine(3, { state: 'taken', commits: 1 }),
+          mine(2, { state: 'refused', code: 'closed' }),
+          mine(1, { state: 'withdrawn' }),
+          mine(5, { state: 'pushing' }),
+          mine(6, { state: 'failed', code: 'timeout' }),
+        ],
       },
     })
     await joined($, w)
+    const host = w.room().hostName
     const ui = await roomTab($, surface)
     const t = await texts(ui)
-    expect(t).toContain('#4 def5678 · 3 commits on abc1234 · offered')
-    expect(t).toContain('    ! includes project settings or .env files (2 paths)')
-    expect(t).toContain('#3 def5678 · 3 commits on abc1234 · taken by the host')
-    expect(t).toContain('#2 def5678 · 3 commits on abc1234 · refused by the host (it is not taking offers)')
-    expect(t).toContain('#1 def5678 · 3 commits on abc1234 · withdrawn')
+    expect(t.filter(x => x.includes(' · ') && /commit/.test(x))).toEqual([
+      '3 commits · not taken: withdrawn',
+      '3 commits · not taken: refused by the host (it is not taking offers)',
+      `1 commit · ${host} took it`,
+      `3 commits · waiting for ${host}`,
+      `3 commits · ${host} is copying it`,
+      '3 commits · not taken: the host could not copy it',
+    ])
+    expect(t).toContain('! includes project settings or .env files (2 paths)')
     const keys = (await keysOf(ui)).filter(k => k.startsWith('offer'))
-    expect(keys).toEqual(['offer-withdraw:4'])
+    expect(keys).toEqual(['offer-withdraw:4', 'offer-withdraw:5', 'offer-withdraw:6', 'offer-withdraw-all'])
     await ui.press({ key: 'offer-withdraw:4' })
     expect(w.posts('/v1/offer/withdraw')).toEqual([{ n: 4 }])
     await ui.unmount()
@@ -603,3 +633,62 @@ for (const surface of SURFACES) {
     await ui.unmount()
   })
 }
+
+test('the host taking what I sent: the sound, a fixed toast, one timeline line; never for one already taken', async ($, on) => {
+  const w = world(on, { offer: { list: [mine(1), mine(2, { state: 'taken' })] } })
+  const played: string[] = []
+  const toasts: string[] = []
+  on('audio.play', (_, e) => {
+    played.push((e as any).clip.asset)
+    return { value: undefined } as any
+  })
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  await joined($, w)
+  played.length = toasts.length = 0
+  w.d.offer.list = [mine(1, { state: 'pushing' }), mine(2, { state: 'taken' })]
+  await w.feed([{ n: 3, t: 'offer', ...w.d.offer }])
+  expect([played, toasts]).toEqual([[], []])
+  w.d.offer.list = [mine(1, { state: 'taken' }), mine(2, { state: 'taken' })]
+  await w.feed([{ n: 4, t: 'offer', ...w.d.offer }, { n: 5, t: 'offer', ...w.d.offer }])
+  expect([played, toasts]).toEqual([['sounds/in.wav'], [WORK_TAKEN]])
+  expect(WORK_TAKEN).toBe('The host took your work')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(ui)).filter(x => x.includes('took your'))).toEqual([`· ${w.room().hostName} took your 3 commits`])
+  await ui.unmount()
+})
+
+// ---- The transcript ----------------------------------------------------------------------------
+
+test('the transcript has a row for joining, work sent and taken, what was pulled, and the end; none of it goes to a model', async ($, on) => {
+  const w = world(on)
+  await joined($, w)
+  // Who is there already did not just join.
+  const members = joinedState(w.d).members
+  await w.feed([{ n: 3, t: 'presence', members }])
+  const before = w.appended()
+  expect((await call($, IDS[0]!)).result).toContain('offered commit def5678')
+  expect(w.toolrows()).toEqual([{ id: expect.any(String), kind: 'offer', name: HOST, color: expect.any(String), n: 1, tip: TIP, commits: 3 }])
+  // The open offer again is no news, and its call has its own line.
+  w.d.make = { ok: true, isNew: false }
+  await call($, IDS[0]!)
+  expect(w.toolrows().length).toBe(2)
+  await w.feed([{ n: 4, t: 'offer', ...w.d.offer }])
+  w.d.offer.list = [{ ...w.d.offer.list[0], state: 'taken' }]
+  await w.feed([{ n: 5, t: 'offer', ...w.d.offer }])
+  await w.feed([{ n: 6, t: 'job', id: 1, state: 'running' }])
+  await w.feed([{ n: 7, t: 'job', id: 1, state: 'done', head: BASE, commits: 4 }])
+  // A fetch that brought nothing says nothing.
+  await w.feed([{ n: 8, t: 'job', id: 2, state: 'done', head: BASE, commits: 0 }])
+  const rows = [`You joined ${HOST}'s session`, `You sent ${HOST} 3 commits`, `${HOST} took your 3 commits`, `You pulled 4 commits from ${HOST}`]
+  expect(w.placed()).toEqual(rows)
+  expect(w.timeline().map(l => l.text)).toEqual(rows)
+  await w.clock.advance(2 * 60_000)
+  w.d.state = { role: 'guest', state: 'ended', ended: { reason: 'host_closed' } }
+  await w.feed([{ n: 9, t: 'ended', reason: 'host_closed' }])
+  expect(w.placed()).toEqual([...rows, `Session with ${HOST} ended · 2 min · 3 commits sent, 3 taken`])
+  expect(w.appended().slice(0, before.length)).toEqual(before)
+  nothingOfPeers(w)
+})

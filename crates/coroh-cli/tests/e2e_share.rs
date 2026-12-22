@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
 use coroh_testkit::mock::{Gate, MockApi, Reply, Request};
-use coroh_testkit::{Screen, Term, uds};
+use coroh_testkit::{Screen, Term, dialog, uds};
 use coroh_testkit::{emu, norm};
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
@@ -224,6 +224,12 @@ fn host_shares_and_people_chat() {
     assert!(st["requests"].as_array().unwrap().is_empty(), "{st}");
     let s = t.wait_until("the dialog gone", T, |s| !s.contains("4-character code") && s.contains("● gus"));
     snap("3-in", &s);
+    // 3b. The transcript has a row for it too, outside the pane (which has
+    // the room's own line, `gus (<id>) joined`), under the one for the share.
+    let s = t.wait_text("· gus joined", T);
+    snap("3-placed", &s);
+    let at = |line: &str| s.rows.iter().position(|r| r.starts_with(line)).unwrap_or_else(|| panic!("no transcript row {line:?}:\n{s}"));
+    assert!(at("· Sharing started · invite copied") < at("· gus joined"), "{s}");
 
     // 4. Host to guest, typed into the pane's chat Input.
     let s = t.wait_text("to people, not to Claude", T);
@@ -340,6 +346,8 @@ fn host_shares_and_people_chat() {
         ("guest chat marker", guest_marker.as_str(), marker_hit(&all, &guest_marker)),
         ("pairing code", code.as_str(), code_hit(&all, &code, before_join)),
         ("pairing code, spaced", spaced.as_str(), marker_hit(&all, &spaced)),
+        ("placed row", "gus joined", marker_hit(&all, "gus joined")),
+        ("placed row", "Sharing started", marker_hit(&all, "Sharing started")),
     ]
     .into_iter()
     .filter_map(|(what, needle, h)| h.map(|h| format!("{what} {needle}: {h}")))
@@ -474,8 +482,7 @@ fn host_shares_and_people_chat() {
     // 8. /coroh stop: the guest hears the host close, the daemon goes, the
     // pane closes.
     let mut ga = 0;
-    type_line(&mut t, "/coroh stop");
-    t.wait_text("stopped sharing", T);
+    dialog::end_session(&mut t, T);
     let ended = g2.wait_event(&mut t, &mut ga, |e| e["t"] == "ended");
     assert_eq!(ended["reason"], "host_closed", "{ended}");
     let st = g2.get("/v1/state").json();
@@ -1151,8 +1158,7 @@ fn enter_code(t: &mut Term, code: &str) {
 
 /// `/coroh stop`, and both daemons gone.
 fn stop_all(t: &mut Term, h: &Daemon, g: &Daemon) {
-    type_line(t, "/coroh stop");
-    t.wait_text("stopped sharing", T);
+    dialog::end_session(t, T);
     wait_gone(t, h.pid);
     let _ = g.post("/v1/stop", json!({}));
     wait_gone(t, g.pid);

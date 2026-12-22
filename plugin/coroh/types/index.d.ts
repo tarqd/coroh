@@ -14,6 +14,10 @@ export type CorohMember = {
   kind: string
   name: string
   role: 'host' | 'guest'
+  /** Where their colour is in the palette: given once, theirs for as long as the room lasts. */
+  color?: number
+  /** They are not in the room any more (only in `CorohRoomView.gone`). */
+  left?: true
 }
 
 /** Someone waiting to be let in (host only). */
@@ -152,6 +156,8 @@ export type CorohGuestCodeView = {
   grant: { commits: boolean; uncommitted: boolean }
   /** The host's HEAD as 40 hex digits, while `commits` is on and it is known. */
   hostHead?: string
+  /** Whether the repository this guest holds the host's code in already has `hostHead` (absent without either). */
+  hasHead?: boolean
   /** The host's branch, cleaned by the daemon, while `commits` is on. */
   hostBranch?: string
   /** The host HEAD the room's refs in this repository name (the last fetch). */
@@ -180,6 +186,12 @@ export type CorohGuestCodeView = {
    * and offers come from it. Its folder is never kept or drawn.
    */
   copy?: { tip: string }
+  /**
+   * What the person's own `Pull` press came to (guestcode.ts), until their
+   * `OK` or `→ Claude`: the daemon's job (once known), the host commit it brings,
+   * how many commits it copied, a failure's fixed code. A fetch by their Claude sets none.
+   */
+  pull?: { state: 'running' | 'done' | 'failed'; job?: number; head?: string; commits?: number; code?: string }
 }
 
 /**
@@ -208,9 +220,15 @@ export type CorohOfferView = {
   settings?: number
   /** The last failed take's fixed code. */
   error?: string
+  /**
+   * What the person's own `Review` press copied, for the card: at most 3
+   * commit subjects (the guest's text, cleaned and cut: for a pane's Text
+   * alone), how many commits and changed paths. A copy their Claude made has none.
+   */
+  summary?: { subjects: string[]; commits: number; files: number }
 }
 
-/** Host only: offers from guests (the pane's Offers section). Gone on every end path. */
+/** Host only: offers from guests (the pane's cards, and Work from guests in the Room view). Gone on every end path. */
 export type CorohOffersView = {
   /** Whether this repository can take commits. */
   available: boolean
@@ -238,7 +256,7 @@ export type CorohMineView = {
   code?: string
 }
 
-/** Guest only: offering work to the host (the pane's Offer section). Gone on every end path. */
+/** Guest only: offering work to the host (the pane's section Work you sent). Gone on every end path. */
 export type CorohGuestOfferView = {
   /** Whether the host takes offers now. */
   hostOpen: boolean
@@ -268,6 +286,8 @@ export type CorohRoomView = {
   hostName?: string
   locked: boolean
   members: CorohMember[]
+  /** Who was in this room and left, oldest first: what they wrote keeps their colour. */
+  gone?: CorohMember[]
   requests: CorohRequest[]
   /** What each member's Claude is doing, by peer id: its status and, while a tool runs, a verb and maybe a file. */
   sessions: Record<string, CorohSessionView>
@@ -298,6 +318,18 @@ export type CorohRoomView = {
    * section). Gone on every end path, so no Stop outlives its room.
    */
   ports?: CorohPortsView
+  /** Host only: what an unanswered dialog asked to share, offered by a row of the Ports section (`/coroh forward`). `armed`: its `Share port` was pressed once. Never kept across a reload. */
+  portAsk?: { port: number; address: '127.0.0.1' | '::1'; guests: number; armed?: true }
+  /** Host only: the offer whose `Drop` was pressed once, and when (`$.clock`): the next press drops it. */
+  dropArmed?: { offer: number; at: number }
+  /** Host only: the commits taken in this room, by offer, dropped ones too. */
+  took?: Record<string, number>
+  /** When this session began the room or its join (`$.clock`); kept across a reload. */
+  since?: number
+  /** Until when the header's `End now` or `Leave now` ends without the dialog, after one left unanswered. */
+  endArmed?: number
+  /** What the session came to, once it ended other than by this person's own act. */
+  endSummary?: CorohSummary
   /**
    * Why the room ended. A host's: the feed's reason (`lease`,
    * `claude_exited`, `signal`, `room_closed`). A guest's, from the daemon's
@@ -364,7 +396,58 @@ export type CorohRoomView = {
   offerTools?: string[]
 }
 
-/** One chat line; an `event` is a line this mod made itself (feed.ts `overlapLine`), never the daemon's, with the seq of the chat line before it. */
+/**
+ * What a session came to: its minutes (absent: not known), how many others
+ * were in it at the end, commits sent (a guest's) and taken, and whether what this guest
+ * pulled is in this session's own repository.
+ */
+export type CorohSummary = { minutes?: number; others: number; sent: number; taken: number; pulled?: true }
+
+/**
+ * One thing that happened in the room, as a row placed in the transcript
+ * draws it (events.ts): the person's name is peer text, for a Text alone;
+ * the rest is counts. `sent` is a guest's end, and only theirs has it.
+ */
+export type CorohPlacedRow = {
+  kind: 'shared' | 'joined' | 'left' | 'entered' | 'sent' | 'copied' | 'offered' | 'took' | 'pulled' | 'ended'
+  name?: string
+  /** The person's colour then. */
+  color?: string
+  /** Commits (absent on `pulled`: not counted). */
+  n?: number
+  files?: number
+  minutes?: number
+  sent?: number
+  taken?: number
+  /** How many more people than `name` the session ended with. */
+  others?: number
+  /** `shared`: whether the invite went onto the clipboard. */
+  copied?: true
+}
+
+/** The rows this mod placed, the newest 40 by their ids, and the next id's number. */
+export type CorohPlaced = { next: number; rows: Record<string, CorohPlacedRow> }
+
+/**
+ * What the line under one coroh tool call says (toolrows.tsx): facts of the
+ * daemon's answer and the person's name and the branch at the call (peer
+ * text, for a Text alone). `id` is the call's `tool_use_id`; `n` and `tip`
+ * find an offer among this guest's own.
+ */
+export type CorohToolRow = {
+  id: string
+  kind: 'fetch' | 'clone' | 'offer' | 'take' | 'tree' | 'session'
+  name?: string
+  color?: string
+  branch?: string
+  head?: string
+  commits?: number
+  files?: number
+  n?: number
+  tip?: string
+}
+
+/** One chat line; an `event` is a line this mod made itself (events.ts, feed.ts `overlapLine`), never the daemon's, with the seq of the chat line before it. */
 export type CorohChatLine = {
   seq: number
   ts: number
@@ -398,13 +481,18 @@ export type CorohRowView = {
 export type CorohOpenNote = { seq: number; state: 'loading' | 'ok' | 'none' | 'failed'; text: string; more: boolean }
 
 /**
- * The person's own choices of how the pane draws: which view is shown and
- * which note is open. Changed only by their own press on the pane, or by
- * the room's end; a fresh room starts from the default.
+ * The person's own choices of how the pane draws: which view is shown,
+ * which note is open and which cards are put away. Changed only by their own
+ * press (or, for `hidden`, by a copy their Claude made, which needs no card);
+ * a fresh room starts from the default.
  */
 export type CorohPaneUi = {
   tab: 'chat' | 'room'
   open?: CorohOpenNote
+  /** Host only: offers with no card (`Later`, `Keep`), at most 64 numbers; the Room view still has them. */
+  hidden: number[]
+  /** Guest only: the host commit whose pull card is put away (`Later`), 40 hex. */
+  pullLater?: string
 }
 
 /** How this session reaches its daemon; non-null exactly while it shares or is a guest. */
@@ -417,6 +505,27 @@ export type CorohLink = {
 }
 
 declare module 'claude-code' {
+  /** What each of this mod's tools takes: the `inputSchema` it is registered with, by the name the engine gives it. */
+  interface McpToolInputs {
+    // session.ts, watch.ts
+    mcp__coroh__note: { text: string; for?: string }
+    mcp__coroh__session_search: { query: string; limit?: number }
+    mcp__coroh__session_read: { note?: number; from?: number; to?: number; last?: number }
+    mcp__coroh__watch: { paths?: string; events?: ('commits' | 'edits')[]; ports?: boolean; turns?: boolean; topic?: string }
+    mcp__coroh__unwatch: { id?: number; all?: boolean }
+    mcp__coroh__updates: {}
+    // guestcode.ts, clone.ts
+    mcp__coroh__code_changes: {}
+    mcp__coroh__code_diff: { path?: string }
+    mcp__coroh__code_fetch: { uncommitted?: boolean }
+    mcp__coroh__code_clone: { folder: string }
+    // offers.ts, guestoffer.ts
+    mcp__coroh__offers_list: {}
+    mcp__coroh__offer_take: { offer: number }
+    mcp__coroh__offer_drop: { offer: number }
+    mcp__coroh__code_offer: { commit?: string }
+    mcp__coroh__code_offer_status: {}
+  }
   interface PluginState {
     coroh: {
       room: Shaped<CorohRoomView | null>
@@ -426,6 +535,8 @@ declare module 'claude-code' {
       rows: Shaped<CorohRowView[]>
       link: Shaped<CorohLink | null>
       pane: Shaped<CorohPaneUi>
+      placed: Shaped<CorohPlaced>
+      toolrows: Shaped<CorohToolRow[]>
     }
   }
 }

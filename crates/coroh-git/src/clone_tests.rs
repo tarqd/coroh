@@ -128,8 +128,8 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-fn marker_json(room: &str, tip: &str, withheld: u64) -> String {
-    format!("{{\"v\":1,\"room\":\"{room}\",\"tip\":\"{tip}\",\"withheld\":{withheld}}}\n")
+fn marker_json(room: &str, tip: &str) -> String {
+    format!("{{\"v\":1,\"room\":\"{room}\",\"tip\":\"{tip}\"}}\n")
 }
 
 // ---- 2. what is at the destination ------------------------------------------------
@@ -153,13 +153,13 @@ fn refuses_a_target_that_is_not_empty() {
             std::fs::create_dir_all(p.join(".git")).unwrap();
             std::fs::write(
                 p.join(".git").join(MARKER),
-                marker_json("fedcba9876543210", "0123456789012345678901234567890123456789", 0),
+                marker_json("fedcba9876543210", "0123456789012345678901234567890123456789"),
             )
             .unwrap();
         }),
         ("an oversized marker", |p| {
             std::fs::create_dir_all(p.join(".git")).unwrap();
-            let mut body = marker_json("0123456789abcdef", "0123456789012345678901234567890123456789", 0);
+            let mut body = marker_json("0123456789abcdef", "0123456789012345678901234567890123456789");
             body.push_str(&" ".repeat(5000));
             std::fs::write(p.join(".git").join(MARKER), body).unwrap();
         }),
@@ -171,21 +171,21 @@ fn refuses_a_target_that_is_not_empty() {
             std::fs::create_dir_all(p.join(".git")).unwrap();
             std::fs::write(
                 p.join(".git").join(MARKER),
-                "{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"0123456789012345678901234567890123456789\",\"withheld\":0,\"x\":1}\n",
+                "{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"0123456789012345678901234567890123456789\",\"x\":1}\n",
             )
             .unwrap();
         }),
         ("a marker that is a symlink", |p| {
             std::fs::create_dir_all(p.join(".git")).unwrap();
             let real = p.with_file_name("real-marker");
-            std::fs::write(&real, marker_json("0123456789abcdef", "0123456789012345678901234567890123456789", 0)).unwrap();
+            std::fs::write(&real, marker_json("0123456789abcdef", "0123456789012345678901234567890123456789")).unwrap();
             std::os::unix::fs::symlink(&real, p.join(".git").join(MARKER)).unwrap();
         }),
         ("a .git that is a symlink", |p| {
             std::fs::create_dir(p).unwrap();
             let real = p.with_file_name("real-git");
             std::fs::create_dir(&real).unwrap();
-            std::fs::write(real.join(MARKER), marker_json("0123456789abcdef", "0123456789012345678901234567890123456789", 0)).unwrap();
+            std::fs::write(real.join(MARKER), marker_json("0123456789abcdef", "0123456789012345678901234567890123456789")).unwrap();
             std::os::unix::fs::symlink(&real, p.join(".git")).unwrap();
         }),
     ];
@@ -218,19 +218,24 @@ fn an_existing_clone_is_reported_not_remade() {
     no_staging(&cx);
 }
 
-/// A copy an earlier version made says how many files it left out: still
-/// this room's.
+/// Every field is known or the folder is not one of ours: a marker with the
+/// `withheld` count an earlier build wrote is not read either.
 #[test]
-fn an_old_marker_with_withheld_files_still_reads() {
+fn a_marker_with_an_unknown_field_is_not_read() {
     let tip = "0123456789012345678901234567890123456789";
-    let old = marker_json("0123456789abcdef", tip, 6);
-    let none = format!("{{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"{tip}\"}}\n");
-    for body in [old, none] {
+    let ours = marker_json("0123456789abcdef", tip);
+    let withheld = ours.replace('}', ",\"withheld\":0}");
+    for (body, read) in [(ours, true), (withheld, false)] {
         let cx = cx();
         std::fs::create_dir_all(cx.layout.path.join(".git")).unwrap();
-        std::fs::write(cx.layout.path.join(".git").join(MARKER), body).unwrap();
-        let want = Marker { room: room(), tip: ObjectId::from_hex(tip.as_bytes()).unwrap() };
-        assert_eq!(look(&cx.layout).unwrap(), Look::Made(want));
+        std::fs::write(cx.layout.path.join(".git").join(MARKER), &body).unwrap();
+        let got = look(&cx.layout);
+        if read {
+            let want = Marker { room: room(), tip: ObjectId::from_hex(tip.as_bytes()).unwrap() };
+            assert_eq!(got.unwrap(), Look::Made(want));
+        } else {
+            assert!(matches!(got, Err(CloneError::NotEmpty)), "{body}");
+        }
     }
 }
 
@@ -1008,7 +1013,7 @@ fn clone_git_dir_is_corohs() {
     assert_eq!(refs, want);
     assert_eq!(
         std::fs::read_to_string(dot_git.join(MARKER)).unwrap(),
-        marker_json("0123456789abcdef", &tip, 0)
+        marker_json("0123456789abcdef", &tip)
     );
     let repo = open_scoped(&made.path, None, Scope::Isolated).unwrap();
     assert_eq!(repo.head().unwrap(), Some(made.tip));

@@ -301,9 +301,6 @@ pub enum SyncRefusal {
     /// This guest has shown no commit of the host's repository, and the
     /// host does not allow full clones.
     NotSame,
-    /// No host sends this any more ([`SyncRefusal::NotSame`] says it); kept so
-    /// that the frames stay as they are.
-    CopyDenied,
 }
 
 impl SyncRefusal {
@@ -317,7 +314,6 @@ impl SyncRefusal {
             SyncRefusal::Unavailable => "unavailable",
             SyncRefusal::Unmerged => "unmerged",
             SyncRefusal::NotSame => "not_same",
-            SyncRefusal::CopyDenied => "copy_denied",
         }
     }
 }
@@ -451,7 +447,6 @@ mod tests {
             SyncRefusal::Unavailable,
             SyncRefusal::Unmerged,
             SyncRefusal::NotSame,
-            SyncRefusal::CopyDenied,
         ];
         for (i, r) in refusals.into_iter().enumerate() {
             assert_eq!(enc(&SyncResp::Refused(r)), [4, i as u8], "{r:?}");

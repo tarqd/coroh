@@ -13,7 +13,7 @@
 // only: no Markdown, Link, Code or image element is ever given peer text, so
 // no link in it can be opened and nothing it names is fetched. A reply's
 // fenced blocks are mono and dim (`replySegments`), and nothing else in it
-// is read. Names take their person's colour (shared.ts `peerColor`).
+// is read. Names take their person's colour (shared.ts `colorOf`).
 //
 // The engine refuses a Pane of more than 20,000 elements and draws only its
 // first 100,000 characters, which (oldest first) would drop the newest. So
@@ -23,7 +23,7 @@
 import type { RenderChildren, RenderInput } from 'claude-code'
 
 import { clip } from './notes'
-import { peerColor } from './shared'
+import { colorOf } from './shared'
 import type { $T } from './shared'
 import type { CorohChatLine, CorohMember, CorohOpenNote, CorohRowView } from '../types'
 
@@ -58,6 +58,8 @@ export type TimelineOpts = {
   me?: string
   /** The members now: whom an addressed note is for. */
   members?: readonly CorohMember[]
+  /** Everyone seen in this room (shared.ts `everyone`): their colours. */
+  people?: readonly CorohMember[]
   /** One row an item (view.tsx `isShort`). */
   short?: boolean
   /** The first line, dim (what one's own Claude can read). */
@@ -141,7 +143,7 @@ function drawReply($: $T, e: RenderInput<'Pane'>, r: CorohRowView, open: CorohOp
 /** A prompt or a note. */
 function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opensReply: boolean, opts: TimelineOpts): RenderChildren {
   const { Box, Text, Button } = $.ui.resolve(e)
-  const color = peerColor(r.from)
+  const color = colorOf(opts.people ?? opts.members ?? [], r.from)
   const prompt = r.kind === 'prompt'
   const cut = prompt ? clip(r.text, PROMPT_LINES, PROMPT_CHARS) : { text: r.text, more: false }
   const text = `${cut.text}${cut.more || r.truncated ? '…' : ''}`
@@ -212,7 +214,7 @@ function drawChatLine($: $T, e: RenderInput<'Pane'>, l: CorohChatLine, after: bo
     <Box flexDirection="row" justifyContent="space-between" gap={2} {...top}>
       <Box flexDirection="row" gap={2} flexShrink={1}>
         <Box flexShrink={0} minWidth={column}>
-          <Text bold color={peerColor(l.from ?? '')}>
+          <Text bold color={colorOf(opts.people ?? opts.members ?? [], l.from ?? '')}>
             {l.who}
             {l.verified ? null : <Text dimColor>?</Text>}
           </Text>
@@ -253,7 +255,7 @@ export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly Coroh
   const names = shown.map(it => ('line' in it && it.line.kind === 'human' ? Array.from(it.line.who).length + (it.line.verified ? 0 : 1) : 0))
   const column = Math.min(NAME_COLUMN, Math.max(0, ...names))
   return [
-    opts.first && !opts.short ? <Text dimColor>{opts.first}</Text> : null,
+    opts.first ? <Text dimColor>{opts.first}</Text> : null,
     from > 0 ? <Text dimColor>{EARLIER}</Text> : null,
     ...shown.map((it, i) => {
       if ('row' in it) return drawRow($, e, it.row, opens.has(it.row.seq), opts)

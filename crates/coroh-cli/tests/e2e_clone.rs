@@ -17,7 +17,7 @@
 //! `Write`, `git add` and `git commit` in the worktree, `code_offer`. Git is
 //! allowed by a launch rule (`Bash(git *)`); every other permission prompt
 //! of the engine's is approved in the terminal, as a person would, and the
-//! clone's must have come. The host presses `Take`.
+//! clone's must have come. The host presses `Review`.
 //!
 //! `a_clone_waits_for_the_box_and_ends_when_it_is_unticked`: a guest in an
 //! unrelated repository. Its Claude has `code_clone` and no other code tool;
@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
 use coroh_testkit::mock::{MockApi, Reply, Request};
-use coroh_testkit::{Screen, Term, emu, norm, uds};
+use coroh_testkit::{Screen, Term, dialog, emu, norm, uds};
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -62,7 +62,7 @@ const TICKED: &str = "[x] allow full clones";
 const NOT_ALLOWED: &str = "the host has not allowed full clones of this repository. Tell your user to ask the host to tick \"allow full clones\" in their coroh pane, then call this again. Nothing was made.";
 const NOT_EMPTY: &str = "that folder exists and is not empty; choose a new or empty folder. Nothing was made.";
 const IN_REPO: &str = "that folder is inside a git repository; choose a folder outside any repository. Nothing was made.";
-const HOST_CLOSED: &str = "The host closed the room.";
+const HOST_CLOSED: &str = " ended the session.";
 /// The names both people go by: nothing else in a request reads like them.
 const HOST_NAME: &str = "hanaqz7";
 const GUEST_NAME: &str = "gusqz7";
@@ -146,6 +146,9 @@ fn an_agent_clones_makes_a_worktree_and_offers_work_back() {
     snap("1-host-box", &s);
     h.wait_state(&mut ht, "full clones allowed", |v| v["code"]["clones"] == true);
 
+    // The transcript says they are in once their Claude has its tools.
+    gt.wait_text(&format!("· You joined {HOST_NAME}'s session"), T);
+
     // From here on: plain requests by the guest, each one tool call of its Claude's.
     let r = agent.step(&mut gt, "please get their code", CLONE, json!({ "folder": folder }));
     let text = tool_result_text(&r.answer);
@@ -188,11 +191,11 @@ fn an_agent_clones_makes_a_worktree_and_offers_work_back() {
     let text = tool_result_text(&r.answer);
     assert!(!result_is_error(&r.answer) && text.contains(&format!("offered commit {} to the host as offer 1: 1 commit", &tip[..7])), "{text}");
 
-    // The host takes it with one press.
+    // The host copies it with one press.
     h.wait_state(&mut ht, "the offer", |v| v["offers"]["list"].as_array().is_some_and(|l| l.len() == 1));
-    let s = ht.wait_text("[ Take ]", T);
+    let s = ht.wait_text("[ Review ]", T);
     snap("2-host-offer", &s);
-    let at = s.locate("[ Take ]").unwrap();
+    let at = s.locate("[ Review ]").unwrap();
     ht.click((at.0, at.1 + 2));
     h.wait_state(&mut ht, "the offer taken", |v| v["offers"]["list"][0]["state"] == "taken");
     let refs = git.run(&host_dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/coroh"]);
@@ -408,8 +411,7 @@ impl Agent {
 #[track_caller]
 fn stop_both(ht: &mut Term, h: &Daemon, gt: &mut Term, g: &Daemon) {
     to_composer(ht);
-    type_line(ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
+    dialog::end_session(ht, T);
     gt.wait_text(HOST_CLOSED, T);
     wait_gone(ht, h.pid);
     to_composer(gt);

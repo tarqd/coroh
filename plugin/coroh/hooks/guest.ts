@@ -16,6 +16,7 @@
 import { armCapture, resumeCapture, startCapture } from './capture'
 import { chime } from './chime'
 import { call, errorCode } from './daemon'
+import { announce, hostPerson } from './events'
 import { syncCodeTools } from './guestcode'
 import { syncGuestOfferTools } from './guestoffer'
 import { syncSessionTools } from './session'
@@ -32,6 +33,8 @@ export const YOU_ARE_IN = "You're in"
 
 /** The connection whose room this load has joined already (so the steps that are once per load are). */
 let joinedOn: Conn | undefined
+/** Just let in, and the transcript does not say so yet (`sayEntered`). */
+let entering = false
 
 function tell($: $T, text: string): void {
   // A `user` row waits for the next request; nothing here waits for it.
@@ -62,6 +65,7 @@ export async function guestJoined($: $T, opts: { reload?: boolean; resume?: unkn
       } catch {
         // The pane shows the room.
       }
+      entering = true
       armCapture()
       await startCapture($)
     }
@@ -72,6 +76,17 @@ export async function guestJoined($: $T, opts: { reload?: boolean; resume?: unkn
   // The offer tools: while the host takes offers and there is something to offer from (guestoffer.ts).
   await syncGuestOfferTools($, { reload: opts.reload === true })
   if (first) await loadTail($)
+  // Last: the tools are there by the time it says so.
+  await sayEntered($)
+}
+
+/** `You joined NAME's session`, once: when the first list of who is there has come (it follows the join), whose host has the colour. */
+export async function sayEntered($: $T): Promise<void> {
+  if (!entering) return
+  const v = await getRoom($).catch(() => null)
+  if (v?.role !== 'guest' || v.state !== 'joined' || !v.members.length || !entering) return
+  entering = false
+  await announce($, { kind: 'entered', ...hostPerson(v) }).catch(() => undefined)
 }
 
 /** GET /v1/rows?tail=KEEP&view=pane into the pane's rows, host's or guest's (merged by seq). */

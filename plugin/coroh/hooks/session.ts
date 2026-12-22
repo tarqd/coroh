@@ -38,6 +38,7 @@ import { captureNote } from './capture'
 import { call } from './daemon'
 import { S, getRoom, isLive, setRoom } from './shared'
 import type { $T } from './shared'
+import { recordTool } from './toolrows'
 import { WATCH_TOOLS, registerWatchTool, runUnwatch, runUpdates, runWatch, topicsBlock } from './watch'
 import type { CorohRoomView } from '../types'
 
@@ -251,12 +252,15 @@ function whole(v: unknown, lo: number, hi = Number.MAX_SAFE_INTEGER): number | u
 }
 
 /** GET `path` of this session's own daemon: its `framed` unchanged, or a fixed error. */
-async function read($: $T, path: string): Promise<Answer> {
+async function read($: $T, path: string, callId: unknown): Promise<Answer> {
   const conn = S.conn
   if (!conn) return { deny: ENDED }
   try {
     const r = await call($, conn, 'GET', path, undefined, 15_000)
-    if (r.status === 200 && typeof r.json?.framed === 'string') return { result: r.json.framed }
+    if (r.status === 200 && typeof r.json?.framed === 'string') {
+      await recordTool($, callId, { kind: 'session' })
+      return { result: r.json.framed }
+    }
     if (r.status === 404 && r.json?.error?.code === 'no_such_row') return { deny: NO_ENTRY }
   } catch {
     // The fixed error, then.
@@ -315,20 +319,20 @@ export async function runSessionTool($: $T, e: { tool: string; agentId?: string 
     case 'mcp__coroh__session_search': {
       const q = typeof e.query === 'string' ? cut(e.query, QUERY_MAX) : ''
       if (!q.trim()) return { deny: NO_QUERY }
-      return read($, `/v1/rows/search?q=${encodeURIComponent(q)}&limit=${whole(e.limit, 1, 50) ?? 20}&others=1`)
+      return read($, `/v1/rows/search?q=${encodeURIComponent(q)}&limit=${whole(e.limit, 1, 50) ?? 20}&others=1`, e.tool_use_id)
     }
     case 'mcp__coroh__session_read': {
       const note = whole(e.note, 1)
-      if (note !== undefined) return read($, `/v1/rows/turn?seq=${note}&framed=1&others=1`)
+      if (note !== undefined) return read($, `/v1/rows/turn?seq=${note}&framed=1&others=1`, e.tool_use_id)
       const from = whole(e.from, 1)
       const to = whole(e.to, 1)
       if (from !== undefined || to !== undefined) {
         // One end alone names that one entry.
         const lo = from ?? to ?? 1
         const hi = Math.max(lo, to ?? lo)
-        return read($, `/v1/rows?after=${lo - 1}&to=${hi}&limit=200&framed=1&others=1`)
+        return read($, `/v1/rows?after=${lo - 1}&to=${hi}&limit=200&framed=1&others=1`, e.tool_use_id)
       }
-      return read($, `/v1/rows?tail=${whole(e.last, 1, 200) ?? 40}&framed=1&others=1`)
+      return read($, `/v1/rows?tail=${whole(e.last, 1, 200) ?? 40}&framed=1&others=1`, e.tool_use_id)
     }
     default:
       return { deny: ENDED }

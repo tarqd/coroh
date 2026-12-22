@@ -13,6 +13,7 @@
 //!   screen; wait for text, type, click (an SGR mouse report), resize. On failure it panics with the
 //!   screen drawn out and saves the raw output (`$COROH_E2E_ARTIFACTS`, else
 //!   the temp dir), with addresses and tickets blanked ([`norm`]).
+//! - [`dialog`]: answer the engine's own dialog as a person does.
 //! - [`vt`]: checks on raw output (frames drawn outside synchronized output).
 //! - [`uds`]: a blocking HTTP/1.1 client over a Unix socket (the coroh
 //!   daemon's API), with a line reader for chunked streams.
@@ -27,6 +28,7 @@
 //! [`ClaudeHome::apply`]: claude::ClaudeHome::apply
 
 pub mod claude;
+pub mod dialog;
 pub mod emu;
 pub mod mock;
 pub mod norm;

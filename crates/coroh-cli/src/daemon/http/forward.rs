@@ -54,8 +54,8 @@ fn ports_failed(e: PortsFailed) -> Resp {
     }
 }
 
-/// `GET /v1/forward/preview?port=<n>` (host): what the first step of
-/// `/coroh forward` shows, all host-owned values: whether anything listens
+/// `GET /v1/forward/preview?port=<n>` (host): what
+/// `/coroh forward` asks about, all host-owned values: whether anything listens
 /// on the port on this machine's loopback, the address that answered,
 /// whether it is shared already, and how many guests would get it (every
 /// identity admitted and not kicked, online or not).

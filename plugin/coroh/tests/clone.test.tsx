@@ -268,11 +268,12 @@ function world($: Engine, on: On, opts: Opts = {}) {
     return out.text ?? ''
   }
   const room = (): any => (w.kv.get('coroh.room')?.value as any)?.value
+  const toolrows = (): any[] => (w.kv.get('coroh.toolrows')?.value as any)?.value ?? []
   /** Every call to a clone route, in order. */
   const cloneCalls = () => w.calls.filter(c => c.path.startsWith('/v1/sync/clone'))
   /** The key of the latest join. */
   const joinKey = (): string => w.calls.filter(c => c.path === '/v1/join').at(-1)?.body?.join_key
-  return Object.assign(w, { run, room, cloneCalls, joinKey })
+  return Object.assign(w, { run, room, toolrows, cloneCalls, joinKey })
 }
 
 type W = ReturnType<typeof world>
@@ -287,7 +288,7 @@ const joinEvents = () => [
 async function joined($: Engine, w: W, state: any = STATE.joined()) {
   await $.session.start(START)
   w.d.feeds.push(joinEvents())
-  expect(await w.run(`join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
+  expect(await w.run(`join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.")
   w.d.state = state
   await w.clock.settle()
   expect(w.room().state).toBe('joined')
@@ -362,6 +363,7 @@ test('one call posts the folder, the data folder and the join key, waits, and an
   const p = call($)
   await w.clock.advance(3000)
   expect((await p).result).toBe(done(FOLDER, '9 files'))
+  expect(w.toolrows()).toMatchObject([{ kind: 'clone', name: HOST }])
   expect(w.cloneCalls().map(c => `${c.method} ${c.path}`)).toEqual([
     'POST /v1/sync/clone',
     'GET /v1/sync/clone?wait=15',
@@ -447,7 +449,7 @@ test('not joined, before or after the room: the ended sentence, and nothing is p
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const KEPT_ROOM = {
-  shape: 'room-11',
+  shape: 'room-12',
   value: {
     role: 'guest',
     state: 'joined',

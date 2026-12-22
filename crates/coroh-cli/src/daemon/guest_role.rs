@@ -182,12 +182,16 @@ pub(crate) struct Ended {
     pub deny: Option<DenyCode>,
 }
 
-/// The host's code grant and, while `commits` is on, its HEAD and cleaned
-/// branch.
+/// The host's code grant and, while `commits` is on, its HEAD, whether this
+/// guest holds that commit, and the cleaned branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HostCode {
     pub grant: CodeGrant,
     pub head: Option<Oid>,
+    /// The repository this guest holds the host's code in
+    /// ([`fetch_guest::code_repo`]) has the commit `head`. `None` with no
+    /// `head` or no such repository.
+    pub has_head: Option<bool>,
     pub branch: String,
 }
 
@@ -197,6 +201,7 @@ impl HostCode {
         json!({
             "grant": grant_json(self.grant),
             "head": self.head.map(hex::encode),
+            "has_head": self.has_head,
             "branch": (!self.branch.is_empty()).then_some(&self.branch),
         })
     }
@@ -418,6 +423,7 @@ impl GuestCtl {
             "code": {
                 "grant": grant_json(m.code.grant),
                 "host_head": m.code.head.map(hex::encode),
+                "has_head": m.code.has_head,
                 "host_branch": (!m.code.branch.is_empty()).then_some(&m.code.branch),
                 "fetched": m.fetched.map(|(head, wip, ts)| json!({
                     "head": hex::encode(head),

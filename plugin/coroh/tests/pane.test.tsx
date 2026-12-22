@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { REPLY_LINES, clip } from '../hooks/notes'
-import { peerColor, statusText } from '../hooks/shared'
+import { colorOf, statusText } from '../hooks/shared'
 import { EARLIER, PROMPT_CHARS, PROMPT_LINES, REPLY_SEGMENTS, TIMELINE_CHARS, TIMELINE_ITEMS, noteItems, replySegments, timelineItems } from '../hooks/timeline'
 import { doingWords, firstLine } from '../hooks/view'
 import type { CorohChatLine, CorohRoomView, CorohRowView } from '../types'
@@ -65,10 +65,10 @@ type Given = { room: CorohRoomView; rows?: CorohRowView[]; chat?: CorohChatLine[
 function world(on: On, given: Given) {
   mock.clock(on)
   const kv = new Map<string, unknown>([
-    ['coroh.room', { shape: 'room-11', value: given.room }],
+    ['coroh.room', { shape: 'room-12', value: given.room }],
     ['coroh.rows', { shape: 'rows-4', value: given.rows ?? [] }],
     ['coroh.chat', { shape: 'chat-1', value: given.chat ?? [] }],
-    ['coroh.pane', { shape: 'pane-3', value: given.pane ?? { tab: 'chat' } }],
+    ['coroh.pane', { shape: 'pane-4', value: { tab: 'chat', hidden: [], ...(given.pane as object) } }],
   ])
   const versions = new Map<string, number>()
   on('state.get', (_, e) => {
@@ -201,7 +201,7 @@ for (const surface of SURFACES) {
     const drawn: Record<string, string[]> = {}
     const w = world(on, { room: room('host', { sessions: BUSY }), ...WORK })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-11', value: room(role, { sessions: BUSY }) })
+      w.set('room', { shape: 'room-12', value: room(role, { sessions: BUSY }) })
       const ui = await mount($, surface)
       drawn[role] = (await lines(ui))
         .filter(x => !/^Your Claude can read /.test(x))
@@ -237,9 +237,9 @@ for (const surface of SURFACES) {
       pane: { tab: 'chat', open: { seq: 2, state: 'ok', text: hostile, more: true } },
     })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-11', value: seen(role) })
+      w.set('room', { shape: 'room-12', value: seen(role) })
       for (const tab of ['chat', 'room']) {
-        w.set('pane', { shape: 'pane-3', value: { ...w.pane(), tab } })
+        w.set('pane', { shape: 'pane-4', value: { ...w.pane(), tab } })
         const ui = await mount($, surface)
         walk(await ui.drawn(), el => {
           expect(['Box', 'Text', 'Button', 'Input', 'Progress']).toContain(el.type)
@@ -290,7 +290,7 @@ test('live lines: none for an idle Claude or someone who left; a short pane draw
   expect(await live(40)).toEqual(['gus', 'kit', 'hana'])
   // `sessions` holds the newest change last (feed.ts).
   expect(await live(6)).toEqual(['gus'])
-  w.set('room', { shape: 'room-11', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
+  w.set('room', { shape: 'room-12', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
   expect(await live(40)).toEqual(['hana'])
   expect(await live(6)).toEqual([])
 })
@@ -344,23 +344,81 @@ test('an addressed note ends with whom it is for, dim, until they have left', as
   }
 })
 
-test('a chat line from someone unverified carries a dim ?; names and dots take their person\'s colour, the same everywhere', async ($, on) => {
-  world(on, { room: room('guest'), rows: [row(1, GUS, 'prompt', 'p')], chat: [said(1, 5, GUS, 'gus', 'hi', { verified: false }), said(2, 6, HANA, 'hana', 'yo')] })
+test('a chat line from someone unverified carries a dim ?', async ($, on) => {
+  world(on, { room: room('guest'), chat: [said(1, 5, GUS, 'gus', 'hi', { verified: false }), said(2, 6, HANA, 'hana', 'yo')] })
   const ui = await mount($, 'terminal')
   expect((await lines(ui)).filter(x => /^gus|^hana/.test(x))).toEqual(['gus? hi', 'hana yo'])
   expect((await ui.find({ type: 'Text', text: /^\?$/ }))?.props.dimColor).toBe(true)
-  const colors: string[] = []
-  walk(await ui.drawn(), el => {
-    if (el.type === 'Text' && ['●', '›', 'gus?', 'hana'].includes(shown(el))) colors.push(`${shown(el)} ${el.props?.color}`)
-  })
-  expect(colors).toEqual([`● ${peerColor(HANA)}`, `● ${peerColor(GUS)}`, `gus? ${peerColor(GUS)}`, `hana ${peerColor(HANA)}`, `› ${peerColor(GUS)}`])
   await ui.unmount()
-  expect(peerColor(HANA)).toBe('#5B8DEF')
-  expect(peerColor(GUS)).toBe('#E0763A')
-  // One byte of the id decides, and an id that is no hex still has one.
-  expect(peerColor('07ff')).toBe(peerColor('01aa'))
-  expect(peerColor('')).toBe('#5B8DEF')
 })
+
+// ---- Colours --------------------------------------------------------------------------------------
+
+/** Someone whose peer id is not their identity, as in a real room. */
+const person = (peer: string, identity: string, name: string, role: 'host' | 'guest' = 'guest') => ({ ...member(peer, name, role), identity })
+const alone = (identity: string) => colorOf([person('ff', identity, 'x')], identity)
+/** Identities that all pick the colour ANN's picks. */
+const [ANN, BEN, CAT] = Array.from({ length: 40 }, (_, i) => i.toString(16).padStart(64, '0')).filter(id => alone(id) === alone('0'.repeat(64))) as [string, string, string]
+
+test('colours: by identity; no two of six share one, whoever joins last changes no one\'s, and one identity has one', () => {
+  expect([alone(BEN), alone(CAT)]).toEqual([alone(ANN), alone(ANN)])
+  const people = [ANN, BEN, CAT, 'a', 'b', 'c'].map((id, i) => person(`p${i}`, id, `n${i}`, i ? 'guest' : 'host'))
+  const colors = (of: typeof people) => of.map(m => colorOf(of, m.peer))
+  const all = colors(people)
+  expect(new Set(all).size).toBe(6)
+  expect(all[0]).toBe(alone(ANN))
+  for (let n = 1; n < 6; n++) expect(colors(people.slice(0, n))).toEqual(all.slice(0, n))
+  // By either id.
+  expect(people.map(m => colorOf(people, m.identity))).toEqual(all)
+  // Two connections of one person.
+  const twice = [...people.slice(0, 2), person('p9', ANN, 'n0')]
+  expect(colors(twice)).toEqual([all[0], all[1], all[0]])
+  // A seventh, and someone not here, still have one.
+  expect(all).toContain(colorOf([...people, person('p6', 'd', 'n6')], 'p6'))
+  expect(all).toContain(colorOf(people, 'gone'))
+  expect(all).toContain(colorOf([], ''))
+})
+
+for (const surface of SURFACES) {
+  test(`(${surface}) two whose identities pick one colour are told apart, each the same in the header, timeline, live line, Room, dialog and band`, async ($, on) => {
+    const [ann, ben, cat] = [person(HANA, ANN, 'ann', 'host'), person(GUS, BEN, 'ben'), person(KIT, CAT, 'cat')]
+    const members = [ann, ben]
+    const [a, b, c] = [ann, ben, cat].map(m => colorOf([ann, ben, cat], m.peer))
+    expect(new Set([a, b, c]).size).toBe(3)
+    const { role: _r, ...asking } = cat
+    const code = { available: true, root: '/work', branch: 'main', want: { code: true, uncommitted: false }, clones: false, grant: { commits: true, uncommitted: false }, guests: [], activity: [{ kind: 'read', identity: BEN, ts: 1 }] }
+    const w = world(on, {
+      room: room('host', {
+        members,
+        requests: [{ ...asking, known: false }],
+        sessions: { [GUS]: { status: 'busy' } },
+        code: code as any,
+        ports: { list: [], activity: [{ port: 3000, identity: BEN, ts: 1 }] },
+      }),
+      rows: [row(1, GUS, 'prompt', 'p', { who: 'ben' }), row(2, HANA, 'note', 'n', { who: 'ann' })],
+      chat: [said(1, 5, GUS, 'ben', 'hi'), said(2, 6, HANA, 'ann', 'yo')],
+    })
+    /** Every Text of one of these words that has a colour, in order. */
+    const seen = async (ui: any) => {
+      const out: string[] = []
+      walk(await ui.drawn(), el => {
+        if (el.type === 'Text' && ['●', '›', 'ann', 'ben', 'cat'].includes(shown(el)) && el.props?.color) out.push(`${shown(el)} ${el.props.color}`)
+      })
+      await ui.unmount()
+      return out
+    }
+    // The header, the live line, the chat, the prompt, the note.
+    expect(await seen(await mount($, surface))).toEqual([`● ${a}`, `● ${b}`, `ben ${b}`, `ben ${b}`, `ann ${a}`, `› ${b}`, `● ${a}`])
+    w.set('pane', { shape: 'pane-4', value: { tab: 'room', hidden: [] } })
+    // The header, the live line, People, then the Repositories and Ports activity.
+    expect(await seen(await mount($, surface))).toEqual([`● ${a}`, `● ${b}`, `ben ${b}`, `● ${a}`, `● ${b}`, `ben ${b}`, `ben ${b}`])
+    const other = (component: string, props: object, ids: object = {}) =>
+      $.ui.mount({ plugin: 'coroh', component, ...ids, props: { bodyColumns: 100, scroll: { offset: 0, bodyRows: 40 }, view: {}, ...props }, surface } as any)
+    // Who asks has the colour they get when let in.
+    expect(await seen(await other('Pane', { title: 'x', isFocused: true, placement: 'dock' }, { requestId: 'coroh-join' }))).toEqual([`● ${c}`])
+    expect(await seen(await other('AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4 }))).toEqual([`cat ${c}`])
+  })
+}
 
 for (const surface of SURFACES) {
   test(`(${surface}) budget: 300 rows, 300 chat lines and an open reply of 4000 characters stay far inside the engine's bounds, the newest kept`, async ($, on) => {
@@ -424,7 +482,7 @@ for (const surface of SURFACES) {
     const text = 'See [the docs](https://x.example).\n\n```sh\ncargo test retry\n```'
     const w = world(on, { room: room('guest'), ...WORK })
     const under = async (open: object) => {
-      w.set('pane', { shape: 'pane-3', value: { tab: 'chat', open } })
+      w.set('pane', { shape: 'pane-4', value: { tab: 'chat', hidden: [], open } })
       const ui = await mount($, surface)
       const t = await lines(ui)
       const mono = (await ui.find({ type: 'Text', text: /^cargo test retry$/ }))?.props
@@ -464,7 +522,7 @@ test('once the room has ended no note can be opened', async ($, on) => {
   const ui = await mount($, 'terminal')
   const t = await lines(ui)
   expect(t).toContain('make the retry backoff configurable')
-  expect(t).toContain('The host closed the room.')
+  expect(t).toContain('hana ended the session.')
   expect(t[0]).toBe('coroh [Room]')
   expect(t.some(x => x.includes('Show reply') || x.includes('→ Claude') || x.startsWith('<') || x.startsWith('Your Claude can'))).toBe(false)
   await ui.unmount()
@@ -474,23 +532,44 @@ for (const surface of SURFACES) {
   test(`(${surface}) an ended room says why in one sentence, to its host and to a guest who was denied`, async ($, on) => {
     const w = world(on, { room: room('host', { state: 'ended' }) })
     const say = async (r: CorohRoomView) => {
-      w.set('room', { shape: 'room-11', value: r })
+      w.set('room', { shape: 'room-12', value: r })
       const ui = await mount($, surface)
       const t = (await lines(ui)).filter(x => !/^─+$/.test(x))
       await ui.unmount()
       return t
     }
     const host = (reason: string) => say(room('host', { state: 'ended', ended: { reason } }))
-    expect(await host('lease')).toEqual(['coroh [Room]', 'The room closed: this session stopped answering the coroh daemon.'])
-    expect((await host('signal'))[1]).toBe('The room closed: the coroh daemon was stopped.')
-    expect((await host('room_closed'))[1]).toBe('The room closed.')
+    expect(await host('lease')).toEqual(['coroh [Room]', 'The session closed: Claude Code stopped answering the coroh daemon.', ' [Close]'])
+    expect((await host('signal'))[1]).toBe('The session closed: the coroh daemon was stopped.')
+    expect((await host('room_closed'))[1]).toBe('The session closed.')
     // Words meant for a guest, and a code no one knows.
-    for (const odd of ['host_closed', 'zzz']) expect((await host(odd))[1]).toBe('The room ended.')
-    expect(await say(room('guest', { state: 'ended', ended: { reason: 'denied', code: 'rejected' } }))).toEqual(['coroh', 'The host turned down your request to join.'])
+    for (const odd of ['host_closed', 'zzz']) expect((await host(odd))[1]).toBe('The session ended.')
+    expect(await say(room('guest', { state: 'ended', ended: { reason: 'denied', code: 'rejected' } }))).toEqual(['coroh', 'The host turned the request down.', ' [Close]'])
     // A reload that found no reason has its own notice, and no second line.
-    expect(await say(room('host', { state: 'ended', notice: 'the room ended while the mod reloaded' }))).toEqual(['coroh [Room]', 'the room ended while the mod reloaded'])
+    expect(await say(room('host', { state: 'ended', notice: 'the room ended while the mod reloaded' }))).toEqual(['coroh [Room]', ' [Close]', 'the room ended while the mod reloaded'])
   })
 }
+
+test('the end summary: numbers, what stays here, and the host\'s name as coloured Text; a short pane says less', async ($, on) => {
+  const others = 1
+  const w = world(on, { room: room('guest') })
+  const say = async (v: CorohRoomView, rows?: number) => {
+    w.set('room', { shape: 'room-12', value: v })
+    const ui = await mount($, 'terminal', rows)
+    const t = (await lines(ui)).filter(x => !/^─+$/.test(x))
+    const name = await ui.find({ type: 'Text', text: /^hana$/ })
+    await ui.unmount()
+    return { t, name }
+  }
+  const guest = (extra: Partial<CorohRoomView>) => room('guest', { state: 'ended', told: { join: true, end: true }, ended: { reason: 'host_closed' }, ...extra })
+  const long = await say(guest({ endSummary: { minutes: 42, others, sent: 2, taken: 2, pulled: true } }))
+  expect(long.t).toEqual(['coroh [Room]', 'hana ended the session.', '42 min · 2 commits sent, 2 taken · What you pulled stays in this repository. [Close]'])
+  expect(long.name?.props.color).toBe(colorOf(PEOPLE, HANA))
+  expect((await say(guest({ endSummary: { minutes: 42, others, sent: 2, taken: 2, pulled: true } }), 6)).t).toContain('42 min · 2 sent, 2 taken [Close]')
+  expect((await say(guest({ ended: { reason: 'kicked' }, endSummary: { minutes: 1, others, sent: 0, taken: 0 } }))).t.slice(1)).toEqual(['hana removed you from the session.', '1 min [Close]'])
+  const host = room('host', { state: 'ended', ended: { reason: 'signal' }, endSummary: { minutes: 42, others: 1, sent: 0, taken: 3 } })
+  expect((await say(host)).t.slice(1)).toEqual(['The session closed: the coroh daemon was stopped.', '42 min · 3 commits taken [Close]'])
+})
 
 // ---- The short form ------------------------------------------------------------------------------------
 
@@ -515,7 +594,7 @@ test('short: one row an item cut at its end, no first line and no rules; an open
   ])
   expect((await ui.find({ type: 'Text', text: /fix them$/ }))?.props.wrap).toBe('truncate-end')
   await ui.unmount()
-  w.set('pane', { shape: 'pane-3', value: { tab: 'chat', open: { seq: 6, state: 'ok', text: '1\n2\n3\n4\n5\n6\n7', more: false } } })
+  w.set('pane', { shape: 'pane-4', value: { tab: 'chat', hidden: [], open: { seq: 6, state: 'ok', text: '1\n2\n3\n4\n5\n6\n7', more: false } } })
   ui = await mount($, 'terminal', 6)
   t = await lines(ui)
   const at = t.findIndex(x => x.endsWith('[less]'))
@@ -527,10 +606,44 @@ test('short: one row an item cut at its end, no first line and no rules; an open
 
 test('the first line says what one\'s own Claude can read', () => {
   const gc = (relation: 'same' | 'copy' | 'other', commits: boolean) => ({ guestCode: { grant: { commits, uncommitted: false }, repo: 'ok', relation } })
-  expect(firstLine(room('guest', gc('same', true)))).toBe("Your Claude can read this session and hana's code. Just ask.")
-  expect(firstLine(room('guest', gc('copy', true)))).toBe("Your Claude can read this session and hana's code. Just ask.")
+  expect(firstLine(room('guest', gc('same', true)))).toBe("Your Claude can read this session and hana's code, and is told when both Claudes change the same file. Just ask.")
+  expect(firstLine(room('guest', gc('copy', true)))).toBe("Your Claude can read this session and hana's code, and is told when both Claudes change the same file. Just ask.")
   for (const x of [gc('other', true), gc('same', false), {}]) expect(firstLine(room('guest', x))).toBe('Your Claude can read this session. Just ask.')
   expect(firstLine(room('host', { members: PEOPLE.slice(0, 1) }))).toBe(undefined)
+})
+
+test("a short pane has no room for the first line but while no one has said anything: a guest's once, a host's not at all", async ($, on) => {
+  const code = { guestCode: { grant: { commits: true, uncommitted: false }, repo: 'ok', relation: 'same' as const } }
+  const want = firstLine(room('guest', code)) ?? 'none'
+  const quiet = [said(1, 1, null, '', 'gus joined', { kind: 'system' }), said(1, 2, null, '', "You joined hana's session", { kind: 'event' })]
+  const w = world(on, { room: room('guest', code), chat: quiet })
+  const drawn = async () => {
+    const ui = await mount($, 'terminal', 6)
+    const t = await lines(ui)
+    await ui.unmount()
+    return t.filter(x => x.startsWith('Your Claude can')).length
+  }
+  const ui = await mount($, 'terminal', 6)
+  expect((await lines(ui)).filter(x => x === want)).toEqual([want])
+  await ui.unmount()
+  w.set('chat', { shape: 'chat-1', value: WORK.chat })
+  expect(await drawn()).toBe(0)
+  w.set('chat', { shape: 'chat-1', value: quiet })
+  w.set('rows', { shape: 'rows-4', value: WORK.rows })
+  expect(await drawn()).toBe(0)
+  w.set('rows', { shape: 'rows-4', value: [] })
+  w.set('room', { shape: 'room-12', value: room('host') })
+  expect(await drawn()).toBe(0)
+})
+
+test('the status line: work to review, for as long as the band asks about it', () => {
+  const work = (state: string) => ({ offers: { available: true, accept: true, list: [{ id: 3, identity: GUS, tip: 'd'.repeat(40), base: 'b'.repeat(40), commits: 2, state, settings: 0 }] } }) as unknown as Partial<CorohRoomView>
+  const ui = { tab: 'chat' as const, hidden: [] as number[] }
+  expect(statusText(room('host', work('open')), ui)).toBe('sharing · 2 people · work to review')
+  expect(statusText(room('host', work('taken')), ui)).toBe('sharing · 2 people')
+  expect(statusText(room('host', work('open')), { ...ui, hidden: [3] })).toBe('sharing · 2 people')
+  // Counts and fixed words: no name, no id.
+  for (const t of [statusText(room('host', work('open')), ui)]) expect(/hana|gus|main|[0-9a-f]{7}/.test(t)).toBe(false)
 })
 
 test('the status line: counts and fixed words', () => {
@@ -540,9 +653,9 @@ test('the status line: counts and fixed words', () => {
   expect(statusText(room('host', { members: alone }))).toBe('sharing · waiting for someone')
   expect(statusText(room('host', { members: alone, requests: asking }))).toBe('sharing · 1 asking to join')
   expect(statusText(room('host'))).toBe('sharing · 2 people')
-  expect(statusText(room('host', { requests: asking, ...stopped }))).toBe('sharing · 2 people · 1 asking to join · capture stopped')
+  expect(statusText(room('host', { requests: asking, ...stopped }))).toBe('sharing · 2 people · 1 asking to join · your side is not shared')
   for (const state of ['connecting', 'pending', 'need_code']) expect(statusText(room('guest', { state, members: [] }))).toBe('asking to join')
-  expect(statusText(room('guest', stopped))).toBe('joined · 2 people · capture stopped')
+  expect(statusText(room('guest', stopped))).toBe('joined · 2 people · your side is not shared')
 })
 
 // ---- The Room view -----------------------------------------------------------------------------------------
@@ -557,6 +670,6 @@ test('Room: everyone with their dot, Kick on guests for the host only, a bot nam
     return t.slice(t.indexOf('People') + 1).slice(0, 4)
   }
   expect(await people()).toEqual(['● hana (you)', '● gus [Kick]', '● kit (a bot) [Kick]', 'Unlocked: anyone with the ticket can ask. [Lock]'])
-  w.set('room', { shape: 'room-11', value: room('guest', { members }) })
+  w.set('room', { shape: 'room-12', value: room('guest', { members }) })
   expect((await people()).slice(0, 3)).toEqual(['● hana', '● gus (you)', '● kit (a bot)'])
 })

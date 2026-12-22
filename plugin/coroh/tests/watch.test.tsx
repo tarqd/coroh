@@ -169,7 +169,7 @@ function world(on: On, role: Role, opts: Opts = {}) {
   }
   const to = (path: string) => calls.filter(c => c.path.startsWith(path))
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
-  const patch = (extra: object) => kv.set('coroh.room', { value: { shape: 'room-11', value: { ...room(), ...extra } }, version: 999 })
+  const patch = (extra: object) => kv.set('coroh.room', { value: { shape: 'room-12', value: { ...room(), ...extra } }, version: 999 })
   /** The chat lines held, as if they had come `ms` earlier (advancing the clock that far ends the feed's stream). */
   const age = (ms: number) => {
     const held: any = kv.get('coroh.chat')!.value
@@ -508,7 +508,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
       const labels: string[] = []
       walk(await ui.drawn(), el => {
         if (el.type === 'Button') labels.push(String(el.props?.label))
-        if (el.type !== 'Text' || !shown(el).startsWith('· ')) return
+        // (What entering the room says is another line of the same kind.)
+        if (el.type !== 'Text' || !/^· .* are both changing /.test(shown(el))) return
         out.push([shown(el), el.props?.dimColor])
         return true
       })

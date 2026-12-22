@@ -486,6 +486,29 @@ impl Repo {
         Ok(out)
     }
 
+    /// The commits reachable from `tips` and not from `hidden`, at most
+    /// [`SUMMARY_COMMITS`], and whether that is all of them.
+    fn new_commits(&self, tips: &[ObjectId], hidden: &[ObjectId], interrupt: &AtomicBool) -> Result<(Vec<ObjectId>, bool)> {
+        let hidden: Vec<ObjectId> = hidden.iter().copied().filter(|h| self.has_commit(*h)).collect();
+        let mut commits = Vec::new();
+        for info in self.local().rev_walk(tips.iter().copied()).with_hidden(hidden).all().map_err(Error::git)? {
+            if interrupt.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            if commits.len() >= SUMMARY_COMMITS {
+                return Ok((commits, false));
+            }
+            commits.push(info.map_err(Error::git)?.id);
+        }
+        Ok((commits, true))
+    }
+
+    /// How many commits are reachable from `tips` and not from `hidden`, as
+    /// [`FetchSummary::commits`] counts them (at most [`SUMMARY_COMMITS`]).
+    pub fn count_commits(&self, tips: &[ObjectId], hidden: &[ObjectId], interrupt: &AtomicBool) -> Result<usize> {
+        self.new_commits(tips, hidden, interrupt).map(|(commits, _)| commits.len())
+    }
+
     /// The commits reachable from `tips` and not from `hidden`, and the
     /// paths they touch (see [`FetchSummary`]). Reads only; bounded by
     /// [`SUMMARY_COMMITS`], [`SUMMARY_DIFFS`], [`SUMMARY_ENTRIES`],
@@ -509,24 +532,7 @@ impl Repo {
     ) -> Result<FetchSummary> {
         let repo = self.local();
         let stopped = || interrupt.load(Ordering::Relaxed);
-        let hidden: Vec<ObjectId> = hidden.iter().copied().filter(|h| self.has_commit(*h)).collect();
-        let mut commits = Vec::new();
-        let mut complete = true;
-        for info in repo
-            .rev_walk(tips.iter().copied())
-            .with_hidden(hidden)
-            .all()
-            .map_err(Error::git)?
-        {
-            if stopped() {
-                return Err(Error::Interrupted);
-            }
-            if commits.len() >= SUMMARY_COMMITS {
-                complete = false;
-                break;
-            }
-            commits.push(info.map_err(Error::git)?.id);
-        }
+        let (commits, complete) = self.new_commits(tips, hidden, interrupt)?;
 
         let mut out = FetchSummary {
             commits: commits.len(),

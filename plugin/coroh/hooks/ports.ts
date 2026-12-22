@@ -3,21 +3,22 @@
 // section and its Stop buttons, and the view of the daemon's `ports` state,
 // feed events and activity notices.
 //
-// - Sharing a port is the person's own gesture. The command takes two runs
-//   of `/coroh forward <port>` from the person's own Enter or Remote Control
-//   (register.tsx checks the origin before this file is reached): the first
-//   answers a consent built from GET /v1/forward/preview (whether something
-//   listens on the port on this machine's loopback, the address that
-//   answered, how many guests were let in so far) and sets `S.pendingPort`
-//   for this room and this port only; the second, in the same room, for the
-//   same port, posts the share with the address the consent named. The
-//   second counts only from one second after the first to five minutes after
-//   it, and only if the preview it reads again is the one the consent showed
-//   (same listening state, same address, same guest count); otherwise it
-//   shows the new consent, which becomes the first step. A different port is
-//   a new first step. Any other `/coroh` run, any change to the port list and
-//   every room boundary drop the pending step. Nothing typed after the port number
-//   counts: the only forms are `<port>`, bare (the list) and `off [<port>]`.
+// - Sharing a port is the person's own act: `/coroh forward <port>` from
+//   their own Enter or Remote Control (register.tsx checks the origin before
+//   this file is reached) reads GET /v1/forward/preview (whether something
+//   listens on the port on this machine's loopback, the address that answered,
+//   how many guests were let in) and asks in the engine's dialog (ask.ts).
+//   Exactly the yes label shares the port, at the address the question named,
+//   and only if the preview read again is the one the question showed. A
+//   dialog that was dismissed, could not be raised, or was answered before
+//   anyone could have read it (ASK_READ_MS) shares nothing and leaves a row in
+//   the pane's Ports section (`portAsk`), which is opened there. Its `Share
+//   port` does the same within five minutes, on a second press at least a
+//   second after the first: a guest's act can move the keys onto it
+//   (shared.ts PRESS_AGAIN_MS). Any other `/coroh` run, any change to the port
+//   list and every room boundary drop the question and its row.
+//   Nothing typed after the port number counts: the only forms are `<port>`,
+//   bare (the list) and `off [<port>]`.
 // - Outside this mod: the daemon's token is readable by any process of this
 //   user (the host's own Claude, through Bash, included), so the daemon
 //   shares a port only with the share's key (`S.grantKey`, held by the load
@@ -33,12 +34,15 @@
 //   pane alone, looked up by identity when it draws. The port number typed
 //   after `/coroh forward` reaches the host's own model as the command's
 //   arguments: the host's own number, not peer text and not a secret.
-// - The pane's key for a port is `port-stop:<port>`; the chat line's `to
-//   Claude` button (`fwd:<seq>`, host.ts `forward()`) is a different thing.
+// - The pane's keys are `port-stop:<port>`, `port-share:<port>` and
+//   `port-forget`; the chat line's `to Claude` button (`fwd:<seq>`, host.ts
+//   `forward()`) is a different thing.
 
-import { age, count, roomKey } from './code'
+import { askPerson } from './ask'
+import type { By } from './ask'
+import { CONSENT_TTL_MS, count, roomKey } from './code'
 import { call, errorCode, readState } from './daemon'
-import { S, getRoom, setRoom } from './shared'
+import { ARMED_MS, PRESS_AGAIN_MS, S, getRoom, setRoom, showPane } from './shared'
 import type { $T } from './shared'
 import type { CorohPortActivity, CorohPortView, CorohPortsView, CorohRoomView } from '../types'
 
@@ -50,23 +54,26 @@ export const PORTS_MAX = 8
 export const PORT_ACTIVITY_KEEP = 5
 
 export const PORTS_USAGE =
-  'usage: /coroh forward <port> (asks first, then a second /coroh forward <port> shares it) | /coroh forward off [<port>] | /coroh forward (lists)'
+  'usage: /coroh forward <port> (asks first) | /coroh forward off [<port>] | /coroh forward (lists)'
 export const PORT_BELOW = "ports below 1024 can't be shared: those are system services, not dev servers"
 export const PORTS_TOO_MANY = 'at most 8 ports can be shared at once: /coroh forward off <port> stops one'
 export const NO_PORT_KEY =
   "a port can't be shared in this room: coroh was reloaded since you shared, and the key that shares one is kept only in the memory of the load that shared. " +
   'Stopping ports still works. To share a port, /coroh stop and /coroh share again.'
-/** Before a consent shown again because the preview changed since the first step. */
-export const PORT_CHANGED = 'What answers on that port changed since you were asked. '
-/** Before a consent shown again because only the number of guests let in changed since the first step. */
-export const PORT_GUESTS_CHANGED = 'The number of guests let in changed since you were asked. '
+/** Nothing shared: the preview is not what the question showed. `askAgain` follows each. */
+export const PORT_CHANGED = 'What answers on that port changed since you were asked, so it was not shared.'
+/** The same, only the number of guests let in changed. */
+export const PORT_GUESTS_CHANGED = 'The number of guests let in changed since you were asked, so the port was not shared.'
+/** The question was dropped meanwhile, or is older than CONSENT_TTL_MS. */
+export const PORT_ASK_OLD = 'That question is no longer open, so the port was not shared.'
+export const askAgain = (port: number) => `Run /coroh forward ${port} again.`
 export const PORTS_STOPPED = 'no port is shared now: guests can no longer reach any, and open connections were cut'
 export const PORTS_NONE = 'no port is shared. /coroh forward <port> shares one (it asks first).'
 /** The Ports section with nothing shared. */
 export const PORTS_EMPTY = 'No port is shared. /coroh forward <port> shares one.'
 export const PORTS_TITLE = 'Ports'
 
-/** Each reason a share is refused at the second step (the daemon's `reason`), as a fixed sentence. */
+/** Each reason the daemon refuses a share (its `reason`), as a fixed sentence. */
 const REFUSED: Readonly<Record<string, (port: number) => string>> = {
   open_room: () => 'sharing a port needs a room where you admit every guest',
   too_many: () => 'at most 8 ports can be shared at once',
@@ -89,29 +96,34 @@ export function admitLine(ports: readonly number[] | undefined): string | undefi
   return ports && ports.length ? `admitting also gives them your ${listText(ports)}` : undefined
 }
 
-export function consentText(port: number, address: '127.0.0.1' | '::1', guests: number): string {
-  const hp = hostPort(address, port)
-  const who = guests === 0 ? 'no one yet' : guests === 1 ? '1 guest let in so far' : `${guests} guests let in so far`
-  return (
-    `Share port ${port} with guests? ${hp} answers on this machine. Anyone you admit to this room, now or later (${who}), ` +
-    `will be able to open connections to ${hp}, and the server there will see them as connections from this machine, until you stop ` +
-    'the port or the room ends. Software on their machines can use it too. A server that trusts connections from this machine ' +
-    '(admin pages, debug consoles, dev tools without a login) gives them whatever it gives you. What they send reaches that server ' +
-    `and its logs, which your Claude may read. Run /coroh forward ${port} again to share it.`
-  )
+export const theGuests = (n: number) => (n === 1 ? 'the 1 guest' : `the ${n} guests`)
+/** What the dialog asks: host-owned values and counts only (ask.ts). */
+export function portQuestion(port: number, address: '127.0.0.1' | '::1', guests: number): string {
+  const what = `Share port ${port} (${address}) with`
+  if (guests === 0) return `${what} everyone you let into this session? No one is in yet.`
+  return `${what} ${theGuests(guests)} in this session? They reach it as if from this machine.`
 }
+/** The yes label, and the row's Button. */
+export const portYes = (port: number) => `Share port ${port}`
+
+/** The same Button after its first press. */
+export const portYesNow = (port: number) => `${portYes(port)} now`
+
+export const portNotShared = (port: number) => `port ${port} was not shared`
+/** Left unanswered, answered too soon, or there was nowhere to ask. */
+export const portNotSharedPane = (port: number) =>
+  `port ${port} was not shared. To share it without the dialog, press Share port ${port} twice under Ports in the coroh pane within 5 minutes.`
+/**
+ * A yes sooner than this after the dialog was asked for was not to what it
+ * says: the yes is preselected, and an Enter typed ahead lands on it. The time
+ * includes drawing the dialog, about 0.6 s on 2.1.355 in a terminal.
+ */
+export const ASK_READ_MS = 1500
 
 export function portOn(port: number, address: CorohPortView['address']): string {
   return (
     `port ${port} is shared: guests you admit can reach ${hostPort(address, port)} until you stop it or the room ends. ` +
     `/coroh forward off ${port}, or Stop in the coroh pane, stops it.`
-  )
-}
-
-export function tooSoon(port: number): string {
-  return (
-    `port ${port} was not shared: this /coroh forward came less than a second after the question it answers, too soon to have been read. ` +
-    `Run /coroh forward ${port} again to share it.`
   )
 }
 
@@ -161,9 +173,9 @@ export function portLine(p: CorohPortView): string {
   return parts.join(' · ')
 }
 
-/** An activity line: `who` is the guest's name when the pane knows it. */
-export function portActivityText(a: CorohPortActivity, who: string): string {
-  return `${who} opened port ${a.port}`
+/** What a guest did, as the pane says it after their name. */
+export function portActivityText(a: CorohPortActivity): string {
+  return `opened port ${a.port}`
 }
 
 // ---- The view of the daemon's values ---------------------------------------------------------
@@ -213,7 +225,7 @@ export function portsFromState(v: unknown, kept?: CorohPortsView): CorohPortsVie
  * `canOpenPorts`) and no ports exposure line (every end path).
  */
 export function portsOff(v: CorohRoomView): CorohRoomView {
-  const { ports: _ports, guestPorts: _guestPorts, canOpenPorts: _canOpenPorts, ...rest } = v
+  const { ports: _ports, portAsk: _portAsk, guestPorts: _guestPorts, canOpenPorts: _canOpenPorts, ...rest } = v
   return { ...rest, exposure: v.exposure.filter(x => x.code !== 'ports') }
 }
 
@@ -256,7 +268,7 @@ function listed(v: CorohRoomView | null | undefined): number[] {
   return v?.ports?.list.map(p => p.port) ?? []
 }
 
-/** Whether `list` differs from the ports in the view: a change to the list ends a pending first step. */
+/** Whether `list` differs from the ports in the view: a change to the list drops a pending question. */
 export function portsChanged(v: CorohRoomView | null | undefined, list: readonly number[]): boolean {
   const now = listed(v)
   return now.length !== list.length || now.some((p, i) => p !== list[i])
@@ -298,8 +310,8 @@ function typedPort(word: string): number | undefined {
 type Preview = { port: number; listening: boolean; address?: '127.0.0.1' | '::1'; shared: boolean; guests: number }
 
 /**
- * What a consent showed of the preview: a second step whose preview differs
- * asks again. The guest count is part of it, since the consent names it.
+ * What the question showed of the preview: nothing is shared if it differs
+ * when it is read again. The guest count is part of it, since the question names it.
  */
 function seen(p: Preview): string {
   return JSON.stringify([p.port, p.listening, p.address ?? null, p.guests])
@@ -323,7 +335,7 @@ async function preview($: $T, port: number): Promise<Got<Preview>> {
   }
 }
 
-/** POST /v1/forward: the second step. */
+/** POST /v1/forward: the port at the address the person was shown. */
 async function share($: $T, port: number, at: '127.0.0.1' | '::1'): Promise<string> {
   const conn = hostConn()
   if (!conn) return 'not sharing'
@@ -351,42 +363,102 @@ async function share($: $T, port: number, at: '127.0.0.1' | '::1'): Promise<stri
   return `port ${port} was not shared (${code})`
 }
 
+/** The pending question and its row in the pane go. */
+export async function dropPort($: $T): Promise<void> {
+  S.pendingPort = undefined
+  if ((await getRoom($))?.portAsk) await setRoom($, v => (v ? { ...v, portAsk: undefined } : v))
+}
+
+type Pending = NonNullable<typeof S.pendingPort>
+
+/** `port` is shared already: with its address read again. */
+async function sharedNow($: $T, port: number): Promise<string> {
+  await refreshPorts($).catch(() => undefined)
+  return alreadyShared(port, (await getRoom($))?.ports?.list.find(x => x.port === port)?.address)
+}
+
+/** The person said yes to `p`: shared if the preview read again is still what they were shown. */
+async function shareAsked($: $T, p: Pending): Promise<string> {
+  const got = await preview($, p.port)
+  if ('answer' in got) return got.answer
+  // The room may have ended, or another begun, while the preview was read.
+  if (p.room !== roomKey()) return 'not sharing'
+  if (got.ok.shared) return sharedNow($, p.port)
+  if (seen(got.ok) === p.seen) return share($, p.port, p.address)
+  return `${seen({ ...got.ok, guests: p.guests }) === p.seen ? PORT_GUESTS_CHANGED : PORT_CHANGED} ${askAgain(p.port)}`
+}
+
 /**
  * `/coroh forward <port>` from the person (register.tsx has checked the
- * origin): the first run answers the consent and sets the pending step for
- * this room and port; the next, in the same room, for the same port, shares
- * it at the address that consent named.
+ * origin): asks, and shares on exactly the yes label. A dialog that was not
+ * answered, or too soon, leaves the row in the pane.
  */
-async function gesture($: $T, port: number): Promise<string> {
-  const pending = S.pendingPort
-  S.pendingPort = undefined
+async function askPort($: $T, port: number, by: By): Promise<string> {
+  await dropPort($)
   if (!hostConn()) return 'not sharing'
   if (port < PORT_MIN) return PORT_BELOW
-  // No consent for what the second step could not do.
+  // No question about what a yes could not do.
   if (!S.grantKey) return NO_PORT_KEY
   const now = listed(await getRoom($))
   if (!now.includes(port) && now.length >= PORTS_MAX) return PORTS_TOO_MANY
-  const at = await $.clock.now()
-  const step = pending && pending.room === roomKey() && pending.port === port ? age(pending.at, at) : 'stale'
-  if (pending && step === 'soon') {
-    S.pendingPort = { ...pending, at }
-    return tooSoon(port)
-  }
   const got = await preview($, port)
   if ('answer' in got) return got.answer
   const p = got.ok
-  if (p.shared) {
-    await refreshPorts($).catch(() => undefined)
-    return alreadyShared(port, (await getRoom($))?.ports?.list.find(x => x.port === port)?.address)
-  }
+  if (p.shared) return sharedNow($, port)
   if (!p.listening || !p.address) return notListening(port)
-  let lead = ''
-  if (pending && step === 'ok') {
-    if (seen(p) === pending.seen) return share($, port, p.address)
-    lead = seen({ ...p, guests: pending.guests }) === pending.seen ? PORT_GUESTS_CHANGED : PORT_CHANGED
+  const pending: Pending = { room: roomKey(), port, at: await $.clock.now(), address: p.address, seen: seen(p), guests: p.guests }
+  S.pendingPort = pending
+  const answer = await askPerson($, by, { header: 'Share port', question: portQuestion(port, p.address, p.guests), yes: portYes(port), no: 'Cancel' })
+  const said = answer === 'yes' && (await $.clock.now()) - pending.at < ASK_READ_MS ? 'unanswered' : answer
+  // Dropped while the dialog was open: a yes is no longer to what it showed.
+  const stands = S.pendingPort === pending && pending.room === roomKey()
+  if (!hostConn()) return 'not sharing'
+  if (said === 'unanswered' && stands) {
+    const { address, guests } = pending
+    // The five minutes are counted from here, when the pane begins to offer it.
+    pending.at = await $.clock.now()
+    await setRoom($, v => (v ? { ...v, portAsk: { port, address, guests } } : v))
+    await showPane($, 'room')
+    return portNotSharedPane(port)
   }
-  S.pendingPort = { room: roomKey(), port, at, seen: seen(p), guests: p.guests }
-  return lead + consentText(port, p.address, p.guests)
+  if (stands) S.pendingPort = undefined
+  if (said !== 'yes') return portNotShared(port)
+  return stands ? shareAsked($, pending) : `${PORT_ASK_OLD} ${askAgain(port)}`
+}
+
+/**
+ * The row's `Share port`: the person's own yes, to what the unanswered dialog
+ * showed. The first press only arms it, for ARMED_MS; one that follows sooner
+ * than PRESS_AGAIN_MS changes nothing.
+ */
+export async function portSharePress($: $T, port: number): Promise<void> {
+  const pending = S.pendingPort
+  const now = await $.clock.now()
+  const since = pending?.armed === undefined ? Infinity : now - pending.armed
+  // An armed one was in time when it was armed.
+  const age = pending ? (since < ARMED_MS ? pending.armed! : now) - pending.at : -1
+  const good = pending?.port === port && pending.room === roomKey() && age >= 0 && age <= CONSENT_TTL_MS
+  if (good && hostConn() && S.pendingPort === pending) {
+    if (since < PRESS_AGAIN_MS) return
+    if (since >= ARMED_MS) {
+      pending.armed = now
+      const arm = (armed: boolean) =>
+        setRoom($, v => {
+          if (!v?.portAsk || S.pendingPort !== pending || pending.armed !== now) return v
+          const { armed: _a, ...rest } = v.portAsk
+          return { ...v, portAsk: armed ? { ...rest, armed } : rest }
+        })
+      await arm(true)
+      $.clock.after(ARMED_MS, () => {
+        arm(false).catch(() => undefined)
+      })
+      return
+    }
+  }
+  await dropPort($)
+  if (!hostConn()) return
+  const notice = good ? await shareAsked($, pending) : `${PORT_ASK_OLD} ${askAgain(port)}`
+  await setRoom($, v => (v ? { ...v, notice } : v))
 }
 
 /** `/coroh forward off [<port>]`, from any origin: one port, or every port. */
@@ -415,16 +487,15 @@ async function listCommand($: $T): Promise<string> {
 }
 
 /**
- * `/coroh forward` and its forms. Only `<port>` (one word, digits) can be a
- * step of the gesture; every other form, any extra word included, ends a
- * pending first step.
+ * `/coroh forward` and its forms. Only `<port>` (one word, digits) asks;
+ * every other form, any extra word included, drops a pending question.
  */
-export function forwardCommand($: $T, words: readonly string[]): Promise<string> | string {
+export async function forwardCommand($: $T, words: readonly string[], by: By): Promise<string> {
   if (words.length === 1) {
     const port = typedPort(words[0]!)
-    if (port !== undefined) return gesture($, port)
+    if (port !== undefined) return askPort($, port, by)
   }
-  S.pendingPort = undefined
+  await dropPort($)
   if (words.length === 0) return listCommand($)
   if (words[0] === 'off' && words.length <= 2) return stopCommand($, words[1])
   return PORTS_USAGE
@@ -432,8 +503,8 @@ export function forwardCommand($: $T, words: readonly string[]): Promise<string>
 
 /** A port's Stop in the pane: one press, the token is enough. */
 export async function portStopPress($: $T, port: number): Promise<void> {
-  // A change to the list ends a pending first step.
-  S.pendingPort = undefined
+  // A change to the list drops a pending question.
+  await dropPort($)
   const conn = hostConn()
   if (!conn) return
   const note = (notice: string) => setRoom($, v => (v ? { ...v, notice } : v))

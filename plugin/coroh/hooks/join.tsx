@@ -20,14 +20,19 @@
 
 import type { RenderInput } from 'claude-code'
 
+import { offersWaiting } from './cards'
 import { chime } from './chime'
+import { nameOf } from './code'
 import { call, errorCode } from './daemon'
+import { commitsText, hostIs } from './events'
+import { pullLaterPress, pullPress, showPull } from './guestcode'
 import { copyInvite } from './host'
+import { offerPutAwayPress, offerReviewPress } from './offers'
 import { admitLine } from './ports'
-import { PANE, PANE_OPEN, S, getRoom, setRoom } from './shared'
+import { PANE, PANE_OPEN, PANE_UI, S, colorOf, everyone, getPaneUi, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
 import { dot, isShort } from './view'
-import type { CorohRequest, CorohRoomView } from '../types'
+import type { CorohMember, CorohRequest, CorohRoomView } from '../types'
 
 /** The dialog's pane id. */
 export const JOIN_PANE = 'coroh-join'
@@ -163,6 +168,9 @@ export function theyGet(view: CorohRoomView): string {
   return `They'll see this conversation since you started sharing${code}.`
 }
 
+/** Someone who waits, as the member they would be: their colour is the one they get when let in. */
+const asMember = (r: CorohRequest): CorohMember => ({ peer: r.peer, identity: r.identity, kind: r.kind, name: r.name, role: 'guest' })
+
 /**
  * The code field and who waits, in the dialog (`dialog`) or, where that
  * cannot be opened, in the coroh pane. The Input is the first control in
@@ -175,7 +183,7 @@ export function drawJoinFields($: $T, e: RenderInput<'Pane'>, view: CorohRoomVie
   const one = n === 1 ? view.requests[0]! : undefined
   const wants = (r: CorohRequest, more?: string) => (
     <Text bold={!!one && !short} size={one && !short ? 'heading' : 'body'}>
-      {dot($, e, r.peer)} {r.name}
+      {dot($, e, [...everyone(view), asMember(r)], r.peer)} {r.name}
       {r.kind === 'bot' ? ' (a bot)' : ''} wants to join{r.known ? " (you've paired before)" : ''}
       {more ?? ''}
     </Text>
@@ -240,24 +248,39 @@ export async function drawJoin($: $T, e: RenderInput<'Pane'>) {
   return view?.role === 'host' && view.state === 'hosting' ? drawJoinFields($, e, view, true) : <Text dimColor>{NO_ONE}</Text>
 }
 
+/** A band Button's act, and the coroh pane opened for what comes of it. */
+async function andOpen($: $T, act: Promise<void>): Promise<void> {
+  try {
+    await $.ui.open(PANE_OPEN)
+  } catch {
+    // Another surface or plugin holds it.
+  }
+  await act
+}
+
 /**
- * The band's one row while hosting: who asks to join, or, while the room is
- * empty, the invite. A bare digit in an empty composer presses its Buttons.
+ * The band's one row, for what waits longest for an answer first: who asks
+ * to join, the oldest work a guest sent, the invite while the room is empty;
+ * for a guest, the host's new commits. So a digit never means two things. A
+ * bare digit in an empty composer presses its Buttons.
  * Undefined (nothing to say, or a survey holds the band): not this mod's row.
  */
 export async function drawBand($: $T, e: RenderInput<'AbovePrompt'>) {
   // Read first, so a band drawn before the share is drawn again by it.
   const view = await getRoom($)
-  if (e.props.hasSurvey || view?.role !== 'host' || view.state !== 'hosting') return undefined
+  const ui = await getPaneUi($).catch(() => PANE_UI)
+  if (e.props.hasSurvey || !view || view.state !== (view.role === 'host' ? 'hosting' : 'joined')) return undefined
   const { Box, Text, Button } = $.ui.resolve(e)
-  const row = (name: string | undefined, words: string, ...buttons: ReturnType<typeof Button>[]) => (
+  const row = (who: { id: string; name: string; members?: readonly CorohMember[] } | undefined, words: string, ...buttons: ReturnType<typeof Button>[]) => (
     <Box flexDirection="row">
       <Box flexShrink={0}>
         <Text dimColor>coroh · </Text>
       </Box>
-      {name === undefined ? null : (
+      {who === undefined ? null : (
         <Box flexShrink={1}>
-          <Text wrap="truncate-end">{name}</Text>
+          <Text wrap="truncate-end" color={colorOf(who.members ?? everyone(view), who.id)}>
+            {who.name}
+          </Text>
         </Box>
       )}
       <Box flexShrink={0}>
@@ -271,12 +294,31 @@ export async function drawBand($: $T, e: RenderInput<'AbovePrompt'>) {
       ))}
     </Box>
   )
+  if (view.role === 'guest') {
+    if (!showPull(view, ui)) return undefined
+    return row(
+      hostIs(view),
+      ' has new commits',
+      <Button key="pull" plain hotkey="1" label="Pull" onPress={() => andOpen($, pullPress($))} />,
+      <Button key="pull-later" plain hotkey="2" label="Later" onPress={() => pullLaterPress($)} />,
+    )
+  }
   const n = view.requests.length
   if (n > 0) {
     const enter = <Button key="join-enter" plain hotkey="1" label="Enter code" onPress={() => openJoin($, true)} />
     if (n > 1) return row(undefined, `${n} people are asking to join`, enter)
     const r = view.requests[0]!
-    return row(r.name, ' is asking to join', enter, <Button key={`reject:${r.peer}`} plain hotkey="2" label="Reject" onPress={() => reject($, r.peer)} />)
+    return row({ id: r.peer, name: r.name, members: [...everyone(view), asMember(r)] }, ' is asking to join', enter, <Button key={`reject:${r.peer}`} plain hotkey="2" label="Reject" onPress={() => reject($, r.peer)} />)
+  }
+  const work = offersWaiting(view, ui)
+  if (work.length) {
+    const o = work[0]!
+    return row(
+      { id: o.identity, name: nameOf(view.members, o.identity) },
+      ` sent ${commitsText(o.commits)}${work.length > 1 ? ` (+${work.length - 1} more)` : ''}`,
+      <Button key={`offer-review:${o.id}`} plain hotkey="1" label="Review" onPress={() => andOpen($, offerReviewPress($, o.id))} />,
+      <Button key={`offer-later:${o.id}`} plain hotkey="2" label="Later" onPress={() => offerPutAwayPress($, o.id)} />,
+    )
   }
   if (!S.ticket || view.members.some(m => m.role === 'guest')) return undefined
   return row(undefined, 'Invite ready', <Button key="copy" plain hotkey="1" label="Copy invite" onPress={press => copyInvite($, press.surface)} />)

@@ -5,19 +5,23 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohOpenNote, CorohPaneUi, CorohRoomView, CorohRowView } from '../types'
+import { offersWaiting } from './cards'
+import { showPull } from './guestcode'
+import type { CorohChatLine, CorohExposure, CorohLink, CorohMember, CorohOpenNote, CorohPaneUi, CorohPlaced, CorohRoomView, CorohRowView, CorohToolRow } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-11' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-12' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
 const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-4' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
 /** The default of the person's own view choices (`CorohPaneUi`). */
-export const PANE_UI: CorohPaneUi = { tab: 'chat' }
-const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-3' })
+export const PANE_UI: CorohPaneUi = { tab: 'chat', hidden: [] }
+const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-4' })
+const placed = atom({ plugin: 'coroh', key: 'placed' } as const, { next: 1, rows: {} } as CorohPlaced, { shape: 'placed-1' })
+const toolrows = atom({ plugin: 'coroh', key: 'toolrows' } as const, [] as CorohToolRow[], { shape: 'toolrows-1' })
 
 // Every read and write of them goes through these (the validator reads a
 // state reference only in the file that makes it). A read while a render
@@ -27,8 +31,7 @@ export function getRoom($: $T) {
 }
 export async function setRoom($: $T, fn: (v: CorohRoomView | null) => CorohRoomView | null) {
   const v = await update($, room, fn)
-  // The status row follows the room view.
-  showStatus($, v)
+  await followStatus($)
   return v
 }
 export function getChat($: $T) {
@@ -49,29 +52,131 @@ export function getLink($: $T) {
 export function setLink($: $T, fn: (v: CorohLink | null) => CorohLink | null) {
   return update($, link, fn)
 }
+/** Most offers whose card stays put away (the newest). */
+const HIDDEN_KEPT = 64
 /** The person's own view choices, whatever was stored. */
 function paneUi(v: Partial<CorohPaneUi> | null | undefined): CorohPaneUi {
   const o: Partial<CorohOpenNote> | undefined = v?.open
   const open = typeof o?.seq === 'number' && typeof o.text === 'string' && ['loading', 'ok', 'none', 'failed'].includes(o.state ?? '') ? (o as CorohOpenNote) : undefined
-  return { tab: v?.tab === 'room' ? 'room' : 'chat', ...(open ? { open } : {}) }
+  const hidden = [...new Set(Array.isArray(v?.hidden) ? v.hidden.filter(n => typeof n === 'number') : [])].slice(-HIDDEN_KEPT)
+  const later = typeof v?.pullLater === 'string' ? v.pullLater : undefined
+  return { tab: v?.tab === 'room' ? 'room' : 'chat', ...(open ? { open } : {}), hidden, ...(later ? { pullLater: later } : {}) }
 }
 export async function getPaneUi($: $T): Promise<CorohPaneUi> {
   return paneUi(await read($, pane))
 }
-export function setPaneUi($: $T, fn: (v: CorohPaneUi) => CorohPaneUi) {
-  return update($, pane, v => paneUi(fn(paneUi(v))))
+export async function setPaneUi($: $T, fn: (v: CorohPaneUi) => CorohPaneUi) {
+  const v = await update($, pane, v => paneUi(fn(paneUi(v))))
+  await followStatus($)
+  return v
 }
+export function getPlaced($: $T) {
+  return read($, placed)
+}
+export function setPlaced($: $T, fn: (v: CorohPlaced) => CorohPlaced) {
+  return update($, placed, fn)
+}
+export function getToolRows($: $T) {
+  return read($, toolrows)
+}
+export function setToolRows($: $T, fn: (v: CorohToolRow[]) => CorohToolRow[]) {
+  return update($, toolrows, fn)
+}
+
+/**
+ * Where a command may come from to act as the person: their own Enter
+ * (`composer`) or their Remote Control client (`bridge`). An allow-list, so an
+ * origin it does not name is no person's.
+ */
+export const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge']
 
 /** The pane's id. */
 export const PANE = 'coroh'
 /** What the pane is opened with (`rows`: the body rows it asks for above the prompt on a narrow terminal). */
 export const PANE_OPEN = { id: PANE, title: 'coroh', rows: 8 } as const
 
+/**
+ * The pane, for something it now has a control for: opened if it was closed,
+ * in its Room view when `tab` says so. A refusal changes nothing.
+ */
+export async function showPane($: $T, tab?: CorohPaneUi['tab']): Promise<void> {
+  if (tab) await setPaneUi($, v => ({ ...v, tab }))
+  try {
+    await $.ui.open(PANE_OPEN)
+  } catch {
+    // Another surface or plugin holds it.
+  }
+}
+
+/** How long a Button stays armed: the header's after a dialog that was not answered, a two-press one after its first press. */
+export const ARMED_MS = 30_000
+/**
+ * A two-press Button's second press counts only this long after the first.
+ * A terminal pane keeps the keys on its nth control, so what a guest does can
+ * put another Button under them: one press, or one that was meant for the
+ * control before, must do nothing that cannot be taken back.
+ */
+export const PRESS_AGAIN_MS = 1000
+
 const PEER_COLORS = ['#5B8DEF', '#E0763A', '#3FB68B', '#C264D8', '#D9A62E', '#E0567A'] as const
-/** The colour a person has in the pane, the same everywhere: by the first byte of their peer id. */
-export function peerColor(peer: string): (typeof PEER_COLORS)[number] {
-  const byte = Number.parseInt(peer.slice(0, 2), 16)
-  return PEER_COLORS[Number.isNaN(byte) ? 0 : byte % PEER_COLORS.length]!
+/** Where an id's own colour is in PEER_COLORS. */
+function colorIndex(id: string): number {
+  let h = 0
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0
+  return h % PEER_COLORS.length
+}
+/**
+ * Each identity's colour among `people` (`everyone`): the one they were given
+ * before, else the one their identity picks, else the next that no one has.
+ * One that only someone who left had is given again once no other is free.
+ */
+function colorsOf(people: readonly CorohMember[]): Map<string, number> {
+  const given = new Map<string, number>()
+  for (const { identity, color } of people) if (color !== undefined) given.set(identity, color)
+  const here = new Set(people.filter(m => !m.left).map(m => m.identity))
+  for (const { identity } of people) {
+    if (given.has(identity)) continue
+    const all = new Set(given.values())
+    const present = new Set([...given].filter(([id]) => here.has(id)).map(([, at]) => at))
+    const taken = [all, present].find(s => s.size < PEER_COLORS.length) ?? new Set<number>()
+    let at = colorIndex(identity)
+    while (taken.has(at)) at = (at + 1) % PEER_COLORS.length
+    given.set(identity, at)
+  }
+  return given
+}
+/**
+ * The colour of `who` (a peer id or an identity), the same everywhere it is
+ * drawn. `people` are `everyone`: so while six or fewer are in the room no two
+ * share one (unless someone comes back after theirs was given again), no one's
+ * changes because another joins, and what someone wrote keeps its colour after
+ * they left. Someone never seen here has the one `who`
+ * picks.
+ */
+export function colorOf(people: readonly CorohMember[], who: string): (typeof PEER_COLORS)[number] {
+  const id = people.find(m => m.peer === who || m.identity === who)?.identity
+  return PEER_COLORS[(id === undefined ? undefined : colorsOf(people).get(id)) ?? colorIndex(who)]!
+}
+/** Who is in the room, in its order, then who left it. */
+export function everyone(v: Pick<CorohRoomView, 'members' | 'gone'>): readonly CorohMember[] {
+  return v.gone?.length ? [...v.members, ...v.gone] : v.members
+}
+/** Most people who left that are remembered, the newest. */
+const GONE_KEPT = 64
+/** `members` as the room has them now, after `was`: everyone's colour kept, who left remembered. */
+export function peopleNow(members: readonly CorohMember[], was?: Pick<CorohRoomView, 'members' | 'gone'> | null): Pick<CorohRoomView, 'members' | 'gone'> {
+  const before = was ? everyone(was) : []
+  const gone = before.filter(m => !members.some(n => n.peer === m.peer)).map(m => ({ ...m, left: true as const }))
+  // By identity: someone who comes back is the same person, whatever their new peer id.
+  const colored = members.map(m => {
+    const color = before.find(b => b.identity === m.identity)?.color
+    return color === undefined ? m : { ...m, color }
+  })
+  const colors = colorsOf([...colored, ...gone])
+  return {
+    members: colored.map(m => ({ ...m, color: colors.get(m.identity)! })),
+    ...(gone.length ? { gone: gone.slice(-GONE_KEPT) } : { gone: undefined }),
+  }
 }
 
 /**
@@ -192,16 +297,15 @@ export const S: {
    */
   ticket: string | undefined
   /**
-   * The first step of `/coroh forward <port>` (ports.ts): the room it was
-   * asked in, the port, when (`$.clock`) and what its consent showed of the
-   * preview (listening, the loopback address, the guest count; `guests`
-   * alone too, to say which changed). Only the person's own run
-   * sets it; the next `/coroh forward` of the same port from the person in
-   * the same room, one second to five minutes later, with the preview
-   * unchanged, is the second step. Any other `/coroh` run, any change to the
-   * port list and every room boundary drop it.
+   * What a `/coroh forward <port>` of the person's asked (ports.ts): the room,
+   * the port, when (`$.clock`), the loopback address and what the question
+   * showed of the preview (`guests` alone too, to say which changed). It is
+   * the question's while its dialog is open; left unanswered, it is what the
+   * pane's `Share port` shares, for five minutes. Any other `/coroh` run, any
+   * change to the port list and every room boundary drop it. `armed`: when
+   * the row's Button was first pressed.
    */
-  pendingPort: { room: string; port: number; at: number; seen: string; guests: number } | undefined
+  pendingPort: { room: string; port: number; at: number; address: '127.0.0.1' | '::1'; seen: string; guests: number; armed?: number } | undefined
   /**
    * The key this load's share was made with (`grant_key` in POST
    * /v1/share): the daemon turns code sharing back on, allows full clones
@@ -246,6 +350,28 @@ export async function dataFolder($: $T): Promise<string | undefined> {
   }
 }
 
+export const FILLED = 'It is in your prompt box: read it, then press Enter.'
+export const NOT_FILLED = 'could not fill your prompt box'
+
+/**
+ * `text` into the person's own prompt box, after what they had typed, never
+ * submitted. Undefined once it is there, else the notice for why not.
+ */
+export async function fillPrompt($: $T, text: string): Promise<string | undefined> {
+  let draft = 'x'
+  try {
+    draft = (await $.prompt.read()).text
+  } catch {
+    // Unknown: append, so nothing the person typed is replaced.
+  }
+  try {
+    const filled = await $.prompt.fill({ text, mode: draft ? 'append' : 'replace' })
+    return filled.isFilled ? undefined : `${NOT_FILLED}${filled.refusal ? ` (${filled.refusal})` : ''}`
+  } catch {
+    return NOT_FILLED
+  }
+}
+
 /** `n` random bytes as hex. */
 export function randomHex(n: number): string {
   const bytes = new Uint8Array(n)
@@ -258,7 +384,7 @@ export function newGrantKey(): string {
   return randomHex(32)
 }
 
-/** Every pending first step goes (a room boundary). */
+/** The pending question goes (a room boundary; the view's `portAsk` goes with the room's view). */
 export function dropPending(): void {
   S.pendingPort = undefined
 }
@@ -273,9 +399,9 @@ export function codeOff(v: CorohRoomView): CorohRoomView {
 }
 
 /**
- * A room view with offers gone (every end path): no Offers section (a
+ * A room view with offers gone (every end path): no work from guests (a
  * host's, with the count of taken refs that stay kept as `offersKept`) and
- * no Offer section (a guest's).
+ * no work sent (a guest's).
  */
 export function offersOff(v: CorohRoomView): CorohRoomView {
   const { offers, guestOffer: _g, ...rest } = v
@@ -297,27 +423,18 @@ export function isLive(): boolean {
 let shownStatus: string | undefined
 
 /**
- * A guest's staleness line (plan §7.3): the host's HEAD against the one
- * this repository last fetched, while `commits` is on and both are known
- * and differ. Short hex ids only (checked when kept): no host text.
- */
-export function staleText(gc: CorohGuestCodeView | undefined): string | undefined {
-  if (!gc?.grant.commits || !gc.hostHead || !gc.fetchedHead || gc.hostHead === gc.fetchedHead) return undefined
-  return `host is at ${gc.hostHead.slice(0, 7)}; you fetched ${gc.fetchedHead.slice(0, 7)}`
-}
-
-/**
  * The status line for a room view: counts and fixed words only. The engine
- * writes the plugin's name before it.
+ * writes the plugin's name before it. Work to review and commits to pull are
+ * said for as long as the band asks about them.
  */
-export function statusText(v: CorohRoomView): string {
+export function statusText(v: CorohRoomView, ui: CorohPaneUi = PANE_UI): string {
   const n = v.members.length
   const people = `${n} ${n === 1 ? 'person' : 'people'}`
   const parts: string[] = []
   if (v.role === 'guest') {
-    const stale = staleText(v.guestCode)
-    if (v.state === 'joined') parts.push('joined', people, ...(stale ? [stale] : []))
+    if (v.state === 'joined') parts.push('joined', people)
     else parts.push('asking to join')
+    if (showPull(v, ui)) parts.push('new commits to pull')
   } else {
     const alone = !v.members.some(m => m.role === 'guest')
     const asking = v.requests.length
@@ -325,18 +442,25 @@ export function statusText(v: CorohRoomView): string {
     if (!alone) parts.push(people)
     if (asking > 0) parts.push(`${asking} asking to join`)
     else if (alone) parts.push('waiting for someone')
+    if (offersWaiting(v, ui).length) parts.push('work to review')
   }
-  if (v.capture?.stopped) parts.push('capture stopped')
+  if (v.capture?.stopped) parts.push('your side is not shared')
   return parts.join(' · ')
 }
 
-/** After every write of the room view: the status row while sharing or a guest. */
-export function showStatus($: $T, v: CorohRoomView | null): void {
+/** After every write of the room view or of the person's choices: the status row says how both stand (the room read last, so the newest wins). */
+async function followStatus($: $T): Promise<void> {
+  if (!isLive() && shownStatus === undefined) return
+  const ui = await getPaneUi($).catch(() => PANE_UI)
+  showStatus($, await getRoom($).catch(() => null), ui)
+}
+
+function showStatus($: $T, v: CorohRoomView | null, ui: CorohPaneUi): void {
   if (!isLive() || !v || v.state === 'ended') {
     if (shownStatus !== undefined) clearStatus($)
     return
   }
-  const text = statusText(v)
+  const text = statusText(v, ui)
   if (text === shownStatus) return
   shownStatus = text
   try {

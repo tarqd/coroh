@@ -31,10 +31,10 @@ Linux only.
 | `/coroh join <ticket> [--as <identity>]` | Asks to join someone's room. The pane shows a 4-character code to read to the host. |
 | `/coroh lock`, `/coroh unlock` | Host: refuse or allow new requests. |
 | `/coroh kick <name>` | Host: remove the one guest with that name (the pane's Kick buttons do the same by row). |
-| `/coroh forward <port>` | Host: share one of your local TCP ports (a dev server) with the people you let in. The first run shows what would be shared; a second `/coroh forward <port>` shares it. |
+| `/coroh forward <port>` | Host: share one of your local TCP ports (a dev server) with the people you let in. Asks first. |
 | `/coroh forward off [<port>]` | Host: stop sharing one port, or all of them. |
 | `/coroh forward` | Host: list the shared ports. |
-| `/coroh stop` | Ends this session's room, or leaves one. |
+| `/coroh stop` | Ends this session's room, or leaves one. Asks first when that disconnects guests, or when the host has not taken work you sent. |
 | `/coroh trust` | Trusts the binary override the last `/coroh share` or `/coroh join` answer named. |
 | `/coroh install` | Downloads the pinned coroh release binary (asks first, then a second `/coroh install` goes ahead). |
 
@@ -76,20 +76,17 @@ does: it names one of your own identities and is not a secret.
 The guest pane says why, from a fixed list (the host's own words are never
 shown):
 
-- the same identity: this room is hosted by the identity you joined with;
-  join as another with `--as`;
-- the join code was not accepted;
-- the room is locked;
-- you were removed from this room earlier;
-- the host runs another version of the coroh protocol (with both version
-  numbers when they could be read);
-- too many join attempts right now;
-- the host did not let you in in time;
-- the host has too many join requests waiting;
-- the host turned down your request;
-- this identity is a bot, and bots cannot join a shared Claude session;
-- the host could not verify your coroh identity;
-- anything else: the host did not let you in.
+- it is your own session, joined as the same identity (join as another with
+  `--as`);
+- the code was wrong;
+- the session is locked;
+- you were removed earlier;
+- the two of you run different coroh versions;
+- too many join attempts, or too many people asking at once;
+- the host did not answer in time, or turned the request down;
+- bots can't join;
+- the host couldn't verify your identity;
+- anything else: `Couldn't join.`
 
 ## Letting someone in
 
@@ -97,7 +94,10 @@ shown):
 A terminal that blocks clipboard writes from programs does not say so; the
 whole line is also in the pane, under `Room`.
 
-They run it and get a code on their screen, large, to read to you:
+They run it and are told what joining means: everyone in the session sees
+their prompts and their Claude's notes and replies, their Claude can read the
+session and your code, and each Claude is told when both change the same file.
+Then they get a code on their screen, large, to read to you:
 
 ```
                  ╭──────────────────╮
@@ -160,20 +160,47 @@ chat: to people, not to Claude
 ```
 
 - **The header**: who is here, each with a dot in their own colour, and the
-  buttons: `Room`, and `End` for the host or `Leave` for a guest.
+  buttons: `Room`, and `End` for the host or `Leave` for a guest. `End` asks
+  first while guests are in, `Leave` while the host has not taken work you
+  sent; dismiss the dialog and the button reads `End now` or `Leave now` for
+  30 seconds, and then does it without asking.
+- **After the end**: who or what ended it, how many minutes it lasted, the
+  commits sent and taken, and `Close`. Ending it yourself closes the pane and
+  says the same numbers in a toast.
 - **Live lines**: what each Claude is doing now, others first and yours
   last. An idle Claude has no line.
 - **What needs you**: a fault (sharing stopped, rows not shared). While
   someone asks to join, the header has an `N asking to join` button; when a
-  guest's Claude asked to clone the repository, it says `! see Room`.
+  guest's Claude asked to clone the repository, or your question about sharing a
+  port is not answered yet, it says `! see Room`.
 - **The timeline**, oldest first: prompts (`›`, cut to 12 lines), notes
   (`●`) and chat. A note addressed to one Claude ends with `→` and whose it is.
   A turn whose Claude posted no note shows how its reply
-  begins instead. A dim `·` line says who came and went, and when two Claudes
-  are changing one file. `Show reply` opens the final reply of that note's turn under
+  begins instead. A dim `·` line says who came and went, what commits
+  were sent, copied, taken or pulled, and when two Claudes are changing one
+  file. `Show reply` opens the final reply of that note's turn under
   it, one at a time; it is read from your own daemon when you press. What
   anyone else wrote is drawn as plain text: nothing in it is a link, an
   image or a control.
+- **Commits on their way**, in a card right over the chat field:
+
+  ```
+  ╭──────────────────────────────────────────────────────────────────╮
+  │ ● gus sent 2 commits                                             │
+  │ Review copies them into a coroh ref. Nothing is merged.          │
+  │                                             [ Review ] [ Later ] │
+  ╰──────────────────────────────────────────────────────────────────╯
+  ```
+
+  `Review` copies them and the card then shows the first commit subjects and
+  how many files they touch, with `→ Claude` (puts a request to look at them
+  in your prompt box, not sent), `Keep` (either puts the card away, the copy
+  stays) and `Drop`, which takes a second press, `Drop now`.
+  A guest gets a card when the host has commits the guest's
+  repository lacks: `Pull` copies them into a coroh ref, and `→ Claude` then
+  asks to merge them. Your branch and files change only when you ask your
+  Claude. The same row stands above the prompt, where `1` and `2` press its
+  buttons; a join request comes before it.
 - **Your last press's answer**, and the chat field.
 
 While you are alone in the room you host, the timeline ends with the invite
@@ -181,11 +208,11 @@ While you are alone in the room you host, the timeline ends with the invite
 
 `Room` shows everything else in place of the timeline: people (with `Kick`)
 and the lock, Repositories, Watching (what each Claude asked to hear about,
-with `Remove` on your own Claude's), Offers (the host's) or Offer (a guest's), Ports,
+with `Remove` on your own Claude's), `Work from guests` (the host's) or `Work you sent` (a guest's), Ports,
 the whole invite, and Details: the identity in use, the
 binary if you named one yourself, and what is shared. The same button, now
-called `Chat`, goes back. A guest's header says `! see Room` while that
-view holds a warning.
+called `Chat`, goes back. The header says `! see Room` while that view holds a
+warning (a guest's) or something that waits for you (a host's).
 
 In a terminal everything but the timeline stays put. In the desktop app the
 whole pane scrolls, so a fault is drawn at both ends. The pane moves to its end when it opens, when a guest's first
@@ -205,6 +232,40 @@ chat: to people, not to Claude
 Not verified: none of this was looked at in the desktop app, whose order
 was checked only through the test kit's drawn tree; the terminal was, on a
 real one. The sounds and the notification were not heard or seen.
+
+### Outside the pane
+
+The transcript has a dim row for what happens in the room:
+
+```
+· Sharing started · invite copied
+· gus joined
+· gus sent 2 commits
+· You copied gus's 2 commits · 3 files
+· Session with gus ended · 42 min · 2 commits taken
+```
+
+A guest's has `You joined hana's session`, `You sent hana 2 commits`, `hana
+took your 2 commits` and `You pulled 3 commits from hana`. Under the call of a
+coroh tool a line says what it was about, such as `hana's main @ 761e6b4 · 4
+new commits` or `sent to hana · 2 commits · waiting`, which changes when hana
+takes them. In a fullscreen terminal and in the desktop app a dot for each
+person stands beside the prompt.
+
+All of that is for you: your Claude does not see it, and it is not in the
+transcript file, so a resumed session does not have it. One person can cause a
+row of one kind once a minute, and a room 30 in all; the pane has the rest.
+
+The status line says how many people are in, who is asking to join (a number),
+`work to review` or `new commits to pull`, and `your side is not shared` when
+that stopped working. It holds no names.
+
+### Dialogs
+
+Three things ask first, in a dialog where only its first answer is a yes:
+sharing a port, ending a session with guests in it, and leaving one while the
+host has not taken work you sent. Dismissing it is a no, and the pane then
+opens with a button for the same thing.
 
 ## Chat and codes go through the panes
 
@@ -435,8 +496,8 @@ shallow or partial; those get the two reads, and can clone into another
 folder, below). That ref is private to coroh but stays after the room
 ends; like the host's, `git push --mirror` would send it, and `git
 update-ref -d` removes it. Nothing is merged or checked out. The pane's Repositories
-section (Room view) shows the host's checkout, whether your last fetch is behind it,
-and which project settings the fetched commits change.
+section (Room view) shows the host's checkout, a `Pull` when your repository lacks its
+newest commit (the same button a card over the chat field has), and which project settings the fetched commits change.
 
 coroh makes no worktrees. To work on the host's commits beside your own
 checkout, ask your Claude to make one with git, from
@@ -532,8 +593,7 @@ removed when a later clone starts.
   leaves, the other's is removed until its next fetch.
 - **What has not been tried.** Linux and a relay: every test ran on one Mac
   over loopback. The desktop app is
-  untested: see `docs/phase3-desktop-checklist.md` and, for clones,
-  `docs/phase5-desktop-checklist.md`. No Claude Code session was started in
+  untested: see `docs/desktop-checklist.md`. No Claude Code session was started in
   a clone by the tests.
 
 ### Commits a guest copies are not marked
@@ -555,7 +615,8 @@ ones; turning commits on again opens them.
 
 - **Host.** Your Claude has `offers_list`, `offer_take` and `offer_drop`
   while you share code, with one note telling it to use them only when you
-  ask. Or use the buttons in the Offers section of the Room view.
+  ask. Or press `Review` on the card (or under
+  `Work from guests` in the Room view).
 - **Guest.** Your Claude has `code_offer` and `code_offer_status` when your
   session is in the host's repository, or once it has cloned it in this
   room. Ask it to offer a commit.
@@ -573,12 +634,12 @@ objects, or a commit the host already took. An offer the host never
 answers is withdrawn after a minute. An offer sends ids and a count, nothing else; your commits move
 only if the host takes it. **Commits go as they are:** `.env` files,
 `CLAUDE.md`, `.claude/` and anything else committed go with them, and
-nothing is checked for secrets; the answer and the Offer section count the
+nothing is checked for secrets; the answer and `Work you sent` in the Room view count the
 project-setting paths. Each offer is listed with a Withdraw button until
 the host takes it, and `Withdraw all` when there are several. A
 guest has at most four open offers.
 
-**Taking one** (the Take button, or your Claude's `offer_take`) copies that offer's commits into your repository as
+**Taking one** (the `Review` button, or your Claude's `offer_take`) copies that offer's commits into your repository as
 `refs/coroh/<room16>/from/<guest16>/<n>` (`<room16>`: the room's id,
 `<guest16>`: the first 16 hex digits of the guest's identity, `<n>` the
 room's offer number). The pack is held aside and checked first: what the
@@ -631,7 +692,7 @@ push --mirror` would send them.
   says not to; nothing moves until the host takes it.
 - Turning code sharing off drops open offers but keeps taken refs.
 
-Not tried: the desktop app (see `docs/phase3-desktop-checklist.md`), Linux,
+Not tried: the desktop app (see `docs/desktop-checklist.md`), Linux,
 a relay, and packs at the real size limits.
 
 ## Sharing a port
@@ -641,12 +702,15 @@ opened by the people you let in, over the same iroh connection. It works
 only in a room where you admit every guest (no join code, no allow-list,
 approval on); in any other room `/coroh forward` is refused.
 
-`/coroh forward 3000` first answers what would be shared: whether something
-is listening on that port on your loopback now, the address that answered
-(`127.0.0.1` or `[::1]`), and how many people you have let in so far. Nothing
-is shared until you type `/coroh forward 3000` again in the same room, at
-least a second and at most five minutes later, and neither the port nor the
-number of people let in has changed (if either has, you are asked again). A port nothing listens on, a
+`/coroh forward 3000` checks that something is listening on that port on your
+loopback and asks in a dialog, which names the address that answered
+(`127.0.0.1` or `::1`) and how many people you have let in so far. `Share port
+3000` shares it, unless what answers there or the number of people let in
+changed meanwhile (then nothing is shared, and it says so). If you dismiss the
+dialog, or answer it faster than anyone could read it, nothing is shared, and
+the pane opens at its Ports section, which keeps the question for five
+minutes with `Share port 3000` (press it, then `Share port 3000 now` a second
+later) and `Forget`. A port nothing listens on, a
 port below 1024 and a ninth port are refused. The coroh pane's Ports section
 (Room view) lists each shared port with the address in use, whether something is
 listening, the open connections, the bytes each way and a Stop button;
@@ -717,10 +781,10 @@ the daemon's token alone; what it takes to open one is in `DESIGN.md` §10.
 - A port is shared with the room, not per guest. Nothing is kept: shared ports
   end with the room, and a restarted daemon shares none.
 - The host connects to `127.0.0.1` first, then `::1`, and a share keeps to
-  the one that answered the first step.
+  the one the dialog named.
 - **What has not been tried.** Linux and musl, a relayed or slow link,
   real browsers and dev servers, and the desktop app: every test ran on one
-  Mac over loopback. See `docs/phase4-desktop-checklist.md`.
+  Mac over loopback. See `docs/desktop-checklist.md`.
 
 ## When a connection drops
 
@@ -751,6 +815,25 @@ A build with no published release refuses to install and asks for
 
 To build the binary yourself: `cargo build --release -p coroh-cli` in this
 repository, then point `COROH_BIN` at `target/release/coroh`.
+
+## Testing
+
+From the root of the repository, all four must pass:
+
+```
+claude plugin validate plugin/coroh
+claude plugin test plugin/coroh
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
+```
+
+The `e2e_*` tests of `coroh-cli` (and a few more, such as `chat_leak`) run a
+real `claude`: the one `COROH_E2E_CLAUDE` names, else the `claude` on `PATH`.
+**With none they print "skipping" and pass**, so a green run without one has
+not tested the mod end to end; set `COROH_E2E_REQUIRE_CLAUDE=1` to make them
+fail instead. They talk to a mock of the Messages API on this machine, never
+to the real one. What no test can show is in `docs/desktop-checklist.md`, for a
+person to run by hand.
 
 ## Install
 

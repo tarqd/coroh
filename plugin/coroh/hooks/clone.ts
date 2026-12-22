@@ -22,8 +22,10 @@
 
 import { count, hex40 } from './code'
 import { call, errorCode, readState } from './daemon'
+import { hostPerson } from './events'
 import { S, dataFolder, getRoom } from './shared'
 import type { $T } from './shared'
+import { recordTool } from './toolrows'
 
 // ---- Fixed texts ---------------------------------------------------------------------
 
@@ -129,6 +131,16 @@ function folderOf(v: unknown): string | undefined {
 
 /** The body of `code_clone`'s `tool.run` hook. */
 export async function runCloneTool($: $T, e: Record<string, unknown>): Promise<Answer> {
+  const got = await clone($, e)
+  const v = 'result' in got && got.result !== CLONE_STILL ? await getRoom($).catch(() => null) : null
+  if (v) {
+    const { name, color } = hostPerson(v)
+    await recordTool($, e.tool_use_id, { kind: 'clone', name, color })
+  }
+  return got
+}
+
+async function clone($: $T, e: Record<string, unknown>): Promise<Answer> {
   const conn = S.conn
   const v = S.mode === 'guest' && conn ? await getRoom($).catch(() => null) : null
   if (!conn || v?.role !== 'guest' || v.state !== 'joined') return { deny: CLONE_ENDED }

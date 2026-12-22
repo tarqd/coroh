@@ -305,9 +305,6 @@ struct MarkerFile {
     v: u32,
     room: String,
     tip: String,
-    /// Files an earlier version left out of the working tree; now always 0.
-    #[serde(default)]
-    withheld: u64,
 }
 
 fn marker_line(m: &Marker) -> String {
@@ -315,7 +312,6 @@ fn marker_line(m: &Marker) -> String {
         v: MARKER_VERSION,
         room: m.room.as_str().to_owned(),
         tip: m.tip.to_string(),
-        withheld: 0,
     };
     let mut line = serde_json::to_string(&body).expect("BUG: a marker serializes");
     line.push('\n');

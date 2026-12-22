@@ -1,5 +1,5 @@
 // Offering work to the host, guest side (protocol v11, DESIGN.md §10
-// "Offering work back"): the pane's Offer section, the guest's two offer tools and the one row that tells the guest's Claude, and
+// "Offering work back"): what the Room view's `Work you sent` does (cards.tsx), the guest's two offer tools and the one row that tells the guest's Claude, and
 // the view of the guest daemon's `offer` state and feed events.
 //
 // - Nothing turns it on. While the host takes offers (it does while it
@@ -18,8 +18,10 @@
 
 import { count, hex40, word } from './code'
 import { call, errorCode, readState } from './daemon'
+import { announce, commitsText, hostPerson } from './events'
 import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
+import { recordTool } from './toolrows'
 import type { CorohGuestOfferView, CorohMineView, CorohRoomView } from '../types'
 
 /** The guest's offer tools as registered, and as the model calls them. */
@@ -82,7 +84,6 @@ export const NO_BASE_SAME =
   "coroh could not fetch the host's commits, so it does not know which ones the host has; nothing was offered. mcp__coroh__code_fetch says what went wrong"
 /** After an offer whose own fetch of the host's commits failed. */
 export const NO_BASE_LINE = "The last offer was not made: the host's commits could not be fetched, so coroh can't tell which of yours are new."
-export const OFFER_TITLE = 'Offer'
 
 /** The one row, once per room, that tells the guest's Claude `code_offer` exists. */
 export const GUEST_OFFER_ROW =
@@ -160,8 +161,6 @@ export function isOpen(m: CorohMineView): boolean {
   return m.state === 'sent' || m.state === 'listed' || m.state === 'pushing' || m.state === 'failed'
 }
 
-const commitsText = (n: number) => (n === 1 ? '1 commit' : `${n} commits`)
-
 /** An offer's state in words (a refusal with why). */
 export function stateWords(m: CorohMineView): string {
   const words = OFFER_STATES[m.state]
@@ -173,11 +172,6 @@ export function stateWords(m: CorohMineView): string {
 /** One offer as `code_offer_status` says it: own values and fixed words. */
 export function mineLine(m: CorohMineView): string {
   return `offer ${m.n} · ${m.tip.slice(0, 7)} · ${commitsText(m.commits)} · ${stateWords(m)}`
-}
-
-/** One offer as the pane draws it. */
-export function paneMineLine(m: CorohMineView): string {
-  return `#${m.n} ${m.tip.slice(0, 7)} · ${commitsText(m.commits)} on ${m.base.slice(0, 7)} · ${stateWords(m)}`
 }
 
 export function mineSettingsLine(n: number): string {
@@ -344,8 +338,8 @@ function fail(code: string): string {
   return Object.hasOwn(OFFER_SENTENCES, code) ? OFFER_SENTENCES[code]! : OFFER_OTHER
 }
 
-/** POST /v1/offer: the tool's answer (own values and fixed words). */
-async function makeOffer($: $T, commit: string | undefined): Promise<{ answer: string } | { deny: string }> {
+/** POST /v1/offer: the tool's answer (own values and fixed words); an offer just made is a line of the timeline too. */
+async function makeOffer($: $T, commit: string | undefined, callId: unknown): Promise<{ answer: string } | { deny: string }> {
   const conn = guestConn()
   if (!conn) return { deny: OFFER_SENTENCES.wrong_state! }
   if (commit !== undefined && !hex40(commit)) return { deny: OFFER_SENTENCES.bad_commit! }
@@ -373,6 +367,12 @@ async function makeOffer($: $T, commit: string | undefined): Promise<{ answer: s
   const commits = count(o?.commits)
   const settings = count(o?.settings) ?? 0
   if (n === undefined || !tip || !base || commits === undefined) return { deny: OFFER_OTHER }
+  const v = await getRoom($).catch(() => null)
+  if (v) {
+    const host = hostPerson(v)
+    await recordTool($, callId, { kind: 'offer', name: host.name, color: host.color, n, tip, commits })
+    if (r.json?.new !== false) await announce($, { kind: 'offered', ...host, n: commits }).catch(() => undefined)
+  }
   if (r.json?.new === false) {
     const m = mineOf(o)
     return { answer: `that commit is already offered as offer ${n} (${m ? stateWords(m) : OFFER_STATES.listed})` }
@@ -405,7 +405,7 @@ export async function runGuestOfferTool($: $T, e: { tool: string } & Record<stri
     case 'mcp__coroh__code_offer': {
       const c = e.commit
       if (c !== undefined && c !== null && (typeof c !== 'string' || !hex40(c))) return { deny: OFFER_SENTENCES.bad_commit! }
-      const r = await makeOffer($, typeof c === 'string' ? c : undefined)
+      const r = await makeOffer($, typeof c === 'string' ? c : undefined, e.tool_use_id)
       return 'answer' in r ? { result: r.answer } : r
     }
     case 'mcp__coroh__code_offer_status':

@@ -8,8 +8,8 @@
 //! answers every request with a body holding a marker; the guest's requests
 //! carry another marker.
 //!
-//! 1. The host types `/coroh share`, then `/coroh forward P` twice: the
-//!    first answer is the consent, the second shares the port.
+//! 1. The host types `/coroh share`, then `/coroh forward P`: Claude Code's
+//!    dialog asks, and Enter on its first option shares the port.
 //! 2. The guest types `/coroh join <ticket>`; the host's join dialog
 //!    says admitting also gives the guest port P; the host types the
 //!    pairing code into its pane.
@@ -20,7 +20,9 @@
 //! 4. One connection held open through the guest's port, then `/coroh
 //!    forward off`: the held connection is cut on both machines, and the
 //!    guest's port refuses new connections.
-//! 5. The rejoin: the host shares P again; the guest's daemon is killed
+//! 5. The rejoin: the host types `/coroh forward P` again and dismisses the
+//!    dialog, which shares nothing, then presses `Share port P` in the pane's
+//!    Ports section, twice; the guest's daemon is killed
 //!    (no word to the host) and the guest types `/coroh join <ticket>`
 //!    again. The host lets that identity in without a press, so the pane
 //!    has no Open, only the fixed "leave and join again" line, and state's
@@ -37,7 +39,8 @@
 //! codes and `<host8>` only. And every recorded request of both mocks is
 //! scanned: neither marker appears anywhere, the guest's local port number
 //! nowhere, and the host's port number only in the host's own `/coroh
-//! forward <port>` command arguments. On a failure the requests are written
+//! forward <port>` command arguments; nor is either dialog's question (the
+//! port's, and the one the host's `/coroh stop` raises at the end). On a failure the requests are written
 //! to `$COROH_E2E_ARTIFACTS` (else the temp dir).
 //!
 //! Skips without `claude` (fails instead with `COROH_E2E_REQUIRE_CLAUDE=1`).
@@ -52,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
 use coroh_testkit::mock::{MockApi, Reply, Request};
-use coroh_testkit::{Screen, Term, emu, norm, uds};
+use coroh_testkit::{Screen, Term, dialog, emu, norm, uds};
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -112,7 +115,7 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     let mut ht = launch(&bin, &host_home, &host, "e2e-fwd-host");
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-fwd-guest");
 
-    // 1. Host: share, then `/coroh forward P` twice.
+    // 1. Host: share, then `/coroh forward P` and a yes.
     let (h, ticket) = trust_and_share(&mut ht, &host);
     share_port(&mut ht, &h, port, "1");
 
@@ -237,7 +240,7 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
 
     // 5. The rejoin. The host shares P again; the guest's daemon dies with
     // no word to the host.
-    share_port(&mut ht, &h, port, "5");
+    share_port_from_the_pane(&mut ht, &h, port);
     g1.wait_state(&mut gt, "port P offered again", |v| offered(v) == vec![port]);
     let g1_events = g1.all_events();
     let g1_state = g1.get("/v1/state").json();
@@ -371,9 +374,21 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
 
     // The host stops: the guest's room ends; both daemons go.
     to_composer(&mut ht);
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
+    dialog::end_session(&mut ht, T);
     wait_gone(&mut ht, h.pid);
+    // The next request of the host's Claude has the whole thread before it:
+    // the typed lines, and neither dialog's question or answer.
+    let host_after = format!("HOSTAFTER-{tag}");
+    to_composer(&mut ht);
+    type_line(&mut ht, &format!("after the end {host_after}"));
+    let last = host_mock
+        .wait_for(T, |r| r.has_tools() && r.last_user_text().contains(&host_after))
+        .unwrap_or_else(|| ht.fail("the host's prompt after the end never reached its mock"));
+    assert!(last.raw.contains(&in_args) && last.raw.contains(&host_prompt), "the request does not hold the thread; the scan is blind");
+    for question in [port_question(port).as_str(), dialog::END_QUESTION, "They reach it as if from this machine", "End session", "Keep sharing"] {
+        let held = host_mock.requests_containing(question);
+        assert!(held.is_empty(), "a dialog's text ({question:?}) reached {} model requests", held.len());
+    }
     g2.wait_state(&mut gt, "ended", |v| v["state"] == "ended");
     to_composer(&mut gt);
     type_line(&mut gt, "/coroh stop");
@@ -384,18 +399,51 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     drop(gt);
 }
 
-/// `/coroh forward <port>` twice, a second and a half apart: the consent,
-/// then the share; the host's state lists the port at 127.0.0.1.
+/// The question the port dialog asks, up to the number of guests.
+fn port_question(port: u16) -> String {
+    format!("Share port {port} (127.0.0.1) with ")
+}
+
+/// `/coroh forward <port>`, and the dialog's yes: the host's state lists the port at 127.0.0.1.
 fn share_port(t: &mut Term, h: &Daemon, port: u16, step: &str) {
     to_composer(t);
     type_line(t, &format!("/coroh forward {port}"));
-    let s = t.wait_until("the consent", T, |s| squeezed(s).contains(&squeeze(&format!("Share port {port} with guests?"))));
-    snap(&format!("{step}-host-consent"), &s);
-    assert_eq!(h.get("/v1/state").json()["ports"], json!([]), "one run shared the port");
-    // The mod refuses a second run less than a second after the first.
-    std::thread::sleep(Duration::from_millis(1500));
-    type_line(t, &format!("/coroh forward {port}"));
+    let s = dialog::wait_question(t, &port_question(port), T);
+    snap(&format!("{step}-host-dialog"), &s);
+    assert_eq!(h.get("/v1/state").json()["ports"], json!([]), "the question alone shared the port");
+    dialog::say_yes(t, &port_question(port), T);
     t.wait_until("the share answer", T, |s| squeezed(s).contains(&squeeze(&format!("port {port} is shared:"))));
+    port_is_shared(t, h, port);
+}
+
+/// The dialog dismissed: nothing is shared, and the pane's Ports section
+/// opens and offers it, whose `Share port` shares it on a second press.
+fn share_port_from_the_pane(t: &mut Term, h: &Daemon, port: u16) {
+    to_composer(t);
+    type_line(t, &format!("/coroh forward {port}"));
+    dialog::wait_question(t, &port_question(port), T);
+    t.send(b"\x1b");
+    let s = t.wait_until("the answer to a dismissed dialog", T, |s| squeezed(s).contains(&squeeze(&format!("port {port} was not shared. To share it"))));
+    snap("5-host-dismissed", &s);
+    assert_eq!(h.get("/v1/state").json()["ports"], json!([]), "a dismissed dialog shared the port");
+    assert!(s.contains("! see Room"), "the header does not point at the row:\n{s}");
+    let button = format!("[ Share port {port} ]");
+    let s = t.wait_until("the row in the Ports section", T, |s| s.contains("not shared yet") && s.contains(&button));
+    snap("5-host-row", &s);
+    let at = s.locate(&button).unwrap();
+    t.click((at.0, at.1 + 2));
+    let button = format!("[ Share port {port} now ]");
+    let s = t.wait_text(&button, T);
+    snap("5-host-row-pressed-once", &s);
+    assert_eq!(h.get("/v1/state").json()["ports"], json!([]), "one press shared the port");
+    t.pump(Duration::from_millis(1500));
+    let at = t.screen().locate(&button).unwrap();
+    t.click((at.0, at.1 + 2));
+    port_is_shared(t, h, port);
+    t.wait_until("the row gone", T, |s| !s.contains("not shared yet"));
+}
+
+fn port_is_shared(t: &mut Term, h: &Daemon, port: u16) {
     let st = h.wait_state(t, "the port shared", |v| v["ports"].as_array().is_some_and(|p| p.len() == 1));
     assert_eq!(st["ports"][0]["port"], port, "{st}");
     assert_eq!(st["ports"][0]["address"], "127.0.0.1", "{st}");

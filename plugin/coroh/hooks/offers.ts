@@ -1,5 +1,5 @@
 // Offers from guests, host side (protocol v11, DESIGN.md §10 "Offering
-// work back"): the pane's Offers section, the host's three
+// work back"): what the pane's cards and Room rows do (cards.tsx), the host's three
 // offer tools and the one row that tells the host's Claude, and the view of
 // the daemon's `offers` state, feed `offers` and `take` events and the new
 // offer notices.
@@ -22,12 +22,17 @@
 //   own-machine values (ids, counts, hex ids, a ref the daemon built from its
 //   own values). The daemon's messages are never passed on: a code picks
 //   the sentence. The pane alone draws a guest's name, looked up by identity.
+// - The person's `Review` is the same copy, and only its own copy reads the
+//   summary for the card (`reviewing`): commit subjects are the guest's text,
+//   for a pane's Text alone. A copy their Claude made raises no card; its
+//   count of files goes on the timeline's line, as the person's own does.
 
-import { count, hex40, word } from './code'
+import { count, hex40, nameOf, plain, word } from './code'
 import { call, errorCode, readState } from './daemon'
-import { bytesText } from './ports'
-import { S, getRoom, setRoom } from './shared'
+import { person } from './events'
+import { ARMED_MS, FILLED, PRESS_AGAIN_MS, S, fillPrompt, getRoom, setPaneUi, setRoom } from './shared'
 import type { $T } from './shared'
+import { recordTool } from './toolrows'
 import type { CorohOfferView, CorohOffersView, CorohRoomView } from '../types'
 
 /** The host's offer tools as registered, and as the model calls them. */
@@ -66,14 +71,9 @@ export const TAKE_OTHER = 'the offer could not be copied just now; try again'
 export const STILL_COPYING = 'the offer is still being copied; call mcp__coroh__offer_take again to wait for it (it goes on meanwhile)'
 export const OFFERS_READ_OTHER = 'the offers could not be read just now; try again'
 export const BAD_OFFER = 'give offer as the number mcp__coroh__offers_list shows (a whole number from 1)'
-/** The notice line when a guest offers something (no name: the pane's Room view shows who). */
-export const OFFER_NOTICE = 'a guest offered work: see Room'
-/** The Offers section's fixed lines. */
-export const OFFERS_TITLE = 'Offers'
-/** Instead of the empty line while code sharing is off. */
-export const OFFERS_CLOSED = 'Offers are closed while code sharing is off.'
-export const OFFERS_EMPTY = 'No guest has offered anything.'
-export const OFFERS_STAY = 'Taken offers stay as refs until you drop them, also after the room ends.'
+/** What `→ Claude` puts in the prompt box: fixed words and the offer's number. */
+export const OFFER_TO_CLAUDE = (id: number) =>
+  `Show me what offer ${id} from the coroh session changes (mcp__coroh__offers_list names its ref), and ask me before merging it.`
 
 /** The one row, once per room, that tells the host's Claude the offer tools exist. */
 export const HOST_OFFER_ROW =
@@ -157,7 +157,23 @@ function offerOf(v: any): CorohOfferView | undefined {
   }
 }
 
-/** `offers` of a host's /v1/state (or an `offers` event's body) as the pane keeps it; `kept`'s running take is carried over. */
+/** Subjects a card shows, and most characters of each. */
+export const SUBJECTS_SHOWN = 3
+export const SUBJECT_CHARS = 72
+
+/** A finished copy's `result.summary` as a card shows it: subjects cleaned here once more, and cut. */
+function summaryOf(s: any): CorohOfferView['summary'] {
+  const commits = count(s?.commits)
+  const files = count(s?.paths_total)
+  if (commits === undefined || files === undefined) return undefined
+  const subjects = (Array.isArray(s.subjects) ? (s.subjects as any[]) : [])
+    .slice(0, SUBJECTS_SHOWN)
+    .map(x => (typeof x?.subject === 'string' ? plain(x.subject, SUBJECT_CHARS) : ''))
+    .filter(Boolean)
+  return { subjects, commits, files }
+}
+
+/** `offers` of a host's /v1/state (or an `offers` event's body) as the pane keeps it; `kept`'s running take and summaries are carried over. */
 export function offersFromState(o: any, kept?: CorohOffersView): CorohOffersView | undefined {
   if (!o || typeof o !== 'object' || Array.isArray(o)) return undefined
   const reason = word(o.reason)
@@ -167,6 +183,10 @@ export function offersFromState(o: any, kept?: CorohOffersView): CorohOffersView
     .filter((x): x is CorohOfferView => !!x && !seen.has(x.id) && (seen.add(x.id), true))
     .sort((a, b) => a.id - b.id)
     .slice(-64)
+    .map(x => {
+      const summary = x.state === 'open' ? undefined : kept?.list.find(k => k.id === x.id)?.summary
+      return summary ? { ...x, summary } : x
+    })
   const take = kept?.take && list.some(x => x.id === kept.take!.offer && x.state === 'taking') ? kept.take : undefined
   return {
     available: o.available === true,
@@ -178,46 +198,73 @@ export function offersFromState(o: any, kept?: CorohOffersView): CorohOffersView
   }
 }
 
+/** The commits taken in this room, by offer: what was counted stays, whatever was dropped since (the end's summary). */
+export function tookNow(took: CorohRoomView['took'], offers: CorohOffersView | undefined): Pick<CorohRoomView, 'took'> {
+  const now = (offers?.list ?? []).filter(o => o.state === 'taken')
+  return now.length ? { took: { ...took, ...Object.fromEntries(now.map(o => [o.id, o.commits])) } } : took ? { took } : {}
+}
+
 /** A host feed `offers` event applied to the view. */
 export function applyOffersEvent(e: any): (v: CorohRoomView) => CorohRoomView {
   return v => {
     if (v.role !== 'host' || v.state === 'ended') return v
     const offers = offersFromState(e, v.offers)
     if (!offers) return v
-    return { ...v, offers }
+    // The list may say `taken` before the `take` event says it finished: still copying until then.
+    const take = v.offers?.take
+    return { ...v, ...tookNow(v.took, offers), offers: take && offers.list.some(o => o.id === take.offer && o.state === 'taken') ? { ...offers, take } : offers }
   }
 }
 
-/** A host feed `take` event: the running take, and a fixed notice when it finished. */
-export function applyTakeEvent(e: any): (v: CorohRoomView) => CorohRoomView {
+/** Offers whose copy the person's own `Review` started (this load's), until it finished or the room ended. */
+const reviewing = new Set<number>()
+
+/**
+ * A finished copy's summary, read from the daemon unframed, and the part of
+ * it a card shows (`card`): the person's own alone has one. Any other
+ * (their Claude's, one of a load before this) gets no card: the timeline,
+ * the Room view and the tool's answer say it.
+ */
+export async function finishedCopy($: $T, e: any): Promise<{ summary?: CorohOfferView['summary']; card?: CorohOfferView['summary'] } | undefined> {
+  const id = offerId(e?.offer)
+  if (id === undefined || (e.state !== 'done' && e.state !== 'failed')) return undefined
+  const own = reviewing.delete(id)
+  if (e.state === 'failed') return undefined
+  const conn = hostConn()
+  let summary: CorohOfferView['summary']
+  if (conn) {
+    try {
+      const t = (await call($, conn, 'GET', '/v1/offers/take')).json?.take
+      if (t?.offer === id && t.state === 'done') summary = summaryOf(t.result?.summary)
+    } catch {
+      // The Room view says it was copied.
+    }
+  }
+  if (!own || !summary) await putAway($, id)
+  return own ? { summary, card: summary } : { summary }
+}
+
+/** Failures after which the offer is gone, so no card or row is left to say why. */
+const GONE = ['guest_gone', 'revoked', 'no_such_offer', 'not_accepting']
+
+/** A host feed `take` event: the running take, and a finished one's `summary` (`finishedCopy`'s `card`). */
+export function applyTakeEvent(e: any, summary?: CorohOfferView['summary']): (v: CorohRoomView) => CorohRoomView {
   const offer = offerId(e?.offer)
   const state = (['running', 'done', 'failed'] as const).find(s => s === e?.state)
   const code = word(e?.code)
   return v => {
     if (v.role !== 'host' || !v.offers || offer === undefined || !state) return v
-    if (state === 'running') return { ...v, offers: { ...v.offers, take: { offer } } }
+    if (state === 'running') return v.offers.take?.offer === offer ? v : { ...v, offers: { ...v.offers, take: { offer } } }
     const { take: _t, ...rest } = v.offers
-    const notice = state === 'done' ? `offer ${offer} was copied into this repository under refs/coroh/` : `offer ${offer} was not copied: ${sentence(code)}`
-    return { ...v, offers: rest, notice }
+    const list = summary ? rest.list.map(o => (o.id === offer ? { ...o, summary } : o)) : rest.list
+    const gone = state === 'failed' && code !== undefined && GONE.includes(code)
+    return { ...v, offers: { ...rest, list }, ...(gone ? { notice: `offer ${offer} was not copied: ${sentence(code)}` } : {}) }
   }
 }
 
 /** The sentence for a take's code (an unknown code gets TAKE_OTHER, never the code's text). */
 export function sentence(code: string | undefined): string {
   return code && Object.hasOwn(TAKE_SENTENCES, code) ? TAKE_SENTENCES[code]! : TAKE_OTHER
-}
-
-const commitsText = (n: number) => (n === 1 ? '1 commit' : `${n} commits`)
-
-/** One offer as the pane draws it; `who` is the guest's name when the pane knows it. */
-export function paneOfferLine(o: CorohOfferView, who: string, take: CorohOffersView['take']): string {
-  if (o.state === 'taken') return `#${o.id} ${who} · taken: ${o.ref ?? 'a ref under refs/coroh/'}`
-  if (o.state === 'taking') {
-    const got = take?.offer === o.id && take.received ? ` (${bytesText(take.received)})` : ''
-    return `#${o.id} ${who} · being copied${got}`
-  }
-  if (o.error) return `#${o.id} ${who} · not copied: ${sentence(o.error)}`
-  return `#${o.id} ${who} · ${commitsText(o.commits)} on ${o.base.slice(0, 7)} · tip ${o.tip.slice(0, 7)} · open`
 }
 
 export function settingsLine(n: number): string {
@@ -237,7 +284,7 @@ export async function refreshOffers($: $T): Promise<void> {
   await setRoom($, v => {
     if (!v || v.role !== 'host' || v.state === 'ended' || !hostConn()) return v
     const offers = offersFromState(st.offers, v.offers)
-    return offers ? { ...v, offers } : v
+    return offers ? { ...v, ...tookNow(v.took, offers), offers } : v
   })
 }
 
@@ -270,6 +317,8 @@ export function wantHostTools(v: CorohRoomView | null | undefined): boolean {
  * is registered again and disposed at once.
  */
 export function syncHostOfferTools($: $T, opts: { end?: boolean; reload?: boolean } = {}): Promise<void> {
+  // The next room numbers its offers from 1 again.
+  if (opts.end) reviewing.clear()
   chain = chain.then(() => syncOnce($, opts)).catch(() => undefined)
   return chain
 }
@@ -322,7 +371,8 @@ async function syncOnce($: $T, opts: { end?: boolean; reload?: boolean }): Promi
 
 // ---- Taking an offer ----------------------------------------------------------------------
 
-type Taken = { framed: string } | { fail: string } | { running: true }
+/** `files`: the changed paths, once the daemon counted them. */
+type Taken = { framed: string; commits?: number; files?: number } | { fail: string } | { running: true }
 
 /**
  * POST /v1/offers/take, then the take waited for up to `waitMs`: its result
@@ -369,7 +419,11 @@ async function takeAndWait($: $T, id: number, waitMs: number): Promise<Taken> {
       await $.clock.sleep(POLL_GAP_MS)
       continue
     }
-    if (t.state === 'done') return typeof r.json.framed === 'string' ? { framed: r.json.framed } : { fail: 'other' }
+    if (t.state === 'done') {
+      if (typeof r.json.framed !== 'string') return { fail: 'other' }
+      const s = t.result?.summary
+      return { framed: r.json.framed, commits: count(s?.commits), files: count(s?.paths_total) }
+    }
     return { fail: typeof t.error?.code === 'string' ? t.error.code : 'other' }
   }
 }
@@ -406,6 +460,10 @@ export async function runHostOfferTool($: $T, e: { tool: string } & Record<strin
       const got = await takeAndWait($, id, TAKE_WAIT_MS)
       if ('running' in got) return { result: STILL_COPYING }
       if ('fail' in got) return { deny: sentence(got.fail) }
+      const members = v.members
+      const by = v.offers?.list.find(o => o.id === id)?.identity ?? ''
+      const { name, color } = person(members, by, nameOf(members, by))
+      await recordTool($, e.tool_use_id, { kind: 'take', name, color, commits: got.commits, files: got.files })
       return { result: got.framed }
     }
     case 'mcp__coroh__offer_drop': {
@@ -442,25 +500,80 @@ async function note($: $T, notice: string): Promise<void> {
   await setRoom($, v => (v ? { ...v, notice } : v))
 }
 
-/** An offer's Take: one press; the feed says how it ends. */
-export async function offerTakePress($: $T, id: number): Promise<void> {
+/** No card for offer `id` any more; the Room view still has it. */
+async function putAway($: $T, id: number): Promise<void> {
+  await setPaneUi($, v => ({ ...v, hidden: [...v.hidden, id] }))
+}
+
+/** `Review`: copies the offer's commits into its coroh ref; the feed says how that ends. */
+export async function offerReviewPress($: $T, id: number): Promise<void> {
   const conn = hostConn()
   if (!conn) return
+  reviewing.add(id)
+  // Reviewed from the Room view after a `Later`: its card is wanted again.
+  await setPaneUi($, v => ({ ...v, hidden: v.hidden.filter(n => n !== id) }))
+  let why = TAKE_OTHER
   try {
     const r = await call($, conn, 'POST', '/v1/offers/take', { id }, 30_000)
     if (r.status === 202) {
-      await setRoom($, v => (v?.role === 'host' && v.offers ? { ...v, offers: { ...v.offers, take: { offer: id } }, notice: `offer ${id} is being copied` } : v))
+      // Not once the feed has said how it ended.
+      await setRoom($, v => (v?.role === 'host' && v.offers && reviewing.has(id) ? { ...v, offers: { ...v.offers, take: { offer: id } } } : v))
+      copyBytes($, id).catch(() => undefined)
       return
     }
-    await note($, `offer ${id} was not copied: ${sentence(errorCode(r))}`)
+    why = sentence(errorCode(r))
   } catch {
-    await note($, `offer ${id} was not copied: ${TAKE_OTHER}`)
+    // The daemon did not answer.
+  }
+  reviewing.delete(id)
+  await note($, `offer ${id} was not copied: ${why}`)
+}
+
+/** The bytes of the running copy, once a second for as long as it runs. */
+async function copyBytes($: $T, id: number): Promise<void> {
+  const conn = hostConn()
+  for (;;) {
+    await $.clock.sleep(1000)
+    if (!conn || hostConn() !== conn || !reviewing.has(id)) return
+    const t = (await call($, conn, 'GET', '/v1/offers/take')).json?.take
+    const received = t?.offer === id && t.state === 'running' ? count(t.received) : undefined
+    if (received === undefined) return
+    await setRoom($, v => (v?.role === 'host' && v.offers?.take?.offer === id ? { ...v, offers: { ...v.offers, take: { offer: id, received } } } : v))
   }
 }
 
-/** An offer's Drop: one press, the token is enough. */
+/** `Later` and `Keep`: the card goes, the offer stays under Room. */
+export async function offerPutAwayPress($: $T, id: number): Promise<void> {
+  await putAway($, id)
+}
+
+/** `→ Claude`: a fixed request that names the offer by its number, in the person's own prompt box, never submitted. */
+export async function offerClaudePress($: $T, id: number): Promise<void> {
+  if (!hostConn()) return
+  const refused = await fillPrompt($, OFFER_TO_CLAUDE(id))
+  // Said: the card has done its part, and makes room for the next.
+  if (!refused) await putAway($, id)
+  await note($, refused ?? FILLED)
+}
+
+/**
+ * An offer's Drop: the first press arms it, for ARMED_MS; one at least
+ * PRESS_AGAIN_MS later drops (what a guest does can move the keys onto it).
+ */
 export async function offerDropPress($: $T, id: number): Promise<void> {
   if (!hostConn()) return
+  const now = await $.clock.now()
+  const armed = (await getRoom($).catch(() => null))?.dropArmed
+  const since = armed?.offer === id ? now - armed.at : Infinity
+  if (since < PRESS_AGAIN_MS) return
+  if (since >= ARMED_MS) {
+    await setRoom($, v => (v ? { ...v, dropArmed: { offer: id, at: now } } : v))
+    $.clock.after(ARMED_MS, () => {
+      setRoom($, v => (v?.dropArmed?.offer === id && v.dropArmed.at === now ? { ...v, dropArmed: undefined } : v)).catch(() => undefined)
+    })
+    return
+  }
+  await setRoom($, v => (v ? { ...v, dropArmed: undefined } : v))
   const r = await dropOne($, id)
   await note($, 'answer' in r ? r.answer : `offer ${id} was not dropped: ${r.deny}`)
 }
@@ -475,17 +588,4 @@ export async function offerCancelPress($: $T): Promise<void> {
   } catch {
     await note($, 'the copy was not cancelled (the daemon did not answer)')
   }
-}
-
-/** A taken offer's Copy ref: exactly its ref onto the pressing surface's clipboard. */
-export async function offerCopyPress($: $T, id: number, surface: Parameters<$T['ui']['copy']>[0]['surface']): Promise<void> {
-  const ref = (await getRoom($).catch(() => null))?.offers?.list.find(o => o.id === id)?.ref
-  if (!ref || S.mode !== 'host') return
-  let copied = false
-  try {
-    copied = (await $.ui.copy({ text: ref, surface })).isCopied === true
-  } catch {
-    copied = false
-  }
-  await note($, copied ? 'ref copied' : 'could not copy here: select the ref in the pane')
 }

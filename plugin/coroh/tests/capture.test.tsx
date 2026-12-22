@@ -827,7 +827,7 @@ test('share: a row appended while POST /v1/share runs is captured', async ($, on
 const KEPT = {
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-11',
+    shape: 'room-12',
     value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
   },
 }
@@ -1198,7 +1198,7 @@ for (const surface of SURFACES) {
     release?.()
     await w.clock.settle()
     expect(roomOf(w).capture).toEqual({ badIds: 0, lost: 3, stopped: true })
-    expect(w.statuses.at(-1)).toContain('· capture stopped')
+    expect(w.statuses.at(-1)).toContain('· your side is not shared')
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /Your side stopped/ }))?.text).toBe(STOPPED_LINE)
     expect((await ui.find({ type: 'Text', text: /not shared/ }))?.text).toBe('3 rows were not shared')
@@ -1248,7 +1248,7 @@ test('health: a feed `ended` does not set stopped, and the status row goes', asy
 })
 
 test('health: the counts survive a reload and go on from there', async ($, on) => {
-  const kept = { ...KEPT, 'coroh.room': { shape: 'room-11', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
+  const kept = { ...KEPT, 'coroh.room': { shape: 'room-12', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
   const w = world(on, {
     state: { ...HOSTING },
     kept,

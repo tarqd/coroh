@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import { COPY_TOAST, finishEnded } from '../hooks/feed'
 import { clearLink } from '../hooks/host'
-import { forwardCommand } from '../hooks/ports'
+import { forwardCommand, portSharePress } from '../hooks/ports'
 import { SHARING_COPIED, SHARING_NOT_COPIED } from '../hooks/register'
 import { S } from '../hooks/shared'
 import { admitGives } from '../hooks/view'
@@ -79,7 +79,16 @@ type Opts = {
   detect?: 'here' | null
   /** $.state values a reload kept (raw, shape-wrapped). */
   kept?: Record<string, unknown>
+  /** What the person answers a dialog (each time, with the question; absent: they pick the first option). `DISMISSED` rejects it. */
+  says?: (question: string, options: string[]) => string | Promise<string>
+  /** How long a dialog is up before it is answered, in ms (absent: 2000). */
+  reads?: number
+  /** Where the session draws (absent: a terminal). */
+  surfaces?: ('terminal' | 'desktop')[]
 }
+
+/** What `says` gives for a dialog closed with Escape, or one a `-p` run can't show. */
+const DISMISSED = '\u0000dismissed'
 
 /** How `posts` shows the share's grant key wherever it was sent. */
 const SHARE_KEY = 'SHARE_KEY'
@@ -128,6 +137,18 @@ function world(on: On, opts: Opts = {}) {
       return copy ? { vcs: 'git', root: e.path, mainRoot: null, revision: null, branch: null, defaultBranch: null, remote: null } : null
     })
   }
+  on('session.surfaces', () => ({ value: opts.surfaces ?? ['terminal'] }))
+  /** Every dialog raised: `$.ui.ask` is a call of AskUserQuestion. */
+  const asks: { header: string; question: string; options: string[] }[] = []
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
+    const q = e.questions[0]!
+    const options = q.options.map((o: any) => o.label as string)
+    asks.push({ header: q.header, question: q.question, options })
+    const said = opts.says ? await opts.says(q.question, options) : options[0]!
+    await clock.advance(opts.reads ?? 2000)
+    if (said === DISMISSED) return { deny: 'dismissed' } as any
+    return { result: { questions: e.questions, answers: { [q.question]: said } } } as any
+  })
   on('session.redact', (_, e) => ({ value: e.text }))
   on('session.messages', () => ({ value: [] as any }))
   /** $.ui.open calls and $.ui.toast texts, as raised. */
@@ -268,7 +289,7 @@ function world(on: On, opts: Opts = {}) {
   const paneStored = (): any => kv.get('coroh.pane')?.value
   /** Every $.state value, as JSON. */
   const stateText = () => JSON.stringify([...kv.values()].map(v => v.value))
-  return { detected, clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, paneStored, stateText, opens, toasts }
+  return { asks, detected, clock, d, calls, statuses, fills, copies, submits, commands, closed, answers, session, run, posts, room, paneStored, stateText, opens, toasts }
 }
 
 type W = ReturnType<typeof world>
@@ -698,8 +719,6 @@ async function pressed($: Engine, w: W, key: string): Promise<string> {
 
 const grants = (w: W) => w.posts('/v1/sync/grant')
 const boxes = (w: W) => w.posts('/v1/sync/clones')
-/** The person reads the question before the second step (it is refused sooner than a second after the first). */
-const read = (w: W) => w.clock.advance(1000)
 /** No row any model reads holds the folder or a guest's name. */
 function nothingToModel(w: W) {
   for (const row of w.session.appended()) {
@@ -1125,7 +1144,7 @@ test('the room ending under the pane: the Repositories section goes and no switc
 
 test('a reload into a live room: code sharing goes off but never on (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-11',
+    shape: 'room-12',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1174,7 +1193,7 @@ for (const key of ['clones:0', 'code-uncommitted']) {
 
 test('a reload into an ended room: the kept Repositories section goes', async ($, on) => {
   const keptRoom = {
-    shape: 'room-11',
+    shape: 'room-12',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1198,10 +1217,11 @@ test('a reload into an ended room: the kept Repositories section goes', async ($
 
 // ---- Ports (P4-10): /coroh forward, /coroh forward off, the Ports section -------------------
 //
-// Sharing a port is the person's own gesture: two runs of `/coroh forward
-// <port>` from their Enter or Remote Control, in one room, one second to five
-// minutes apart, with the same preview (whether something listens and which
-// loopback address answered). Stopping narrows: `/coroh forward off [<port>]`
+// Sharing a port is the person's own act: `/coroh forward <port>` from their
+// Enter or Remote Control asks in the engine's dialog, and exactly its yes
+// label shares it, while the preview (whether something listens, which
+// loopback address answered, how many guests) is still what was asked. An
+// unanswered dialog leaves a row in the Ports section with the same yes. Stopping narrows: `/coroh forward off [<port>]`
 // from any origin and the pane's one-press Stop. Every answer is a fixed
 // sentence plus host-owned values (port numbers, the loopback address,
 // counts); the daemon's messages are never shown.
@@ -1281,25 +1301,24 @@ const portRow = (port: number, address: string | null, more: Partial<PortRow> = 
   ...more,
 })
 
-/** The first step's answer for a port answering at `hp` (127.0.0.1:3000 or [::1]:3000), `who` let in so far. */
-const PORT_CONSENT = (port: number, hp: string, who = '2 guests let in so far') =>
-  `Share port ${port} with guests? ${hp} answers on this machine. Anyone you admit to this room, now or later (${who}), ` +
-  `will be able to open connections to ${hp}, and the server there will see them as connections from this machine, until you stop ` +
-  'the port or the room ends. Software on their machines can use it too. A server that trusts connections from this machine ' +
-  '(admin pages, debug consoles, dev tools without a login) gives them whatever it gives you. What they send reaches that server ' +
-  `and its logs, which your Claude may read. Run /coroh forward ${port} again to share it.`
+const QUESTION = (port: number, address: string, who = 'the 2 guests') =>
+  `Share port ${port} (${address}) with ${who} in this session? They reach it as if from this machine.`
+const QUESTION_NO_ONE = (port: number, address: string) => `Share port ${port} (${address}) with everyone you let into this session? No one is in yet.`
+const PORT_ASK = (port: number, address: string, who?: string) => ({ header: 'Share port', question: QUESTION(port, address, who), options: [`Share port ${port}`, 'Cancel'] })
+const NOT_SHARED = (port: number) => `port ${port} was not shared`
+const NOT_SHARED_PANE = (port: number) =>
+  `port ${port} was not shared. To share it without the dialog, press Share port ${port} twice under Ports in the coroh pane within 5 minutes.`
 const PORT_ON = (port: number, hp: string) =>
   `port ${port} is shared: guests you admit can reach ${hp} until you stop it or the room ends. ` +
   `/coroh forward off ${port}, or Stop in the coroh pane, stops it.`
-const PORT_TOO_SOON = (port: number) =>
-  `port ${port} was not shared: this /coroh forward came less than a second after the question it answers, too soon to have been read. ` +
-  `Run /coroh forward ${port} again to share it.`
-const PORT_CHANGED = 'What answers on that port changed since you were asked. '
-const PORT_GUESTS_CHANGED = 'The number of guests let in changed since you were asked. '
+const AGAIN = (port: number) => `Run /coroh forward ${port} again.`
+const PORT_CHANGED = `What answers on that port changed since you were asked, so it was not shared. ${AGAIN(3000)}`
+const PORT_GUESTS_CHANGED = `The number of guests let in changed since you were asked, so the port was not shared. ${AGAIN(3000)}`
+const PORT_ASK_OLD = (port: number) => `That question is no longer open, so the port was not shared. ${AGAIN(port)}`
 const PORT_NOT_LISTENING = (port: number) =>
   `port ${port} was not shared: nothing is listening on it on this machine's loopback (127.0.0.1 or ::1). ` +
   `Start the server first, then run /coroh forward ${port}.`
-const PORTS_USAGE = 'usage: /coroh forward <port> (asks first, then a second /coroh forward <port> shares it) | /coroh forward off [<port>] | /coroh forward (lists)'
+const PORTS_USAGE = 'usage: /coroh forward <port> (asks first) | /coroh forward off [<port>] | /coroh forward (lists)'
 const PORT_BELOW = "ports below 1024 can't be shared: those are system services, not dev servers"
 const NO_PORT_KEY =
   "a port can't be shared in this room: coroh was reloaded since you shared, and the key that shares one is kept only in the memory of the load that shared. " +
@@ -1307,10 +1326,16 @@ const NO_PORT_KEY =
 const PORT_STOPPED = (port: number) => `port ${port} is not shared now: guests can no longer reach it, and its open connections were cut`
 const PORTS_STOPPED = 'no port is shared now: guests can no longer reach any, and open connections were cut'
 
+/** The row's `Share port`, as it is meant: pressed, and pressed again a second later. */
+async function shareFromRow(w: W, ui: { press: (at: { key: string }) => Promise<unknown> }, port: number) {
+  await ui.press({ key: `port-share:${port}` })
+  await w.clock.advance(1000)
+  await ui.press({ key: `port-share:${port}` })
+}
 const portShares = (w: W) => w.posts('/v1/forward')
 const portStops = (w: W) => w.posts('/v1/forward/stop')
 const portPreviews = (w: W) => w.calls.filter(c => c.path.startsWith('/v1/forward/preview')).length
-/** No row any model reads holds a consent or a port answer. */
+/** No row any model reads holds a question or a port answer. */
 function portsToNoModel(w: W) {
   for (const row of w.session.appended()) {
     const text = JSON.stringify(row)
@@ -1319,126 +1344,253 @@ function portsToNoModel(w: W) {
   }
 }
 
-// ---- The gesture -------------------------------------------------------------------------------
+// ---- The question ------------------------------------------------------------------------------
 
 for (const origin of [{ kind: 'composer' }, { kind: 'bridge' }] as const) {
-  test(`/coroh forward from ${origin.kind}: the first run asks and posts nothing; the second shares the address shown`, async ($, on) => {
-    const { w } = portsWorld(on)
+  test(`/coroh forward from ${origin.kind}: asks once, nothing posted while the dialog is open; its yes shares the address in the question`, async ($, on) => {
+    let open!: (label: string) => void
+    const { w } = portsWorld(on, { says: () => new Promise<string>(res => (open = res)) })
     await shared($, w)
-    expect(await w.run($, 'forward 3000', origin)).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-    expect(w.calls.filter(c => c.path === '/v1/forward/preview?port=3000').length).toBe(1)
+    const answered = w.run($, 'forward 3000', origin)
+    await w.clock.settle()
+    expect(w.asks).toEqual([PORT_ASK(3000, '127.0.0.1')])
+    expect(portPreviews(w)).toBe(1)
     expect(portShares(w)).toEqual([])
     expect(w.room().ports.list).toEqual([])
-    await read(w)
-    expect(await w.run($, 'forward 3000', origin)).toBe(PORT_ON(3000, '127.0.0.1:3000'))
+    expect(w.room().portAsk).toBe(undefined)
+    open('Share port 3000')
+    expect(await answered).toBe(PORT_ON(3000, '127.0.0.1:3000'))
     expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
     expect(w.room().ports.list.map((p: any) => [p.port, p.address])).toEqual([[3000, '127.0.0.1']])
     expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared', 'ports'])
-    expect(w.statuses.at(-1)).toBe('sharing · 3 people · 1 asking to join')
-    // Asking again names the kept address and posts nothing.
+    // Running it again names the kept address; there is nothing to ask.
     expect(await w.run($, 'forward 3000', origin)).toBe(
       'port 3000 is already shared (guests reach 127.0.0.1:3000). /coroh forward off 3000, or Stop in the coroh pane, stops it.',
     )
-    expect(portShares(w).length).toBe(1)
+    expect([w.asks.length, portShares(w).length]).toEqual([1, 1])
     portsToNoModel(w)
   })
 }
 
-test('/coroh forward: a server on ::1 only is named as [::1] and shared at ::1', async ($, on) => {
+test('/coroh forward: a server on ::1 only is named and shared at ::1; one guest, and none, are said so', async ($, on) => {
   const { w, m } = portsWorld(on)
   m.guests = 1
   await shared($, w)
-  expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173', '1 guest let in so far'))
-  await read(w)
   expect(await w.run($, 'forward 5173')).toBe(PORT_ON(5173, '[::1]:5173'))
   expect(portShares(w)).toEqual([{ port: 5173, address: '::1', grant_key: SHARE_KEY }])
-})
-
-test('/coroh forward: no guest let in yet says so', async ($, on) => {
-  const { w, m } = portsWorld(on)
   m.guests = 0
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000', 'no one yet'))
+  await w.run($, 'forward 3000')
+  expect(w.asks.map(a => a.question)).toEqual([QUESTION(5173, '::1', 'the 1 guest'), QUESTION_NO_ONE(3000, '127.0.0.1')])
 })
 
-for (const origin of NOT_PERSON) {
-  test(`/coroh forward from ${origin.kind}: refused, nothing read or posted, and a pending first step is neither spent nor advanced`, async ($, on) => {
-    const { w } = portsWorld(on)
+/** What a dialog may come back with that is not exactly its yes label. */
+const notYes = (yes: string, no: string): [string, string][] => [
+  ['the other label', no],
+  ['the yes label and a space', `${yes} `],
+  ['a space and the yes label', ` ${yes}`],
+  ['the yes label in another case', yes.toUpperCase()],
+  ['the yes label without capitals', yes.toLowerCase()],
+  ['"yes"', 'yes'],
+  ['"1"', '1'],
+  ['another port\'s label', 'Share port 3001'],
+  ['nothing typed', ''],
+  ['both labels, joined', `${yes},${no}`],
+  ['both labels, joined with a space', `${yes}, ${no}`],
+]
+
+for (const [name, said] of notYes('Share port 3000', 'Cancel')) {
+  test(`/coroh forward answered with ${name}: a no; nothing shared, nothing pending, the text kept nowhere`, async ($, on) => {
+    const { w } = portsWorld(on, { says: () => said })
     await shared($, w)
-    for (const args of ['forward 3000', 'forward 5173', 'forward 3000 yes', 'forward on 3000']) expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
-    expect(portPreviews(w)).toBe(0)
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED(3000))
+    expect(w.asks.length).toBe(1)
     expect(portShares(w)).toEqual([])
-    expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-    await read(w)
-    expect(await w.run($, 'forward 3000', origin)).toBe(FROM_PERSON_ONLY)
-    expect(portShares(w)).toEqual([])
-    // The person's own second run still is the second step.
-    expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '127.0.0.1:3000'))
-    expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
+    expect(w.room().portAsk).toBe(undefined)
+    if (said.length > 1 && said !== 'yes') expect(JSON.stringify([w.stateText(), w.session.appended()])).not.toContain(said)
   })
 }
 
-test('/coroh forward: a second run less than a second after the first is refused (two queued lines share nothing)', async ($, on) => {
-  const { w } = portsWorld(on)
+for (const [name, opts, asked] of [
+  ['dismissed', { says: () => DISMISSED }, 1],
+  ['with nowhere to ask', { surfaces: [] }, 0],
+] as const) {
+  test(`/coroh forward ${name}: nothing shared; the Ports row stands and says so in the header; its press shares after an equal preview`, async ($, on) => {
+    const { w } = portsWorld(on, opts as Opts)
+    await shared($, w)
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+    expect(w.asks.length).toBe(asked)
+    expect(portShares(w)).toEqual([])
+    expect(w.room().portAsk).toEqual({ port: 3000, address: '127.0.0.1', guests: 2 })
+    const ui = await roomTab($, 'terminal')
+    expect((await ui.find({ type: 'Text', text: '! see Room' }))?.props.color).toBe('warning')
+    await shareFromRow(w, ui, 3000)
+    await ui.unmount()
+    expect(portPreviews(w)).toBe(2)
+    expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
+    expect(w.room().portAsk).toBe(undefined)
+    expect(w.room().notice).toBe(PORT_ON(3000, '127.0.0.1:3000'))
+    // The press is the answer: no second dialog.
+    expect(w.asks.length).toBe(asked)
+  })
+}
+
+test('the row: one press, or two within a second, shares nothing; it says so on its Button, and forgets the press after 30 s', async ($, on) => {
+  const { w } = portsWorld(on, { says: () => DISMISSED })
   await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  expect(await w.run($, 'forward 3000')).toBe(PORT_TOO_SOON(3000))
-  await w.clock.advance(700)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_TOO_SOON(3000))
-  await w.clock.advance(700)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_TOO_SOON(3000))
-  expect(portShares(w)).toEqual([])
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '127.0.0.1:3000'))
-  expect(portShares(w).length).toBe(1)
+  await w.run($, 'forward 3000')
+  let ui = await roomTab($, 'terminal')
+  const label = async () => ((ui = await redraw($, ui, 'terminal')), (await ui.find({ type: 'Button', key: 'port-share:3000' }))?.text)
+  await ui.press({ key: 'port-share:3000' })
+  expect(await label()).toBe('Share port 3000 now')
+  await w.clock.advance(999)
+  await ui.press({ key: 'port-share:3000' })
+  expect([portShares(w).length, portPreviews(w), await label()]).toEqual([0, 1, 'Share port 3000 now'])
+  await w.clock.advance(29_001)
+  expect(await label()).toBe('Share port 3000')
+  // A first press again.
+  await ui.press({ key: 'port-share:3000' })
+  expect([portShares(w).length, w.room().portAsk?.port]).toEqual([0, 3000])
+  await w.clock.advance(1000)
+  await ui.press({ key: 'port-share:3000' })
+  await ui.unmount()
+  expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
 })
 
-test('/coroh forward: the first step expires after five minutes; the next run asks again', async ($, on) => {
-  const { w } = portsWorld(on)
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  await w.clock.advance(5 * 60_000 + 1)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  expect(portShares(w)).toEqual([])
-  expect(portPreviews(w)).toBe(2)
-  await w.clock.advance(5 * 60_000)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '127.0.0.1:3000'))
-})
+for (const [reads, shares] of [[0, 0], [900, 0], [1499, 0], [1500, 1]] as const) {
+  test(`/coroh forward answered yes after ${reads} ms: ${shares ? 'shared' : 'too soon to have been read, so not shared and left as a row'}`, async ($, on) => {
+    const { w } = portsWorld(on, { reads })
+    await shared($, w)
+    expect(await w.run($, 'forward 3000')).toBe(shares ? PORT_ON(3000, '127.0.0.1:3000') : NOT_SHARED_PANE(3000))
+    expect(portShares(w).length).toBe(shares)
+    expect(w.room().portAsk?.port).toBe(shares ? undefined : 3000)
+  })
+}
 
-test('/coroh forward: another loopback answering between the two runs shows the consent again, naming it', async ($, on) => {
-  const { w, m } = portsWorld(on)
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  m.listening.set(3000, '::1')
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CHANGED + PORT_CONSENT(3000, '[::1]:3000'))
-  expect(portShares(w)).toEqual([])
-  // The new consent is the first step now.
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '[::1]:3000'))
-  expect(portShares(w)).toEqual([{ port: 3000, address: '::1', grant_key: SHARE_KEY }])
-})
+for (const [name, opts] of [['dismissed', {}], ['turned down unshown (dontAsk)', { reads: 0 }]] as const) {
+  test(`a dialog ${name}: the pane is opened where its answer points, the Ports row or End now`, async ($, on) => {
+    const { w } = portsWorld(on, { says: () => DISMISSED, ...opts })
+    await shared($, w)
+    w.opens.length = 0
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+    expect(w.opens.map(o => o.id)).toEqual(['coroh'])
+    expect(w.paneStored().value.tab).toBe('room')
+    let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await keysOf(ui)).toContain('port-share:3000')
+    await ui.press({ key: 'tab' })
+    await ui.unmount()
+    w.opens.length = 0
+    await w.run($, 'stop')
+    expect(w.opens.map(o => o.id)).toEqual(['coroh'])
+    ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Button', key: 'stop' }))?.text).toBe('End now')
+    await ui.unmount()
+  })
+}
 
-test('/coroh forward: a change to the guest count between the two runs shows the consent again, naming the new count', async ($, on) => {
-  const { w, m } = portsWorld(on)
-  m.guests = 0
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000', 'no one yet'))
-  m.guests = 3
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_GUESTS_CHANGED + PORT_CONSENT(3000, '127.0.0.1:3000', '3 guests let in so far'))
-  expect(portShares(w)).toEqual([])
-  // The count and the address both changing names the address.
-  m.guests = 1
-  m.listening.set(3000, '::1')
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CHANGED + PORT_CONSENT(3000, '[::1]:3000', '1 guest let in so far'))
-  expect(portShares(w)).toEqual([])
-  // The new consent is the first step now.
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '[::1]:3000'))
-  expect(portShares(w)).toEqual([{ port: 3000, address: '::1', grant_key: SHARE_KEY }])
-})
+for (const meanwhile of [false, true]) {
+  test(`a feed reset keeps ${meanwhile ? 'End now, but not the row once the port list changed meanwhile' : 'the row and End now'}`, async ($, on) => {
+    let open!: () => void
+    const gate = new Promise<void>(res => (open = res))
+    const { w, m } = portsWorld(on, {
+      gate,
+      events: [{ t: 'reset', cursor: 9 }],
+      says: () => DISMISSED,
+      // (A stream that says nothing for some seconds is given up.)
+      reads: 0,
+      routes: { 'GET /v1/chat': () => ({ status: 200, body: { entries: [], last: 0 } }), 'GET /v1/rows': () => ({ status: 200, body: { rows: [], last: 0 } }) },
+    })
+    await shared($, w)
+    await w.run($, 'forward 3000')
+    let ui = await roomTab($, 'terminal')
+    await ui.press({ key: 'stop' })
+    if (meanwhile) m.shared = [portRow(5173, '::1')]
+    // What only the state read after the reset says.
+    w.d.state = { ...w.d.state, room: { ...w.d.state.room, locked: true } }
+    open()
+    await w.clock.settle()
+    await w.clock.settle()
+    expect(w.room().locked).toBe(true)
+    ui = await redraw($, ui, 'terminal')
+    expect((await ui.find({ type: 'Button', key: 'stop' }))?.text).toBe('End now')
+    expect((await keysOf(ui)).includes('port-share:3000')).toBe(!meanwhile)
+    if (!meanwhile) {
+      await shareFromRow(w, ui, 3000)
+      expect(portShares(w).length).toBe(1)
+    }
+    await ui.unmount()
+  })
+}
+
+for (const surface of SURFACES) {
+  test(`pane (${surface}): the unanswered question as a row of the Ports section; Forget takes it away`, async ($, on) => {
+    const { w, m } = portsWorld(on, { says: () => DISMISSED })
+    m.guests = 1
+    await shared($, w)
+    await w.run($, 'forward 3000')
+    let ui = await roomTab($, surface)
+    const t = await texts(ui)
+    const at = t.indexOf('Ports')
+    expect(t.slice(at + 1, at + 3)).toEqual(['3000 at 127.0.0.1 · not shared yet', 'The 1 guest in this session would reach it as if from here.'])
+    expect((await ui.find({ type: 'Button', key: 'port-share:3000' }))?.text).toBe('Share port 3000')
+    await ui.press({ key: 'port-forget' })
+    ui = await redraw($, ui, surface)
+    expect(w.room().portAsk).toBe(undefined)
+    expect((await keysOf(ui)).filter(k => k.startsWith('port-'))).toEqual([])
+    expect(await texts(ui)).toContain('No port is shared. /coroh forward <port> shares one.')
+    expect(await ui.find({ type: 'Text', text: '! see Room' })).toBe(undefined)
+    await ui.unmount()
+    expect([portShares(w).length, portStops(w).length]).toEqual([0, 0])
+  })
+}
+
+type M = ReturnType<typeof portsWorld>['m']
+const CHANGES: [string, (m: M) => void, string][] = [
+  ['another loopback answers', m => void m.listening.set(3000, '::1'), PORT_CHANGED],
+  ['nothing listens any more', m => void m.listening.delete(3000), PORT_CHANGED],
+  ['another number of guests', m => void (m.guests = 3), PORT_GUESTS_CHANGED],
+  ['the address and the number of guests', m => void (m.listening.set(3000, '::1'), (m.guests = 3)), PORT_CHANGED],
+]
+for (const [name, change, answer] of CHANGES) {
+  test(`${name} while the dialog is open, or before the row is pressed: nothing shared, and it says so`, async ($, on) => {
+    let dismiss = false
+    const { w, m } = portsWorld(on, {
+      says: (_, [yes]) => {
+        if (dismiss) return DISMISSED
+        change(m)
+        return yes!
+      },
+    })
+    await shared($, w)
+    expect(await w.run($, 'forward 3000')).toBe(answer)
+    expect(w.room().portAsk).toBe(undefined)
+    // The row, against a preview that was as asked and then changed.
+    dismiss = true
+    m.listening.set(3000, '127.0.0.1')
+    m.guests = 2
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+    change(m)
+    const ui = await roomTab($, 'terminal')
+    await shareFromRow(w, ui, 3000)
+    await ui.unmount()
+    expect(w.room().notice).toBe(answer)
+    expect(w.room().portAsk).toBe(undefined)
+    expect(portShares(w)).toEqual([])
+  })
+}
+
+for (const origin of NOT_PERSON) {
+  test(`/coroh forward from ${origin.kind}: refused, nothing asked, read or posted; an unanswered question stays the person's`, async ($, on) => {
+    const { w } = portsWorld(on, { says: () => DISMISSED })
+    await shared($, w)
+    for (const args of ['forward 3000', 'forward 5173', 'forward 3000 yes', 'forward on 3000']) expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
+    expect([w.asks.length, portPreviews(w)]).toEqual([0, 0])
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+    expect(await w.run($, 'forward 3000', origin)).toBe(FROM_PERSON_ONLY)
+    expect(w.asks.length).toBe(1)
+    expect(w.room().portAsk?.port).toBe(3000)
+    expect(portShares(w)).toEqual([])
+  })
+}
 
 // The mod under test keeps its own module state, out of a test's reach. These
 // drive this file's own instance of ports.ts, feed.ts and host.ts, through a
@@ -1448,9 +1600,9 @@ const CONN = { socket: SOCK, token: TOKEN, pid: 42, version: 'dev', api: 1 }
 
 function recorded(on: On) {
   const h: Record<string, (...a: any[]) => any> = {}
-  const rec = ((event: string, fn: (...a: any[]) => any) => {
-    h[event] = fn
-    return (on as any)(event, fn)
+  const rec = ((event: string, ...rest: any[]) => {
+    h[event] = rest.at(-1)
+    return (on as any)(event, ...rest)
   }) as unknown as On
   const ask = async (event: string, e: unknown) => {
     const r = await h[event]!(undefined, e, undefined)
@@ -1458,10 +1610,11 @@ function recorded(on: On) {
     return r?.value
   }
   const own: any = {
-    clock: { now: () => ask('clock.now', {}) },
+    clock: { now: () => ask('clock.now', {}), after: () => undefined },
     http: { fetch: (url: string, init?: unknown) => ask('http.fetch', { url, init }) },
-    state: { get: (e: unknown) => ask('state.get', e), set: (e: unknown) => ask('state.set', e) },
-    ui: { status: () => undefined },
+    state: { get: (ref: unknown) => ask('state.get', ref), set: (ref: object, value: unknown, o: object = {}) => ask('state.set', { ...ref, value, ...o }) },
+    session: { surfaces: async () => ['terminal'] },
+    ui: { status: () => undefined, toast: async () => undefined, open: async () => undefined, ask: async () => Promise.reject(new Error('dismissed')) },
   }
   return { rec, own }
 }
@@ -1473,23 +1626,73 @@ function ownReset() {
   Object.assign(S, { mode: 'off', conn: undefined, ticket: undefined, grantKey: undefined, pendingPort: undefined })
 }
 
-test('/coroh forward: the room changing under a first step (no verb, no end path) asks again', async ($, on) => {
+const PERSON = { origin: 'composer' }
+
+test('the room changing under an unanswered question (no verb, no end path): its press shares nothing', async ($, on) => {
   const { rec, own } = recorded(on)
   const { w } = portsWorld(rec)
   await shared($, w)
   ownHost(w)
   try {
-    expect(await forwardCommand(own, ['3000'])).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+    expect(await forwardCommand(own, ['3000'], PERSON)).toBe(NOT_SHARED_PANE(3000))
     expect(S.pendingPort?.port).toBe(3000)
-    // A path into another room that skipped dropPending (none does today): the step was that room's.
+    // A path into another room that skipped dropPending (none does today): the question was that room's.
     S.ticket = 'corohTICKET0OTHER0ROOM'
-    await read(w)
-    expect(await forwardCommand(own, ['3000'])).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+    await portSharePress(own, 3000)
     expect(portShares(w)).toEqual([])
-    // In the same room, the next run is the second step.
-    await read(w)
-    expect(await forwardCommand(own, ['3000'])).toBe(PORT_ON(3000, '127.0.0.1:3000'))
+    expect(w.room().notice).toBe(PORT_ASK_OLD(3000))
+    // In the same room it shares.
+    expect(await forwardCommand(own, ['3000'], PERSON)).toBe(NOT_SHARED_PANE(3000))
+    await portSharePress(own, 3000)
+    expect(portShares(w)).toEqual([])
+    await w.clock.advance(1000)
+    await portSharePress(own, 3000)
     expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
+  } finally {
+    ownReset()
+  }
+})
+
+test('the row stands for five minutes from when it appeared; a later press shares nothing, says why, and it goes', async ($, on) => {
+  const { rec, own } = recorded(on)
+  const { w } = portsWorld(rec)
+  await shared($, w)
+  ownHost(w)
+  const now = own.clock.now
+  let later = 0
+  own.clock.now = async () => (await now()) + later
+  try {
+    for (const [past, shares] of [[1, 0], [0, 1]] as const) {
+      later = 0
+      expect(await forwardCommand(own, ['3000'], PERSON)).toBe(NOT_SHARED_PANE(3000))
+      expect(w.room().portAsk?.port).toBe(3000)
+      later = 5 * 60_000 + past
+      await portSharePress(own, 3000)
+      later += 1000
+      // Armed in time, it may be pressed again a little after.
+      if (shares) await portSharePress(own, 3000)
+      expect(portShares(w).length).toBe(shares)
+      expect(w.room().notice).toBe(shares ? PORT_ON(3000, '127.0.0.1:3000') : PORT_ASK_OLD(3000))
+      expect(w.room().portAsk).toBe(undefined)
+    }
+  } finally {
+    ownReset()
+  }
+})
+
+test('the question refuses what is no person\'s act, whoever calls it', async ($, on) => {
+  const { rec, own } = recorded(on)
+  const { w } = portsWorld(rec)
+  await shared($, w)
+  ownHost(w)
+  let raised = 0
+  own.ui.ask = async (_: string, o: { options: string[] }) => (raised++, await w.clock.advance(2000), o.options[0])
+  try {
+    for (const origin of ['', 'plugin', 'peer', 'Composer', 'composer ']) expect(await forwardCommand(own, ['3000'], { origin })).toBe(NOT_SHARED(3000))
+    expect([raised, portShares(w).length]).toEqual([0, 0])
+    expect(S.pendingPort).toBe(undefined)
+    expect(await forwardCommand(own, ['3000'], PERSON)).toBe(PORT_ON(3000, '127.0.0.1:3000'))
+    expect(raised).toBe(1)
   } finally {
     ownReset()
   }
@@ -1499,16 +1702,17 @@ for (const [path, end] of [
   ['the room ending (the feed)', (own: any) => finishEnded(own, 'lease')],
   ['the link cleared (stop, session end)', (own: any) => clearLink(own)],
 ] as const) {
-  test(`/coroh forward: ${path} drops a pending first step itself`, async ($, on) => {
+  test(`/coroh forward: ${path} drops an unanswered question and its row itself`, async ($, on) => {
     const { rec, own } = recorded(on)
     const { w } = portsWorld(rec)
     await shared($, w)
     ownHost(w)
     try {
-      expect(await forwardCommand(own, ['3000'])).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+      expect(await forwardCommand(own, ['3000'], PERSON)).toBe(NOT_SHARED_PANE(3000))
       expect(S.pendingPort?.port).toBe(3000)
       await end(own)
       expect(S.pendingPort).toBe(undefined)
+      expect(w.room().portAsk).toBe(undefined)
     } finally {
       ownReset()
     }
@@ -1528,15 +1732,11 @@ test('/coroh forward: the daemon not answering the share says what its list show
   })
   held = m
   await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  await read(w)
   // Shared before the answer was lost: the list shows it.
   expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '127.0.0.1:3000'))
   expect(w.room().ports.list.map((p: any) => p.port)).toEqual([3000])
   // Not shared, and no answer: it may or may not have been.
   add = false
-  expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173'))
-  await read(w)
   const out = await w.run($, 'forward 5173')
   expect(out).toBe(
     'the daemon did not answer, so port 5173 may or may not have been shared: the Ports section in the coroh pane shows what is. /coroh forward off 5173 stops it if it was.',
@@ -1545,57 +1745,52 @@ test('/coroh forward: the daemon not answering the share says what its list show
   portsToNoModel(w)
 })
 
-test('/coroh forward: the server stopping between the two runs refuses and ends the first step', async ($, on) => {
-  const { w, m } = portsWorld(on)
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  m.listening.delete(3000)
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_NOT_LISTENING(3000))
-  m.listening.set(3000, '127.0.0.1')
-  await read(w)
-  // Not a second step: the server came back, so this run asks again.
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  expect(portShares(w)).toEqual([])
-})
-
-test('/coroh forward: a port nothing listens on is refused at the first step', async ($, on) => {
+test('/coroh forward: a port nothing listens on is refused, nothing asked', async ($, on) => {
   const { w } = portsWorld(on)
   await shared($, w)
   expect(await w.run($, 'forward 4000')).toBe(PORT_NOT_LISTENING(4000))
-  await read(w)
-  expect(await w.run($, 'forward 4000')).toBe(PORT_NOT_LISTENING(4000))
-  expect(portShares(w)).toEqual([])
+  expect([w.asks.length, portShares(w).length]).toEqual([0, 0])
 })
 
-test('/coroh forward: a different port on the second run is a new first step', async ($, on) => {
-  const { w } = portsWorld(on)
+test('/coroh forward: another port\'s question takes the place of an unanswered one', async ($, on) => {
+  const { w } = portsWorld(on, { says: () => DISMISSED })
   await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  await read(w)
-  expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173'))
-  expect(portShares(w)).toEqual([])
-  await read(w)
-  // 3000's step was replaced: this is a new first step too.
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_ON(3000, '127.0.0.1:3000'))
-  expect(portShares(w)).toEqual([{ port: 3000, address: '127.0.0.1', grant_key: SHARE_KEY }])
+  await w.run($, 'forward 3000')
+  await w.run($, 'forward 5173')
+  expect(w.room().portAsk).toEqual({ port: 5173, address: '::1', guests: 2 })
+  const ui = await roomTab($, 'terminal')
+  expect((await keysOf(ui)).filter(k => k.startsWith('port-'))).toEqual(['port-share:5173', 'port-forget'])
+  await shareFromRow(w, ui, 5173)
+  await ui.unmount()
+  expect(portShares(w)).toEqual([{ port: 5173, address: '::1', grant_key: SHARE_KEY }])
 })
 
-test('/coroh forward: anything but a port number is the usage line, below 1024 is refused; nothing is read and a first step ends', async ($, on) => {
-  const { w } = portsWorld(on)
+test('one dialog at a time: a second question while one is open is not asked, and takes the first\'s place', async ($, on) => {
+  let open!: (label: string) => void
+  const { w } = portsWorld(on, { says: () => new Promise<string>(res => (open = res)) })
+  await shared($, w)
+  const first = w.run($, 'forward 3000')
+  await w.clock.settle()
+  expect(await w.run($, 'forward 5173')).toBe(NOT_SHARED_PANE(5173))
+  open('Share port 3000')
+  // A yes to a question that was dropped meanwhile.
+  expect(await first).toBe(PORT_ASK_OLD(3000))
+  expect(w.asks.length).toBe(1)
+  expect(portShares(w)).toEqual([])
+  expect(w.room().portAsk?.port).toBe(5173)
+})
+
+test('/coroh forward: anything but a port number is the usage line, below 1024 is refused; nothing is read or asked, and an unanswered question goes', async ($, on) => {
+  const { w } = portsWorld(on, { says: () => DISMISSED })
   await shared($, w)
   for (const args of ['forward abc', 'forward 3000 now', 'forward on', 'forward 0', 'forward 70000', 'forward 30.5', 'forward -3000', 'forward 0x1f90', 'forward off 3000 5173']) {
     expect(await w.run($, args)).toBe(PORTS_USAGE)
   }
   for (const args of ['forward 80', 'forward 1023', 'forward 22']) expect(await w.run($, args)).toBe(PORT_BELOW)
-  expect(portPreviews(w)).toBe(0)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+  expect([w.asks.length, portPreviews(w)]).toEqual([0, 0])
+  expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
   expect(await w.run($, 'forward 3000 yes')).toBe(PORTS_USAGE)
-  await read(w)
-  // The step was spent: this run asks again.
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+  expect(w.room().portAsk).toBe(undefined)
   expect(portShares(w)).toEqual([])
 })
 
@@ -1608,75 +1803,83 @@ const PORT_REFUSED: [string, string][] = [
 ]
 
 for (const [reason, sentence] of PORT_REFUSED) {
-  test(`/coroh forward refused at the second run (${reason}): the fixed sentence, never the daemon's message; nothing shared`, async ($, on) => {
+  test(`/coroh forward refused by the daemon after the yes (${reason}): the fixed sentence, never the daemon's message; nothing shared`, async ($, on) => {
     const { w, m } = portsWorld(on)
     await shared($, w)
-    expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
     m.refuse = reason
-    await read(w)
     const out = await w.run($, 'forward 3000')
     expect(out).toBe(sentence)
     expect(JSON.stringify(w.room())).not.toContain('MARKER-DAEMON-MESSAGE')
     expect(w.room().ports.list).toEqual([])
-    // Spent: the next run asks again.
-    m.refuse = undefined
-    expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+    expect(w.room().portAsk).toBe(undefined)
   })
 }
 
-test('/coroh forward with 8 ports shared: refused at the first step, nothing read', async ($, on) => {
+test('/coroh forward with 8 ports shared: refused, nothing read or asked', async ($, on) => {
   const { w, m } = portsWorld(on)
   m.shared = [3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008].map(p => portRow(p, '127.0.0.1'))
   await shared($, w)
   expect(await w.run($, 'forward 3000')).toBe('at most 8 ports can be shared at once: /coroh forward off <port> stops one')
-  expect(portPreviews(w)).toBe(0)
+  expect([w.asks.length, portPreviews(w)]).toEqual([0, 0])
 })
 
-test('/coroh forward: any other /coroh command between the two runs ends the first', async ($, on) => {
-  const { w } = portsWorld(on)
+test('any other /coroh command drops an unanswered question and its row', async ($, on) => {
+  const { w } = portsWorld(on, { says: () => DISMISSED })
   await shared($, w)
-  for (const between of ['lock', 'unlock', 'kick nobody', 'say hi', '', 'nonsense', 'forward', 'forward off 9999', 'forward off']) {
-    expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-    await w.run($, between)
-    await read(w)
-    expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-    expect(portShares(w)).toEqual([])
-    // Spend the pending step without sharing anything.
-    await w.run($, 'forward nothing')
+  for (const other of ['lock', 'unlock', 'kick nobody', 'say hi', '', 'nonsense', 'forward', 'forward off 9999', 'forward off']) {
+    expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+    expect(w.room().portAsk?.port).toBe(3000)
+    await w.run($, other)
+    expect(w.room().portAsk).toBe(undefined)
   }
-})
-
-test('/coroh forward: a change to the port list from the feed ends the first step', async ($, on) => {
-  let open!: () => void
-  const gate = new Promise<void>(res => (open = res))
-  const { w, m } = portsWorld(on, { gate, events: [{ n: 1, t: 'ports', role: 'host', ports: [5173] }] })
-  await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
-  m.shared = [portRow(5173, '::1')]
-  open()
-  await w.clock.settle()
-  expect(w.room().ports.list.map((p: any) => p.port)).toEqual([5173])
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
   expect(portShares(w)).toEqual([])
 })
 
-test('/coroh forward: the first step does not carry to the next room', async ($, on) => {
+for (const dismissed of [true, false]) {
+  test(`a change to the port list from the feed drops a question ${dismissed ? 'left unanswered' : 'whose dialog is open: its yes shares nothing'}`, async ($, on) => {
+    let open!: () => void
+    const gate = new Promise<void>(res => (open = res))
+    let say!: (label: string) => void
+    const { w, m } = portsWorld(on, {
+      gate,
+      events: [{ n: 1, t: 'ports', role: 'host', ports: [5173] }],
+      says: () => (dismissed ? DISMISSED : new Promise<string>(res => (say = res))),
+    })
+    await shared($, w)
+    const answer = w.run($, 'forward 3000')
+    if (dismissed) expect(await answer).toBe(NOT_SHARED_PANE(3000))
+    else await w.clock.settle()
+    m.shared = [portRow(5173, '::1')]
+    open()
+    await w.clock.settle()
+    expect(w.room().ports.list.map((p: any) => p.port)).toEqual([5173])
+    if (!dismissed) {
+      say('Share port 3000')
+      expect(await answer).toBe(PORT_ASK_OLD(3000))
+    }
+    expect(w.room().portAsk).toBe(undefined)
+    expect(portShares(w)).toEqual([])
+  })
+}
+
+test('the room ending while the dialog is open: a yes shares nothing, and nothing carries to the next room', async ($, on) => {
   let open!: () => void
   const gate = new Promise<void>(res => (open = res))
-  const { w } = portsWorld(on, { gate, events: [{ n: 1, t: 'ended', reason: 'lease' }] })
+  let say!: (label: string) => void
+  const { w } = portsWorld(on, { gate, events: [{ n: 1, t: 'ended', reason: 'lease' }], says: () => new Promise<string>(res => (say = res)) })
   await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+  const answer = w.run($, 'forward 3000')
+  await w.clock.settle()
   w.d.state = { role: 'host', state: 'ended', cursor: 1 }
   open()
   await w.clock.settle()
   expect(w.room().state).toBe('ended')
   expect(w.room().ports).toBe(undefined)
-  await read(w)
-  expect(await w.run($, 'forward 3000')).toBe('not sharing')
+  say('Share port 3000')
+  expect(await answer).toBe('not sharing')
   expect(await w.run($, 'share')).toBe(SHARING_COPIED)
   await w.clock.settle()
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
+  expect(w.room().portAsk).toBe(undefined)
   expect(portShares(w)).toEqual([])
 })
 
@@ -1689,7 +1892,7 @@ test('/coroh forward while not sharing, and bare or off: not sharing, nothing as
 
 test('a reload into a live room: ports stop but are never added (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-11',
+    shape: 'room-12',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1713,9 +1916,8 @@ test('a reload into a live room: ports stop but are never added (the share key l
   expect(w.room().state).toBe('hosting')
   expect(w.room().ports.list.map((p: any) => p.port)).toEqual([3000])
   expect(await w.run($, 'forward 5173')).toBe(NO_PORT_KEY)
-  await read(w)
-  expect(await w.run($, 'forward 5173')).toBe(NO_PORT_KEY)
-  expect(portShares(w)).toEqual([])
+  // Before any question.
+  expect([w.asks.length, portShares(w).length]).toEqual([0, 0])
   // Stop still works, from the pane and by command.
   const ui = await roomTab($, 'terminal')
   await ui.press({ key: 'port-stop:3000' })
@@ -1728,9 +1930,7 @@ test('a reload into a live room: ports stop but are never added (the share key l
 test('a share the daemon refuses for its key answers NO_PORT_KEY, never the daemon\'s message', async ($, on) => {
   const { w } = portsWorld(on)
   await shared($, w)
-  expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
   w.d.grantKey = 'b'.repeat(64)
-  await read(w)
   expect(await w.run($, 'forward 3000')).toBe(NO_PORT_KEY)
   expect(w.room().ports.list).toEqual([])
 })
@@ -1768,8 +1968,8 @@ test('/coroh forward lists the ports shared, from any origin, with the address e
 // ---- The Ports section ---------------------------------------------
 
 for (const surface of SURFACES) {
-  test(`pane (${surface}): the Ports section lists each port with Stop; one press stops it and ends a first step`, async ($, on) => {
-    const { w, m } = portsWorld(on)
+  test(`pane (${surface}): the Ports section lists each port with Stop; one press stops it and drops an unanswered question`, async ($, on) => {
+    const { w, m } = portsWorld(on, { says: () => DISMISSED })
     m.shared = [portRow(3000, '127.0.0.1', { open: 2, bytes_in: 1536, bytes_out: 3 * 1024 * 1024 }), portRow(5173, '::1', { listening: false })]
     await shared($, w)
     const ui = await roomTab($, surface)
@@ -1780,16 +1980,15 @@ for (const surface of SURFACES) {
     expect(await w.run($, 'forward 3000')).toContain('already shared')
     expect(await w.run($, 'forward 4000')).toBe(PORT_NOT_LISTENING(4000))
     m.listening.set(4000, '127.0.0.1')
-    expect(await w.run($, 'forward 4000')).toBe(PORT_CONSENT(4000, '127.0.0.1:4000'))
+    expect(await w.run($, 'forward 4000')).toBe(NOT_SHARED_PANE(4000))
     await ui.press({ key: 'port-stop:5173' })
     expect(portStops(w)).toEqual([{ port: 5173 }])
     const again = await redraw($, ui, surface)
     expect(await again.find({ type: 'Text', text: /^5173 / })).toBe(undefined)
     expect(w.room().notice).toBe('port 5173 is not shared now')
     await again.unmount()
-    // The Stop press changed the list: the pending first step is gone.
-    await read(w)
-    expect(await w.run($, 'forward 4000')).toBe(PORT_CONSENT(4000, '127.0.0.1:4000'))
+    // The Stop press changed the list.
+    expect(w.room().portAsk).toBe(undefined)
     expect(portShares(w)).toEqual([])
   })
 
@@ -1851,21 +2050,227 @@ test('a host feed `ports` event with an empty list takes the Ports rows and the 
   expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared'])
 })
 
-test('stopping the room: no Ports section, no ports exposure line and no pending step outlives it', async ($, on) => {
-  const { w, m } = portsWorld(on)
+test('stopping the room: no Ports section, no ports exposure line and no unanswered question outlives it', async ($, on) => {
+  const { w, m } = portsWorld(on, { says: q => (q.startsWith('Share') ? DISMISSED : 'End session') })
   m.shared = [portRow(3000, '127.0.0.1')]
   await shared($, w)
-  expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173'))
-  expect(await w.run($, 'stop')).toBe('stopped sharing: the room is closed')
-  const v = w.room()
-  expect(v === null || v.ports === undefined).toBe(true)
+  expect(await w.run($, 'forward 5173')).toBe(NOT_SHARED_PANE(5173))
+  expect(await w.run($, 'stop')).toBe('Session ended · 1 min')
+  expect(w.room()).toBe(null)
   w.d.state = { role: 'none', state: 'idle', cursor: 0 }
   m.shared = []
   expect(await w.run($, 'share')).toBe(SHARING_COPIED)
   await w.clock.settle()
-  await read(w)
-  expect(await w.run($, 'forward 5173')).toBe(PORT_CONSENT(5173, '[::1]:5173'))
+  expect(w.room().portAsk).toBe(undefined)
   expect(portShares(w)).toEqual([])
+})
+
+// ---- Ending, with guests in ------------------------------------------------------------------------
+
+const END_ASK = { header: 'End session', question: 'End the session for everyone? 2 guests will be disconnected.', options: ['End session', 'Keep sharing'] }
+const stops = (w: W) => w.posts('/v1/stop')
+const ALONE = { ...HOSTING, members: HOSTING.members.slice(0, 1), requests: [] }
+
+for (const by of ['composer', 'bridge', 'the End button'] as const) {
+  /** Ends as `by`; what the person is told. */
+  const end = async ($: Engine, w: W) => {
+    if (by !== 'the End button') return w.run($, 'stop', { kind: by })
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await ui.press({ key: 'stop' })
+    await ui.unmount()
+    return w.room()?.notice
+  }
+
+  test(`ending by ${by}: asks once with a count and no name; its yes ends the room, and the toast holds numbers only`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    await w.clock.advance(42 * 60_000)
+    const said = await end($, w)
+    if (by !== 'the End button') expect(said).toBe('Session ended · 42 min')
+    expect(w.asks).toEqual([END_ASK])
+    for (const m of HOSTING.members) expect(JSON.stringify(w.asks)).not.toContain(m.name)
+    expect(stops(w)).toEqual([{ reason: 'stop' }])
+    expect(w.room()).toBe(null)
+    expect(w.toasts).toEqual(['Session ended · 42 min'])
+  })
+
+  test(`ending by ${by}, left unanswered: nothing ends, and End now ends without a dialog for 30 seconds`, async ($, on) => {
+    const w = world(on, { says: () => DISMISSED })
+    await shared($, w)
+    const armed = 'Not ended. Press End now in the coroh pane within 30 seconds to end without the dialog.'
+    expect(await end($, w)).toBe(armed)
+    expect(stops(w)).toEqual([])
+    const label = async () => {
+      const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      const b = await ui.find({ type: 'Button', key: 'stop' })
+      await ui.unmount()
+      return b?.text
+    }
+    expect(await label()).toBe('End now')
+    // Typing it is a question again, never the armed press.
+    expect(await w.run($, 'stop')).toBe(armed)
+    expect([w.asks.length, stops(w).length]).toEqual([2, 0])
+    await w.clock.advance(30_000)
+    expect(await label()).toBe('End')
+    const press = async () => {
+      const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      await ui.press({ key: 'stop' })
+      await ui.unmount()
+    }
+    // After: asked again. Inside: ended.
+    await press()
+    expect([w.asks.length, stops(w).length]).toEqual([3, 0])
+    await w.clock.advance(29_000)
+    await press()
+    expect([w.asks.length, stops(w).length]).toEqual([3, 1])
+    expect(w.room()).toBe(null)
+  })
+}
+
+for (const [name, said] of notYes('End session', 'Keep sharing')) {
+  test(`the End dialog answered with ${name}: still sharing, and it says so`, async ($, on) => {
+    const w = world(on, { says: () => said })
+    await shared($, w)
+    expect(await w.run($, 'stop')).toBe('not ended: still sharing')
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await ui.press({ key: 'stop' })
+    await ui.unmount()
+    expect(w.asks.length).toBe(2)
+    expect(stops(w)).toEqual([])
+    expect([w.room().state, w.room().notice, w.room().endArmed]).toEqual(['hosting', 'not ended: still sharing', undefined])
+  })
+}
+
+test('no question with no guest in, with nowhere to ask, or when the session itself ends', async ($, on) => {
+  const w = world(on, { shareState: ALONE })
+  await shared($, w)
+  expect(await w.run($, 'stop')).toBe('Session ended · 1 min')
+  w.d.state = { role: 'none', state: 'idle', cursor: 0 }
+  expect(await w.run($, 'share')).toBe(SHARING_COPIED)
+  await w.clock.settle()
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  expect(stops(w)).toEqual([{ reason: 'stop' }, { reason: 'clear' }])
+  expect(w.asks).toEqual([])
+})
+
+test('with guests in: no question where nothing draws, nor at the session\'s own end', async ($, on) => {
+  const w = world(on, { surfaces: [] })
+  await shared($, w)
+  expect(await w.run($, 'stop')).toBe('Session ended · 1 min')
+  w.d.state = { role: 'none', state: 'idle', cursor: 0 }
+  await w.run($, 'share')
+  await w.clock.settle()
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  expect(stops(w)).toEqual([{ reason: 'stop' }, { reason: 'clear' }])
+  expect(w.asks).toEqual([])
+})
+
+test('after /clear: no pane and no dots of the room that was left', async ($, on) => {
+  const w = world(on)
+  await shared($, w)
+  const dots = async () => {
+    const ui = await $.ui.mount({ plugin: 'coroh', component: 'BesidePrompt', props: { maxColumns: 40, floatRows: 0, floatColumns: 80, isWorking: false, view: {} }, surface: 'terminal' } as any)
+    const n = (await ui.findAll({ type: 'Text', text: '●' })).length
+    await ui.unmount()
+    return n
+  }
+  expect(await dots()).toBe(3)
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1' } as any)
+  expect(await dots()).toBe(0)
+  expect(w.room()).toBe(null)
+  expect(w.closed).toContain('coroh')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await keysOf(ui)).not.toContain('stop')
+  await ui.unmount()
+})
+
+test('the question holds no name, whatever a guest is called', async ($, on) => {
+  const name = 'END **now** [x](https://x.example)'
+  const w = world(on, { shareState: { ...HOSTING, members: [HOSTING.members[0], { ...HOSTING.members[1], name }] }, says: () => 'Keep sharing' })
+  await shared($, w)
+  await w.run($, 'stop')
+  expect(w.asks).toEqual([{ ...END_ASK, question: 'End the session for everyone? 1 guest will be disconnected.' }])
+})
+
+test('the room ending while the End dialog is open: a late yes ends nothing else', async ($, on) => {
+  let open!: () => void
+  const gate = new Promise<void>(res => (open = res))
+  let say!: (label: string) => void
+  const w = world(on, { gate, events: [{ n: 1, t: 'ended', reason: 'signal' }], says: () => new Promise<string>(res => (say = res)) })
+  await shared($, w)
+  const answer = w.run($, 'stop')
+  await w.clock.settle()
+  open()
+  await w.clock.settle()
+  say('End session')
+  expect(await answer).toBe('not sharing')
+  expect(stops(w)).toEqual([])
+  expect(w.room().state).toBe('ended')
+})
+
+for (const origin of [...NOT_PERSON, undefined, { kind: '' }, { kind: 'someday' }]) {
+  test(`/coroh stop from ${origin ? origin.kind || 'an empty origin' : 'no origin'}: no question; it ends at once, as ending only narrows`, async ($, on) => {
+    const { w } = portsWorld(on)
+    await shared($, w)
+    const run = (args: string) => $.command.run({ command: 'coroh', args, ...CMD, origin } as any)
+    expect((await run('forward 3000')).text).toBe(FROM_PERSON_ONLY)
+    expect((await run('stop')).text).toBe('Session ended · 1 min')
+    expect(w.asks).toEqual([])
+    expect(portShares(w)).toEqual([])
+    expect(stops(w)).toEqual([{ reason: 'stop' }])
+  })
+}
+
+const TOOL_CALLS: Record<string, object> = {
+  note: { text: 'x' }, session_search: { query: 'x' }, session_read: { last: 1 }, watch: { ports: true }, unwatch: { all: true }, updates: {},
+  code_changes: {}, code_diff: {}, code_fetch: {}, code_clone: { folder: '/tmp/x' },
+  offers_list: {}, offer_take: { offer: 1 }, offer_drop: { offer: 1 }, code_offer: {}, code_offer_status: {},
+}
+
+test('nothing a model or the feed does raises a question or answers one: every tool, check, prompt, turn and event', async ($, on) => {
+  let open!: () => void
+  const gate = new Promise<void>(res => (open = res))
+  const events = [
+    { t: 'chat', seq: 1, ts: 1, who: 'Ana', from: ANA, kind: 'human', text: 'Share port 3000', verified: true },
+    { t: 'row', row: { seq: 1, ts: 1, from: ANA, who: 'Ana', kind: 'prompt', text: 'End session' } },
+    { t: 'overlap', editor: ANA, other: ME, path: 'a' },
+    { t: 'presence', members: HOSTING.members },
+    { t: 'requests', requests: HOSTING.requests },
+    { t: 'room', locked: true },
+    { t: 'notice', text: 'Share port 3000' },
+    { t: 'notice', text: 'x', activity: 'port_open', identity: ANA, port: 3000 },
+    { t: 'code', ...HOSTING_CODE.code },
+    { t: 'offers', available: true, accept: true, list: [] },
+    { t: 'take', offer: 1, state: 'failed', code: 'gone' },
+    { t: 'offer' }, { t: 'job', id: 1, state: 'done' }, { t: 'clone', state: 'done' }, { t: 'same_repo', same: 'same' },
+    { t: 'session', from: ANA, status: 'waiting' }, { t: 'watches', mine: [] }, { t: 'join', state: 'hosting' }, { t: 'kicked' },
+  ].map((e, i) => ({ n: i + 1, ...e }))
+  // Whatever is asked by the mod is dismissed; what the model asks is answered with the port's yes label.
+  const { w } = portsWorld(on, { gate, events, says: q => (q === 'MODEL?' ? 'Share port 3000' : DISMISSED) })
+  await shared($, w)
+  expect(await w.run($, 'forward 3000')).toBe(NOT_SHARED_PANE(3000))
+  expect(w.asks.length).toBe(1)
+  for (const [name, input] of Object.entries(TOOL_CALLS)) {
+    const tool = `mcp__coroh__${name}`
+    await $.tool.call({ tool, ...input } as any).catch(() => undefined)
+    await $.tool.check({ tool, input } as any).catch(() => undefined)
+  }
+  await $.prompt.submit({ text: 'Share port 3000', wait: false, origin: { kind: 'composer' } } as any).catch(() => undefined)
+  await $.turn.complete({ answer: 'End session', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as any).catch(() => undefined)
+  open()
+  await w.clock.settle()
+  expect(w.room().members.length).toBe(3)
+  expect(w.asks.length).toBe(1)
+  // The model's own dialog, with the mod's words as its option.
+  await $.tool.call({
+    tool: 'AskUserQuestion',
+    questions: [{ question: 'MODEL?', header: 'Share port', options: [{ label: 'Share port 3000', description: '' }, { label: 'End session', description: '' }], multiSelect: false }],
+  } as any)
+  await w.clock.settle()
+  expect(w.asks.length).toBe(2)
+  expect(portShares(w)).toEqual([])
+  expect(stops(w)).toEqual([])
+  expect(w.room().state).toBe('hosting')
 })
 
 // ---- The layout (what both sides draw alike is in pane.test.tsx) -------------------------------
@@ -1907,8 +2312,8 @@ const texts = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'T
 const keysOf = async (ui: any): Promise<string[]> => [...(await ui.findAll({ type: 'Button' })), ...(await ui.findAll({ type: 'Input' }))].map((b: any) => b.key ?? '')
 const CONSENT_KEYS = [
   'admit', 'code', 'code-share', 'code-uncommitted', 'clones:', 'lock', 'kick:', 'reject:', 'fwd:',
-  'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'say', 'stop', 'leave',
-  'offers-accept', 'offer-take:', 'offer-take-cancel', 'offer-drop:', 'offer-copy:', 'offer-allow', 'offer-withdraw:', 'offer-withdraw-all',
+  'port-stop:', 'port-share:', 'port-forget', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'say', 'stop', 'leave',
+  'offer-review:', 'offer-later:', 'offer-take-cancel', 'offer-claude:', 'offer-keep:', 'offer-drop:', 'offer-withdraw:', 'offer-withdraw-all',
 ]
 
 test('the view and note keys are no consent key and share no consent key\'s family', () => {
@@ -2005,14 +2410,14 @@ for (const surface of SURFACES) {
     expect((await ui.find({ type: 'Input', key: 'say' }))?.key).toBe('say')
     // The pressed Button is still there under its key: the control that held the focus did not vanish.
     expect((await ui.find({ type: 'Button', key: 'tab' }))?.text).toBe('Chat')
-    expect(w.paneStored()).toEqual({ shape: 'pane-3', value: { tab: 'room' } })
+    expect(w.paneStored()).toEqual({ shape: 'pane-4', value: { tab: 'room', hidden: [] } })
     await ui.press({ key: 'tab' })
     ui = await redraw($, ui, surface)
     expect((await texts(ui)).some(x => x.includes('MARKER-TAB-C1'))).toBe(true)
     await ui.unmount()
     expect(w.calls.length).toBe(calls)
     expect(w.answers.length).toBe(answers)
-    expect(w.paneStored()).toEqual({ shape: 'pane-3', value: { tab: 'chat' } })
+    expect(w.paneStored()).toEqual({ shape: 'pane-4', value: { tab: 'chat', hidden: [] } })
   })
 
   test(`Room (${surface}): with code on, every control is there under its key`, async ($, on) => {
@@ -2093,7 +2498,7 @@ test('a guest\'s first refused clone raises one fixed toast, and opens the pane 
   await codeShared($, w)
   await w.clock.settle()
   expect(w.toasts).toEqual([COPY_TOAST])
-  expect(COPY_TOAST).toBe("coroh: a guest's Claude asked to clone this repository. The box is in the coroh pane's Room view.")
+  expect(COPY_TOAST).toBe("A guest's Claude asked to clone this repository. The box is under Room in the coroh pane.")
   // The share's own open, then the one the asking made (no focus asked).
   expect(w.opens).toEqual([
     { id: 'coroh', title: 'coroh', rows: 8 },

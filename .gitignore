@@ -1,4 +1,5 @@
 /target/
+.DS_Store
 reference/
 plugin/coroh/.claude-plugin/types/
 plugin/coroh/tsconfig.json

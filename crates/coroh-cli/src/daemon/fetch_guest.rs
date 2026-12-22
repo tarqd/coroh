@@ -76,7 +76,8 @@
 //!   job's haves, or, when the job before it finished and its frame was
 //!   never handed out (the tool's wait ended first, a mod reload), from
 //!   that job's base: a later fetch that copies nothing new still counts
-//!   and warns about what the unread one copied, and says so. Handing a
+//!   and warns about what the unread one copied, and says so. What the job
+//!   alone copied is `new_commits`, for the person. Handing a
 //!   frame out (`GET /v1/sync/job?framed=1`) marks it read; a failed job
 //!   passes the base it had on. Every failure is a fixed code and sentence
 //!   ([`FetchFailure`]), never host text.
@@ -456,6 +457,10 @@ struct Done {
     /// none or its level is refused), `not_granted`, `not_asked`.
     wip_note: &'static str,
     summary: Option<Summary>,
+    /// The host commits (no snapshot) this job copied that were not here
+    /// before it: what the person is told. The summary is for the model, and
+    /// also has what it was not shown yet.
+    new_commits: Option<usize>,
     /// The summary also counts what an earlier fetch, whose result was not
     /// read, copied.
     carried: bool,
@@ -590,8 +595,14 @@ pub(super) fn own_repo(ctl: &GuestCtl) -> Result<Arc<Repo>, FetchFailure> {
 /// offers, which the host answers or refuses; what is told to the room
 /// unasked goes by [`room_repo`].
 pub(super) fn code_repo(ctl: &GuestCtl) -> Result<(Arc<Repo>, bool), FetchFailure> {
+    let relation = ctl.mirror.lock().unwrap().same_repo;
+    code_repo_as(ctl, relation)
+}
+
+/// [`code_repo`] for a guest that is `relation` to the host's repository.
+fn code_repo_as(ctl: &GuestCtl, relation: Option<Relation>) -> Result<(Arc<Repo>, bool), FetchFailure> {
     let own = own_repo(ctl);
-    let another = matches!(ctl.mirror.lock().unwrap().same_repo, Some(Relation::Copy | Relation::Other));
+    let another = matches!(relation, Some(Relation::Copy | Relation::Other));
     if own.is_ok() && !another {
         return own.map(|r| (r, false));
     }
@@ -735,9 +746,8 @@ async fn known_ids(ctl: &GuestCtl, repo: Option<&Arc<Repo>>) -> Vec<Oid> {
 /// host's history and `Copy` when it does not (or there is none). A
 /// repository cut short can't tell: there it is `Same` when the host says
 /// one of its commits counts, unless a copy was named too and may be what
-/// counted. State
-/// gets the relation and the host's HEAD and branch. The caller holds
-/// `ctl.sync_lock`.
+/// counted. State gets the relation, the host's HEAD and branch, and whether
+/// this guest holds that HEAD. The caller holds `ctl.sync_lock`.
 pub(super) async fn relate(ctl: &GuestCtl, t: Timing) -> Result<Relation, FetchFailure> {
     let repo = own_repo(ctl).ok();
     let named_copy = ctl.fetch.copy.lock().unwrap().is_some();
@@ -759,6 +769,7 @@ pub(super) async fn relate(ctl: &GuestCtl, t: Timing) -> Result<Relation, FetchF
         Err(Failure::NotSame) => (Relation::Other, None, String::new()),
         Err(e) => return Err(e.into()),
     };
+    let has_head = holds(code_repo_as(ctl, Some(relation)).ok(), head).await;
     // The feed hears what is new (pushed under the lock, so a reader that
     // sees it in state finds the event too): the pane learns at join that
     // this folder is another repository, before any fetch.
@@ -766,8 +777,9 @@ pub(super) async fn relate(ctl: &GuestCtl, t: Timing) -> Result<Relation, FetchF
     if m.state != GuestState::Joined {
         return Err(FetchFailure::NotJoined);
     }
-    if m.code.grant.commits && (m.code.head != head || m.code.branch != branch) {
+    if m.code.grant.commits && (m.code.head != head || m.code.branch != branch || m.code.has_head != has_head) {
         m.code.head = head;
+        m.code.has_head = has_head;
         m.code.branch = branch;
         ctl.fetch.feed.push(event("code", m.code.json()));
     }
@@ -776,6 +788,25 @@ pub(super) async fn relate(ctl: &GuestCtl, t: Timing) -> Result<Relation, FetchF
         ctl.fetch.feed.push(event("same_repo", json!({ "relation": relation.code() })));
     }
     Ok(relation)
+}
+
+/// Whether the repository has the commit `head`; `None` without either.
+async fn holds(repo: Option<(Arc<Repo>, bool)>, head: Option<Oid>) -> Option<bool> {
+    let ((repo, _), head) = (repo?, head?);
+    blocking(&repo, move |r| r.has_commit(object_id(&head))).await.ok()
+}
+
+/// Look again whether this guest holds the host's HEAD: a job stored
+/// commits, or the clone was found.
+pub(super) async fn look_for_head(ctl: &GuestCtl) {
+    let head = ctl.mirror.lock().unwrap().code.head;
+    let has_head = holds(code_repo(ctl).ok(), head).await;
+    let mut m = ctl.mirror.lock().unwrap();
+    // Not if the host moved on, or stopped sharing, meanwhile.
+    if m.code.head == head && m.code.has_head != has_head {
+        m.code.has_head = has_head;
+        ctl.fetch.feed.push(event("code", m.code.json()));
+    }
 }
 
 /// How many times [`relate_soon`] asks again after a passing failure.
@@ -858,6 +889,7 @@ async fn run(ctl: GuestCtl, job: Arc<Job>, repo: (Arc<Repo>, bool)) {
         };
         if let Ok(d) = &outcome {
             ctl.mirror.lock().unwrap().fetched = Some((d.tip, d.wip, Some(crate::lineio::now_ms())));
+            look_for_head(&ctl).await;
         }
         outcome
     };
@@ -904,6 +936,9 @@ fn finish(job: &Job, running: &AtomicBool, feed: &Feed, outcome: Result<Done, Fe
             if let Some(s) = &d.summary {
                 ev["commits"] = json!(s.commits);
                 ev["settings"] = json!(s.settings_total);
+            }
+            if let Some(n) = d.new_commits {
+                ev["new_commits"] = json!(n);
             }
         }
         Err(e) => {
@@ -993,7 +1028,11 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, (repo, clone): &(Arc<Repo>, bool)
     let mut tips = vec![object_id(&tip)];
     tips.extend(wip.map(|w| object_id(&w)));
     let interrupt = job.xfer.interrupt.clone();
-    let summary = blocking(repo, move |r| r.fetch_summary(&tips, &base, &interrupt)).await?;
+    let (summary, new_commits) = blocking(repo, move |r| {
+        (r.fetch_summary(&tips, &base, &interrupt), r.count_commits(&tips[..1], &haves, &interrupt))
+    })
+    .await?;
+    let new_commits = new_commits.inspect_err(|e| tracing::warn!("counting the fetched commits: {e}")).ok();
     let summary = match summary {
         Ok(s) => Some(clean_summary(&s)),
         Err(e) => {
@@ -1007,7 +1046,7 @@ async fn steps(ctl: &GuestCtl, job: &Arc<Job>, (repo, clone): &(Arc<Repo>, bool)
         (None, true, false) => "not_granted",
         (None, true, true) => "none",
     };
-    Ok(Done { room: room.as_str().to_string(), tip, wip, wip_note, summary, carried: job.carried, clone: *clone })
+    Ok(Done { room: room.as_str().to_string(), tip, wip, wip_note, summary, new_commits, carried: job.carried, clone: *clone })
 }
 
 /// A local error as a failure (a repository made shallow or partial since
@@ -1087,7 +1126,7 @@ async fn fetch_once(
             SyncRefusal::Busy => FetchFailure::Busy,
             SyncRefusal::TooBig => FetchFailure::TooBig,
             SyncRefusal::NotGranted => FetchFailure::NotGranted,
-            SyncRefusal::NotSame | SyncRefusal::CopyDenied => FetchFailure::NotSame,
+            SyncRefusal::NotSame => FetchFailure::NotSame,
             SyncRefusal::Unavailable | SyncRefusal::Unmerged => FetchFailure::Unavailable,
             SyncRefusal::NotChanged => FetchFailure::BadAnswer,
         }),
@@ -1336,6 +1375,7 @@ fn done_json(d: &Done) -> Value {
         "wip_ref": d.wip.map(|_| wip_ref(&d.room)),
         "wip": d.wip.map(hex::encode),
         "uncommitted": d.wip_note,
+        "new_commits": d.new_commits,
         "summary": null,
     });
     if let Some(s) = &d.summary {
@@ -1448,6 +1488,7 @@ mod tests {
                 settings_total: settings.len(),
                 settings: settings.into_iter().map(String::from).collect(),
             }),
+            new_commits: None,
             carried: false,
             clone: false,
         }

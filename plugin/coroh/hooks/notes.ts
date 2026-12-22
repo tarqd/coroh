@@ -41,5 +41,5 @@ export async function toggleNote($: $T, seq: number): Promise<void> {
 
 /** No note is open (`Hide reply`, and every way a room ends). */
 export async function closeNote($: $T): Promise<void> {
-  await setPaneUi($, v => ({ tab: v.tab }))
+  await setPaneUi($, ({ open: _open, ...rest }) => rest)
 }

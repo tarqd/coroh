@@ -2,6 +2,12 @@
 // typed `/coroh kick <name>` and `/coroh stop`, forwarding a guest's chat
 // line to the host's own prompt box, and the status row.
 //
+// - Ending: `/coroh stop` and the header's `End` or `Leave` (`endRoom`) ask
+//   the person first (ask.ts) when others would lose something: a host with a
+//   guest in, a guest with work the host has not taken. Unanswered, nothing
+//   ends; the pane opens, and for 30 seconds its header's Button ends without
+//   the dialog.
+//   Everything else ends at once: ending only narrows.
 // - Every action posts to the local daemon only, by id (a Button's key
 //   carries the peer or chat seq it acts on, never a name), and shows the
 //   daemon's fixed error code in the notice line on a failure.
@@ -15,17 +21,23 @@
 //   guest, from counts and fixed words only (no peer text), cleared when the
 //   room is left.
 
+import { askPerson, hasSurface, isPerson } from './ask'
+import type { By } from './ask'
 import { stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
+import { announce, hostPerson, person, summaryText } from './events'
+import type { RoomEvent } from './events'
 import { guestEnded } from './guest'
+import { isOpen } from './guestoffer'
 import { closeNote } from './notes'
 import { closeJoin } from './join'
 import { syncHostOfferTools } from './offers'
 import { portsOff } from './ports'
 import { syncSessionTools } from './session'
-import { PANE, S, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
+import { ARMED_MS, PANE, S, clearStatus, codeOff, dropPending, fillPrompt, getRoom, isLive, offersOff, setLink, setRoom, showPane } from './shared'
 import type { $T } from './shared'
+import type { CorohRoomView, CorohSummary } from '../types'
 
 export const COPIED = 'Invite copied'
 export const NOT_COPIED = 'could not copy here: select the invite under Room'
@@ -138,23 +150,8 @@ export async function forward($: $T, seq: number): Promise<void> {
     return
   }
   const cut = r.json?.cut === true
-  let draft = 'x'
-  try {
-    draft = (await $.prompt.read()).text
-  } catch {
-    // Unknown: append, so nothing the person typed is replaced.
-  }
-  let filled
-  try {
-    filled = await $.prompt.fill({ text: framed, mode: draft ? 'append' : 'replace' })
-  } catch {
-    await note($, 'could not fill your prompt box')
-    return
-  }
-  if (!filled.isFilled) {
-    await note($, `could not fill your prompt box${filled.refusal ? ` (${filled.refusal})` : ''}`)
-    return
-  }
+  const refused = await fillPrompt($, framed)
+  if (refused) return note($, refused)
   await note(
     $,
     cut
@@ -204,27 +201,64 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   if (!wasGuest) await closeJoin($)
   await closeNote($).catch(() => undefined)
   await setLink($, () => null)
-  // No Code section, no Ports section and no Offers section outlives the room.
+  // No code, port or offer section outlives the room.
   await setRoom($, v => {
     if (!v) return v
     const n = v.code || v.guestCode ? codeOff(v) : v
-    const p = n.ports || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
+    const p = n.ports || n.portAsk || n.guestPorts || n.canOpenPorts !== undefined || n.exposure.some(x => x.code === 'ports') ? portsOff(n) : n
     return p.offers || p.guestOffer ? offersOff(p) : p
   }).catch(() => undefined)
 }
 
-/** `/coroh stop`, the host's `End` and the guest's `Leave` button. */
-export async function stop($: $T): Promise<string> {
-  const conn = S.conn
-  const was = S.mode
-  if (!isLive() || !conn) {
-    try {
-      await $.ui.close({ id: PANE })
-    } catch {
-      // Not open.
-    }
-    return 'not sharing'
+export const NOT_SHARING = 'not sharing'
+/** Left before the host let this person in: there was no session to sum up. */
+export const LEFT_EARLY = 'Stopped asking to join.'
+
+/**
+ * What the session came to, from the view as it stood at its end; undefined
+ * for a guest who was not in it.
+ */
+export function summaryOf(v: CorohRoomView, now: number): CorohSummary | undefined {
+  const host = v.role === 'host'
+  if (!host && v.state !== 'joined') return undefined
+  const sum = (list: readonly { commits: number }[]) => list.reduce((n, o) => n + o.commits, 0)
+  const mine = v.guestOffer?.list ?? []
+  const gc = v.guestCode
+  return {
+    ...(v.since === undefined ? {} : { minutes: Math.max(1, Math.round((now - v.since) / 60_000)) }),
+    others: v.members.filter(m => m.peer !== v.me).length,
+    sent: sum(mine),
+    taken: host ? Object.values(v.took ?? {}).reduce((n, c) => n + c, 0) : sum(mine.filter(o => o.state === 'taken')),
+    ...(gc?.fetchedHead && gc.relation === 'same' ? { pulled: true as const } : {}),
   }
+}
+
+/** The room's end as an event: who it was with, by name, and what it came to. */
+export function endedEvent(v: CorohRoomView, s: CorohSummary): RoomEvent {
+  const guest = v.role === 'guest'
+  const other = v.members.find(m => m.peer !== v.me)
+  return {
+    kind: 'ended',
+    ...(guest ? hostPerson(v) : other ? person(v.members, other.identity, other.name) : {}),
+    ...(s.others > 1 ? { others: s.others - 1 } : {}),
+    ...(s.minutes === undefined ? {} : { minutes: s.minutes }),
+    ...(guest ? { sent: s.sent } : {}),
+    taken: s.taken,
+  }
+}
+
+/** End the room, or leave it, now. The answer (and the toast) holds numbers only. */
+async function stop($: $T): Promise<string> {
+  const conn = S.conn
+  const role = S.mode
+  if (!isLive() || !conn) {
+    await closePane($)
+    return NOT_SHARING
+  }
+  // First, so that this end is not also heard as the other side's.
+  stopFeed()
+  const view = await getRoom($).catch(() => null)
+  const summary = view ? summaryOf(view, await $.clock.now()) : undefined
   try {
     await call($, conn, 'POST', '/v1/stop', { reason: 'stop' }, 5000)
   } catch {
@@ -232,10 +266,78 @@ export async function stop($: $T): Promise<string> {
   }
   await clearLink($)
   await setRoom($, () => null)
+  await closePane($)
+  if (!view || !summary) return role === 'guest' ? LEFT_EARLY : 'Session ended'
+  await announce($, endedEvent(view, summary)).catch(() => undefined)
+  const ended = ['Session ended', summaryText(role === 'host' ? 'host' : 'guest', summary)].filter(Boolean).join(' · ')
+  try {
+    await $.ui.toast(ended)
+  } catch {
+    // The answer says it.
+  }
+  return ended
+}
+
+async function closePane($: $T): Promise<void> {
   try {
     await $.ui.close({ id: PANE })
   } catch {
     // Not open.
   }
-  return was === 'host' ? 'stopped sharing: the room is closed' : 'left the room'
+}
+
+/** The ended pane's `Close`: the view goes, and the pane with it. */
+export async function closeEnded($: $T): Promise<void> {
+  if (isLive()) return
+  await setRoom($, () => null)
+  await closePane($)
+}
+
+export const STILL_SHARING = 'not ended: still sharing'
+export const STILL_IN = 'not left: still in the session'
+export const END_ARMED = 'Not ended. Press End now in the coroh pane within 30 seconds to end without the dialog.'
+export const LEAVE_ARMED = 'Not left. Press Leave now in the coroh pane within 30 seconds to leave without the dialog.'
+
+/** The dialog before a host ends or a guest leaves; undefined when no one would lose anything. Counts and fixed words only (ask.ts). */
+function endAsk(v: CorohRoomView | null) {
+  if (v?.role === 'host') {
+    const n = v.members.filter(m => m.role === 'guest').length
+    const guests = n === 1 ? '1 guest' : `${n} guests`
+    return n ? { header: 'End session', question: `End the session for everyone? ${guests} will be disconnected.`, yes: 'End session', no: 'Keep sharing' } : undefined
+  }
+  const waits = v?.state === 'joined' && v.guestOffer?.list.some(isOpen)
+  return waits ? { header: 'Leave', question: 'Leave the session? The host has not taken the work you sent, and cannot once you leave.', yes: 'Leave', no: 'Stay' } : undefined
+}
+
+/**
+ * `/coroh stop`, the host's `End` and the guest's `Leave`: ends at once
+ * unless the person, somewhere they can be asked, has something to be asked
+ * about (`endAsk`). A press while the Button is armed is the answer itself.
+ */
+export async function endRoom($: $T, by: By): Promise<string> {
+  const conn = S.conn
+  const view = await getRoom($).catch(() => null)
+  const ask = isLive() && conn && isPerson(by) ? endAsk(view) : undefined
+  const armed = 'press' in by && view?.endArmed !== undefined && (await $.clock.now()) < view.endArmed
+  if (!ask || armed || !(await hasSurface($))) return stop($)
+  const said = await askPerson($, by, ask)
+  // It ended by itself meanwhile (a re-attach keeps the daemon's token).
+  if (S.conn?.token !== conn?.token) return NOT_SHARING
+  if (said === 'yes') return stop($)
+  const host = view?.role === 'host'
+  if (said === 'no') return host ? STILL_SHARING : STILL_IN
+  const until = (await $.clock.now()) + ARMED_MS
+  await setRoom($, v => (v ? { ...v, endArmed: until } : v))
+  $.clock.after(ARMED_MS, () => {
+    setRoom($, v => (v?.endArmed === until ? { ...v, endArmed: undefined } : v)).catch(() => undefined)
+  })
+  // The Button it points at.
+  await showPane($)
+  return host ? END_ARMED : LEAVE_ARMED
+}
+
+/** The header's `End` or `Leave`: a room that goes on says why in the notice line. */
+export async function endPress($: $T): Promise<void> {
+  const said = await endRoom($, { press: true })
+  if (isLive()) await note($, said)
 }

@@ -1,6 +1,7 @@
 // The two sounds: `knock` when someone asks to join the host's room, `in`
-// when someone joined it (host) or this person was let in (guest). Nothing
-// else makes a sound. Off with the `chimes` option.
+// when someone joined it or a guest's work arrived (host), and when this
+// person was let in or the host took their work (guest). Nothing else makes a
+// sound. Off with the `chimes` option.
 
 import { S } from './shared'
 import type { $T } from './shared'

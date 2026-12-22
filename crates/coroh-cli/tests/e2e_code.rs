@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
 use coroh_testkit::mock::{MockApi, Reply, Request};
-use coroh_testkit::{Screen, Term, emu, norm, uds};
+use coroh_testkit::{Screen, Term, dialog, emu, norm, uds};
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -63,7 +63,7 @@ const FETCH: &str = "mcp__coroh__code_fetch";
 const TOOLS: [&str; 3] = [CHANGES, DIFF, FETCH];
 /// The row the mod appends once per room for the guest's Claude (hooks/guestcode.ts).
 const CODE_ROW_HEAD: &str = "[coroh] The host's code. If this session's folder is a checkout";
-const HOST_CLOSED: &str = "The host closed the room.";
+const HOST_CLOSED: &str = "hana ended the session.";
 /// The opening of a block the guest daemon framed.
 const BLOCK_OPEN: &str = "<coroh-code host=\"";
 const BLOCK_CLOSE: &str = "</coroh-code>";
@@ -170,7 +170,7 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     assert_eq!(st["code"]["host_head"], host_head.as_str(), "{st}");
     // The Repositories section is in the Room view; the timeline's first line says what the
     // guest's Claude can read.
-    gt.wait_text("Your Claude can read this session and hana's code. Just ask.", T);
+    gt.wait_text("Your Claude can read this session and hana's code,", T);
     click_text(&mut gt, "[ Room ]");
     gt.wait_text("You have it. Your Claude can fetch from it", T);
     let s = gt.wait_text("Uncommitted changes are shared.", T);
@@ -246,7 +246,14 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let host_ref = format!("refs/coroh/{room}/host");
     assert!(text.contains(&host_ref), "the fetch frame does not name {host_ref}: {text}");
     assert!(text.contains(&commit_marker), "the fetch frame does not hold the commit's subject: {text}");
-    snap("3-guest-answered", &gt.wait_text(&answered, T));
+    let s = gt.wait_text(&answered, T);
+    snap("3-guest-answered", &s);
+    // Under the tools' rows, the mod's own lines: from the daemon's facts,
+    // nothing of the frames, and in no request.
+    let line = format!("⎿ hana's main @ {} · 1 new commit", &host_head[..7]);
+    assert!(s.contains(&line), "no line under code_fetch's row ({line}):\n{s}");
+    eprintln!("lines under the two reads' rows: {}", s.rows.iter().filter(|r| r.contains("⎿ hana's working tree")).count());
+    assert!(!s.contains(&commit_marker) && !s.contains(&wip_marker), "a frame is on the guest's screen:\n{s}");
     // All of it with no gesture about code by either person: the switches
     // stand as the share left them, and in every `code` event of the room
     // both levels are on and full clones stayed off.
@@ -275,8 +282,7 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     assert_eq!(st["code"]["fetched"]["head"], host_head.as_str(), "{st}");
 
     // 6. The host stops; the guest's room ends; the ref stays.
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
+    dialog::end_session(&mut ht, T);
     gt.wait_text(HOST_CLOSED, T);
     wait_gone(&mut ht, h.pid);
     assert_eq!(repos.git(&repos.guest, &["rev-parse", &host_ref]), host_head, "{host_ref} after the room ended");
@@ -314,6 +320,11 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
             leaks.push(format!("guest: the host's folder: {hit}"));
         }
     }
+    for (who, all, row) in [("guest", &gall, "'s working tree"), ("guest", &gall, "You joined hana"), ("host", &hall, "gus joined")] {
+        if let Some(hit) = marker_hit(all, row) {
+            leaks.push(format!("{who}: a transcript row of the mod's ({row}): {hit}"));
+        }
+    }
     if let Some(hit) = marker_hit(&hall, &ask) {
         leaks.push(format!("host: the guest's question: {hit}"));
     }
@@ -339,6 +350,80 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let _ = g.post("/v1/stop", json!({}));
     wait_gone(&mut gt, g.pid);
     drop(ht);
+}
+
+/// The guest's pull card: one press of `[ Pull ]`, then the band's `1` for a
+/// later commit, each copies the host's commits into
+/// `refs/coroh/<room>/host` and changes nothing else of the guest's clone.
+#[test]
+fn pull_from_the_card_writes_only_the_coroh_ref() {
+    let Some(bin) = claude::require() else { return };
+    if !git_present() {
+        eprintln!("skipping: no `git` on PATH");
+        return;
+    }
+    let (host, guest) = (Person::new("hana"), Person::new("gus"));
+    let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let (host_home, guest_home) = (ClaudeHome::new(host_mock.url()), ClaudeHome::new(guest_mock.url()));
+    let repos = Repos::new(&host_home, &guest_home, "one", "two");
+    std::fs::write(repos.guest.join("mine.txt"), "staged\n").unwrap();
+    repos.git(&repos.guest, &["add", "mine.txt"]);
+    std::fs::write(repos.guest.join("README.md"), "edited\n").unwrap();
+    let mut ht = launch(&bin, &host_home, &host, "e2e-pull-host", &[]);
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-pull-guest", &[]);
+    let (h, g) = together(&mut ht, &mut gt, &host, &guest);
+    let kept = || {
+        [
+            &["rev-parse", "HEAD"][..],
+            &["symbolic-ref", "HEAD"],
+            &["ls-files", "--stage"],
+            &["status", "--porcelain=v2", "--branch", "--ignored"],
+            &["diff"],
+            &["config", "--local", "--list"],
+        ]
+        .map(|args| repos.git(&repos.guest, args))
+    };
+    let refs = || -> Vec<String> {
+        repos.git(&repos.guest, &["for-each-ref", "--format=%(refname) %(objectname)"]).lines().map(str::to_owned).collect()
+    };
+    let (before, refs_before) = (kept(), refs());
+    let room = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..16].to_owned();
+    let pulled_only = |when: &str| {
+        let head = repos.git(&repos.host, &["rev-parse", "HEAD"]);
+        assert_eq!(kept(), before, "the guest's checkout {when}");
+        let new: Vec<String> = refs().into_iter().filter(|r| !refs_before.contains(r)).collect();
+        assert_eq!(new, [format!("refs/coroh/{room}/host {head}")], "the new refs {when}");
+        assert_eq!(refs().len(), refs_before.len() + 1, "a ref went {when}");
+    };
+
+    // The guest lacks the commit the host had before the share.
+    let s = gt.wait_text("Pull copies them into a coroh ref.", T);
+    snap("pull-1-card", &s);
+    assert!(s.contains("hana has new commits · main @ "), "the card:\n{s}");
+    let s = press(&mut gt, "[ Pull ]", "Pulled 1 commit from");
+    snap("pull-2-pulled", &s);
+    pulled_only("after the card's Pull");
+
+    // The host commits again; this time the band's `1`, from the composer.
+    repos.git(&repos.host, &["commit", "-q", "--allow-empty", "-m", "three"]);
+    let head = repos.git(&repos.host, &["rev-parse", "HEAD"]);
+    let s = gt.wait_until("the band's row", T, |s| s.rows.iter().any(|r| r.contains("coroh · ") && r.contains("has new commits")));
+    snap("pull-3-band", &s);
+    to_composer(&mut gt);
+    gt.type_text("1");
+    g.wait_state(&mut gt, "the second pull", |v| v["code"]["fetched"]["head"] == head.as_str());
+    // One, the new one: the guest's Claude was shown neither, but its person was told of the first.
+    let s = gt.wait_until("the second pull's card", T, |s| s.contains(&format!("main @ {}", &head[..7])) && s.contains("Pulled 1 commit from"));
+    snap("pull-4-pulled", &s);
+    pulled_only("after the band's Pull");
+    assert!(guest_mock.requests().iter().all(|r| !r.has_tools()), "a press started a turn");
+
+    dialog::end_session(&mut ht, T);
+    gt.wait_text(HOST_CLOSED, T);
+    wait_gone(&mut ht, h.pid);
+    let _ = g.post("/v1/stop", json!({}));
+    wait_gone(&mut gt, g.pid);
 }
 
 // ------------------------------------------------------------------ repositories
@@ -778,6 +863,47 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
+}
+
+/// The host shares, the guest joins with the ticket and is let in with the
+/// code: both daemons.
+fn together(ht: &mut Term, gt: &mut Term, host: &Person, guest: &Person) -> (Daemon, Daemon) {
+    let (h, ticket) = trust_and_share(ht, host);
+    type_line(gt, &format!("/coroh join {ticket}"));
+    gt.wait_text("not trusted yet", T);
+    type_line(gt, "/coroh trust");
+    gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
+    type_line(gt, &format!("/coroh join {ticket}"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
+    let g = guest.daemon();
+    let st = g.wait_state(gt, "pending", |v| v["state"] == "pending");
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(ht, st["join"]["code"].as_str().unwrap());
+    g.wait_state(gt, "joined with the host's grant", |v| {
+        v["state"] == "joined" && v["code"]["grant"]["commits"] == true && v["code"]["same_repo"] == "same"
+    });
+    to_composer(ht);
+    to_composer(gt);
+    (h, g)
+}
+
+/// Press the Button drawn as `label` until `done` (see [`click_text`] on why
+/// a press may be lost).
+#[track_caller]
+fn press(t: &mut Term, label: &str, done: &str) -> Screen {
+    for _ in 0..4 {
+        let s = t.wait_text(label, T);
+        let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if t.screen().contains(done) {
+                return t.screen();
+            }
+            t.pump(Duration::from_millis(100));
+        }
+    }
+    t.wait_text(done, T)
 }
 
 /// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one

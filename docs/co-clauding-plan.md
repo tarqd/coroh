@@ -1,17 +1,28 @@
 # Plan: co-clauding
 
 Status: Phase 0 and Phase 1 done; Phase 2 built and tested in a terminal
-on Claude Code 2.1.353, with the desktop checklist
-([phase2-desktop-checklist.md](phase2-desktop-checklist.md)) and the first
-release still to do (results in `DESIGN.md` §9); Phase 3 built and tested
-the same way, with its desktop checklist
-([phase3-desktop-checklist.md](phase3-desktop-checklist.md)) still to do;
-Phase 4 built and tested the same way (loopback, one Mac), with its hand
-checklist ([phase4-desktop-checklist.md](phase4-desktop-checklist.md)) still
-to do; the guest with no folder and offering work back (protocol v11) built
-the same way, their hand steps in
-[phase5-desktop-checklist.md](phase5-desktop-checklist.md) and
-[phase3-desktop-checklist.md](phase3-desktop-checklist.md) still to do.
+on Claude Code 2.1.353, with the first release still to do (results in
+`DESIGN.md` §9); Phases 3 and 4 built and tested the same way (loopback, one
+Mac), and so are the guest with no folder and offering work back (protocol
+v11). The hand steps for all of it are one list,
+[desktop-checklist.md](desktop-checklist.md), still to do.
+
+Milestone C (coroh outside its pane) is built: cards for commits on their way,
+dialogs for sharing a port, ending and leaving, rows in the transcript, lines
+under coroh's tool calls, dots beside the prompt (`DESIGN.md` §10 and §12). Cut
+from it:
+
+- a dialog for a join request or a clone: the `Join request` pane and the `allow
+  full clones` box stay the only controls;
+- subjects and a file count on an offer's card before `Review`, and a commit
+  count on the pull card before `Pull`;
+- a tool that tells guests of new commits: the pull card appears by itself;
+- transcript rows for reads (`gus's Claude read your changes`): too many;
+- a pane that closes itself after the end: it has `Close`;
+- a leave dialog for commits never offered;
+- hover reveals, a desktop widget, right-click menus, identicons, a theme tint,
+  a line above the dialogs, and a sound of its own for arriving work.
+
 Claims about the Claude Code mod API came from reading the
 generated types for 2.1.353; the ones the design depends on were checked by
 the [Phase 0](#phase-0-probes) probes.

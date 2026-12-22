@@ -252,7 +252,7 @@
 //! `host/forward.rs`; the daemon's side is [`forward_host`]). A port on
 //! this machine's loopback is shared with every guest admitted now or
 //! later, until it is stopped or the room ends.
-//! - `GET /v1/forward/preview`: the first step of `/coroh forward`. The
+//! - `GET /v1/forward/preview`: what `/coroh forward` asks about. The
 //!   daemon connects to the port on loopback, `127.0.0.1` then `::1`,
 //!   sends nothing and hangs up: `listening`, `address` (`127.0.0.1`, `::1`
 //!   or `null`: the one that answered), `shared`, and `guests` (how many
@@ -260,12 +260,12 @@
 //!   not, each once however many instances). A port
 //!   below 1024 (or 0) is 400 `bad_port`; a missing or malformed one 400
 //!   `bad_query`.
-//! - `POST /v1/forward`: the second step. Widens, so it needs `grant_key`
+//! - `POST /v1/forward`: the person's yes. Widens, so it needs `grant_key`
 //!   equal to the share's (as `POST /v1/sync/grant`; 403 `grant_key`
 //!   otherwise). `address` is what the preview showed. The daemon connects
 //!   again; 409 `port_unavailable` (`{"error":{"code","reason","message"}}`)
 //!   with `reason` `not_listening`, `changed` (a different loopback answers
-//!   now: the gesture starts again from the preview), `open_room` (the
+//!   now: the person is told to ask again), `open_room` (the
 //!   room is not one where the host admits every guest) or `too_many` (8
 //!   are shared). A port already shared is no change. `ports` is the list
 //!   after it, ascending. Each port added puts up the `ports` exposure
@@ -615,7 +615,7 @@
 //!   row_first, row_seq, last_row, ended: {reason, detail?, code?,
 //!   host_proto?, own_proto?} | null,
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
-//!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
+//!   host_head, has_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
 //!   repo, job, clone, copy: {path, tip} | null}, offer: {host_open, list:
 //!   [mine]}, watches}`. `watches` is as `GET /v1/watches` gives it. `mine` is `{n, tip, base, commits, settings, state:
 //!   "sent"|"listed"|"pushing"|"taken"|"failed"|"dropped"|"refused"|
@@ -640,6 +640,10 @@
 //!   `Code` frame's (all off until one arrives and once the role ended);
 //!   `host_head` (hex) and the cleaned `host_branch` are the host's last
 //!   `Info` answer, `null` until one and while it refuses this guest;
+//!   `has_head` whether the repository this guest holds the host's code in
+//!   (its own, or this join's clone) has the commit `host_head`, looked up
+//!   at each `Info` answer and when a fetch or a clone is done (`null`
+//!   without a `host_head` or such a repository; never sent to the host);
 //!   `repo` is `ok`, `none` (no `repo_root` on join) or why the guest's
 //!   own repository can't be used (`no_repo`, `bare`, `sha256`, `shallow`,
 //!   `partial`). `same_repo` is what this guest is to the host: `same`
@@ -721,11 +725,13 @@
 //! - guest daemons only: `{"n","t":"join","state","code"?,"host_name"?,"me"?}` (`state` `pending`
 //!   with the code and the host's name, `need_code`, or `joined` with this
 //!   guest's own peer id),
-//!   `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}` (the
-//!   host's grant, `head` and `branch` as state's `code` has them, each time a
-//!   `Code` frame arrives and when an `Info` answer changed the last two),
+//!   `{"n","t":"code","grant":{commits,uncommitted},"head","has_head",
+//!   "branch"}` (the host's grant, and the rest as state's `code` has them,
+//!   each time a `Code` frame arrives and when any but the grant changed),
 //!   `{"n","t":"job","id","state"}` (a fetch job started, `running`, or
-//!   finished: `done` with `head`, `wip`, `commits`, `settings`, or
+//!   finished: `done` with `head`, `wip`, `commits`, `settings` (both the
+//!   model's count, what it was not shown yet included), `new_commits` (what
+//!   this job alone copied, no snapshot counted: for the person), or
 //!   `failed` with `code`), `{"n","t":"clone","id"?,"state"}` (a
 //!   clone started, `running`, or finished: `done` with `path`, `tip` and
 //!   `files` (null when it was there already; no `id` when a start found

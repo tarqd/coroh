@@ -59,7 +59,7 @@ use tokio::sync::watch;
 use super::feed::{Feed, event};
 use super::fetch_guest::{
     Copy, FetchFailure, Fetcher, REVOKED_SETTLE, Relation, Xfer, after_job, oid, open_fetch, or_cancel, own_repo, receive,
-    relate, relate_soon, room_id, stopped,
+    look_for_head, relate, relate_soon, room_id, stopped,
 };
 use super::guest_role::{GuestCtl, GuestState};
 
@@ -442,6 +442,15 @@ pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, folder: &Path) -> Res
         if !known && same != Some(Relation::Copy) {
             relate_soon(ctl);
         }
+        if !known {
+            // After an `Info` being answered now, which may not have seen
+            // the clone.
+            let ctl = ctl.clone();
+            tokio::spawn(async move {
+                let _one = ctl.sync_lock.lock().await;
+                look_for_head(&ctl).await;
+            });
+        }
         return Ok(Started::Exists { path: layout.path, tip });
     }
     if f.room_left() == 0 {
@@ -501,6 +510,9 @@ async fn run(ctl: GuestCtl, job: Arc<CloneJob>, layout: CloneLayout) {
         // finds it gone.
         if let Some(m) = making.take() {
             let _ = tokio::task::spawn_blocking(move || drop(m)).await;
+        }
+        if r.is_ok() {
+            look_for_head(&ctl).await;
         }
         match r {
             Err(CloneFailure::Revoked) => {

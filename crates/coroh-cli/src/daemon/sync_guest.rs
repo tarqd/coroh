@@ -328,7 +328,7 @@ fn expect(req: &SyncReq, resp: SyncResp) -> Result<SyncResp, Failure> {
     match (req, resp) {
         (_, SyncResp::Refused(SyncRefusal::NotGranted)) => Err(Failure::NotGranted),
         (_, SyncResp::Refused(SyncRefusal::Busy)) => Err(Failure::Busy),
-        (_, SyncResp::Refused(SyncRefusal::NotSame | SyncRefusal::CopyDenied)) => Err(Failure::NotSame),
+        (_, SyncResp::Refused(SyncRefusal::NotSame)) => Err(Failure::NotSame),
         (_, SyncResp::Refused(SyncRefusal::Unavailable)) => Err(Failure::Unavailable),
         (_, SyncResp::Refused(SyncRefusal::Unmerged)) => Err(Failure::Unmerged),
         (SyncReq::Diff { path: Some(_) }, SyncResp::Refused(SyncRefusal::NotChanged)) => Err(Failure::NotChanged),
@@ -617,7 +617,7 @@ mod tests {
     use coroh_proto::CodeGrant;
 
     fn code() -> HostCode {
-        HostCode { grant: CodeGrant::ALL, head: Some([0xab; 20]), branch: "main".into() }
+        HostCode { grant: CodeGrant::ALL, head: Some([0xab; 20]), has_head: Some(true), branch: "main".into() }
     }
 
     fn status(entries: Vec<(ChangeState, &[u8])>, truncated: bool) -> SyncResp {
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(v["truncated"], true);
         assert_eq!(v["host_head"], hex::encode([0xab; 20]));
         // Without commits: no HEAD line; nothing changed: said so.
-        let none = HostCode { grant: CodeGrant { commits: false, uncommitted: true }, head: None, branch: String::new() };
+        let none = HostCode { grant: CodeGrant { commits: false, uncommitted: true }, head: None, has_head: None, branch: String::new() };
         let f = files_answer("h", &none, &status(vec![], false), true)["framed"].as_str().unwrap().to_string();
         well_formed(&f, "changes", FRAME_MAX_CHARS);
         assert!(!f.contains("Host HEAD") && f.contains("The host has no uncommitted changes.\n"), "{f}");

@@ -1,5 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { PULLED_NOTE, PULLED_SETTINGS, PULL_NOTE } from '../hooks/cards'
+import { FETCH_SENTENCES, PULL_TO_CLAUDE, guestCodeFromState } from '../hooks/guestcode'
+import { FILLED } from '../hooks/shared'
+import { THEY_ENDED } from '../hooks/feed'
 import { DENIED_SENTENCES, protoSentence } from '../hooks/view'
 
 // Checkpoint L: the guest mod (hooks/guest.ts, the guest pane in view.tsx)
@@ -118,6 +122,10 @@ type Opts = {
   repo?: { root: string } | null
   /** What ui.copy answers. */
   copy?: { isCopied: boolean; reason?: string }
+  /** What the person answers a dialog (absent: its first option); undefined dismisses it. */
+  says?: (question: string) => string | undefined
+  /** Nothing draws this session. */
+  noSurface?: boolean
 }
 
 function world(on: On, opts: Opts = {}) {
@@ -147,6 +155,15 @@ function world(on: On, opts: Opts = {}) {
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.state', (_, e) => ({ status: e.status }))
+  const asks: { header: string; question: string; options: string[] }[] = []
+  on('session.surfaces', () => ({ value: opts.noSurface ? [] : ['terminal'] }))
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    const q = e.questions[0]!
+    const options = q.options.map((o: any) => o.label as string)
+    asks.push({ header: q.header, question: q.question, options })
+    const said = opts.says ? opts.says(q.question) : options[0]
+    return (said === undefined ? { deny: 'dismissed' } : { result: { questions: e.questions, answers: { [q.question]: said } } }) as any
+  })
   const detected: string[] = []
   if (opts.repo !== undefined) {
     const repo = opts.repo
@@ -158,7 +175,11 @@ function world(on: On, opts: Opts = {}) {
   })
   on('session.messages', () => ({ value: [] as any }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ value: undefined }))
+  const closed: string[] = []
+  on('ui.close', (_, e) => {
+    closed.push(String(e.id))
+    return { value: undefined }
+  })
   const status: (string | undefined)[] = []
   const copies: any[] = []
   on('ui.copy', (_, e) => {
@@ -252,6 +273,7 @@ function world(on: On, opts: Opts = {}) {
     return out.text ?? ''
   }
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
+  const toolrows = (): any[] => (kv.get('coroh.toolrows')?.value as any)?.value ?? []
   const paneStored = (): any => kv.get('coroh.pane')?.value
   const rowsHeld = (): any[] => (kv.get('coroh.rows')?.value as any)?.value ?? []
   const appended = () => session.appended().map(a => (a.message.content as any[]).map(b => b.text).join(''))
@@ -260,7 +282,7 @@ function world(on: On, opts: Opts = {}) {
   const toolsTrail = () => writes.filter(w => w.key === 'coroh.room').map(w => (w.value ? w.value.tools : null))
   /** The `codeTools` list of every room write, in order (undefined: a write without it). */
   const codeTrail = (): (string[] | null | undefined)[] => writes.filter(w => w.key === 'coroh.room').map(w => (w.value ? w.value.codeTools : null))
-  return { clock, d, calls, regs, runs, answers, writes, session, run, room, paneStored, rowsHeld, appended, fetches, toolsTrail, codeTrail, detected, status, copies }
+  return { asks, closed, clock, d, calls, regs, runs, answers, writes, session, run, room, toolrows, paneStored, rowsHeld, appended, fetches, toolsTrail, codeTrail, detected, status, copies }
 }
 
 type W = ReturnType<typeof world>
@@ -283,7 +305,7 @@ async function joinWith($: Engine, w: W, events: object[], state: any) {
   await $.session.start(START)
   w.d.feeds.push(events)
   const answer = await w.run($, `join ${TICKET}`)
-  expect(answer).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
+  expect(answer).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.")
   w.d.state = state
   await w.clock.settle()
 }
@@ -419,7 +441,7 @@ test('end path: kicked, then ended', async ($, on) => {
 test('end path: /coroh stop', async ($, on) => {
   const w = world(on)
   await joined($, w)
-  expect(await w.run($, 'stop')).toBe('left the room')
+  expect(await w.run($, 'stop')).toBe('Session ended · 1 min')
   expect(w.fetches('/v1/stop').length).toBe(1)
   expect(w.room()).toBe(null)
   await toolsOff($, w)
@@ -440,6 +462,80 @@ for (const surface of SURFACES) {
   })
 }
 
+// ---- Leaving with work sent ------------------------------------------------------------------------
+
+const LEAVE_ASK = { header: 'Leave', question: 'Leave the session? The host has not taken the work you sent, and cannot once you leave.', options: ['Leave', 'Stay'] }
+const LEAVE_LATER = 'Not left. Press Leave now in the coroh pane within 30 seconds to leave without the dialog.'
+const sentWork = (n: number, state: string, commits = 2) => ({ n, tip: 'a'.repeat(40), base: 'b'.repeat(40), commits, settings: 0, state })
+/** Joined, with this work sent. */
+async function joinedHavingSent($: Engine, w: W, ...list: object[]) {
+  const state = STATE.joined({ offer: { host_open: true, list } })
+  await joinWith($, w, joinEvents(), state)
+  await feedLater(w, [{ n: 13, t: 'offer', ...state.offer }])
+  expect(w.room().guestOffer.list.length).toBe(list.length)
+}
+
+test('leaving with work the host has not taken: asks once, in fixed words; yes leaves and sums up in numbers', async ($, on) => {
+  const w = world(on)
+  const out = outsideOf(on)
+  await joinedHavingSent($, w, sentWork(2, 'listed'), sentWork(1, 'taken', 3))
+  await w.clock.advance(3 * 60_000)
+  const said = await w.run($, 'stop')
+  expect(w.asks).toEqual([LEAVE_ASK])
+  expect(said).toBe('Session ended · 3 min · 5 commits sent, 3 taken')
+  expect(out.toasts.at(-1)).toBe(said)
+  expect(w.fetches('/v1/stop').length).toBe(1)
+  expect(w.room()).toBe(null)
+})
+
+for (const said of ['Stay', 'Leave ', 'leave', 'LEAVE', '1', '', 'Leave,Stay', 'yes']) {
+  test(`the Leave dialog answered ${JSON.stringify(said)}: still in, and it says so`, async ($, on) => {
+    const w = world(on, { says: () => said })
+    await joinedHavingSent($, w, sentWork(1, 'sent'))
+    expect(await w.run($, 'stop')).toBe('not left: still in the session')
+    expect(w.fetches('/v1/stop')).toEqual([])
+    expect([w.room().state, w.room().endArmed]).toEqual(['joined', undefined])
+  })
+}
+
+test('the Leave dialog dismissed: Leave now in the pane leaves without another', async ($, on) => {
+  const w = world(on, { says: () => undefined })
+  await joinedHavingSent($, w, sentWork(1, 'listed'))
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'leave' })
+  ui = await redraw($, ui, 'terminal')
+  expect(w.room().notice).toBe(LEAVE_LATER)
+  expect(w.fetches('/v1/stop')).toEqual([])
+  expect((await ui.find({ type: 'Button', key: 'leave' }))?.text).toBe('Leave now')
+  await ui.press({ key: 'leave' })
+  await ui.unmount()
+  expect(w.asks.length).toBe(1)
+  expect(w.fetches('/v1/stop').length).toBe(1)
+  expect(w.room()).toBe(null)
+})
+
+for (const [name, opts, list] of [
+  ['nothing sent', {}, []],
+  ['everything taken, dropped or taken back', {}, [sentWork(3, 'taken'), sentWork(2, 'dropped'), sentWork(1, 'withdrawn')]],
+  ['work waiting, where nothing draws', { noSurface: true }, [sentWork(1, 'listed')]],
+] as const) {
+  test(`leaving with ${name}: at once, no question`, async ($, on) => {
+    const w = world(on, opts)
+    await joinedHavingSent($, w, ...list)
+    expect(await w.run($, 'stop')).toContain('Session ended · 1 min')
+    expect(w.asks).toEqual([])
+    expect(w.room()).toBe(null)
+  })
+}
+
+test('leaving before the host answered: no question, and no summary of a session one was not in', async ($, on) => {
+  const w = world(on)
+  const out = outsideOf(on)
+  await joinWith($, w, joinEvents().slice(0, 1), STATE.pending())
+  expect(await w.run($, 'stop')).toBe('Stopped asking to join.')
+  expect([w.asks, out.toasts]).toEqual([[], []])
+})
+
 test('end path: a session.end that stops the room (clear)', async ($, on) => {
   const w = world(on)
   await joined($, w)
@@ -447,6 +543,9 @@ test('end path: a session.end that stops the room (clear)', async ($, on) => {
   expect(w.fetches('/v1/stop').length).toBe(1)
   await toolsOff($, w)
   expect(w.appended()).toEqual([JOIN_ROW, LEAVE_ROW])
+  // The next thread has no pane that looks live.
+  expect(w.room()).toBe(null)
+  expect(w.closed).toContain('coroh')
 })
 
 test('a session.end that does not stop the room (unload) keeps the tools', async ($, on) => {
@@ -461,7 +560,7 @@ test('a session.end that does not stop the room (unload) keeps the tools', async
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const keptRoom = (extra: object = {}) => ({
-  shape: 'room-11',
+  shape: 'room-12',
   value: {
     role: 'guest',
     state: 'joined',
@@ -524,12 +623,14 @@ test('session_search: the daemon\'s framed, byte for byte; the query and limit g
   expect(r.result === AWKWARD).toBe(true)
   expect(r.result.length).toBe(AWKWARD.length)
   expect(w.fetches('/v1/rows/search').map(c => c.path)).toEqual([`/v1/rows/search?q=${encodeURIComponent('a b&c/é')}&limit=50&others=1`])
+  expect(w.toolrows()).toEqual([{ id: expect.any(String), kind: 'session' }])
   // A long query is cut to 200 characters; an empty one reads nothing.
   await call($, IDS[1]!, { query: 'q'.repeat(300) })
   expect(w.fetches('/v1/rows/search').at(-1)!.path).toBe(`/v1/rows/search?q=${'q'.repeat(200)}&limit=20&others=1`)
   const before = w.calls.length
   const empty = await call($, IDS[1]!, { query: '' })
   expect(empty.isError).toBe(true)
+  expect(w.toolrows().length).toBe(2)
   expect(w.calls.length).toBe(before)
 })
 
@@ -675,7 +776,7 @@ for (const surface of SURFACES) {
     ui = await redraw($, ui, surface)
     expect((await ui.find({ type: 'Text', text: exactly('J  7  D  K') }))?.props).toMatchObject({ bold: true, mono: true, size: 'title' })
     expect(await texts(ui)).toContain(`Read this to ${HOST}`)
-    expect(await texts(ui)).toContain("Once you're in, everyone in the session sees your prompts and your Claude's notes and replies.")
+    expect(await texts(ui)).toContain("Once you're in, everyone in the session sees your prompts and your Claude's notes and replies, and each Claude is told when both change the same file.")
     expect(await ui.find({ type: 'Input', key: 'say' })).toBe(undefined)
     await ui.unmount()
   })
@@ -747,14 +848,14 @@ for (const surface of SURFACES) {
 }
 
 const SENTENCES: [string, string][] = [
-  ['denied', 'The host did not let you in.'],
-  ['kicked', 'The host removed you from the room.'],
-  ['host_closed', 'The host closed the room.'],
-  ['left', 'You left the room.'],
-  ['failed', 'The connection to the room failed.'],
-  ['lease', 'The room closed: this session stopped answering the coroh daemon.'],
-  ['claude_exited', 'The room closed: Claude Code exited.'],
-  ['signal', 'The room closed: the coroh daemon was stopped.'],
+  ['denied', "Couldn't join."],
+  ['kicked', `${HOST} removed you from the session.`],
+  ['host_closed', `${HOST} ended the session.`],
+  ['left', 'You left the session.'],
+  ['failed', 'The connection to the session failed.'],
+  ['lease', 'The session closed: Claude Code stopped answering the coroh daemon.'],
+  ['claude_exited', 'The session closed: Claude Code exited.'],
+  ['signal', 'The session closed: the coroh daemon was stopped.'],
 ]
 
 for (const surface of SURFACES) {
@@ -810,10 +911,9 @@ async function deniedPane($: Engine, w: W, ended: object, surface: (typeof SURFA
 
 test('the denied sentences: one per code, the same-identity one says what to do', () => {
   expect(Object.keys(DENIED_SENTENCES).sort()).toEqual([...DENY_CODES].sort())
-  expect(DENIED_SENTENCES.same_identity).toContain('--as <name>')
-  expect(DENIED_SENTENCES.same_identity).toContain('coroh id new <name>')
-  expect(DENIED_SENTENCES.other).toBe('The host did not let you in.')
-  expect(protoSentence(11, 10)).toContain('(host 11, this side 10)')
+  expect(DENIED_SENTENCES.same_identity).toContain('/coroh join <ticket> --as <name>')
+  expect(DENIED_SENTENCES.other).toBe("Couldn't join.")
+  expect(protoSentence(11, 10)).toBe('Different coroh versions (host 11, you 10).')
 })
 
 for (const surface of SURFACES) {
@@ -871,7 +971,7 @@ for (const surface of SURFACES) {
     const t = await texts(ui)
     await ui.unmount()
     expect(w.room().ended).toEqual({ reason: 'kicked' })
-    expect(t).toContain('The host removed you from the room.')
+    expect(t).toContain(`${HOST} removed you from the session.`)
     expect(t.some(x => x.includes('MARKER-KICK-REASON'))).toBe(false)
     for (const a of w.appended()) expect(a.includes('MARKER-KICK-REASON')).toBe(false)
     expect(JSON.stringify(w.writes).includes('MARKER-KICK-REASON')).toBe(false)
@@ -880,7 +980,7 @@ for (const surface of SURFACES) {
   test(`pane (${surface}): failed keeps its detail line`, async ($, on) => {
     const w = world(on)
     const t = await deniedPane($, w, { reason: 'failed', detail: "couldn't reach the host" }, surface)
-    const at = t.indexOf('The connection to the room failed.')
+    const at = t.indexOf('The connection to the session failed.')
     expect(at).toBeGreaterThan(-1)
     expect(t[at + 1]).toBe("couldn't reach the host")
     expect(w.room().ended).toEqual({ reason: 'failed', detail: "couldn't reach the host" })
@@ -900,8 +1000,8 @@ for (const surface of SURFACES) {
       const answer = await w.run($, `join ${TICKET}`)
       expect(answer).toBe(
         shown
-          ? `Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.\nYou are joining as the coroh identity ${name}.`
-          : "Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.",
+          ? `Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.\nYou are joining as the coroh identity ${name}.`
+          : "Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies, your Claude can read the session and the host's code, and each Claude is told when both change the same file.",
       )
       w.d.state = { ...STATE.joined(), identity_name: name }
       await w.clock.settle()
@@ -1207,6 +1307,24 @@ test('a code event before any code view reads the rest from /v1/state (repo), so
   expect(w.room().codeTools).toEqual(['code_fetch'])
 })
 
+test('hasHead: from /v1/state and each code event, absent without a host HEAD or for anything but a boolean', async ($, on) => {
+  const w = world(on)
+  await joinedWithCode($, w, COMMITS, { has_head: false })
+  expect(w.room().guestCode.hasHead).toBe(false)
+  const after = async (n: number, grant: Grant, has_head: unknown) => {
+    await codeFeed(w, [{ ...codeEvent(n, grant), has_head }])
+    return w.room().guestCode
+  }
+  expect((await after(14, COMMITS, true)).hasHead).toBe(true)
+  expect('hasHead' in (await after(15, COMMITS, 'MARKER-NO'))).toBe(false)
+  expect((await after(16, COMMITS, false)).hasHead).toBe(false)
+  // Commits off: no HEAD, and nothing said of one.
+  expect('hasHead' in (await after(17, { commits: false, uncommitted: false }, true))).toBe(false)
+  for (const bad of [null, 1, 'true']) expect('hasHead' in guestCodeFromState(codeState(COMMITS, { has_head: bad }))!).toBe(false)
+  expect('hasHead' in guestCodeFromState(codeState(COMMITS, { has_head: true, host_head: null }))!).toBe(false)
+  expect(guestCodeFromState(codeState(COMMITS, { has_head: true }))!.hasHead).toBe(true)
+})
+
 test('the code row: once per room, after the join row, fixed, with no host text', async ($, on) => {
   const w = world(on)
   // Not before the host has said what this session's folder is to it: only
@@ -1438,6 +1556,11 @@ test('code_fetch: starts a job, waits on it, and answers the fetch frame byte fo
     expect(c.path).toBe('/v1/sync/job?wait=20&framed=1')
     expect(c.timeoutMs).toBe(35_000)
   }
+  // The line under its row: the daemon's own facts and who the host is, nothing of the frame.
+  const [row, ...others] = w.toolrows()
+  expect(others).toEqual([])
+  expect(row).toMatchObject({ kind: 'fetch', name: HOST })
+  expect(row.commits).toBe(undefined)
   // uncommitted is a boolean or nothing.
   await untilAnswered(w, call($, CODE_IDS[2]!, { uncommitted: 'yes' }))
   expect(w.fetches('/v1/sync/fetch').at(-1)!.body).toEqual({ uncommitted: false })
@@ -1547,7 +1670,7 @@ test('the room ends while code_fetch waits: it answers ENDED and asks no more', 
   await joinedWithCode($, w, COMMITS)
   const p = call($, CODE_IDS[2]!, {})
   await w.clock.settle()
-  expect(await w.run($, 'stop')).toBe('left the room')
+  expect(await w.run($, 'stop')).toBe('Session ended · 1 min')
   const r = await untilAnswered(w, p)
   expect([r.isError, r.text]).toEqual([true, CODE_ENDED])
   const asked = w.fetches('/v1/sync/job').length
@@ -1558,7 +1681,7 @@ test('the room ends while code_fetch waits: it answers ENDED and asks no more', 
 // ---- The pane and the status row ---------------------------------------------------------------
 
 for (const surface of SURFACES) {
-  test(`pane (${surface}): the Repositories section: the host's repository, that this session has it, not fetched yet`, async ($, on) => {
+  test(`pane (${surface}): the Repositories section: the host's repository, and that this session has it`, async ($, on) => {
     const w = world(on)
     await joinedWithCode($, w, BOTH)
     const ui = await roomTab($, surface)
@@ -1566,32 +1689,35 @@ for (const surface of SURFACES) {
     const at = t.indexOf('Repositories')
     expect(at).toBeGreaterThan(0)
     const head = [`${HOST}'s repository`, `${BRANCH} @ 1234567`]
-    expect(t.slice(at + 1, at + (surface === 'terminal' ? 6 : 5))).toEqual([
+    expect(t.slice(at + 1, at + (surface === 'terminal' ? 5 : 4))).toEqual([
       ...(surface === 'terminal' ? head : [head.join(' · ')]),
       YOU_HAVE_IT,
-      'Not fetched yet.',
       'Uncommitted changes are shared.',
     ])
     await ui.unmount()
   })
 
-  test(`pane (${surface}): the staleness line while commits are on, gone when the host's HEAD is fetched or commits go off`, async ($, on) => {
+  test(`Room (${surface}): the host's new commits have a Pull, put away or not; a clone with them says so`, async ($, on) => {
     const w = world(on)
-    await joinedWithCode($, w, COMMITS, { fetched: { head: FETCHED, wip: null, ts: 1 } })
+    await joinedWithCode($, w, COMMITS, { has_head: false })
     let ui = await roomTab($, surface)
-    expect(await texts(ui)).toContain('host is at 1234567; you fetched fedcba9')
-    // A fetch of the host's HEAD finishes.
-    w.d.state = STATE.joined({ code: codeState(COMMITS, { fetched: { head: HEAD, wip: null, ts: 2 }, job: { id: 1, state: 'done', result: { summary: null } } }) })
-    await codeFeed(w, [{ n: 14, t: 'job', id: 1, state: 'done', head: HEAD, wip: null, commits: 1, settings: 0 }])
+    expect(await texts(ui)).toContain('New commits.')
+    expect(await pullKeys(ui)).toEqual(['pull'])
+    await ui.press({ key: 'tab' })
     ui = await redraw($, ui, surface)
-    let t = await texts(ui)
-    expect(t.some(x => x.startsWith('host is at'))).toBe(false)
-    expect(t).toContain("You fetched the host's current HEAD.")
-    // Uncommitted only: no checkout, no staleness, no fetch line.
-    await grantLater(w, 15, UNCOMMITTED, { fetched: { head: FETCHED, wip: null, ts: 1 } })
+    await ui.press({ key: 'pull-later' })
+    await ui.unmount()
+    ui = await roomTab($, surface)
+    expect(await pullKeys(ui)).toEqual(['pull'])
+    // The host's HEAD is here.
+    await codeFeed(w, [{ ...codeEvent(14, COMMITS), has_head: true }])
     ui = await redraw($, ui, surface)
-    t = await texts(ui)
-    expect(t.some(x => x.startsWith('host is at') || x.includes('@') || x.includes('etched'))).toBe(false)
+    expect(await texts(ui)).not.toContain('New commits.')
+    expect(await pullKeys(ui)).toEqual([])
+    await grantLater(w, 15, COMMITS, { same_repo: 'copy', copy: { tip: FETCHED }, has_head: true })
+    await codeFeed(w, [{ n: 16, t: 'clone', id: 1, state: 'done', tip: FETCHED }])
+    ui = await redraw($, ui, surface)
+    expect(await texts(ui)).toEqual(expect.arrayContaining(['Your Claude cloned it.', 'You have it.']))
     await ui.unmount()
   })
 
@@ -1667,7 +1793,6 @@ for (const surface of SURFACES) {
     const t = await texts(ui)
     expect(t).not.toContain(YOU_HAVE_IT)
     expect(t).toContain('Fetching needs a full git repository here: this clone is shallow.')
-    expect(t).not.toContain('Not fetched yet.')
     // A fetch that found a different repository: the view is read again.
     w.d.state = STATE.joined({ code: codeState(COMMITS, { same_repo: 'copy', job: { id: 1, state: 'failed', error: { code: 'different_repo' } } }) })
     await codeFeed(w, [{ n: 14, t: 'job', id: 1, state: 'failed', code: 'different_repo' }])
@@ -1676,7 +1801,7 @@ for (const surface of SURFACES) {
     w.d.state = STATE.joined({ code: codeState(COMMITS) })
     await codeFeed(w, [{ n: 15, t: 'same_repo', relation: 'same' }, { n: 16, t: 'job', id: 2, state: 'running' }])
     ui = await redraw($, ui, surface)
-    expect(await texts(ui)).toContain('A fetch from the host is running.')
+    expect([...(await texts(ui)), ...(await progress(ui))].some(x => x.startsWith('Pulling from'))).toBe(true)
     await ui.unmount()
   })
 
@@ -1725,14 +1850,248 @@ for (const surface of SURFACES) {
   })
 }
 
-test('the status row carries the staleness line while commits are on, and only short ids', async ($, on) => {
+// ---- The pull card (hooks/cards.tsx) ------------------------------------------------------------
+
+const pullKeys = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'Button' })).map((b: any) => b.key ?? '').filter((k: string) => k.startsWith('pull'))
+const chatPane = ($: Engine, surface: (typeof SURFACES)[number], bodyRows = 60) => $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows } }, surface })
+const guestBand = ($: Engine, surface: (typeof SURFACES)[number]) =>
+  $.ui.mount({
+    plugin: 'coroh',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 100, scroll: { offset: 0, bodyRows: 4 } as any, view: {} },
+    surface,
+  } as any)
+/** The host's HEAD after it moved on. */
+const NEXT = `89abcde${'c'.repeat(33)}`
+const PULL_START = { 'POST /v1/sync/fetch': () => ({ status: 202, body: { job: { id: 5, state: 'running' }, new: true } }) }
+const pulled = (summary: object | null, extra: object = {}) => codeState(COMMITS, { has_head: true, fetched: { head: HEAD, wip: null, ts: 2 }, job: { id: 5, state: 'done', result: { head: HEAD, summary } }, ...extra })
+/** What a person hears or sees besides the panes. */
+function outsideOf(on: On) {
+  const said = { toasts: [] as string[], played: [] as string[], fills: [] as any[], submits: [] as any[] }
+  on('ui.toast', (_, e) => {
+    said.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('audio.play', (_, e) => {
+    said.played.push((e as any).clip.asset)
+    return { value: undefined } as any
+  })
+  on('prompt.read', () => ({ value: { text: 'half a thought', cursor: 0 } }))
+  on('prompt.fill', (_, e) => {
+    said.fills.push({ text: e.text, mode: e.mode })
+    return { isFilled: true }
+  })
+  on('prompt.submit', (_, e) => {
+    said.submits.push(e)
+    return e as any
+  })
+  return said
+}
+
+for (const surface of SURFACES) {
+  test(`pull card (${surface}): one press, one POST and nothing framed; then how many, and the fixed request for Claude`, async ($, on) => {
+    const w = world(on, { routes: PULL_START })
+    const said = outsideOf(on)
+    await joinedWithCode($, w, COMMITS, { has_head: false })
+    let ui = await chatPane($, surface)
+    let t = await texts(ui)
+    expect(t).toContain(`● ${HOST} has new commits · ${BRANCH} @ 1234567`)
+    expect(t).toContain(PULL_NOTE)
+    expect(PULL_NOTE).toBe('Pull copies them into a coroh ref. Your branch and files stay as they are.')
+    expect(await pullKeys(ui)).toEqual(['pull', 'pull-later'])
+    const quiet = [said.toasts.length, said.played.length]
+    const from = w.calls.length
+    await ui.press({ key: 'pull' })
+    ui = await redraw($, ui, surface)
+    expect(await pullKeys(ui)).toEqual([])
+    expect([...(await texts(ui)), ...(await progress(ui))].some(x => x.startsWith('Pulling from'))).toBe(true)
+    w.d.state = STATE.joined({ code: pulled({ commits: 3, paths_complete: true, settings: ['CLAUDE.md'], settings_total: 1 }) })
+    await codeFeed(w, [
+      { n: 14, t: 'job', id: 5, state: 'running' },
+      { n: 15, t: 'job', id: 5, state: 'done', head: HEAD, wip: null, commits: 3, settings: 1 },
+    ])
+    ui = await redraw($, ui, surface)
+    t = await texts(ui)
+    expect(t).toContain(`Pulled 3 commits from ● ${HOST} · ${BRANCH} @ 1234567`)
+    expect(t).toContain(PULLED_NOTE)
+    expect(t).toContain(PULLED_SETTINGS)
+    expect(t).toContain(`· You pulled 3 commits from ${HOST}`)
+    expect(await pullKeys(ui)).toEqual(['pull-claude', 'pull-ok'])
+    // One write, and the feed and the state are all that was read.
+    const after = w.calls.slice(from).filter(c => !c.path.startsWith('/v1/feed'))
+    expect(after.filter(c => c.method === 'POST').map(c => [c.path, c.body])).toEqual([['/v1/sync/fetch', { uncommitted: false }]])
+    for (const c of after) {
+      expect(c.path.includes('framed')).toBe(false)
+      if (c.method === 'GET') expect(c.path).toBe('/v1/state')
+    }
+    // A host commits often: no sound and no toast.
+    expect([said.toasts.length, said.played.length]).toEqual(quiet)
+    const rows = w.appended().length
+    await ui.press({ key: 'pull-claude' })
+    expect(said.fills).toEqual([{ text: PULL_TO_CLAUDE, mode: 'append' }])
+    expect(PULL_TO_CLAUDE).toBe(
+      'Merge what coroh just pulled from the host of the shared session into my work (mcp__coroh__code_fetch names the ref), and tell me about conflicts before resolving them.',
+    )
+    expect([w.room().notice, said.submits, w.appended().length]).toEqual([FILLED, [], rows])
+    // Asked: the card has done its part.
+    ui = await redraw($, ui, surface)
+    expect(await pullKeys(ui)).toEqual([])
+    expect(w.room().guestCode.pull).toBe(undefined)
+    await ui.unmount()
+    for (const x of [...w.answers, ...w.appended(), ...w.status.map(String)]) expect(x.includes(BRANCH)).toBe(false)
+  })
+
+  test(`pull card (${surface}): the number is of what that fetch copied, not what the model has still to be told; a fetch of the same is not said twice`, async ($, on) => {
+    const w = world(on, { routes: PULL_START })
+    outsideOf(on)
+    await joinedWithCode($, w, COMMITS, { has_head: false })
+    const pullsSaid = async () => {
+      const ui = await chatPane($, surface)
+      const t = (await texts(ui)).filter(x => /^(· You pulled|Pulled) /.test(x))
+      await ui.unmount()
+      return t
+    }
+    const ui = await chatPane($, surface)
+    await ui.press({ key: 'pull' })
+    await ui.unmount()
+    // An earlier pull's commit was never shown to the model: its count has both.
+    w.d.state = STATE.joined({ code: pulled({ commits: 2 }) })
+    await codeFeed(w, [
+      { n: 14, t: 'job', id: 5, state: 'running' },
+      { n: 15, t: 'job', id: 5, state: 'done', head: HEAD, wip: null, commits: 2, new_commits: 1, settings: 0 },
+    ])
+    expect(await pullsSaid()).toEqual([`· You pulled 1 commit from ${HOST}`, `Pulled 1 commit from ● ${HOST} · ${BRANCH} @ 1234567`])
+    // Then their Claude's own fetch: the model is told of the two, the person was already.
+    await codeFeed(w, [
+      { n: 16, t: 'job', id: 8, state: 'running' },
+      { n: 17, t: 'job', id: 8, state: 'done', head: HEAD, wip: null, commits: 2, new_commits: 0, settings: 0 },
+    ])
+    expect((await pullsSaid()).filter(x => x.startsWith('·'))).toEqual([`· You pulled 1 commit from ${HOST}`])
+  })
+
+  test(`pull card (${surface}): only while the host has commits this session lacks and could take, and not after Later`, async ($, on) => {
+    const w = world(on)
+    await joinedWithCode($, w, COMMITS, { has_head: false })
+    let n = 14
+    const keys = async (state: object | undefined, event: object = {}) => {
+      if (state) {
+        w.d.state = STATE.joined({ code: codeState(COMMITS, state) })
+        await codeFeed(w, [{ ...codeEvent(n++, COMMITS), has_head: (state as any).has_head ?? null, ...event }])
+      }
+      const ui = await chatPane($, surface)
+      const got = await pullKeys(ui)
+      await ui.unmount()
+      const b = await guestBand($, surface)
+      expect(await pullKeys(b)).toEqual(got)
+      await b.unmount()
+      // The status row says so for just as long.
+      expect(w.status.at(-1)).toBe(`joined · 2 people${got.length ? ' · new commits to pull' : ''}`)
+      return got
+    }
+    const CARD = ['pull', 'pull-later']
+    expect(await keys(undefined)).toEqual(CARD)
+    expect(await keys({ has_head: true })).toEqual([])
+    expect(await keys({})).toEqual([])
+    expect(await keys({ has_head: false })).toEqual(CARD)
+    // Their Claude's fetch runs, then ends: no word of a pull the person did not press.
+    await codeFeed(w, [{ n: n++, t: 'job', id: 8, state: 'running' }])
+    expect(await keys(undefined)).toEqual([])
+    w.d.state = STATE.joined({ code: codeState(COMMITS, { has_head: true, job: { id: 8, state: 'done', result: { head: HEAD, summary: { commits: 2 } } } }) })
+    await codeFeed(w, [{ n: n++, t: 'job', id: 8, state: 'done', head: HEAD, wip: null, commits: 2, settings: 0 }])
+    expect(await keys({ has_head: true })).toEqual([])
+    expect(w.room().guestCode.pull).toBe(undefined)
+    // Put away, until the host's HEAD moves.
+    expect(await keys({ has_head: false })).toEqual(CARD)
+    const ui = await chatPane($, surface)
+    await ui.press({ key: 'pull-later' })
+    await ui.unmount()
+    expect(w.paneStored().value.pullLater).toBe(HEAD)
+    expect(await keys(undefined)).toEqual([])
+    expect(await keys({ has_head: false, host_head: NEXT }, { head: NEXT })).toEqual(CARD)
+    // Nowhere to fetch into: a folder of another repository, a shallow clone.
+    await codeFeed(w, [{ n: n++, t: 'same_repo', relation: 'other' }])
+    expect(await keys(undefined)).toEqual([])
+  })
+
+  test(`pull card (${surface}): a failed pull is back in its first form with why; a lost end is read from the state`, async ($, on) => {
+    let refuse = true
+    const w = world(on, {
+      routes: { 'POST /v1/sync/fetch': () => (refuse ? { status: 409, body: { error: { code: 'busy', message: DAEMON_MSG } } } : { status: 202, body: { job: { id: 5, state: 'running' }, new: true } }) },
+    })
+    await joinedWithCode($, w, COMMITS, { has_head: false })
+    let ui = await chatPane($, surface)
+    await ui.press({ key: 'pull' })
+    ui = await redraw($, ui, surface)
+    expect((await ui.find({ type: 'Text', text: `Not pulled: ${FETCH_SENTENCES.busy}` }))?.props.color).toBe('warning')
+    expect(await pullKeys(ui)).toEqual(['pull', 'pull-later'])
+    refuse = false
+    await ui.press({ key: 'pull' })
+    expect(w.room().guestCode.pull).toEqual({ state: 'running', head: HEAD, job: 5 })
+    w.d.state = STATE.joined({ code: codeState(COMMITS, { has_head: false, job: { id: 5, state: 'failed', error: { code: 'bad_pack', message: DAEMON_MSG } } }) })
+    await codeFeed(w, [{ n: 14, t: 'job', id: 5, state: 'failed', code: 'bad_pack' }])
+    ui = await redraw($, ui, surface)
+    expect(await texts(ui)).toContain(`Not pulled: ${FETCH_SENTENCES.bad_pack}`)
+    await ui.unmount()
+  })
+}
+
+test('a pull is carried over a state read: finished by its own job, forgotten with another', () => {
+  const kept = { pull: { state: 'running' as const, job: 5, head: HEAD } } as any
+  const of = (job: object | null) => guestCodeFromState(codeState(COMMITS, { job }), kept)!.pull
+  expect(of({ id: 5, state: 'running' })).toEqual(kept.pull)
+  expect(of({ id: 5, state: 'done', result: { head: NEXT, summary: { commits: 4 } } })).toEqual({ state: 'done', head: NEXT, commits: 4 })
+  expect(of({ id: 5, state: 'done', result: { head: NEXT, new_commits: 1, summary: { commits: 4 } } })).toEqual({ state: 'done', head: NEXT, commits: 1 })
+  expect(of({ id: 5, state: 'failed', error: { code: 'timeout' } })).toEqual({ state: 'failed', head: HEAD, code: 'timeout' })
+  for (const job of [null, { id: 6, state: 'done' }]) expect(of(job)).toBe(undefined)
+  const done = { pull: { state: 'done' as const, head: HEAD } } as any
+  expect(guestCodeFromState(codeState(COMMITS), done)!.pull).toEqual(done.pull)
+})
+
+test('a short pane: the pull in one line, before and after', async ($, on) => {
+  const w = world(on, { routes: PULL_START })
+  await joinedWithCode($, w, COMMITS, { has_head: false })
+  let ui = await chatPane($, 'terminal', 6)
+  expect((await ui.find({ type: 'Text', text: `● ${HOST} has new commits · 1234567` }))?.props.wrap).toBe('truncate-end')
+  await ui.press({ key: 'pull' })
+  await ui.unmount()
+  w.d.state = STATE.joined({ code: pulled(null) })
+  await codeFeed(w, [{ n: 14, t: 'job', id: 5, state: 'done', head: HEAD, wip: null }])
+  ui = await chatPane($, 'terminal', 6)
+  // Not counted: no number is made up.
+  expect(await texts(ui)).toContain(`Pulled from ${HOST}. Ask your Claude to merge.`)
+  expect(await pullKeys(ui)).toEqual(['pull-claude', 'pull-ok'])
+  await ui.unmount()
+})
+
+test('a short pane: why a pull failed is under the title, whole; and a pull that brought nothing says so', async ($, on) => {
+  let refuse = true
+  const w = world(on, {
+    routes: { 'POST /v1/sync/fetch': () => (refuse ? { status: 409, body: { error: { code: 'busy', message: DAEMON_MSG } } } : { status: 202, body: { job: { id: 5, state: 'running' }, new: true } }) },
+  })
+  await joinedWithCode($, w, COMMITS, { has_head: false })
+  let ui = await chatPane($, 'terminal', 6)
+  await ui.press({ key: 'pull' })
+  await ui.unmount()
+  ui = await chatPane($, 'terminal', 6)
+  expect(await texts(ui)).toContain(`● ${HOST} has new commits · 1234567`)
+  const why = await ui.find({ type: 'Text', text: `Not pulled: ${FETCH_SENTENCES.busy}` })
+  expect([why?.props.color, why?.props.wrap, why?.props.maxLines]).toEqual(['warning', undefined, 2])
+  expect(await pullKeys(ui)).toEqual(['pull', 'pull-later'])
+  refuse = false
+  await ui.press({ key: 'pull' })
+  await ui.unmount()
+  w.d.state = STATE.joined({ code: pulled(null) })
+  await codeFeed(w, [{ n: 14, t: 'job', id: 5, state: 'done', head: HEAD, wip: null, commits: 2, new_commits: 0 }])
+  ui = await chatPane($, 'terminal', 6)
+  expect(await texts(ui)).toContain(`Up to date with ${HOST}. Ask your Claude to merge.`)
+  await ui.unmount()
+})
+
+test('the status row says nothing of the host\'s commits or branch', async ($, on) => {
   const w = world(on)
-  const status = w.status
   await joinedWithCode($, w, COMMITS, { fetched: { head: FETCHED, wip: null, ts: 1 } })
-  expect(status.at(-1)).toBe('joined · 2 people · host is at 1234567; you fetched fedcba9')
-  await grantLater(w, 14, UNCOMMITTED, { fetched: { head: FETCHED, wip: null, ts: 1 } })
-  expect(status.at(-1)).toBe('joined · 2 people')
-  for (const s of status) expect(s?.includes(BRANCH) ?? false).toBe(false)
+  expect(w.status.at(-1)).toBe('joined · 2 people')
+  for (const s of w.status) expect(s?.includes(BRANCH) ?? false).toBe(false)
 })
 
 // ---- Ports, guest side (P4-11; hooks/guestports.ts) --------------------------------------------------
@@ -2163,7 +2522,7 @@ for (const surface of SURFACES) {
       `Read this to ${HOST}`,
       ...(surface === 'terminal' ? [] : ['Waiting for']),
       `${HOST} to let you in`,
-      "Once you're in, everyone in the session sees your prompts and your Claude's notes and replies.",
+      "Once you're in, everyone in the session sees your prompts and your Claude's notes and replies, and each Claude is told when both change the same file.",
       'joining as gus',
     ])
     expect((await ui.find({ type: 'Text', text: exactly('joining as gus') }))?.props.dimColor).toBe(true)
@@ -2174,7 +2533,7 @@ for (const surface of SURFACES) {
     expect(w.room().state).toBe('ended')
     ui = await $.ui.mount({ ...PANE, surface })
     expect((await drawnLines(ui)).slice(0, 2)).toEqual(['coroh', DENIED_SENTENCES.same_identity!])
-    expect(await buttonKeys(ui)).toEqual([])
+    expect(await buttonKeys(ui)).toEqual(['close'])
     expect(await ui.findAll({ type: 'Input' })).toEqual([])
     await ui.unmount()
   })
@@ -2271,6 +2630,7 @@ for (const surface of SURFACES) {
 
   test(`ended (${surface}): the sentence, the timeline stays, no chat Input and no Leave; an open note closes`, async ($, on) => {
     const w = world(on, { routes: { 'GET /v1/rows/turn': () => ({ status: 200, body: { reply: { text: 'MARKER-OPEN-O2', cut: false } } }) } })
+    const out = outsideOf(on)
     w.d.rows = [row(1, 'prompt', 'MARKER-ROW-E1'), row(2, 'end', 'done')]
     await joined($, w)
     let ui = await $.ui.mount({ ...PANE, surface })
@@ -2280,12 +2640,16 @@ for (const surface of SURFACES) {
     await feedLater(w, [{ n: 13, t: 'ended', reason: 'host_closed' }])
     ui = await $.ui.mount({ ...PANE, surface })
     const t = await texts(ui)
-    expect(t).toContain('The host closed the room.')
+    expect(t).toContain(`${HOST} ended the session.`)
     expect(t.includes('MARKER-ROW-E1')).toBe(true)
     expect(t.includes('MARKER-OPEN-O2')).toBe(false)
-    expect(await buttonKeys(ui)).toEqual(['tab'])
+    expect(await buttonKeys(ui)).toEqual(['tab', 'close'])
     expect(await ui.findAll({ type: 'Input' })).toEqual([])
+    // Told once, by a toast with no name in it; Close takes the view away.
+    expect(out.toasts).toEqual(["You're in", THEY_ENDED])
+    await ui.press({ key: 'close' })
     await ui.unmount()
+    expect(w.room()).toBe(null)
   })
 
   // The kit has no ui.scroll beneath the plugins: every $.ui.scroll the mod
@@ -2334,7 +2698,7 @@ for (const surface of SURFACES) {
     expect((await ui.find({ type: 'Button', key: 'note:2' }))?.text).toBe('Show reply')
     await ui.press({ key: 'note:5' })
     await ui.unmount()
-    expect(w.paneStored().value).toEqual({ tab: 'chat' })
+    expect(w.paneStored().value).toEqual({ tab: 'chat', hidden: [] })
     expect(turns(w)).toBe(2)
     // Read for the person: no answer and no row carries it.
     for (const a of [...w.answers, ...w.appended()]) expect(a.includes('reply 1')).toBe(false)

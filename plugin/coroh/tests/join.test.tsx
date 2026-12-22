@@ -184,7 +184,7 @@ function world(on: On, opts: Opts = {}) {
   }
   const requests = (...list: object[]) => feed({ t: 'requests', requests: list })
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
-  const setRoom = (patch: object) => kv.set('coroh.room', { value: { shape: 'room-11', value: { ...room(), ...patch } }, version: 999 })
+  const setRoom = (patch: object) => kv.set('coroh.room', { value: { shape: 'room-12', value: { ...room(), ...patch } }, version: 999 })
   /** Everything a person or a model could be told outside a pane, and every kept value. */
   const outside = () => JSON.stringify([said.toasts, said.notices, said.statuses, said.answers, said.rows, said.fills, said.copies])
   const dialogs = () => said.opens.filter(o => o.id === 'coroh-join')
@@ -295,6 +295,7 @@ for (const surface of SURFACES) {
       await shared($, w, isCopied ? SHARING_COPIED : SHARING_NOT_COPIED)
       expect(await look(mount($, 'coroh', surface))).toEqual([
         '● hana (you) [Room] [End]',
+        isCopied ? '· Sharing started · invite copied' : '· Sharing started',
         isCopied ? "Invite copied. Paste it to whoever you're pairing with." : "Send this invite to whoever you're pairing with.",
         `/coroh join ${TICKET.slice(0, 11)}…${TICKET.slice(-10)} [${isCopied ? 'Copy again' : 'Copy invite'}]`,
         wait,
@@ -324,6 +325,7 @@ test('the empty room, short: the invite and the wait, one row each', async ($, o
   await shared($, w)
   expect(await look(mount($, 'coroh', 'terminal', 6))).toEqual([
     '● hana (you) [Room] [End]',
+    '· Sharing started · invite copied',
     `Invite copied. /coroh join ${TICKET.slice(0, 11)}…${TICKET.slice(-10)} [Copy again]`,
     '⠋ Waiting for someone to join',
     '<chat>',
@@ -693,7 +695,7 @@ test('the band: the invite, one asking, several asking, then nothing; digits onl
   expect([String(text).includes('coroh'), keys]).toEqual([false, []])
 })
 
-test('the band yields to a survey, and a guest or a session that shares nothing has none', async ($, on) => {
+test('the band yields to a survey; none in a session that shares nothing, or for a guest with nothing to pull', async ($, on) => {
   const w = world(on)
   const has = async (survey = false) => {
     const ui = await band($, 'terminal', survey)
@@ -708,6 +710,76 @@ test('the band yields to a survey, and a guest or a session that shares nothing 
   w.setRoom({ role: 'guest', state: 'joined', requests: [asks(1, 'gus')] })
   expect(await has()).toBe(false)
 })
+
+for (const surface of SURFACES) {
+  test(`the band (${surface}): one row by priority: a join request, the oldest work not put away, the invite; its digits act`, async ($, on) => {
+    const w = world(on)
+    await shared($, w)
+    const sent = (id: number, state = 'open') => ({ id, identity: GUS, tip: 'ab'.repeat(20), base: 'cd'.repeat(20), commits: 2, state, fails: 0, hasBase: true })
+    const offers = (list: object[]) => ({ offers: { available: true, accept: true, list, keptBytes: 0 } })
+    const drawn = async (survey = false) => {
+      const ui = await band($, surface, survey)
+      const out = [shown(await ui.drawn()), await controls(ui)]
+      await ui.unmount()
+      return out
+    }
+    // Work from someone who has left still stands before the invite.
+    w.setRoom(offers([sent(1)]))
+    expect(await drawn()).toEqual([expect.stringContaining('coroh · a guest sent 2 commits · '), [['offer-review:1', '1'], ['offer-later:1', '2']]])
+    await w.feed({ t: 'presence', members: [HOST, IN] })
+    w.setRoom(offers([sent(1), sent(2), sent(3, 'taking')]))
+    expect(await drawn()).toEqual([expect.stringContaining('coroh · gus sent 2 commits (+1 more) · '), [['offer-review:1', '1'], ['offer-later:1', '2']]])
+    expect((await drawn(true))[1]).toEqual([])
+    await w.requests(asks(1, 'kit'))
+    expect((await drawn())[1]).toEqual([['join-enter', '1'], [`reject:${GUS}`, '2']])
+    await w.requests()
+    let ui = await band($, surface)
+    expect((await ui.find({ type: 'Text', text: /^gus$/ }))?.props.wrap).toBe('truncate-end')
+    await ui.press({ key: 'offer-later:1' })
+    await ui.unmount()
+    expect(await drawn()).toEqual([expect.stringContaining('coroh · gus sent 2 commits · '), [['offer-review:2', '1'], ['offer-later:2', '2']]])
+    const opens = w.opens.filter(o => o.id === 'coroh').length
+    ui = await band($, surface)
+    await ui.press({ key: 'offer-review:2' })
+    await ui.unmount()
+    expect(w.posts.filter(p => p.path === '/v1/offers/take').map(p => p.body)).toEqual([{ id: 2 }])
+    // What comes of it is in the pane.
+    expect(w.opens.filter(o => o.id === 'coroh').length).toBe(opens + 1)
+  })
+
+  test(`the band (${surface}): a guest's row while the host has new commits; Pull opens the pane, Later puts it away`, async ($, on) => {
+    const w = world(on)
+    await pending($, w)
+    await w.feed({ t: 'presence', members: [HOST, IN] }, { t: 'join', state: 'joined', me: GUS })
+    const head = 'ab'.repeat(20)
+    const lacks = (extra: object = {}) => w.setRoom({ guestCode: { grant: { commits: true, uncommitted: false }, hostHead: head, hasHead: false, repo: 'ok', relation: 'same', ...extra } })
+    const drawn = async (survey = false) => {
+      const ui = await band($, surface, survey)
+      const out = [shown(await ui.drawn()), await controls(ui)]
+      await ui.unmount()
+      return out
+    }
+    lacks({ hasHead: true })
+    expect((await drawn())[1]).toEqual([])
+    lacks()
+    expect(await drawn()).toEqual([expect.stringContaining('coroh · hana has new commits · '), [['pull', '1'], ['pull-later', '2']]])
+    expect((await drawn(true))[1]).toEqual([])
+    const opens = w.opens.filter(o => o.id === 'coroh').length
+    let ui = await band($, surface)
+    await ui.press({ key: 'pull' })
+    await ui.unmount()
+    expect(w.posts.filter(p => p.path === '/v1/sync/fetch').map(p => p.body)).toEqual([{ uncommitted: false }])
+    expect(w.opens.filter(o => o.id === 'coroh').length).toBe(opens + 1)
+    lacks()
+    ui = await band($, surface)
+    await ui.press({ key: 'pull-later' })
+    await ui.unmount()
+    expect((await drawn())[1]).toEqual([])
+    // The next commit of the host's asks again.
+    lacks({ hostHead: 'cd'.repeat(20) })
+    expect((await drawn())[1]).toEqual([['pull', '1'], ['pull-later', '2']])
+  })
+}
 
 // ---- Names --------------------------------------------------------------------------------
 
@@ -744,7 +816,7 @@ async function pending($: Engine, w: W) {
   w.d.state = { ...w.d.state, state: 'pending', join: { code: CODE, host_name: 'hana' } }
   expect(w.room().state).toBe('pending')
 }
-const ONCE = "Once you're in, everyone in the session sees your prompts and your Claude's notes and replies."
+const ONCE = "Once you're in, everyone in the session sees your prompts and your Claude's notes and replies, and each Claude is told when both change the same file."
 
 for (const surface of SURFACES) {
   test(`the guest waiting (${surface}): the code large in a box, whom to read it to, that it waits`, async ($, on) => {
