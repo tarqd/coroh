@@ -22,6 +22,11 @@ use crate::daemon::guest_role::port_links;
 use crate::host::{FwdLimits, GUEST_QUEUE_BYTES, HostHandle, HostSetup, LoopIn, SYNC_MIN_RATE, start};
 use crate::identity;
 
+/// Written while a test needs a port it closed to be closed at once, read by
+/// `changes_tests` around each `git` it starts: on macOS a child started just
+/// as a listener is made inherits it, and keeps it open until it ends.
+pub(crate) static NO_CHILDREN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Bound on any one test step.
 const T: Duration = Duration::from_secs(20);
 /// How soon a cut must reach the local client.
@@ -562,6 +567,7 @@ async fn each_reset_code_maps_to_a_fixed_reason() {
 /// connections at once and cut the open ones (both ends).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_a_list_without_the_port_and_the_end_cut() {
+    let _alone = NO_CHILDREN.write().await;
     let fake = Fake::new().await;
     for how in ["close", "offer", "end"] {
         let ports = fake.ports(PortsConfig::default());
@@ -614,6 +620,7 @@ async fn close_a_list_without_the_port_and_the_end_cut() {
 /// the listener open until a worker drops the task.)
 #[tokio::test(flavor = "current_thread")]
 async fn a_cut_closes_the_listener_before_it_returns() {
+    let _alone = NO_CHILDREN.write().await;
     let fake = Fake::new().await;
     for how in ["close", "offer", "end"] {
         let ports = fake.ports(PortsConfig::default());

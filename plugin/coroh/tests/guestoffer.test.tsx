@@ -8,14 +8,13 @@ import {
   OFFER_OTHER,
   OFFER_SENTENCES,
   OFFER_TOOLS_HOLD_MS,
-  OFFER_USAGE,
 } from '../hooks/guestoffer'
-import { TAKE_NOT_HOST } from '../hooks/offers'
+import { USAGE } from '../hooks/register'
 import { OFFERS_NEED } from '../hooks/view'
 
 // Offering work to the host, guest side (hooks/guestoffer.ts, the Offer
 // section in view.tsx), against a stand-in guest daemon: nothing turns it on,
-// `/coroh offer` and its forms, the two tools (registered exactly while the
+// the two tools (registered exactly while the
 // host takes offers and there is something to offer from), their answers (own
 // values and fixed words), the row that tells the guest's Claude, and the
 // pane. Every pane test runs on both surfaces.
@@ -38,7 +37,6 @@ const DATA = '/data/coroh-plugin'
 const SURFACES = ['terminal', 'desktop'] as const
 const NAMES = ['code_offer', 'code_offer_status']
 const IDS = NAMES.map(n => `mcp__coroh__${n}`)
-const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 const TIP = 'def5678'.padEnd(40, '0')
 const BASE = 'abc1234'.padEnd(40, '1')
 const mine = (n: number, extra: object = {}) => ({ n, tip: TIP, base: BASE, commits: 3, settings: 0, state: 'listed', ...extra })
@@ -48,8 +46,8 @@ type Call = { path: string; method: string; body: any }
 type D = {
   state: any
   offer: { host_open: boolean; list: any[] }
-  /** This session's side of the daemon's `code`: its repository, what it is to the host's, its copy. */
-  code: { repo: string; same_repo: string | null; clone: object | null }
+  /** This session's side of the daemon's `code`: its repository, what it is to the host's, its clone. */
+  code: { repo: string; same_repo: string | null; clone: object | null; copy?: object }
   /** What POST /v1/offer answers next: a new offer, the open one again, or a refusal. */
   make: { ok: true; settings?: number; isNew?: boolean } | { ok: false; code: string }
   feeds: object[][]
@@ -240,15 +238,6 @@ async function joined($: Engine, w: W) {
   expect(w.room().state).toBe('joined')
 }
 
-const NOT_PERSON = [
-  { kind: 'sdk' },
-  { kind: 'peer' },
-  { kind: 'channel', server: 'slack' },
-  { kind: 'scheduled-trigger' },
-  { kind: 'unclassified' },
-  { kind: 'plugin', name: 'other' },
-] as const
-
 function nothingOfPeers(w: W, extra: string[] = []) {
   for (const t of [...w.answers, ...w.appended(), ...extra]) {
     expect(t.includes(HOST)).toBe(false)
@@ -263,34 +252,21 @@ test('joining is enough: the tools and the row with no gesture and no request to
   await joined($, w)
   expect(offerRegs(w)).toEqual(NAMES)
   expect(w.appended().at(-1)).toBe(GUEST_OFFER_ROW)
-  expect(await w.run($, 'offer')).toBe(NOTHING_OFFERED_MINE)
   expect((await call($, IDS[0]!)).result).toContain('offered commit def5678 to the host as offer 1')
   expect(offerCalls(w).map(c => c.path)).toEqual(['/v1/offer'])
   nothingOfPeers(w)
 })
 
-test('/coroh offer lists this session\'s offers; a form it does not have is the usage', async ($, on) => {
+test('a removed verb of a guest: the usage line, nothing offered, withdrawn or read', async ($, on) => {
   const w = world(on, { offer: { list: [mine(2)] } })
   await joined($, w)
-  expect(await w.run($, 'offer')).toBe('offer 2 · def5678 · 3 commits · offered')
-  for (const args of ['offer on', 'offer off', 'offer nonsense', 'offer withdraw', 'offer withdraw x']) expect(await w.run($, args)).toBe(OFFER_USAGE)
-  expect(offerCalls(w)).toEqual([])
+  const [calls, before] = [w.calls.length, JSON.stringify(w.room())]
+  for (const args of ['offer', 'offer send', `offer send ${TIP}`, 'offer withdraw 2', 'offer withdraw all', 'take', 'clone', 'worktree', 'worktree leave', 'worktree discard']) {
+    for (const origin of [{ kind: 'composer' }, { kind: 'plugin', name: 'other' }] as const) expect(await w.run($, args, origin)).toBe(USAGE)
+  }
+  expect(w.calls.length).toBe(calls)
+  expect(JSON.stringify(w.room())).toBe(before)
 })
-
-for (const origin of NOT_PERSON) {
-  test(`/coroh offer from ${origin.kind}: refused and nothing read; the bare list reads and withdraw narrows from anywhere`, async ($, on) => {
-    const w = world(on, { offer: { list: [mine(2)] } })
-    await joined($, w)
-    for (const args of ['offer send', `offer send ${TIP}`, 'offer off', 'offer withdraw', 'offer withdraw 2 3']) {
-      expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
-    }
-    expect(offerCalls(w)).toEqual([])
-    expect(await w.run($, 'offer', origin)).toBe('offer 2 · def5678 · 3 commits · offered')
-    expect(await w.run($, 'offer withdraw 2', origin)).toBe('withdrew offer 2')
-    expect(await w.run($, 'offer withdraw all', origin)).toBe('no offer was open; nothing was withdrawn')
-    expect(w.posts('/v1/offer')).toEqual([])
-  })
-}
 
 test('an offer whose own fetch failed: its sentence, and the pane\'s line until a fetch finishes or an offer is made', async ($, on) => {
   const w = world(on)
@@ -307,7 +283,7 @@ test('an offer whose own fetch failed: its sentence, and the pane\'s line until 
   }
   expect(await lineShown()).toBe(false)
   w.d.make = { ok: false, code: 'no_base' }
-  expect(await w.run($, 'offer send')).toBe(NO_BASE_SAME)
+  expect((await call($, IDS[0]!)).text).toBe(NO_BASE_SAME)
   expect(NO_BASE_SAME).toContain('mcp__coroh__code_fetch')
   expect(await lineShown()).toBe(true)
   await w.feed([{ n: 5, t: 'job', id: 1, state: 'done', head: BASE }])
@@ -315,22 +291,22 @@ test('an offer whose own fetch failed: its sentence, and the pane\'s line until 
   expect((await call($, IDS[0]!)).text).toBe(NO_BASE_SAME)
   expect(await lineShown()).toBe(true)
   w.d.make = { ok: true }
-  expect(await w.run($, 'offer send')).toContain('offered commit def5678')
+  expect((await call($, IDS[0]!)).result).toContain('offered commit def5678')
   expect(await lineShown()).toBe(false)
 })
 
 test('an offer with no base outside the host\'s repository never names code_fetch, which this session does not have', async ($, on) => {
-  const w = world(on, { code: { same_repo: 'copy' } })
+  const w = world(on, { code: { same_repo: 'copy', copy: { path: '/work/clone', tip: TIP } } })
   await joined($, w)
   w.d.make = { ok: false, code: 'no_base' }
-  const text = await w.run($, 'offer send')
+  const { text } = await call($, IDS[0]!)
   expect(text).toBe(OFFER_SENTENCES.no_base)
-  expect(text).toContain('/coroh clone')
+  expect(text).toContain('from a clone of it')
   expect(text.includes('code_fetch')).toBe(false)
 })
 
 const keptRoom = {
-  shape: 'room-10',
+  shape: 'room-11',
   value: {
     role: 'guest',
     state: 'joined',
@@ -356,8 +332,11 @@ test('after a reload: the tools come back, the row not again, offering and withd
   expect(w.room().state).toBe('joined')
   expect(offerRegs(w)).toEqual(NAMES)
   expect(w.appended().filter(r => r === GUEST_OFFER_ROW)).toEqual([])
-  expect(await w.run($, 'offer withdraw 1')).toBe('withdrew offer 1')
-  expect(await w.run($, 'offer send')).toContain('offered commit def5678 to the host as offer 2')
+  const ui = await roomTab($, 'terminal')
+  await ui.press({ key: 'offer-withdraw:1' })
+  await ui.unmount()
+  expect(w.room().notice).toBe('withdrew offer 1')
+  expect((await call($, IDS[0]!)).result).toContain('offered commit def5678 to the host as offer 2')
 })
 
 test('a reload into a room with offers closed: each tool registered again and disposed at once', async ($, on) => {
@@ -369,20 +348,12 @@ test('a reload into a room with offers closed: each tool registered again and di
   expect(w.room().offerTools).toEqual([])
 })
 
-test('/coroh take as a guest: the fixed refusal, nothing read', async ($, on) => {
-  const w = world(on)
-  await joined($, w)
-  expect(await w.run($, 'take')).toBe(TAKE_NOT_HOST)
-  expect(w.calls.filter(c => c.path.startsWith('/v1/offers'))).toEqual([])
-})
-
 // ---- The tools ---------------------------------------------------------------------------------
 
 test('the tools exist exactly while the host takes offers', async ($, on) => {
   const w = world(on, { offer: { host_open: false } })
   await joined($, w)
   expect(offerRegs(w)).toEqual([])
-  expect(await w.run($, 'offer')).toBe(NOTHING_OFFERED_MINE)
   const before = w.calls.length
   expect((await call($, IDS[0]!)).text).toBe(OFFER_SENTENCES.host_closed)
   expect(w.calls.length).toBe(before)
@@ -414,7 +385,7 @@ test('the tools exist exactly while the host takes offers', async ($, on) => {
   expect((await call($, IDS[0]!)).text).toBe(OFFER_SENTENCES.wrong_state)
 })
 
-test('the tools need something to offer from: the host\'s repository, or a copy made in this room', async ($, on) => {
+test('the tools need something to offer from: the host\'s repository, or this join\'s clone of it', async ($, on) => {
   const w = world(on, { code: { repo: 'ok', same_repo: null } })
   await joined($, w)
   // Not known yet what this folder is to the host's repository.
@@ -422,15 +393,16 @@ test('the tools need something to offer from: the host\'s repository, or a copy 
   w.d.code.same_repo = 'other'
   await w.feed([{ n: 3, t: 'same_repo', relation: 'other' }])
   expect(offerRegs(w)).toEqual([])
-  // Allowed a copy, but none made yet.
+  // Clones are allowed, but none is made yet.
   w.d.code.same_repo = 'copy'
   await w.feed([{ n: 4, t: 'same_repo', relation: 'copy' }])
   expect(offerRegs(w)).toEqual([])
   w.d.code.clone = { id: 1, state: 'running', phase: 'receiving', received: 0 }
   await w.feed([{ n: 5, t: 'clone', id: 1, state: 'running' }])
   expect(offerRegs(w)).toEqual([])
-  w.d.code.clone = { id: 1, state: 'done', path: `${DATA}/clone/coroh-${HOST_ID.slice(0, 8)}` }
-  await w.feed([{ n: 6, t: 'clone', id: 1, state: 'done' }])
+  w.d.code.clone = { id: 1, state: 'done', path: '/work/clone', tip: TIP, files: 3 }
+  w.d.code.copy = { path: '/work/clone', tip: TIP }
+  await w.feed([{ n: 6, t: 'clone', id: 1, state: 'done', path: '/work/clone', tip: TIP, files: 3 }])
   expect(offerRegs(w)).toEqual(NAMES)
   expect(w.appended().at(-1)).toBe(GUEST_OFFER_ROW)
 })
@@ -491,18 +463,18 @@ test('the tools: fixed descriptions and schemas', async ($, on) => {
   expect(byName.code_offer_status.isReadOnly).toBe(true)
 })
 
-test('code_offer: ids, counts and fixed words only; the body names the session folder and the data folder', async ($, on) => {
+test('code_offer: ids, counts and fixed words only; the body names the session folder', async ($, on) => {
   const w = world(on)
   await joined($, w)
   const r = await call($, IDS[0]!)
   expect(r.result).toBe("offered commit def5678 to the host as offer 1: 3 commits on top of the host's abc1234. The host decides whether to take it; nothing was sent yet.")
-  expect(w.posts('/v1/offer')).toEqual([{ work_tree: ROOT, data_dir: DATA }])
+  expect(w.posts('/v1/offer')).toEqual([{ work_tree: ROOT }])
   w.d.make = { ok: true, settings: 2 }
   const s = await call($, IDS[0]!, { commit: TIP })
   expect(s.result).toBe(
     "offered commit def5678 to the host as offer 2: 3 commits on top of the host's abc1234. The host decides whether to take it; nothing was sent yet. 2 of the changed paths are project settings or .env files; they go with the commits.",
   )
-  expect(w.posts('/v1/offer')[1]).toEqual({ commit: TIP, work_tree: ROOT, data_dir: DATA })
+  expect(w.posts('/v1/offer')[1]).toEqual({ commit: TIP, work_tree: ROOT })
   w.d.make = { ok: true, isNew: false }
   expect((await call($, IDS[0]!)).result).toBe('that commit is already offered as offer 2 (sent to the host)')
   expect((await call($, IDS[1]!)).result).toBe(['offer 1 · def5678 · 3 commits · sent to the host', 'offer 2 · def5678 · 3 commits · sent to the host'].join('\n'))
@@ -526,14 +498,6 @@ test('code_offer: a commit that is not 40 lowercase hex is refused before any ca
   }
   expect(w.room().guestOffer.noBase).toBe(true)
   nothingOfPeers(w)
-})
-
-test('/coroh offer send: the tool\'s answer; a bad id is refused here', async ($, on) => {
-  const w = world(on)
-  await joined($, w)
-  expect(await w.run($, `offer send ${TIP}`)).toContain('offered commit def5678 to the host as offer 1')
-  expect(await w.run($, 'offer send xyz')).toBe(OFFER_SENTENCES.bad_commit)
-  expect(w.posts('/v1/offer').length).toBe(1)
 })
 
 test('code_offer_status with nothing offered, and each state in words', async ($, on) => {
@@ -595,7 +559,7 @@ for (const surface of SURFACES) {
       return t
     }
     expect(await drawn()).toEqual([OFFERS_NEED])
-    expect(OFFERS_NEED).toBe("Offers need the host's repository, or a copy made with /coroh clone.")
+    expect(OFFERS_NEED).toBe("Offers need the host's repository, or a clone of it.")
     w.d.offer.host_open = false
     await w.feed([{ n: 3, t: 'offer', ...w.d.offer }])
     expect(await drawn()).toEqual(['The host is not taking offers.'])
@@ -622,6 +586,20 @@ for (const surface of SURFACES) {
     expect(keys).toEqual(['offer-withdraw:4'])
     await ui.press({ key: 'offer-withdraw:4' })
     expect(w.posts('/v1/offer/withdraw')).toEqual([{ n: 4 }])
+    await ui.unmount()
+  })
+  test(`pane (${surface}): Withdraw all, from two open offers on, takes every one back`, async ($, on) => {
+    const w = world(on, { offer: { list: [mine(1), mine(2), mine(3, { state: 'taken' })] } })
+    await joined($, w)
+    let ui = await roomTab($, surface)
+    expect((await keysOf(ui)).filter(k => k.startsWith('offer'))).toEqual(['offer-withdraw:1', 'offer-withdraw:2', 'offer-withdraw-all'])
+    expect((await ui.find({ type: 'Button', key: 'offer-withdraw-all' }))?.text).toBe('Withdraw all')
+    await ui.press({ key: 'offer-withdraw-all' })
+    expect(w.posts('/v1/offer/withdraw')).toEqual([{ all: true }])
+    expect(w.room().notice).toBe('withdrew 2 offers')
+    await ui.unmount()
+    ui = await roomTab($, surface)
+    expect((await keysOf(ui)).filter(k => k.startsWith('offer'))).toEqual([])
     await ui.unmount()
   })
 }

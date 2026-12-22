@@ -16,9 +16,9 @@
 //!    with a `mcp__coroh__session_search` call for a part of the row marker
 //!    (its own needle, so the marker itself is never in the call), and the
 //!    next request carries a tool result holding `<coroh-session host="` and
-//!    the marker (the request before it listed the three coroh tools and
+//!    the marker (the request before it listed the six coroh tools and
 //!    carried the join row). No tool is allowed on the
-//!    command line: the mod's `tool.check` hook lets the three run (auto
+//!    command line: the mod's `tool.check` hook lets them run (auto
 //!    mode's server-side check could not reach the mock).
 //! 6. The host types `/coroh stop`; the guest's pane shows the ended
 //!    sentence; the guest's next prompt carries the leave row. Claude Code
@@ -64,7 +64,7 @@ const SIZE: (u16, u16) = (160, 50);
 const NOTE: &str = "mcp__coroh__note";
 const SEARCH: &str = "mcp__coroh__session_search";
 const READ: &str = "mcp__coroh__session_read";
-const TOOLS: [&str; 3] = [NOTE, SEARCH, READ];
+const TOOLS: [&str; 6] = [NOTE, SEARCH, READ, "mcp__coroh__watch", "mcp__coroh__unwatch", "mcp__coroh__updates"];
 /// The rows the mod appends for each side's Claude (hooks/session.ts, guest.ts).
 const JOIN_ROW_HEAD: &str = "[coroh] This user joined a shared Claude Code session as a guest.";
 const SHARE_ROW_HEAD: &str = "[coroh] This user is sharing this Claude Code session.";
@@ -130,7 +130,7 @@ fn guest_watches_asks_its_claude_and_is_told_of_the_end() {
     let mut ht = launch(&bin, &host_home, &host, "e2e-guest-host", &[]);
     // Auto mode (the default) checks each tool call on the server, which the
     // mock cannot answer: Claude Code then stops the turn and asks. The mod
-    // lets its three tools run itself (`tool.check`).
+    // lets its six tools run itself (`tool.check`).
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-guest-guest", &[]);
 
     // 1. Host: a private prompt, then share.
@@ -640,7 +640,7 @@ fn result_is_error(r: &Request) -> bool {
 }
 
 /// Until a request carries a tool result; a permission dialog fails the
-/// test (the mod's `tool.check` hook allows the three; without it Claude
+/// test (the mod's `tool.check` hook allows them; without it Claude
 /// Code asks "Do you want to proceed?" in default mode, and in auto mode
 /// says it cannot check the call against the mock).
 #[track_caller]

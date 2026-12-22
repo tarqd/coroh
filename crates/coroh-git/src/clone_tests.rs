@@ -1,12 +1,12 @@
 //! The guest's copy: where it may go, what is refused, what is written and
-//! what is left out, and that a refused or stopped copy leaves nothing.
+//! that a refused or stopped copy leaves nothing.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::BString;
 
 use crate::clone::*;
 use crate::open::{Scope, open_scoped};
@@ -31,7 +31,15 @@ fn lim() -> CloneLimits {
     }
 }
 
-/// A canonical temp folder with a data folder path in it (not made).
+/// [`look`] with the test limits.
+fn look(l: &CloneLayout) -> Result<Look, CloneError> {
+    crate::clone::look(l, &lim())
+}
+
+const FREE: Look = Look::Free { empty: false };
+
+/// A canonical temp folder with a data folder path in it (not made), and
+/// the target `<base>/work/copy` (its parent made, itself not).
 pub(crate) struct Cx {
     _tmp: tempfile::TempDir,
     pub(crate) base: PathBuf,
@@ -43,7 +51,8 @@ pub(crate) fn cx() -> Cx {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let data = base.join("data");
-    let layout = CloneLayout::derive(&data, &room()).unwrap();
+    std::fs::create_dir(base.join("work")).unwrap();
+    let layout = CloneLayout::to(&data, &room(), &base.join("work").join("copy")).unwrap();
     Cx {
         _tmp: tmp,
         base,
@@ -86,24 +95,22 @@ fn clone_rows(cx: &Cx, rows: &[Row<'_>]) -> Result<Made, CloneError> {
     clone_with(cx, &pack, tip, &lim(), &AtomicBool::new(false))
 }
 
-/// A finished copy of a small tree under `data` (for other modules' tests).
-pub(crate) fn make_clone(data: &Path) -> PathBuf {
-    let layout = CloneLayout::derive(data, &room()).unwrap();
-    let (pack, tip) = pack_of(&[file("a.txt", "a\n"), file("CLAUDE.md", "x\n")]);
-    let Begun::Making(m) = begin(&layout, &lim()).unwrap() else {
-        panic!("a fresh place")
-    };
-    let q = m
-        .repo()
-        .ingest(&mut &pack[..], tip, None, &ingest_limits(), &AtomicBool::new(false))
-        .unwrap();
-    m.finish(q, &AtomicBool::new(false)).unwrap().path
+/// A finished copy of a small tree at the layout's target (for other
+/// modules' tests).
+pub(crate) fn make_clone(cx: &Cx) -> PathBuf {
+    clone_rows(cx, &[file("a.txt", "a\n"), file("CLAUDE.md", "x\n")]).unwrap().path
 }
 
-/// Nothing at the derived path, no staging folder, no lock file.
+/// Nothing at the target, no staging folder, no lock file.
 #[track_caller]
 fn nothing_left(cx: &Cx) {
     assert!(std::fs::symlink_metadata(&cx.layout.path).is_err(), "the copy's path exists");
+    no_staging(cx);
+}
+
+/// No staging folder and no lock file.
+#[track_caller]
+fn no_staging(cx: &Cx) {
     let left: Vec<String> = match std::fs::read_dir(&cx.layout.clone_dir) {
         Ok(d) => d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
         Err(_) => vec![],
@@ -128,7 +135,7 @@ fn marker_json(room: &str, tip: &str, withheld: u64) -> String {
 // ---- 2. what is at the destination ------------------------------------------------
 
 #[test]
-fn refuses_a_destination_that_exists() {
+fn refuses_a_target_that_is_not_empty() {
     type Make = fn(&Path);
     let cases: Vec<(&str, Make)> = vec![
         ("a file", |p| std::fs::write(p, "x").unwrap()),
@@ -138,8 +145,7 @@ fn refuses_a_destination_that_exists() {
             std::os::unix::fs::symlink(&t, p).unwrap();
         }),
         ("a dangling symlink", |p| std::os::unix::fs::symlink("/nowhere", p).unwrap()),
-        ("an empty folder", |p| std::fs::create_dir(p).unwrap()),
-        ("a folder with content", |p| {
+        ("a folder with one entry", |p| {
             std::fs::create_dir(p).unwrap();
             std::fs::write(p.join("x"), "x").unwrap();
         }),
@@ -185,15 +191,12 @@ fn refuses_a_destination_that_exists() {
     ];
     for (what, make) in cases {
         let cx = cx();
-        std::fs::create_dir_all(&cx.layout.clone_dir).unwrap();
         make(&cx.layout.path);
         let before = crate::tests::files_state(&cx.base);
-        assert_eq!(look(&cx.layout).unwrap(), Look::Foreign, "{what}");
-        assert!(matches!(begin(&cx.layout, &lim()).unwrap(), Begun::Foreign), "{what}");
+        assert!(matches!(look(&cx.layout), Err(CloneError::NotEmpty)), "{what}");
+        assert!(matches!(begin(&cx.layout, &lim()), Err(CloneError::NotEmpty)), "{what}");
         assert_eq!(crate::tests::files_state(&cx.base), before, "{what}: something changed");
-        let mut left = names_in(&cx.layout.clone_dir);
-        left.retain(|n| n.starts_with(".making") || n.ends_with(".lock"));
-        assert!(left.is_empty(), "{what}: {left:?}");
+        assert!(!cx.data.exists(), "{what}: the data folder was made");
     }
 }
 
@@ -204,7 +207,6 @@ fn an_existing_clone_is_reported_not_remade() {
     let want = Marker {
         room: room(),
         tip: made.tip,
-        withheld: 1,
     };
     let before = crate::tests::files_state(&cx.base);
     assert_eq!(look(&cx.layout).unwrap(), Look::Made(want.clone()));
@@ -213,7 +215,114 @@ fn an_existing_clone_is_reported_not_remade() {
         other => panic!("expected the existing copy, got {other:?}"),
     }
     assert_eq!(crate::tests::files_state(&cx.base), before, "nothing changes");
-    assert_eq!(names_in(&cx.layout.clone_dir), ["coroh-01234567"]);
+    no_staging(&cx);
+}
+
+/// A copy an earlier version made says how many files it left out: still
+/// this room's.
+#[test]
+fn an_old_marker_with_withheld_files_still_reads() {
+    let tip = "0123456789012345678901234567890123456789";
+    let old = marker_json("0123456789abcdef", tip, 6);
+    let none = format!("{{\"v\":1,\"room\":\"0123456789abcdef\",\"tip\":\"{tip}\"}}\n");
+    for body in [old, none] {
+        let cx = cx();
+        std::fs::create_dir_all(cx.layout.path.join(".git")).unwrap();
+        std::fs::write(cx.layout.path.join(".git").join(MARKER), body).unwrap();
+        let want = Marker { room: room(), tip: ObjectId::from_hex(tip.as_bytes()).unwrap() };
+        assert_eq!(look(&cx.layout).unwrap(), Look::Made(want));
+    }
+}
+
+#[test]
+fn an_empty_folder_is_replaced_by_the_copy() {
+    let cx = cx();
+    std::fs::create_dir(&cx.layout.path).unwrap();
+    assert_eq!(look(&cx.layout).unwrap(), Look::Free { empty: true });
+    // Still there, and still empty, until the copy is whole.
+    drop(making(&cx, &lim()));
+    assert!(names_in(&cx.layout.path).is_empty());
+    let made = clone_rows(&cx, &[file("a.txt", "a\n")]).unwrap();
+    assert_eq!(names_in(&made.path), [".git", "a.txt"]);
+    no_staging(&cx);
+}
+
+#[test]
+fn a_target_is_an_absolute_path_with_a_real_parent() {
+    let cx = cx();
+    let to = |p: &Path| CloneLayout::to(&cx.data, &room(), p);
+    for bad in ["", "copy", "./copy", "/", "/tmp/../copy", "/tmp/./copy", "/tmp/copy/..", "/tmp/copy/."] {
+        assert!(matches!(to(Path::new(bad)), Err(CloneError::BadFolder)), "{bad:?}");
+    }
+    for name in [".git", ".GIT", ".Git"] {
+        assert!(matches!(to(&cx.base.join("work").join(name)), Err(CloneError::BadFolder)), "{name}");
+    }
+    assert!(to(&cx.base.join("work/copy.git")).is_ok());
+    std::fs::write(cx.base.join("file"), "x").unwrap();
+    std::os::unix::fs::symlink("/nowhere", cx.base.join("dangling")).unwrap();
+    for parent in ["missing", "file", "dangling"] {
+        assert!(matches!(to(&cx.base.join(parent).join("copy")), Err(CloneError::NoParent)), "{parent}");
+    }
+    // A parent reached through a link is the folder it names.
+    std::os::unix::fs::symlink(cx.base.join("work"), cx.base.join("link")).unwrap();
+    assert_eq!(to(&cx.base.join("link").join("copy")).unwrap().path, cx.layout.path);
+}
+
+#[test]
+fn refuses_a_target_inside_a_repository() {
+    type Make = fn(&Path);
+    let cases: Vec<(&str, Make)> = vec![
+        ("a .git folder", |p| std::fs::create_dir(p).unwrap()),
+        ("a linked worktree's .git file", |p| std::fs::write(p, "gitdir: /elsewhere\n").unwrap()),
+        ("a .git link", |p| std::os::unix::fs::symlink("/nowhere", p).unwrap()),
+    ];
+    for (what, make) in cases {
+        for target in ["copy", "deep/er/copy"] {
+            let cx = cx();
+            let work = cx.base.join("work");
+            std::fs::create_dir_all(work.join("deep/er")).unwrap();
+            make(&work.join(".git"));
+            let layout = CloneLayout::to(&cx.data, &room(), &work.join(target)).unwrap();
+            assert!(matches!(look(&layout), Err(CloneError::InRepo)), "{what}, {target}");
+            assert!(matches!(begin(&layout, &lim()), Err(CloneError::InRepo)), "{what}, {target}");
+            assert!(!cx.data.exists(), "{what}: the data folder was made");
+            assert!(!layout.path.exists());
+        }
+    }
+}
+
+#[test]
+fn refuses_a_target_inside_a_bare_repository() {
+    let cx = cx();
+    let bare = cx.base.join("work/bare.git");
+    gix::init_bare(&bare).unwrap();
+    std::fs::create_dir(bare.join("deep")).unwrap();
+    for target in ["copy", "deep/copy", "refs/copy"] {
+        let layout = CloneLayout::to(&cx.data, &room(), &bare.join(target)).unwrap();
+        assert!(matches!(look(&layout), Err(CloneError::InRepo)), "{target}");
+    }
+    // Only all three make a git folder.
+    std::fs::remove_file(bare.join("HEAD")).unwrap();
+    let layout = CloneLayout::to(&cx.data, &room(), &bare.join("copy")).unwrap();
+    assert_eq!(look(&layout).unwrap(), Look::Free { empty: false });
+}
+
+/// A device reader that puts everything under a folder named `work` on
+/// another disk.
+fn work_is_elsewhere(p: &Path) -> io::Result<u64> {
+    Ok(u64::from(p.components().any(|c| c.as_os_str() == "work")))
+}
+
+#[test]
+fn refuses_a_target_on_another_disk() {
+    let cx = cx();
+    let l = CloneLimits { device: work_is_elsewhere, ..lim() };
+    assert!(matches!(crate::clone::look(&cx.layout, &l), Err(CloneError::OtherDisk)));
+    assert!(matches!(begin(&cx.layout, &l), Err(CloneError::OtherDisk)));
+    assert!(!cx.data.exists(), "the data folder was made");
+    // A copy already there is found all the same.
+    make_clone(&cx);
+    assert!(matches!(crate::clone::look(&cx.layout, &l), Ok(Look::Made(_))));
 }
 
 // ---- 3. where the data folder is ------------------------------------------------
@@ -250,10 +359,11 @@ fn refuses_symlinked_data_folders() {
 
     // A data folder that is not an absolute path without dots.
     for bad in ["relative/data", "/tmp/../data", "/tmp/./data"] {
-        assert!(matches!(CloneLayout::derive(Path::new(bad), &room()), Err(CloneError::Place)), "{bad}");
+        let l = CloneLayout::to(Path::new(bad), &room(), &cx4.layout.path);
+        assert!(matches!(l, Err(CloneError::Place)), "{bad}");
     }
     assert!(matches!(
-        CloneLayout::derive(&cx4.base.join("missing").join("data"), &room()),
+        CloneLayout::to(&cx4.base.join("missing").join("data"), &room(), &cx4.layout.path),
         Err(CloneError::Place)
     ));
 }
@@ -295,12 +405,12 @@ fn refuses_a_data_folder_inside_a_repository() {
 #[test]
 fn look_creates_nothing() {
     let cx = cx();
-    assert_eq!(look(&cx.layout).unwrap(), Look::Free);
+    assert_eq!(look(&cx.layout).unwrap(), FREE);
     assert!(!cx.data.exists());
     std::fs::create_dir(&cx.data).unwrap();
-    assert_eq!(look(&cx.layout).unwrap(), Look::Free);
+    assert_eq!(look(&cx.layout).unwrap(), FREE);
     assert!(names_in(&cx.data).is_empty());
-    assert_eq!(cx.layout.path, cx.base.join("data").join("clone").join("coroh-01234567"));
+    assert!(!cx.layout.path.exists());
 }
 
 // ---- 4. the lock and stale staging folders ------------------------------------------
@@ -320,7 +430,7 @@ fn lock_held_is_busy() {
     nothing_left(&cx);
     // Another process's lock (another open file of it) is busy too.
     std::fs::create_dir_all(&cx.layout.clone_dir).unwrap();
-    let held = crate::workspace::lock_in(&cx.layout.clone_dir, ".coroh-01234567.lock").unwrap();
+    let held = crate::dirs::lock_in(&cx.layout.clone_dir, ".coroh-01234567.lock").unwrap();
     assert!(matches!(begin(&cx.layout, &lim()), Err(CloneError::Busy)));
     drop(held);
 }
@@ -342,7 +452,7 @@ fn stale_staging_is_swept_for_every_room_and_nothing_else() {
     // Held by a running copy of room cccccccc.
     let held_name = ".making-coroh-cccccccc-2222222222222222";
     std::fs::create_dir(dir.join(held_name)).unwrap();
-    let held = crate::workspace::lock_in(dir, ".coroh-cccccccc.lock").unwrap();
+    let held = crate::dirs::lock_in(dir, ".coroh-cccccccc.lock").unwrap();
     // Look-alikes, a file and links of the exact form.
     let target = cx.base.join("target");
     std::fs::create_dir(&target).unwrap();
@@ -361,7 +471,7 @@ fn stale_staging_is_swept_for_every_room_and_nothing_else() {
     std::fs::write(dir.join(".making-coroh-eeeeeeee-4444444444444444"), "a file").unwrap();
     std::os::unix::fs::symlink(&target, dir.join(".making-coroh-ffffffff-5555555555555555")).unwrap();
 
-    assert_eq!(sweep_stale(&cx.data).unwrap(), 3);
+    assert_eq!(sweep_dir(dir, "01234567").unwrap(), 3);
     let mut want: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
     want.push(held_name.into());
     want.push(".coroh-cccccccc.lock".into());
@@ -379,11 +489,6 @@ fn stale_staging_is_swept_for_every_room_and_nothing_else() {
     let names = names_in(dir);
     assert!(!names.iter().any(|n| n == stale[0] || n == stale[1] || n == held_name), "{names:?}");
     drop(m);
-
-    // No data folder, or no clone folder: nothing to sweep.
-    let empty = self::cx();
-    assert_eq!(sweep_stale(&empty.data).unwrap(), 0);
-    assert!(!empty.data.exists());
 }
 
 #[test]
@@ -395,7 +500,7 @@ fn stale_lock_files_are_swept_and_held_ones_kept() {
     for f in [".coroh-aaaaaaaa.lock", ".coroh-bbbbbbbb.lock"] {
         std::fs::write(dir.join(f), "").unwrap();
     }
-    let held = crate::workspace::lock_in(dir, ".coroh-cccccccc.lock").unwrap();
+    let held = crate::dirs::lock_in(dir, ".coroh-cccccccc.lock").unwrap();
     let kept = [".coroh-gggggggg.lock", ".coroh-aaaaaaa.lock", ".coroh-aaaaaaaa.lock.x", "coroh-aaaaaaaa.lock"];
     for k in kept {
         std::fs::write(dir.join(k), "").unwrap();
@@ -404,7 +509,7 @@ fn stale_lock_files_are_swept_and_held_ones_kept() {
     std::fs::write(&target, "keep").unwrap();
     std::os::unix::fs::symlink(&target, dir.join(".coroh-dddddddd.lock")).unwrap();
     // Lock files are not counted.
-    assert_eq!(sweep_stale(&cx.data).unwrap(), 0);
+    assert_eq!(sweep_dir(dir, "01234567").unwrap(), 0);
     let mut want: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
     want.push(".coroh-cccccccc.lock".into());
     want.push(".coroh-dddddddd.lock".into());
@@ -424,7 +529,7 @@ fn a_lock_held_for_a_moment_is_waited_for() {
     // Another room's sweep holds this room's lock only briefly: not busy.
     let cx = cx();
     std::fs::create_dir_all(&cx.layout.clone_dir).unwrap();
-    let held = crate::workspace::lock_in(&cx.layout.clone_dir, ".coroh-01234567.lock").unwrap();
+    let held = crate::dirs::lock_in(&cx.layout.clone_dir, ".coroh-01234567.lock").unwrap();
     let t = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(40));
         drop(held);
@@ -435,106 +540,81 @@ fn a_lock_held_for_a_moment_is_waited_for() {
     nothing_left(&cx);
 }
 
-// ---- 5, 6. what is left out ------------------------------------------------------------
+// ---- 5. everything tracked is written -----------------------------------------------------
 
-fn index_entries(path: &Path) -> BTreeMap<BString, bool> {
+fn index_paths(path: &Path) -> Vec<BString> {
     let repo = gix::open_opts(path, gix::open::Options::isolated()).unwrap();
     let index = repo.index().unwrap();
-    index
-        .entries()
-        .iter()
-        .map(|e| {
-            (
-                e.path(&index).to_owned(),
-                e.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE),
-            )
-        })
-        .collect()
+    assert!(
+        index.entries().iter().all(|e| !e.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE)),
+        "an entry is left out of the working tree"
+    );
+    index.entries().iter().map(|e| e.path(&index).to_owned()).collect()
 }
 
-const WITHHELD: [&str; 11] = [
+const TRACKED: [&str; 15] = [
+    ".CLAUDE./x",
+    ".claude-plugin/plugin.json",
     ".claude/settings.json",
-    "sub/.claude/x",
-    ".mcp.json",
-    "CLAUDE.md",
-    "CLAUDE.local.md",
-    "AGENTS.md",
-    "sub/AGENTS.md",
     ".env",
     ".envrc",
-    ".CLAUDE/x",
-    "deep/er/claude.MD",
-];
-
-const WRITTEN: [&str; 6] = [
-    "README.md",
     ".gitattributes",
     ".gitmodules",
-    ".claude-plugin/plugin.json",
-    "AGENTS.mdx",
+    ".mcp.json",
+    "AGENTS.md",
+    "CLAUDE.local.md",
+    "CLAUDE.md",
+    "README.md",
+    "sub/.claude/x",
+    "sub/AGENTS.md",
     "sub/code.rs",
 ];
 
 #[test]
-fn engine_settings_are_not_written() {
+fn every_tracked_file_is_written_with_its_committed_bytes() {
     let cx = cx();
-    let mut rows: Vec<Row<'_>> = WITHHELD.iter().map(|p| file(p, "host wrote this\n")).collect();
-    rows.push(file(".gitattributes", "*.txt text\n"));
-    rows.push(file(".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = ./x\n"));
-    for p in &WRITTEN[3..] {
-        rows.push(file(p, "ok\n"));
-    }
-    rows.push(file("README.md", "hello\n"));
+    let bodies: Vec<String> = TRACKED.iter().map(|p| format!("the host's {p}\n")).collect();
+    let rows: Vec<Row<'_>> = TRACKED.iter().zip(&bodies).map(|(p, b)| file(p, b)).collect();
     let made = clone_rows(&cx, &rows).unwrap();
     assert_eq!(made.path, cx.layout.path);
-    assert_eq!(made.withheld, WITHHELD.len() as u64);
-    for p in WITHHELD {
-        assert!(std::fs::symlink_metadata(made.path.join(p)).is_err(), "{p} was written");
-    }
-    // Folders that would hold only withheld files are not made either.
-    for d in [".claude", "sub/.claude", ".CLAUDE", "deep"] {
-        assert!(std::fs::symlink_metadata(made.path.join(d)).is_err(), "{d} was made");
-    }
-    for p in WRITTEN {
-        assert!(made.path.join(p).is_file(), "{p} is missing");
-    }
-    let entries = index_entries(&made.path);
-    for p in WITHHELD {
-        assert_eq!(entries.get(p.as_bytes().as_bstr()), Some(&true), "{p} in the index with skip-worktree");
-    }
-    for p in WRITTEN {
-        assert_eq!(entries.get(p.as_bytes().as_bstr()), Some(&false), "{p} in the index, not skipped");
-    }
-    assert_eq!(
-        std::fs::read_to_string(made.path.join(".git/info/sparse-checkout")).unwrap(),
-        SPARSE_PATTERNS
-    );
+    assert_eq!(made.files, TRACKED.len() as u64);
+    let want: BTreeMap<String, Vec<u8>> =
+        TRACKED.iter().zip(&bodies).map(|(p, b)| (p.to_string(), b.clone().into_bytes())).collect();
+    assert_eq!(files_under(&made.path), want);
+    assert_eq!(index_paths(&made.path), TRACKED);
+    assert!(!made.path.join(".git/info/sparse-checkout").exists());
 }
 
+/// From a repository with an ignored and an untracked file: neither is in
+/// the pack, so neither is in the copy.
 #[test]
-fn disguised_setting_names_fail() {
-    for name in [
-        ".claude./settings.json",
-        ".cl\u{200c}aude/settings.json",
-        "x/.claude /y",
-        "CLAUDE.md.",
-        "claude.MD ",
-        ".mcp.j\u{17f}on",
-        "AGENT\u{17f}.md",
-        "sub/CLAUDE.local.md...",
-        ".en\u{200d}v",
-        "\u{feff}AGENTS.md",
-    ] {
-        let cx = cx();
-        let r = clone_rows(&cx, &[file("a.txt", "a\n"), file(name, "host wrote this\n")]);
-        assert!(matches!(r, Err(CloneError::OddNames)), "{name:?}: {r:?}");
-        nothing_left(&cx);
+fn ignored_and_untracked_files_never_come() {
+    let cx = cx();
+    let host = crate::tests::fixture();
+    let committed = [
+        (".gitignore", "secret.txt\n"),
+        (".claude/settings.json", "{\"hooks\":{}}\n"),
+        ("CLAUDE.md", "read me\n"),
+        (".mcp.json", "{}\n"),
+        (".env", "A=1\n"),
+        ("a.txt", "a\n"),
+    ];
+    for (p, b) in committed {
+        crate::tests::write(&host.root, p, b);
     }
-    // ASCII case variants and `.env…` names are plain: withheld, not odd.
-    for name in [".CLAUDE/x", "Claude.Md", ".ENV.local", ".env\u{200c}"] {
-        let cx = cx();
-        let made = clone_rows(&cx, &[file("a.txt", "a\n"), file(name, "x\n")]).unwrap();
-        assert_eq!(made.withheld, 1, "{name:?}");
+    let paths: Vec<&str> = committed.iter().map(|(p, _)| *p).collect();
+    let tip = crate::tests::commit(&host.root, &paths);
+    crate::tests::write(&host.root, "secret.txt", "ignored\n");
+    crate::tests::write(&host.root, "notes.txt", "untracked\n");
+    let mut pack = Vec::new();
+    let stop = AtomicBool::new(false);
+    crate::tests::op(&host.root).build_pack(&[tip], &[], &stop).unwrap().write_to(&mut pack, &stop).unwrap();
+    let made = clone_with(&cx, &pack, tip, &lim(), &stop).unwrap();
+    for (p, b) in committed {
+        assert_eq!(std::fs::read_to_string(made.path.join(p)).unwrap(), b, "{p}");
+    }
+    for p in ["secret.txt", "notes.txt"] {
+        assert!(std::fs::symlink_metadata(made.path.join(p)).is_err(), "{p} came");
     }
 }
 
@@ -565,7 +645,7 @@ fn symlinks_are_plain_files() {
         assert!(md.is_file(), "{p} is not a plain file");
         assert_eq!(std::fs::read_to_string(made.path.join(p)).unwrap(), target, "{p}");
     }
-    assert!(std::fs::symlink_metadata(made.path.join("CLAUDE.md")).is_err());
+    assert_eq!(std::fs::read_to_string(made.path.join("CLAUDE.md")).unwrap(), "host\n");
 }
 
 #[test]
@@ -630,9 +710,7 @@ fn refused_before_checkout(rows: &[Row<'_>], l: &CloneLimits, want: &str) {
 
 #[test]
 fn tree_bytes_cap() {
-    let big = "x".repeat(1000);
-    let rows = [file("a.txt", "0123456789"), file("b.txt", "0123456789"), file("CLAUDE.md", &big)];
-    // Withheld files do not count.
+    let rows = [file("a.txt", "0123456789"), file("CLAUDE.md", "0123456789")];
     let l = CloneLimits {
         tree_bytes: 20,
         ..lim()
@@ -649,12 +727,12 @@ fn tree_bytes_cap() {
 fn tree_files_cap() {
     let rows = [file("a", "a"), file("b", "b"), file("c/d", "d"), file(".claude/x", "x")];
     let l = CloneLimits {
-        tree_files: 3,
+        tree_files: 4,
         ..lim()
     };
     assert!(clone_rows_with(&rows, &l).is_ok());
     let l = CloneLimits {
-        tree_files: 2,
+        tree_files: 3,
         ..lim()
     };
     refused_before_checkout(&rows, &l, "tree_too_big");
@@ -759,32 +837,11 @@ fn a_tree_bomb_is_refused_before_anything_is_built() {
     assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some("tree_too_big"), "{r:?}");
     assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     nothing_left(&cx);
-
-    // Withheld entries are bounded too: the same bomb under `.claude/`.
-    use crate::testing::{RawPack, commit_bytes, tree_bytes};
-    use gix::object::Kind;
-    let mut p = RawPack::default();
-    let blob = p.obj(Kind::Blob, b"x\n");
-    let mut t = p.obj(Kind::Tree, &tree_bytes(&[("100644", b"f", blob)]));
-    let names: Vec<String> = (0..10).map(|i| format!("d{i:05}")).collect();
-    for _ in 0..6 {
-        let rows: Vec<(&str, &[u8], ObjectId)> = names.iter().map(|n| ("40000", n.as_bytes(), t)).collect();
-        t = p.obj(Kind::Tree, &tree_bytes(&rows));
-    }
-    let a = p.obj(Kind::Blob, b"a\n");
-    let top = p.obj(Kind::Tree, &tree_bytes(&[("40000", b".claude", t), ("100644", b"a.txt", a)]));
-    let c = p.obj(Kind::Commit, &commit_bytes(top, &[]));
-    let cx = self::cx();
-    let t = std::time::Instant::now();
-    let r = clone_with(&cx, &p.finish(), c, &lim(), &AtomicBool::new(false));
-    assert_eq!(r.as_ref().map_err(|e| e.code()).err(), Some("tree_too_big"), "{r:?}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(2), "took {:?}", t.elapsed());
-    nothing_left(&cx);
 }
 
 #[test]
 fn the_tree_count_is_exact_and_can_be_interrupted() {
-    // 10 ^ 3 files: refused at 999, made at 1000 (withheld ones apart).
+    // 10 ^ 3 files: refused at 999, made at 1000.
     let (pack, tip) = fan_bomb(10, 3);
     for (cap, ok) in [(999, false), (1000, true)] {
         let cx = cx();
@@ -885,7 +942,7 @@ fn the_checkout_writes_the_blobs_as_they_are() {
             file("only/.gitattributes", "* ident\n"),
             file(".claude/.gitattributes", "* ident\n"),
         ];
-        let blobs: u64 = rows[..6].iter().map(|r| r.2.len() as u64).sum();
+        let blobs: u64 = rows.iter().map(|r| r.2.len() as u64).sum();
         let cx = cx();
         let l = CloneLimits {
             tree_bytes: blobs,
@@ -895,19 +952,14 @@ fn the_checkout_writes_the_blobs_as_they_are() {
         let made = clone_with(&cx, &pack, tip, &l, &AtomicBool::new(false))
             .unwrap_or_else(|e| panic!("{attrs:?}: {e:?}"));
         let on_disk = files_under(&made.path);
-        let want: BTreeMap<String, Vec<u8>> = rows[..6]
+        let want: BTreeMap<String, Vec<u8>> = rows
             .iter()
             .map(|(_, p, c)| (String::from_utf8(p.to_vec()).unwrap(), c.to_vec()))
             .collect();
         assert_eq!(on_disk, want, "{attrs:?}");
         let total: u64 = on_disk.values().map(|v| v.len() as u64).sum();
         assert!(total <= l.tree_bytes, "{attrs:?}: {total} > {}", l.tree_bytes);
-        let entries = index_entries(&made.path);
-        for p in [".gitattributes", "sub/.gitattributes", "only/.gitattributes"] {
-            assert_eq!(entries.get(p.as_bytes().as_bstr()), Some(&false), "{attrs:?}: {p}");
-        }
-        assert_eq!(entries.get(b".claude/.gitattributes".as_bstr()), Some(&true), "{attrs:?}");
-        assert_eq!(made.withheld, 1);
+        assert_eq!(index_paths(&made.path).len(), rows.len(), "{attrs:?}");
     }
 }
 
@@ -937,7 +989,7 @@ fn clone_git_dir_is_corohs() {
     let caps = gix::fs::Capabilities::probe_dir(&cx.base);
     let config = std::fs::read_to_string(dot_git.join("config")).unwrap();
     assert_eq!(config, config_template(&caps));
-    for word in ["remote", "user", "include", "filter", "hooksPath", "fsmonitor"] {
+    for word in ["sparse", "remote", "user", "include", "filter", "hooksPath", "fsmonitor"] {
         assert!(!config.contains(word), "{word} in the config");
     }
     assert!(config.contains("\tsymlinks = false\n"));
@@ -956,7 +1008,7 @@ fn clone_git_dir_is_corohs() {
     assert_eq!(refs, want);
     assert_eq!(
         std::fs::read_to_string(dot_git.join(MARKER)).unwrap(),
-        marker_json("0123456789abcdef", &tip, 1)
+        marker_json("0123456789abcdef", &tip, 0)
     );
     let repo = open_scoped(&made.path, None, Scope::Isolated).unwrap();
     assert_eq!(repo.head().unwrap(), Some(made.tip));
@@ -1135,11 +1187,11 @@ fn finish_is_atomic() {
     let made = made.unwrap();
     assert_eq!(seen.get(), 3);
     assert!(made.path.join("a.txt").is_file());
-    assert_eq!(names_in(&cx.layout.clone_dir), ["coroh-01234567"]);
+    no_staging(&cx);
 }
 
 #[test]
-fn an_empty_folder_made_meanwhile_is_not_replaced() {
+fn a_folder_made_meanwhile_is_not_replaced() {
     for what in ["an empty folder", "a file", "a symlink"] {
         let cx = cx();
         let what2 = what.to_string();
@@ -1156,23 +1208,57 @@ fn an_empty_folder_made_meanwhile_is_not_replaced() {
         });
         let r = clone_rows(&cx, &[file("a.txt", "a\n")]);
         HOOK.with(|h| *h.borrow_mut() = None);
-        assert!(matches!(r, Err(CloneError::Exists)), "{what}: {r:?}");
+        assert!(matches!(r, Err(CloneError::NotEmpty)), "{what}: {r:?}");
         let md = std::fs::symlink_metadata(&cx.layout.path).unwrap();
         match what {
             "an empty folder" => assert!(md.is_dir() && names_in(&cx.layout.path).is_empty(), "{what} changed"),
             "a file" => assert_eq!(std::fs::read_to_string(&cx.layout.path).unwrap(), "x"),
             _ => assert!(md.file_type().is_symlink()),
         }
-        assert_eq!(names_in(&cx.layout.clone_dir), ["coroh-01234567"], "{what}: staging left");
+        no_staging(&cx);
+    }
+}
+
+#[test]
+fn an_empty_folder_filled_or_swapped_meanwhile_is_not_replaced() {
+    for what in ["filled", "a file", "a symlink"] {
+        let cx = cx();
+        std::fs::create_dir(&cx.layout.path).unwrap();
+        HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |stage, l, _| {
+                if stage != Stage::BeforeRename {
+                    return;
+                }
+                if what == "filled" {
+                    return std::fs::write(l.path.join("mine"), "x").unwrap();
+                }
+                std::fs::remove_dir(&l.path).unwrap();
+                match what {
+                    "a file" => std::fs::write(&l.path, "x").unwrap(),
+                    _ => std::os::unix::fs::symlink("/nowhere", &l.path).unwrap(),
+                }
+            }))
+        });
+        let r = clone_rows(&cx, &[file("a.txt", "a\n")]);
+        HOOK.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(r, Err(CloneError::NotEmpty)), "{what}: {r:?}");
+        match what {
+            "filled" => assert_eq!(names_in(&cx.layout.path), ["mine"]),
+            "a file" => assert_eq!(std::fs::read_to_string(&cx.layout.path).unwrap(), "x"),
+            _ => assert!(std::fs::symlink_metadata(&cx.layout.path).unwrap().file_type().is_symlink()),
+        }
+        no_staging(&cx);
     }
 }
 
 // ---- 13. status ------------------------------------------------------------------------------
 
+const SETTINGS: [&str; 5] = [".claude/settings.json", ".env", ".mcp.json", "CLAUDE.md", "sub/AGENTS.md"];
+
 #[test]
 fn status_of_a_clone_is_clean() {
     let cx = cx();
-    let mut rows: Vec<Row<'_>> = WITHHELD.iter().map(|p| file(p, "host\n")).collect();
+    let mut rows: Vec<Row<'_>> = SETTINGS.iter().map(|p| file(p, "host\n")).collect();
     rows.push(file("README.md", "hello\n"));
     rows.push(("120000", b"link", b"README.md"));
     rows.push(("100755", b"run.sh", b"#!/bin/sh\n"));
@@ -1187,13 +1273,13 @@ fn status_of_a_clone_is_clean() {
 // ---- 14. real git ------------------------------------------------------------------------------
 
 #[test]
-fn real_git_sees_a_clean_sparse_copy() {
+fn real_git_sees_a_clean_copy_and_makes_worktrees_of_it() {
     if !git_available() {
         eprintln!("skipped: no git on PATH");
         return;
     }
     let cx = cx();
-    let mut rows: Vec<Row<'_>> = WITHHELD.iter().map(|p| file(p, "host\n")).collect();
+    let mut rows: Vec<Row<'_>> = SETTINGS.iter().map(|p| file(p, "host\n")).collect();
     rows.push(file("README.md", "hello\n"));
     rows.push(("120000", b"link", b"README.md"));
     rows.push(("100755", b"run.sh", b"#!/bin/sh\n"));
@@ -1204,51 +1290,43 @@ fn real_git_sees_a_clean_sparse_copy() {
     git(p, &["fsck", "--strict", "--no-progress"]);
     assert_eq!(git(p, &["rev-parse", "HEAD"]).trim(), made.tip.to_string());
 
-    git(p, &["checkout", "-q", "-f", "coroh/01234567"]);
-    for w in WITHHELD {
-        assert!(std::fs::symlink_metadata(p.join(w)).is_err(), "checkout -f wrote {w}");
-    }
-    assert_eq!(git(p, &["status", "--porcelain"]), "");
-
     let wt = cx.base.join("wt2");
     git(p, &["worktree", "add", "-q", "-b", "other", wt.to_str().unwrap()]);
-    assert!(wt.join("README.md").is_file());
-    for w in WITHHELD {
-        assert!(std::fs::symlink_metadata(wt.join(w)).is_err(), "worktree add wrote {w}");
+    for s in SETTINGS.iter().chain(&["README.md"]) {
+        assert!(p.join(s).is_file() && wt.join(s).is_file(), "{s}");
     }
-
-    git(p, &["sparse-checkout", "disable"]);
-    for w in WITHHELD {
-        assert!(p.join(w).is_file(), "sparse-checkout disable did not write {w}");
-    }
-    assert_eq!(git(p, &["status", "--porcelain"]), "");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    // The copy knows its worktree wherever git put it.
+    let repo = open_copy(p, &room()).unwrap().unwrap();
+    assert!(matches!(repo.checkout_of(&wt).unwrap(), Checkout::Other(r) if r.work_tree() == wt));
 }
 
 // ---- 15. offering from the copy ------------------------------------------------------------------
 
 /// `open_copy` opens only this room's finished copy: nothing for a free
-/// place or one holding something else, the copy and its marker for a made
-/// one; and an offer of a commit made in the copy is counted on the
-/// marker's tip and packs.
+/// place or one holding something else; and an offer of a commit made in
+/// the copy is counted on the copy's tip and packs.
 #[test]
 fn open_copy_opens_only_this_rooms_copy() {
     let cx = cx();
-    assert!(open_copy(&cx.layout).unwrap().is_none(), "free");
+    let path = &cx.layout.path;
+    assert!(open_copy(path, &room()).unwrap().is_none(), "free");
     let made = clone_rows(&cx, &[file("a.txt", "a\n")]).unwrap();
-    let (repo, marker) = open_copy(&cx.layout).unwrap().expect("made");
-    assert_eq!(marker.tip, made.tip);
+    let repo = open_copy(path, &room()).unwrap().expect("made");
     assert_eq!(repo.work_tree(), made.path.as_path());
+    assert_eq!(repo.fetched_refs(&room()).unwrap().host, Some(made.tip));
     // A commit made in the copy.
     crate::tests::write(&made.path, "b.txt", "b\n");
     let tip = crate::tests::commit(&made.path, &["b.txt"]);
-    let plan = repo.offer_plan(tip, marker.tip, &AtomicBool::new(false)).unwrap();
+    let plan = repo.offer_plan(tip, made.tip, &AtomicBool::new(false)).unwrap();
     assert_eq!(plan.commits, 1);
-    let pack = repo.build_pack(&[tip], &[marker.tip], &AtomicBool::new(false)).unwrap();
+    let pack = repo.build_pack(&[tip], &[made.tip], &AtomicBool::new(false)).unwrap();
     assert_eq!(pack.objects(), plan.objects);
 
-    // Another room's copy at the place: not this room's.
+    // Another room's copy, or a folder with no marker: not this room's.
+    assert!(open_copy(path, &RoomId::parse("fedcba9876543210").unwrap()).unwrap().is_none());
     let other = self::cx();
     std::fs::create_dir_all(&other.layout.path).unwrap();
     std::fs::write(other.layout.path.join("x.txt"), "x\n").unwrap();
-    assert!(open_copy(&other.layout).unwrap().is_none(), "foreign");
+    assert!(open_copy(&other.layout.path, &room()).unwrap().is_none(), "foreign");
 }

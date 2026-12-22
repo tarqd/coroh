@@ -11,8 +11,8 @@
 //! grant (`CoClaude` rooms only; else [`FailKind::BadCode`]), and every port list
 //! ([`ports_from_frame`]: a list breaking its bounds, or one in a chat
 //! room, is taken as empty and logged; it never ends the connection), and
-//! every offer frame (`Offers`, `OfferState`: only in a `CoClaude` room;
-//! `OfferList`, which a host sends only to its own client, never; else
+//! every offer frame and `RowsAck` (`Offers`, `OfferState` and `RowsAck`:
+//! only in a `CoClaude` room; `OfferList`, which a host sends only to its own client, never; else
 //! [`FailKind::UnexpectedFrame`]), and talks to its
 //! client through [`GuestCmd`]s in and [`GuestEvent`]s out. A failure
 //! carries a fixed [`FailKind`] next to its message, so a client can say
@@ -35,7 +35,7 @@ use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::text::clean_chat;
 use coroh_proto::{
     Activity, ChatEntry, CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, Oid,
-    PROTO_VERSION, RoomKind, Row, RowDraft,
+    PROTO_VERSION, RoomKind, Row, RowDraft, Watch,
 };
 use tokio::sync::mpsc;
 
@@ -73,6 +73,16 @@ pub(crate) enum GuestCmd {
     /// What this guest's Claude is doing (`GuestMsg::Activity`); dropped
     /// until let in.
     Activity(Activity),
+    /// What this guest's Claude watches, the whole list, already within
+    /// [`coroh_proto::check_watches`] (`GuestMsg::Watch`); dropped until
+    /// let in.
+    Watch(Vec<Watch>),
+    /// New commits here touch paths the member `to` watches
+    /// (`GuestMsg::Commits`), already within [`coroh_proto::check_commits`].
+    Commits { to: EndpointId, count: u32, paths: Vec<String>, more: bool },
+    /// There are changes here in the file the Claude of `with` is editing
+    /// (`GuestMsg::Overlap`).
+    Overlap { with: EndpointId, path: String },
 }
 
 /// What happened on the connection, for the guest's own client. The last
@@ -111,6 +121,15 @@ pub(crate) enum GuestEvent {
     /// What the Claude of `from` is doing now (`CoClaude` rooms only; already
     /// checked with [`Activity::check`]).
     Activity { from: EndpointId, activity: Activity },
+    /// What the Claude of `from` watches now, the whole list (`CoClaude`
+    /// rooms only; already checked with [`coroh_proto::check_watches`]).
+    Watches { from: EndpointId, watches: Vec<Watch> },
+    /// New commits of `from` touch paths this guest asked about (`CoClaude`
+    /// rooms only; already checked with [`coroh_proto::check_commits`]).
+    Commits { from: EndpointId, count: u32, paths: Vec<String>, more: bool },
+    /// The Claude of `editor` is editing `path`, in which `other` has changes
+    /// (`CoClaude` rooms only; a [`coroh_proto::check_path`] path).
+    Overlap { editor: EndpointId, other: EndpointId, path: String },
     /// What the host shares of its code. Sent again when the commit it is
     /// on moves; which commit that is comes only in the answer to
     /// [`coroh_proto::SyncReq::Info`].
@@ -122,6 +141,9 @@ pub(crate) enum GuestEvent {
     Offers { open: bool },
     /// What became of this connection's offer `n` (`CoClaude` rooms only).
     OfferState { n: u32, state: coroh_proto::OfferState },
+    /// What the room did with the oldest [`GuestCmd::Rows`] frame not yet
+    /// answered for (`CoClaude` rooms only).
+    RowsAck { taken: u16, duplicates: u16 },
     /// Removed (kicked, or refused after being let in).
     Kicked(String),
     /// The connection is closed: `None` when it ended cleanly (either side),
@@ -376,6 +398,11 @@ impl Session {
                         Some(GuestCmd::OfferWithdraw { n }) => Some(GuestMsg::OfferWithdraw { n }),
                         Some(GuestCmd::Rows(rows)) => Some(GuestMsg::Rows(rows)),
                         Some(GuestCmd::Activity(a)) => Some(GuestMsg::Activity(a)),
+                        Some(GuestCmd::Watch(list)) => Some(GuestMsg::Watch(list)),
+                        Some(GuestCmd::Commits { to, count, paths, more }) => {
+                            Some(GuestMsg::Commits { to, count, paths, more })
+                        }
+                        Some(GuestCmd::Overlap { with, path }) => Some(GuestMsg::Overlap { with, path }),
                         Some(GuestCmd::Leave) => {
                             polite = true;
                             break None;
@@ -413,6 +440,24 @@ impl Session {
                             }
                             self.emit(GuestEvent::Activity { from, activity }).await
                         }
+                        HostMsg::Watches { from, watches } => {
+                            if kind != RoomKind::CoClaude || coroh_proto::check_watches(&watches).is_err() {
+                                break Some(Failure::new(FailKind::BadWatches, "the host sent watches out of bounds"));
+                            }
+                            self.emit(GuestEvent::Watches { from, watches }).await
+                        }
+                        HostMsg::Commits { from, count, paths, more } => {
+                            if kind != RoomKind::CoClaude || !coroh_proto::check_commits(count, &paths) {
+                                break Some(Failure::new(FailKind::BadUpdate, "the host sent commits out of bounds"));
+                            }
+                            self.emit(GuestEvent::Commits { from, count, paths, more }).await
+                        }
+                        HostMsg::Overlap { editor, other, path } => {
+                            if kind != RoomKind::CoClaude || !coroh_proto::check_path(&path) {
+                                break Some(Failure::new(FailKind::BadUpdate, "the host sent an overlap out of bounds"));
+                            }
+                            self.emit(GuestEvent::Overlap { editor, other, path }).await
+                        }
                         // Rows are as trustworthy as the host, but must be in
                         // bounds: a host sending a bad one is broken.
                         HostMsg::Rows(rows) => match gate.live(&rows) {
@@ -439,7 +484,13 @@ impl Session {
                         HostMsg::OfferState { n, state } if kind == RoomKind::CoClaude => {
                             self.emit(GuestEvent::OfferState { n, state }).await
                         }
-                        m @ (HostMsg::Offers { .. } | HostMsg::OfferState { .. } | HostMsg::OfferList(_)) => {
+                        HostMsg::RowsAck { taken, duplicates } if kind == RoomKind::CoClaude => {
+                            self.emit(GuestEvent::RowsAck { taken, duplicates }).await
+                        }
+                        m @ (HostMsg::Offers { .. }
+                        | HostMsg::OfferState { .. }
+                        | HostMsg::OfferList(_)
+                        | HostMsg::RowsAck { .. }) => {
                             break Some(Failure::new(
                                 FailKind::UnexpectedFrame,
                                 format!("unexpected frame from host: {}", frame_name(&m)),
@@ -490,6 +541,12 @@ pub(crate) enum FailKind {
     /// The host sent a member's activity outside the protocol's bounds, or
     /// in a chat room.
     BadActivity,
+    /// The host sent a member's watches outside the protocol's bounds, or
+    /// in a chat room.
+    BadWatches,
+    /// The host sent word of commits or of an overlap outside the
+    /// protocol's bounds, or in a chat room.
+    BadUpdate,
     /// The host sent a code grant outside the protocol's bounds, or in a
     /// chat room.
     BadCode,
@@ -506,6 +563,8 @@ impl FailKind {
             FailKind::HostProof => "the host's identity proof didn't check out",
             FailKind::BadRows => "the host sent rows outside the protocol's bounds",
             FailKind::BadActivity => "the host sent session activity outside the protocol's bounds",
+            FailKind::BadWatches => "the host sent a watch list outside the protocol's bounds",
+            FailKind::BadUpdate => "the host sent an update outside the protocol's bounds",
             FailKind::BadCode => "the host sent a code grant outside the protocol's bounds",
             FailKind::UnexpectedFrame => "the host sent an unexpected frame",
         }
@@ -535,6 +594,10 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::Offers { .. } => "Offers",
         HostMsg::OfferState { .. } => "OfferState",
         HostMsg::OfferList(_) => "OfferList",
+        HostMsg::RowsAck { .. } => "RowsAck",
+        HostMsg::Watches { .. } => "Watches",
+        HostMsg::Commits { .. } => "Commits",
+        HostMsg::Overlap { .. } => "Overlap",
     }
 }
 
@@ -751,7 +814,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                 Some(GuestEvent::Notice(text)) => lineio::print_notice(&text),
                 // Transcript frames belong to CoClaude rooms, which this
                 // client refused at Welcome: a host sending them is broken.
-                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Activity { .. } | GuestEvent::Code { .. }) => {
+                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Activity { .. } | GuestEvent::Watches { .. } | GuestEvent::Commits { .. } | GuestEvent::Overlap { .. } | GuestEvent::Code { .. }) => {
                     if end.is_none() {
                         end = Some(End::Error("unexpected frame from host (transcript rows in a chat room)".into()));
                         // Hang up without a Bye.
@@ -900,6 +963,7 @@ mod tests {
             kind: coroh_proto::RowKind::Reply,
             text: text.into(),
             truncated: false,
+            to: None,
         }
     }
 

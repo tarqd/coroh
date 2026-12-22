@@ -27,21 +27,20 @@
 // `Chat` press) or to its start (the `Room` press), never from a render
 // hook; a scroll that fails changes nothing.
 //
-// Attention, host: capture stopped, rows not shared; then a box for each
-// guest who asked for a full copy, with `Allow a full copy` (two presses,
-// code.ts) and `Refuse`. Join requests have a dialog of their own (join.tsx);
-// here is the header's chip that opens it, and its fields only where it
+// Attention, host: capture stopped, rows not shared. Join requests have a
+// dialog of their own (join.tsx); here is the header's chip that opens it, and its fields only where it
 // cannot be opened. Guest: the same faults; before being let in, the pairing
 // code to read to the host, large, or the join-code Input; the sentence for why the room
 // ended (a denial's chosen by the daemon's code; the daemon's fixed detail
-// for `failed` only); the worktree's stays-after-end line.
+// for `failed` only).
 //
 // The Room view, each a titled section: People (`Kick`, `Lock` for the
-// host), Code, Offers, Ports, Invite (the whole `/coroh join` line), a
-// guest's Copy and Worktree, Details (one's own identity, an override's
+// host), Repositories (code.ts, guestcode.ts), Watching (what every Claude
+// asked to hear about, with `Remove` on one's own), Offers, Ports, Invite (the
+// whole `/coroh join` line), Details (one's own identity, an override's
 // path, and under `What is shared` the daemon's standing sentences). Every
 // Button's key carries the id it acts on (`kick:<peer>`, `reject:<peer>`,
-// `copy-allow:<identity>`, `fwd:<seq>`, `note:<seq>`, `port-stop:<port>`),
+// `clones:<n>`, `fwd:<seq>`, `note:<seq>`, `port-stop:<port>`, `watch-remove:<id>`),
 // never a name; `fwd:` is only ever a chat line's `→ Claude`.
 //
 // The Inputs are the only way chat or a code leaves this mod: text typed
@@ -50,8 +49,7 @@
 
 import type { RenderChildren, RenderInput } from 'claude-code'
 
-import { CLONE_ASKING, cloneLine, cloneRunningLine, cloneSentence, copyCloneCd, paneClonePath } from './clone'
-import { activityText, askedText, codePress, copyPress, copyStopPress, headPhrase, nameOf, reasonText } from './code'
+import { CLONES_NEED_COMMITS, activityText, askedText, clonedText, clonesPress, codePress, nameOf, reasonText } from './code'
 import { sendCode } from './guest'
 import {
   GUEST_PORTS_NOTE,
@@ -94,13 +92,12 @@ import {
   settingsLine,
 } from './offers'
 import { PORTS_EMPTY, PORTS_TITLE, portActivityText, portLine, portStopPress } from './ports'
-import { PANE_UI, S, getChat, getPaneUi, getRoom, getRows, getWorkspace, peerColor, scrollPane, setPaneUi, staleText } from './shared'
+import { PANE_UI, S, getChat, getPaneUi, getRoom, getRows, peerColor, scrollPane, setPaneUi, staleText } from './shared'
 import type { $T } from './shared'
 import { drawTimeline } from './timeline'
-import { cdCommand, copyCd } from './workspace'
+import { removeWatch, watchLine } from './watch'
 import type {
   CorohChatLine,
-  CorohCloneView,
   CorohCodeView,
   CorohGuestCodeView,
   CorohGuestOfferView,
@@ -112,7 +109,6 @@ import type {
   CorohRoomView,
   CorohRowView,
   CorohSessionView,
-  CorohWorkspace,
 } from '../types'
 
 /** The standing line while capture has stopped and the room is still open. */
@@ -193,7 +189,7 @@ export const SHORT_ROWS = 16
 export function isShort(e: RenderInput<'Pane'>): boolean {
   return e.surface === 'terminal' && typeof e.props.scroll?.bodyRows === 'number' && e.props.scroll.bodyRows < SHORT_ROWS
 }
-/** Beside the header's Buttons while a guest's Room view holds a warning. */
+/** Beside the header's Buttons while the Room view holds something to look at (`warns`). */
 export const SEE_ROOM = '! see Room'
 
 /** A press of the view Button: the person's choice, then the edge the pane opens at. */
@@ -324,17 +320,11 @@ export async function drawPane($: $T, e: RenderInput<'Pane'>) {
       </Box>
     )
   }
-  const guest = view.role === 'guest'
-  // The copy's path, only if it is the one this session expects (clone.ts).
-  const clone = guest && view.state === 'joined' ? view.guestCode?.clone : undefined
-  const clonePath = clone ? await paneClonePath($, clone).catch(() => undefined) : undefined
   return drawRoom($, e, {
     view,
     lines: await getChat($),
     rows: await getRows($),
     ui: await getPaneUi($).catch(() => PANE_UI),
-    moved: guest ? (await getWorkspace($).catch(() => null))?.moved : undefined,
-    clone: clone && clonePath ? { clone, path: clonePath } : undefined,
   })
 }
 
@@ -344,8 +334,6 @@ type Drawn = {
   lines: readonly CorohChatLine[]
   rows: readonly CorohRowView[]
   ui: CorohPaneUi
-  moved?: CorohWorkspace['moved']
-  clone?: { clone: CorohCloneView; path: string }
 }
 
 /** A person's dot, in their colour. */
@@ -423,14 +411,17 @@ function drawLive($: $T, e: RenderInput<'Pane'>, view: CorohRoomView): RenderChi
   })
 }
 
-/** Whether a guest's Room view holds a warning. */
-export function warns(view: CorohRoomView, clone: { clone: CorohCloneView } | undefined): boolean {
+/** Whether someone's Claude asked to clone this repository and the box is off. */
+const cloneAsked = (code: CorohCodeView | undefined): boolean => !!code?.grant.commits && !code.clones && code.guests.some(g => g.asked)
+
+/** Whether the Room view holds a warning, or an answer the host may want to give. */
+export function warns(view: CorohRoomView): boolean {
   const gc = view.guestCode
   const ports = view.guestPorts ?? []
   return (
+    cloneAsked(view.code) ||
     (!!(gc?.grant.commits || gc?.grant.uncommitted) && !!gc?.settings && (gc.settings.total > 0 || gc.settings.incomplete === true)) ||
-    (ports.some(p => !p.opened) && portsBlocked(view.canOpenPorts) !== undefined) ||
-    clone?.clone.state === 'failed'
+    (ports.some(p => !p.opened) && portsBlocked(view.canOpenPorts) !== undefined)
   )
 }
 
@@ -494,28 +485,6 @@ function drawEmptyRoom($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, ticke
     </Box>,
   ]
 }
-
-/** Guests outside this repository who asked for a full copy: each waits a short while for the answer. */
-function drawAskers($: $T, e: RenderInput<'Pane'>, view: CorohRoomView) {
-  const { Box, Text, Button } = $.ui.resolve(e)
-  const askers = (view.code?.guests ?? []).filter(g => g.asked)
-  if (!askers.length) return null
-  return (
-    <Box flexDirection="column" {...(isShort(e) ? {} : BOXED)}>
-      {askers.map(g => (
-        <Box flexDirection="row" gap={1}>
-          <Text bold color="warning">
-            {askedText(nameOf(view.members, g.identity))}
-          </Text>
-          <Button key={`copy-allow:${g.identity}`} label={ALLOW_COPY} onPress={() => copyPress($, g.identity)} />
-          <Button key={`copy-refuse:${g.identity}`} label="Refuse" onPress={() => copyStopPress($, g.identity)} />
-        </Box>
-      ))}
-    </Box>
-  )
-}
-
-const BOXED = { borderStyle: 'round', borderColor: 'warning', paddingX: 1 } as const
 
 /** Who the host is, once the room answered. */
 const hostOf = (view: CorohRoomView): string => view.join?.hostName || view.hostName || 'the host'
@@ -581,12 +550,20 @@ function drawOutside($: $T, e: RenderInput<'Pane'>, view: CorohRoomView): Render
 /** The Room view. */
 function drawRoomView($: $T, e: RenderInput<'Pane'>, d: Drawn, open: boolean) {
   const { Box, Text, Button } = $.ui.resolve(e)
-  const { view, moved, clone } = d
+  const { view } = d
   const host = view.role === 'host'
   const ticket = host && open ? S.ticket : undefined
   const gc = view.guestCode
+  const repos = view.code
+    ? section($, e, REPOS_TITLE, drawRepos($, e, view.code, view.members))
+    : !host && open && gc && (gc.grant.commits || gc.grant.uncommitted)
+      ? section($, e, REPOS_TITLE, drawGuestRepos($, e, gc, view.hostName ?? 'the host'))
+      : null
+  // A short pane leads with what someone asked for.
+  const first = isShort(e) && cloneAsked(view.code)
   return (
     <Box flexDirection="column" gap={1}>
+      {first ? repos : null}
       {section($, e, 'People', [
         ...view.members.map(m => (
           <Box flexDirection="row" gap={1}>
@@ -605,14 +582,12 @@ function drawRoomView($: $T, e: RenderInput<'Pane'>, d: Drawn, open: boolean) {
           </Box>
         ) : null,
       ])}
-      {view.code ? section($, e, CODE_TITLE, drawCode($, e, view.code, view.members)) : null}
+      {first ? null : repos}
+      {open && view.watches ? section($, e, WATCHING_TITLE, drawWatching($, e, view, view.watches)) : null}
       {view.offers ? section($, e, OFFERS_TITLE, drawOffers($, e, view.offers, view.members)) : null}
       {view.ports ? section($, e, PORTS_TITLE, drawPorts($, e, view.ports, view.members)) : null}
-      {!host && open && gc && (gc.grant.commits || gc.grant.uncommitted) ? section($, e, CODE_TITLE, drawGuestCode($, e, gc)) : null}
-      {clone ? section($, e, 'Copy', drawClone($, e, clone)) : null}
       {open && view.guestOffer ? section($, e, OFFER_TITLE, drawGuestOffer($, e, view.guestOffer, view)) : null}
       {open && view.guestPorts?.length ? section($, e, PORTS_TITLE, drawGuestPorts($, e, view.guestPorts, view.canOpenPorts)) : null}
-      {moved ? section($, e, 'Worktree', drawWorktree($, e, moved)) : null}
       {ticket
         ? section($, e, 'Invite', [
             <Text>{inviteLine(ticket)}</Text>,
@@ -648,7 +623,7 @@ function drawRoom($: $T, e: RenderInput<'Pane'>, d: Drawn) {
       )}
       <Box flexDirection="row-reverse" gap={1} flexShrink={0}>
         <Box flexDirection="row" gap={1}>
-          {open && warns(view, d.clone) ? <Text color="warning">{SEE_ROOM}</Text> : null}
+          {open && warns(view) ? <Text color="warning">{SEE_ROOM}</Text> : null}
           {inside ? <Button key="tab" label={room ? 'Chat' : 'Room'} onPress={() => pickTab($, room ? 'chat' : 'room')} /> : null}
           {view.state === 'ended' ? null : <Button key={host ? 'stop' : 'leave'} label={host ? 'End' : 'Leave'} onPress={() => stop($).then(() => undefined)} />}
         </Box>
@@ -662,11 +637,9 @@ function drawRoom($: $T, e: RenderInput<'Pane'>, d: Drawn) {
     open && view.capture?.stopped ? <Text color="error">{host ? CAPTURE_STOPPED : GUEST_CAPTURE_STOPPED}</Text> : null,
     lost ? <Text color="warning">{lost}</Text> : null,
   ]
-  const asks = () => (host && open ? [view.joinUi?.failed && view.requests.length ? drawJoinFields($, e, view, false) : null, drawAskers($, e, view)] : [])
-  // Not dim: it says what a press did, and a second press's question lands here.
-  // That question is never cut: the body gives up the rows.
-  const asked = S.pendingCopyPress !== undefined && view.notice === S.pendingCopyPress.text
-  const notice = view.notice ? <Text {...(short && !asked ? { maxLines: 2 } : {})}>{view.notice}</Text> : null
+  const asks = () => (host && open && view.joinUi?.failed && view.requests.length ? [drawJoinFields($, e, view, false)] : [])
+  // Not dim: it says what a press did.
+  const notice = view.notice ? <Text {...(short ? { maxLines: 2 } : {})}>{view.notice}</Text> : null
   const terminal = e.surface === 'terminal'
   const attention = [
     // A short pane leads with what waits for the person, so it is not the part cut off.
@@ -674,15 +647,15 @@ function drawRoom($: $T, e: RenderInput<'Pane'>, d: Drawn) {
     ...faults(),
     ...(terminal && !short ? asks() : []),
     !open && (!host || view.state === 'ended') ? drawOutside($, e, view) : null,
-    // After the room ended: the refs its taken offers left (offers.ts), and a guest's worktree.
+    // After the room ended: the refs its taken offers left (offers.ts).
     host && !open && view.offersKept ? <Text color="warning">{keptLine(view.offersKept)}</Text> : null,
-    view.state === 'ended' && d.moved ? <Text color="warning">{STAYS_AFTER_END}</Text> : null,
   ].flat()
   if (!inside) return layout($, e, { header, attention, foot: [notice] })
   const empty = host && open && !view.members.some(m => m.role === 'guest')
   const timeline = () => [
     ...drawTimeline($, e, rows, lines, {
       me: view.me,
+      members: view.members,
       short,
       ...(open ? { first: firstLine(view), toggle: (seq: number) => toggleNote($, seq) } : {}),
       ...(host && open ? { forward: (seq: number) => forward($, seq) } : {}),
@@ -700,50 +673,124 @@ function drawRoom($: $T, e: RenderInput<'Pane'>, d: Drawn) {
   })
 }
 
-/** Lines of the Code section, for tests and the pane alike. */
-export const CODE_TITLE = 'Code'
-export const CODE_IS_ON = 'Code sharing: on'
-export const CODE_IS_OFF = 'Code sharing: off'
-export const UNCOMMITTED_ON = 'Uncommitted changes: shared'
-export const UNCOMMITTED_OFF = 'Uncommitted changes: not shared'
-export const ALLOW_COPY = 'Allow a full copy'
-/** An allowed copy whose guest is no longer in the room. */
-export const LEFT_GUEST = 'a guest who left'
+export const WATCHING_TITLE = 'Watching'
+export const NO_WATCHES = "No one's Claude is watching anything."
+export const OVERLAP_NOTE = 'Both Claudes are told when they change the same file.'
 
 /**
- * The host's Code section: the two switches (one press either way), then
- * the guests outside this repository, each with the full copy they may be
- * allowed (two presses) or may take now (`Stop`). A guest who asked is in
- * the attention block instead. The folder is drawn here only (never in a
- * model request). A guest's name is looked up by identity among the members
- * now.
+ * What each Claude asked to hear about, one's own first, each of those with
+ * a one-press `Remove` (it is their Claude's list, not theirs to add to).
  */
-function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: readonly CorohMember[]) {
+function drawWatching($: $T, e: RenderInput<'Pane'>, view: CorohRoomView, watches: NonNullable<CorohRoomView['watches']>) {
   const { Box, Text, Button } = $.ui.resolve(e)
-  if (!code.available) {
-    return (
-      <Box flexDirection="column">
-        <Text dimColor>Code sharing is not available: {reasonText(code.reason)}.</Text>
-      </Box>
-    )
-  }
-  const { commits, uncommitted } = code.grant
-  // Wanted, but the repository can't share it now: it goes on by itself once it can.
-  const refused = commits && !uncommitted && code.want.uncommitted ? code.uncommittedReason : undefined
-  const outside = code.guests.filter(g => !g.asked && (g.relation === 'copy' || (g.relation === 'other' && commits)))
+  const short = isShort(e)
+  const line = short ? { wrap: 'truncate-end' as const } : {}
+  const mine = (m: CorohMember) => m.peer === view.me
+  const people = [...view.members.filter(mine), ...view.members.filter(m => !mine(m))]
+    .map(m => ({ m, list: mine(m) ? watches.mine : (watches.others[m.peer] ?? []) }))
+    .filter(p => p.list.length)
   return (
     <Box flexDirection="column">
-      <Text>Folder: {code.root ?? ''}</Text>
-      <Text dimColor>Checkout: {headPhrase(code.head, code.branch)}</Text>
-      <Box flexDirection="row">
-        <Text>{commits ? CODE_IS_ON : CODE_IS_OFF}</Text>
-        <Text> </Text>
+      {people.length ? null : <Text dimColor>{NO_WATCHES}</Text>}
+      {people.map(({ m, list }) => (
+        <Box flexDirection="column">
+          {short ? null : (
+            <Text>
+              {dot($, e, m.peer)} {m.name}'s Claude
+            </Text>
+          )}
+          {list.map(w => (
+            <Box flexDirection="row" gap={1} justifyContent="space-between" paddingLeft={short ? 0 : 2}>
+              <Text {...line}>
+                {short ? `${m.name}'s Claude: ` : ''}
+                {watchLine(w)}
+              </Text>
+              {mine(m) && w.id !== undefined ? (
+                <Box flexShrink={0}>
+                  <Button key={`watch-remove:${w.id}`} label="Remove" onPress={() => removeWatch($, w.id!)} />
+                </Box>
+              ) : null}
+            </Box>
+          ))}
+        </Box>
+      ))}
+      <Text dimColor {...line}>
+        {OVERLAP_NOTE}
+      </Text>
+    </Box>
+  )
+}
+
+// Lines of the Repositories section, for tests and the pane alike.
+export const REPOS_TITLE = 'Repositories'
+export const SHARED_WITH_ALL = 'shared with everyone here'
+export const NOT_SHARED = 'not shared'
+export const ALLOW_CLONES = 'allow full clones'
+export const COMMITS_ON = 'Commits are shared.'
+export const COMMITS_OFF = 'Commits are not shared.'
+export const UNCOMMITTED_ON = 'Uncommitted changes are shared.'
+export const UNCOMMITTED_OFF = 'Uncommitted changes are not shared.'
+/** Activity lines drawn, the newest. */
+const ACTIVITY_SHOWN = 3
+
+/** A repository's one line: its parts in columns on a wide terminal, joined where columns do not align. */
+function repoLine($: $T, e: RenderInput<'Pane'>, parts: readonly string[]) {
+  const { Box, Text } = $.ui.resolve(e)
+  const short = isShort(e)
+  if (e.surface !== 'terminal' || short) return <Text {...(short ? { wrap: 'truncate-end' as const } : {})}>{parts.join(' · ')}</Text>
+  return (
+    <Box flexDirection="row" gap={4}>
+      {parts.map(p => (
+        <Text>{p}</Text>
+      ))}
+    </Box>
+  )
+}
+
+/**
+ * The host's Repositories section: the session's one repository, the box
+ * `allow full clones` for everyone in the room, who asked for a clone or
+ * took one, the two switches (one press either way each) and the newest
+ * things guests did. A guest's name is looked up by identity among the
+ * members now.
+ */
+function drawRepos($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: readonly CorohMember[]) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  if (!code.available) return <Text dimColor>Code sharing is not available: {reasonText(code.reason)}.</Text>
+  const { commits, uncommitted } = code.grant
+  const line = isShort(e) ? { wrap: 'truncate-end' as const } : {}
+  // Wanted, but the repository can't share it now: it goes on by itself once it can.
+  const refused = commits && !uncommitted && code.want.uncommitted ? code.uncommittedReason : undefined
+  const name = code.root?.split('/').filter(Boolean).at(-1) ?? 'this repository'
+  const about = repoLine($, e, [name, code.branch ?? (code.head ? code.head.slice(0, 7) : 'no commits yet'), commits ? SHARED_WITH_ALL : NOT_SHARED])
+  const box = commits ? (
+    <Button key="clones:0" plain label={`[${code.clones ? 'x' : ' '}] ${ALLOW_CLONES}`} onPress={() => clonesPress($, !code.clones)} />
+  ) : (
+    <Text dimColor>{CLONES_NEED_COMMITS}</Text>
+  )
+  const told = code.guests.filter(g => (code.clones ? g.cloned : g.asked))
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection={isShort(e) ? 'row' : 'column'} {...(isShort(e) ? { gap: 2 } : {})}>
+        {about}
+        <Box flexDirection="row" flexShrink={0}>
+          {box}
+        </Box>
+      </Box>
+      {commits
+        ? told.map(g => (
+            <Text dimColor {...line}>
+              {(code.clones ? clonedText : askedText)(nameOf(members, g.identity))}
+            </Text>
+          ))
+        : null}
+      <Box flexDirection="row" gap={1}>
+        <Text>{commits ? COMMITS_ON : COMMITS_OFF}</Text>
         <Button key="code-share" label={code.want.code ? 'Stop' : 'Turn on'} onPress={() => codePress($, 'code', !code.want.code)} />
       </Box>
       {commits ? (
-        <Box flexDirection="row">
+        <Box flexDirection="row" gap={1}>
           <Text>{uncommitted ? UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text>
-          <Text> </Text>
           <Button
             key="code-uncommitted"
             label={code.want.uncommitted ? 'Stop' : 'Turn on'}
@@ -752,23 +799,10 @@ function drawCode($: $T, e: RenderInput<'Pane'>, code: CorohCodeView, members: r
         </Box>
       ) : null}
       {refused ? <Text dimColor>{reasonText(refused)}</Text> : null}
-      {outside.map(g => (
-        <Box flexDirection="row">
-          <Text>
-            {g.relation === 'copy'
-              ? `${nameOf(members, g.identity, LEFT_GUEST)}: may take a full copy`
-              : `${nameOf(members, g.identity)}: not in this repository.`}
-          </Text>
-          <Text> </Text>
-          {g.relation === 'copy' ? (
-            <Button key={`copy-stop:${g.identity}`} label="Stop" onPress={() => copyStopPress($, g.identity)} />
-          ) : (
-            <Button key={`copy-allow:${g.identity}`} label={ALLOW_COPY} onPress={() => copyPress($, g.identity)} />
-          )}
-        </Box>
-      ))}
-      {code.activity.map(a => (
-        <Text dimColor>· {activityText(a, nameOf(members, a.identity))}</Text>
+      {code.activity.slice(-ACTIVITY_SHOWN).map(a => (
+        <Text dimColor {...line}>
+          · {activityText(a, nameOf(members, a.identity))}
+        </Text>
       ))}
     </Box>
   )
@@ -853,7 +887,7 @@ function drawOffers($: $T, e: RenderInput<'Pane'>, offers: CorohOffersView, memb
 export const HOST_TAKING = 'The host is taking offers.'
 export const HOST_NOT_TAKING = 'The host is not taking offers.'
 /** The host takes offers, and this session has nothing to offer from. */
-export const OFFERS_NEED = "Offers need the host's repository, or a copy made with /coroh clone."
+export const OFFERS_NEED = "Offers need the host's repository, or a clone of it."
 
 /**
  * A guest's Offer section (guestoffer.ts): whether the host takes
@@ -863,6 +897,7 @@ export const OFFERS_NEED = "Offers need the host's repository, or a copy made wi
  */
 function drawGuestOffer($: $T, e: RenderInput<'Pane'>, go: CorohGuestOfferView, v: CorohRoomView) {
   const { Box, Text, Button } = $.ui.resolve(e)
+  const open = go.list.filter(isOpen).length
   return (
     <Box flexDirection="column">
       <Text dimColor>{!go.hostOpen ? HOST_NOT_TAKING : v.guestCode?.relation && !hasSource(v) ? OFFERS_NEED : HOST_TAKING}</Text>
@@ -877,22 +912,32 @@ function drawGuestOffer($: $T, e: RenderInput<'Pane'>, go: CorohGuestOfferView, 
           {m.settings > 0 ? <Text color="warning">    {mineSettingsLine(m.settings)}</Text> : null}
         </Box>
       ))}
+      {open > 1 ? (
+        <Box flexDirection="row">
+          <Button key="offer-withdraw-all" label="Withdraw all" onPress={() => offerWithdrawPress($, 'all')} />
+        </Box>
+      ) : null}
     </Box>
   )
 }
 
-// The guest's Code section lines, for tests and the pane alike.
+// The guest's Repositories section lines, for tests and the pane alike.
 
 /** Until the host has answered (the daemon asks at join). */
 export const CHECKING_REPO = "Checking whether this is the host's repository."
-export const SAME_REPO = 'Same repository as the host'
-export const OTHER_REPO = "Not the host's repository: /coroh clone asks the host for a copy"
-export const COPY_ALLOWED_LINE = "Not the host's repository. The host allows you a full copy: /coroh clone makes one."
-export const GUEST_UNCOMMITTED_ON = 'Uncommitted changes: shared by the host'
+export const YOU_HAVE_IT = 'You have it. Your Claude can fetch from it and offer work back.'
+export function notHere(host: string): string {
+  return `Not in this session's folder. Your Claude can clone it once ${host} allows full clones.`
+}
+/** Once the host has ticked the box, until there is a clone. */
+export function mayClone(host: string): string {
+  return `Not in this session's folder. ${host} allows full clones: ask your Claude to clone it.`
+}
+export const CLONING = 'Your Claude is cloning it…'
+export const CLONED = 'Your Claude cloned it.'
 export const NOT_FETCHED = 'Not fetched yet.'
 export const FETCHED_CURRENT = "You fetched the host's current HEAD."
 export const FETCH_RUNNING = 'A fetch from the host is running.'
-export const DIFFERENT_REPO = "This folder is a different repository from the host's, so its commits can't be fetched here."
 /** The fixed project-settings warning (the daemon's frame says the same). */
 export const SETTINGS_WARNING =
   'These commits change project settings or instructions. They take effect in your session only if you merge or check them out:'
@@ -911,30 +956,29 @@ export const REPO_REASONS: Readonly<Record<string, string>> = {
 }
 
 /**
- * A guest's Code section: what this session is to the host's repository,
- * and what it can read or fetch. The host's branch and the settings paths are host
- * text the daemon cleaned: drawn here only (a pane is never sent to a model).
+ * A guest's Repositories section: the host's repository, whether this
+ * session has it (its own folder, or its Claude's clone, whose folder is not
+ * drawn), and what it fetched. The host's branch and the settings paths are
+ * host text the daemon cleaned: drawn here only (a pane is never sent to a
+ * model).
  */
-function drawGuestCode($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView) {
+function drawGuestRepos($: $T, e: RenderInput<'Pane'>, gc: CorohGuestCodeView, host: string) {
   const { Box, Text } = $.ui.resolve(e)
   const { relation } = gc
-  // A folder that is no full repository of its own says why nothing can be fetched into it.
-  const repo = gc.repo !== 'ok' && gc.repo !== 'none' ? `Fetching needs a full git repository here: ${REPO_REASONS[gc.repo] ?? REPO_REASONS.none}.` : undefined
-  const lines: (string | undefined)[] = []
-  if (gc.clone?.asking) lines.push(CLONE_ASKING)
-  else if (relation === 'other') lines.push(OTHER_REPO, repo)
-  else if (relation === 'copy') lines.push(gc.repo === 'ok' ? DIFFERENT_REPO : repo, gc.clone?.state === 'done' ? undefined : COPY_ALLOWED_LINE)
-  else if (relation === 'same') {
-    lines.push(SAME_REPO, repo)
-    if (gc.grant.commits && !repo) lines.push(gc.job === 'running' ? FETCH_RUNNING : staleText(gc) ?? (gc.fetchedHead ? FETCHED_CURRENT : NOT_FETCHED))
-  } else lines.push(CHECKING_REPO)
-  const answered = relation === 'same' || relation === 'copy'
+  // A shallow or partial clone of the host's repository says why nothing can be fetched into it.
+  const cannot = relation === 'same' && gc.repo !== 'ok' && !gc.copy ? `Fetching needs a full git repository here: ${REPO_REASONS[gc.repo] ?? REPO_REASONS.none}.` : undefined
+  const has = relation === 'same' && gc.repo === 'ok'
+  const about = cannot ?? (has ? YOU_HAVE_IT : gc.copy ? CLONED : relation === 'copy' ? mayClone(host) : relation ? notHere(host) : CHECKING_REPO)
+  const fetched = gc.job === 'running' ? FETCH_RUNNING : staleText(gc) ?? (gc.fetchedHead ? FETCHED_CURRENT : NOT_FETCHED)
+  const at = gc.hostHead ? [[gc.hostBranch, gc.hostHead.slice(0, 7)].filter(Boolean).join(' @ ')] : []
+  const line = isShort(e) ? { wrap: 'truncate-end' as const } : {}
   const more = gc.settings ? gc.settings.total - gc.settings.paths.length : 0
   return (
     <Box flexDirection="column">
-      {gc.hostHead ? <Text dimColor>Host's checkout: {headPhrase(gc.hostHead, gc.hostBranch)}</Text> : null}
-      {lines.filter(l => l !== undefined).map((l, i) => (i === 0 ? <Text>{l}</Text> : <Text dimColor>{l}</Text>))}
-      {answered ? <Text>{gc.grant.uncommitted ? GUEST_UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text> : null}
+      {repoLine($, e, [`${host}'s repository`, ...at])}
+      {gc.cloning ? working($, e, CLONING) : <Text dimColor {...line}>{about}</Text>}
+      {gc.grant.commits && (has || gc.copy) && !gc.cloning ? <Text dimColor {...line}>{fetched}</Text> : null}
+      {relation === 'same' || relation === 'copy' ? <Text dimColor {...line}>{gc.grant.uncommitted ? UNCOMMITTED_ON : UNCOMMITTED_OFF}</Text> : null}
       {gc.settings && gc.settings.total > 0 ? (
         <Box flexDirection="column">
           <Text color="warning">{SETTINGS_WARNING}</Text>
@@ -1012,57 +1056,6 @@ function drawGuestPorts($: $T, e: RenderInput<'Pane'>, ports: readonly CorohGues
           </Box>
         )
       })}
-    </Box>
-  )
-}
-
-/** The guest's worktree lines (plan §6.3), for tests and the pane alike. */
-export function worktreeLine(m: NonNullable<CorohWorkspace['moved']>): string {
-  return `This session works in ${m.path} on branch ${m.branch}.`
-}
-export const SHELL_NOTE = 'Your own shell (! commands) and the Changes panel may still be in the old folder:'
-/** After the room ended: the move stands (plan §6.4). */
-export const STAYS_AFTER_END = "The room ended; this session stays in coroh's worktree, which is yours."
-/** How to go back, and how to remove it. */
-export function leaveHint(m: NonNullable<CorohWorkspace['moved']>): string {
-  return `/coroh worktree leave goes back to ${m.from} and keeps the worktree; /coroh worktree discard removes it and its branch.`
-}
-
-/** Where `/coroh worktree` moved the session: the guest's own folder and branch, the `cd` line, and how to go back. */
-function drawWorktree($: $T, e: RenderInput<'Pane'>, moved: NonNullable<CorohWorkspace['moved']>) {
-  const { Box, Text, Button } = $.ui.resolve(e)
-  return (
-    <Box flexDirection="column">
-      <Text>{worktreeLine(moved)}</Text>
-      <Text dimColor>{SHELL_NOTE}</Text>
-      <Box flexDirection="row">
-        <Text>{cdCommand(moved.path)}</Text>
-        <Text> </Text>
-        <Button key="copy-cd" label="Copy cd command" onPress={press => copyCd($, press.surface)} />
-      </Box>
-      <Text dimColor>{leaveHint(moved)}</Text>
-    </Box>
-  )
-}
-
-/**
- * The copy `/coroh clone` asked for (clone.ts), at the path this session
- * expects (checked by the caller): waiting for the host, running, done with its `cd` line and
- * `Copy cd command`, or failed with its code's sentence (until the next copy
- * starts or the room ends). The guest's own path and fixed sentences only.
- */
-function drawClone($: $T, e: RenderInput<'Pane'>, c: { clone: CorohCloneView; path: string }) {
-  const { Box, Text, Button } = $.ui.resolve(e)
-  if (c.clone.state === 'running') return <Text dimColor>{c.clone.asking ? CLONE_ASKING : cloneRunningLine(c.path)}</Text>
-  if (c.clone.state === 'failed') return <Text color="warning">{cloneSentence(c.clone.code)}</Text>
-  return (
-    <Box flexDirection="column">
-      <Text>{cloneLine(c.path)}</Text>
-      <Box flexDirection="row">
-        <Text>{cdCommand(c.path)}</Text>
-        <Text> </Text>
-        <Button key="copy-clone-cd" label="Copy cd command" onPress={press => copyCloneCd($, press.surface)} />
-      </Box>
     </Box>
   )
 }

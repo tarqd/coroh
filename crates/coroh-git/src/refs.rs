@@ -11,7 +11,7 @@ use gix::refs::FullName;
 /// The private namespace every coroh ref lives under, except the guest's
 /// visible branch.
 pub const PREFIX: &str = "refs/coroh/";
-/// Where the guest's visible workspace branch lives.
+/// Where the branch of a guest's clone lives.
 pub const BRANCH_PREFIX: &str = "refs/heads/coroh/";
 
 /// Sixteen lowercase hex characters: the first 16 of an endpoint id.
@@ -97,37 +97,12 @@ pub fn offer(room: &RoomId, guest: &PeerId, id: u32) -> FullName {
     build(PREFIX, format!("{PREFIX}{room}/from/{guest}/{id}"))
 }
 
-/// Guest: the workspace branch, `refs/heads/coroh/<room8>`, and for `n` of
-/// 2 or more the next free name `refs/heads/coroh/<room8>-<n>`.
-pub fn guest_branch(room: &RoomId, n: u32) -> FullName {
-    let name = if n < 2 {
-        format!("{BRANCH_PREFIX}{}", room.short())
-    } else {
-        format!("{BRANCH_PREFIX}{}-{n}", room.short())
-    };
-    build(BRANCH_PREFIX, name)
+/// Host: the folder of the room's taken offers, `refs/coroh/<room>/from/`.
+pub(crate) fn offers(room: &RoomId) -> String {
+    format!("{PREFIX}{room}/from/")
 }
 
-/// The most branch names tried for one workspace (`<stem>`, then
-/// `<stem>-2` up to `<stem>-99`).
-pub const BRANCH_TRIES: u32 = 99;
-
-/// Guest: the workspace branch for a workspace `name`,
-/// `refs/heads/coroh/<stem>` and for `n` of 2 or more
-/// `refs/heads/coroh/<stem>-<n>`, where the stem is the name without a
-/// leading `coroh-` (so the workspace `coroh-<room8>` gets
-/// `coroh/<room8>`).
-pub fn workspace_branch(name: &crate::workspace::Name, n: u32) -> FullName {
-    let stem = name.stem();
-    let name = if n < 2 {
-        format!("{BRANCH_PREFIX}{stem}")
-    } else {
-        format!("{BRANCH_PREFIX}{stem}-{n}")
-    };
-    build(BRANCH_PREFIX, name)
-}
-
-/// Whether `full` is one of the names [`workspace_branch`] gives `name`.
-pub fn is_workspace_branch(name: &crate::workspace::Name, full: &gix::bstr::BStr) -> bool {
-    (1..=BRANCH_TRIES).any(|n| workspace_branch(name, n).as_bstr() == full)
+/// Guest: the branch its clone is on, `refs/heads/coroh/<room8>`.
+pub fn guest_branch(room: &RoomId) -> FullName {
+    build(BRANCH_PREFIX, format!("{BRANCH_PREFIX}{}", room.short()))
 }

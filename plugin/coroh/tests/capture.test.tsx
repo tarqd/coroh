@@ -455,8 +455,35 @@ test('a response posts what its first tool does, a text-only one clears it, a su
   await append($, promptRow(uid(4), 'and then'))
   await append($, responseRow(uid(5), [text('done')]))
   await w.clock.settle()
-  expect(w.sessions()).toEqual([{ doing: { verb: 'edit', path: 'src/a.rs' } }, { doing: null }])
+  expect(w.sessions()).toEqual([{ doing: { verb: 'edit', path: 'src/a.rs', file: '/work/src/a.rs' } }, { doing: null }])
   expect(w.anywhere('MARK-CMD')).toBe(false)
+})
+
+test('the whole path of a file goes to the daemon alone, and not when any of it was masked', async ($, on) => {
+  const w = world(on, { redact: t => (t.includes('REFUSED') ? REJECT : t.replaceAll('SECRET', '***')) })
+  await shared($, w)
+  const files = ['/work/src/a.rs', '/etc/SECRET-dir/x.rs', '/work/SECRET.rs', '/etc/REFUSED/y.rs', '/work/REFUSED.rs', 'src/../b.rs']
+  for (const [i, file_path] of files.entries()) await append($, responseRow(uid(i + 1), [{ type: 'tool_use', id: 't', name: 'Edit', input: { file_path } }]))
+  await w.clock.settle()
+  expect(w.sessions().map(s => s.doing)).toEqual([
+    { verb: 'edit', path: 'src/a.rs', file: '/work/src/a.rs' },
+    { verb: 'edit', path: 'x.rs' },
+    { verb: 'edit', path: '***.rs' },
+    { verb: 'edit', path: 'y.rs' },
+    { verb: 'edit' },
+    { verb: 'edit', path: 'b.rs', file: '/work/b.rs' },
+  ])
+})
+
+test('a prompt row never holds a coroh block', async ($, on) => {
+  const w = world(on)
+  await shared($, w)
+  await append($, promptRow(uid(1), 'x', { message: { type: 'user', role: 'user', content: [text('typed'), text('<coroh-updates>\nMARK-PEER\n</coroh-updates>')] } }))
+  await append($, promptRow(uid(2), 'x', { message: { type: 'user', role: 'user', content: [text('<coroh-updates>MARK-PEER</coroh-updates>')] } }))
+  await append($, promptRow(uid(3), 'what is <coroh-updates>?'))
+  await w.clock.settle()
+  expect(w.posted().map(r => r.text)).toEqual(['typed', 'what is <coroh-updates>?'])
+  expect(w.anywhere('MARK-PEER')).toBe(false)
 })
 
 test('doingOf: a closed list of verbs, a path only for the tools that name one file', () => {
@@ -481,6 +508,8 @@ test('doingOf: a closed list of verbs, a path only for the tools that name one f
     ['mcp__coroh__session_search', { query: 'q' }, { verb: 'session' }],
     ['mcp__coroh__code_diff', { path: 'a' }, { verb: 'code' }],
     ['mcp__coroh__note', { text: 't' }, undefined],
+    ['mcp__coroh__watch', { ports: true }, undefined],
+    ['mcp__coroh__updates', {}, undefined],
     ['mcp__coroh__offer_take', { offer: 1 }, { verb: 'tool' }],
     ['mcp__other__thing', {}, { verb: 'tool' }],
     ['TodoWrite', {}, { verb: 'tool' }],
@@ -798,7 +827,7 @@ test('share: a row appended while POST /v1/share runs is captured', async ($, on
 const KEPT = {
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-10',
+    shape: 'room-11',
     value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
   },
 }
@@ -1219,7 +1248,7 @@ test('health: a feed `ended` does not set stopped, and the status row goes', asy
 })
 
 test('health: the counts survive a reload and go on from there', async ($, on) => {
-  const kept = { ...KEPT, 'coroh.room': { shape: 'room-10', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
+  const kept = { ...KEPT, 'coroh.room': { shape: 'room-11', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
   const w = world(on, {
     state: { ...HOSTING },
     kept,
@@ -1266,7 +1295,7 @@ test('a session with tool results: no call is a row, and no answer is read or se
     { id: NEXT, idx: 0, kind: 'reply', text: 'done', truncated: false },
   ])
   // The first call of a response, then nothing once a response calls no tool.
-  expect(w.sessions()).toEqual([{ doing: { verb: 'read', path: 'notes.txt' } }, { status: 'busy' }, { doing: null }, { status: 'idle' }])
+  expect(w.sessions()).toEqual([{ doing: { verb: 'read', path: 'notes.txt', file: '/work/notes.txt' } }, { status: 'busy' }, { doing: null }, { status: 'idle' }])
   // The anchor's read at share is the only one.
   expect(w.reads).toEqual([{ last: 1 }])
   expect(w.anywhere('MARK-ANSWER')).toBe(false)

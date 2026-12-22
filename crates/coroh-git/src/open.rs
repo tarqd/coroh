@@ -351,11 +351,6 @@ pub(crate) fn open_checkout(root: &Path, scope: Scope) -> Result<Repo, Unavailab
     Ok(Repo::new(repo, root, common_dir, opened))
 }
 
-/// Open a git dir as it is (a common dir, say), with the same options.
-pub(crate) fn open_git_dir(dir: &Path, scope: Scope) -> Result<gix::Repository> {
-    gix::open_opts(dir, options(scope).open_path_as_is(true)).map_err(Error::git)
-}
-
 /// The linked worktree of `repo` whose checkout is `wanted` (canonical).
 fn linked_worktree(repo: &gix::Repository, wanted: &Path) -> Option<(gix::Repository, PathBuf)> {
     for proxy in repo.worktrees().ok()? {

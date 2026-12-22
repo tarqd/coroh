@@ -1380,7 +1380,7 @@ fn key(n: u32) -> [u8; 16] {
 }
 
 fn draft(n: u32, kind: RowKind, text: &str) -> NewRow {
-    NewRow { ts_ms: 5, draft: RowDraft { id: key(n), idx: 0, kind, text: text.into(), truncated: false } }
+    NewRow { ts_ms: 5, draft: RowDraft { id: key(n), idx: 0, kind, text: text.into(), truncated: false, to: None } }
 }
 
 fn reply(n: u32, text: &str) -> NewRow {
@@ -1622,6 +1622,21 @@ fn guest_rows(r: &mut Room, p: EndpointId, rows: Vec<NewRow>, now: TimestampMs) 
     r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Rows(drafts) }, now)
 }
 
+/// The one `RowsAck` in `fx`: to `p`, and last.
+fn acked(fx: &[Effect], p: EndpointId) -> (u16, u16) {
+    let (last, rest) = fx.split_last().unwrap();
+    assert!(!rest.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::RowsAck { .. }) | Effect::Broadcast(HostMsg::RowsAck { .. }))));
+    match last {
+        Effect::SendTo(Target::Peer(q), HostMsg::RowsAck { taken, duplicates }) if *q == p => (*taken, *duplicates),
+        e => panic!("want {p:?}'s ack last, got {e:?}"),
+    }
+}
+
+/// All that a frame dropped whole, with no notice, causes.
+fn none_taken(p: EndpointId) -> Vec<Effect> {
+    vec![Effect::SendTo(Target::Peer(p), HostMsg::RowsAck { taken: 0, duplicates: 0 })]
+}
+
 fn guest_does(r: &mut Room, p: EndpointId, a: Activity, now: TimestampMs) -> Vec<Effect> {
     r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Activity(a) }, now)
 }
@@ -1632,7 +1647,7 @@ fn a_guests_rows_reach_everyone_under_its_name_and_the_rooms_clock() {
     push(&mut r, reply(1, "host's"));
     join(&mut r, pid(1), "alice");
     let fx = guest_rows(&mut r, pid(1), vec![draft(1, RowKind::Prompt, "do it"), draft(2, RowKind::Note, "on it")], 777);
-    assert_eq!(fx.len(), 1, "one frame: {fx:?}");
+    assert_eq!((fx.len(), acked(&fx, pid(1))), (2, (2, 0)), "one frame, then the ack: {fx:?}");
     let rows = rows_of(&fx);
     let got: Vec<_> = rows.iter().map(|r| (r.seq, r.ts_ms, r.from, r.from_name.as_str(), r.text.as_str())).collect();
     assert_eq!(got, [(2, 777, pid(1), "alice", "do it"), (3, 777, pid(1), "alice", "on it")]);
@@ -1640,7 +1655,8 @@ fn a_guests_rows_reach_everyone_under_its_name_and_the_rooms_clock() {
     assert_eq!(r.last_row(), Some((key(1), 0)), "the host's own");
     assert_eq!(r.last_row.get(&id(pid(1))), Some(&(key(1), 0)));
     // The same ids again: nothing new, no frame.
-    assert!(guest_rows(&mut r, pid(1), vec![draft(1, RowKind::Prompt, "again")], 778).is_empty());
+    let fx = guest_rows(&mut r, pid(1), vec![draft(1, RowKind::Prompt, "again")], 778);
+    assert_eq!((fx.len(), acked(&fx, pid(1))), (1, (0, 1)));
     // Someone who joins later gets them in the backlog.
     let h = history(&join(&mut r, pid(2), "bob"), pid(2));
     assert_eq!(h[0].0.iter().map(|r| r.from).collect::<Vec<_>>(), [HOST, pid(1), pid(1)]);
@@ -1651,9 +1667,9 @@ fn a_bad_draft_drops_the_whole_frame() {
     let mut r = coclaude();
     join(&mut r, pid(1), "alice");
     for bad in [reply(2, "tab\there"), draft(2, RowKind::Note, ""), reply(2, &"x".repeat(coroh_proto::ROW_TEXT_MAX + 1))] {
-        assert!(guest_rows(&mut r, pid(1), vec![reply(1, "fine"), bad], 10).is_empty());
+        assert_eq!(guest_rows(&mut r, pid(1), vec![reply(1, "fine"), bad], 10), none_taken(pid(1)));
     }
-    assert!(guest_rows(&mut r, pid(1), vec![], 10).is_empty());
+    assert_eq!(guest_rows(&mut r, pid(1), vec![], 10), none_taken(pid(1)));
     assert_eq!(r.row_seq(), 0);
     assert_eq!(r.members().len(), 2, "and the guest stays");
 }
@@ -1673,10 +1689,10 @@ fn a_guests_rows_are_limited_by_count_and_by_bytes() {
     let told = |fx: &[Effect]| notices(fx, Target::Peer(pid(1)));
     // Over it: dropped whole, told once per interval.
     let fx = guest_rows(&mut r, pid(1), rows(n, 2), 1000);
-    assert_eq!((fx.len(), told(&fx)), (1, vec![ROWS_TOO_FAST.to_string()]));
-    assert!(guest_rows(&mut r, pid(1), rows(n, 2), 1000).is_empty());
+    assert_eq!((fx.len(), told(&fx), acked(&fx, pid(1))), (2, vec![ROWS_TOO_FAST.to_string()], (0, 0)));
+    assert_eq!(guest_rows(&mut r, pid(1), rows(n, 2), 1000), none_taken(pid(1)));
     // Two rows' worth comes back after 125 ms: two fit, three don't.
-    assert!(guest_rows(&mut r, pid(1), rows(n, 3), 1125).is_empty());
+    assert_eq!(guest_rows(&mut r, pid(1), rows(n, 3), 1125), none_taken(pid(1)));
     assert_eq!(rows_of(&guest_rows(&mut r, pid(1), rows(n, 2), 1125)).len(), 2);
     assert_eq!(told(&guest_rows(&mut r, pid(1), rows(900, 64), 4000)), Vec::<String>::new());
     // Bytes, on the other guest's own buckets.
@@ -1688,7 +1704,7 @@ fn a_guests_rows_are_limited_by_count_and_by_bytes() {
     assert!(rows_of(&fx).is_empty());
     assert_eq!(rows_of(&guest_rows(&mut r, pid(2), bigs(1, fit), 5000)).len(), fit as usize, "a dropped frame costs nothing");
     let fx = guest_rows(&mut r, pid(2), rows(50, 1), 5000);
-    assert!(fx.is_empty(), "no byte left, and told already: {fx:?}");
+    assert_eq!(fx, none_taken(pid(2)), "no byte left, and told already");
     // 128 KiB at 16 KiB/s; rejoining does not refill.
     r.handle(RoomInput::Disconnected { peer: pid(2) }, 5000);
     join(&mut r, pid(2), "bob");
@@ -1705,9 +1721,14 @@ fn a_guests_note_over_its_rate_is_refused_alone() {
     let fx = guest_rows(&mut r, pid(1), rows, 10);
     let kinds: Vec<_> = rows_of(&fx).iter().map(|r| r.kind).collect();
     assert_eq!((kinds.len(), *kinds.last().unwrap()), (NOTE_BURST as usize + 1, RowKind::Reply));
-    assert_eq!(fx.len(), 1, "no notice: {fx:?}");
+    assert_eq!((fx.len(), acked(&fx, pid(1))), (2, (NOTE_BURST as u16 + 1, 0)), "no notice: {fx:?}");
+    // One row of each fate in one frame.
+    let mixed = vec![reply(50, "held"), draft(60, RowKind::Note, "over the rate"), reply(61, "new"), reply(61, "twice")];
+    let fx = guest_rows(&mut r, pid(1), mixed, 11);
+    assert_eq!((rows_of(&fx).len(), acked(&fx, pid(1))), (1, (1, 2)), "{fx:?}");
 }
 
+/// Guests only: the host's own turn ends keep their text, however quick.
 #[test]
 fn an_ends_text_goes_when_over_its_rate() {
     let mut r = coclaude();
@@ -1727,8 +1748,13 @@ fn an_ends_text_goes_when_over_its_rate() {
     rows.insert(0, draft(499, RowKind::End, ""));
     rows.push(draft(600, RowKind::Note, "a note"));
     assert_eq!(shown(&guest_rows(&mut r, pid(1), rows, later)), 2);
-    assert_eq!(batch(&mut r, ends(1, 1)).0.accepted, 1);
-    assert_eq!(r.row_log().next_back().unwrap().text, "look here", "the host's own");
+    // The eleventh of a burst, a guest's and the host's.
+    join(&mut r, pid(2), "bob");
+    let burst = END_TEXT_BURST as u32 + 1;
+    let fx = guest_rows(&mut r, pid(2), ends(1, burst), later);
+    assert_eq!((shown(&fx), rows_of(&fx).last().unwrap().text.as_str()), (burst as usize - 1, ""));
+    let (_, fx) = batch(&mut r, ends(1, burst));
+    assert_eq!(shown(&fx), burst as usize, "all of the host's own");
 }
 
 #[test]
@@ -1770,6 +1796,261 @@ fn a_chat_room_takes_no_rows_or_activity_from_guests() {
     assert_eq!((r.row_seq(), r.session(pid(1))), (0, Activity::default()));
 }
 
+fn topic(t: &str) -> Vec<Watch> {
+    vec![Watch::Topic(t.into())]
+}
+
+fn guest_watches(r: &mut Room, p: EndpointId, list: Vec<Watch>, now: TimestampMs) -> Vec<Effect> {
+    r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Watch(list) }, now)
+}
+
+#[test]
+fn a_watch_list_is_kept_relayed_and_sent_to_a_joiner() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let mine = vec![Watch::Path { glob: "src/**".into(), commits: false, edits: true }, Watch::Ports];
+    let is = |from, watches: &[Watch]| vec![Effect::Broadcast(HostMsg::Watches { from, watches: watches.to_vec() })];
+    assert_eq!(guest_watches(&mut r, pid(1), mine.clone(), 10), is(pid(1), &mine));
+    assert!(guest_watches(&mut r, pid(1), mine.clone(), 10).is_empty(), "the same list again");
+    assert_eq!(r.handle(RoomInput::HostWatches(topic("retries")), 10), is(HOST, &topic("retries")));
+    // Busy too, to see the order.
+    guest_does(&mut r, pid(1), BUSY, 10);
+    let fx = join(&mut r, pid(2), "bob");
+    let to_bob: Vec<&HostMsg> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendTo(Target::Peer(p), m) if *p == pid(2) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let at = to_bob.iter().position(|m| matches!(m, HostMsg::Activity { .. })).unwrap();
+    assert_eq!(*to_bob[at + 1], HostMsg::Watches { from: HOST, watches: topic("retries") });
+    assert_eq!(*to_bob[at + 2], HostMsg::Watches { from: pid(1), watches: mine });
+    assert!(matches!(to_bob[at + 3], HostMsg::RowHistory { .. }), "bob's own empty list is not sent: {to_bob:?}");
+    // An emptied list is said once, and is then no list.
+    assert_eq!(guest_watches(&mut r, pid(1), vec![], 11), is(pid(1), &[]));
+    assert_eq!(r.watches(), [(HOST, topic("retries"))]);
+    // A leaver's list goes with it.
+    guest_watches(&mut r, pid(1), topic("x"), 12);
+    let fx = r.handle(RoomInput::Disconnected { peer: pid(1) }, 13);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Broadcast(HostMsg::Watches { .. }))));
+    assert_eq!(r.watches(), [(HOST, topic("retries"))]);
+    assert_eq!(r.watches.len(), 1);
+}
+
+#[test]
+fn a_bad_watch_list_or_a_chat_room_changes_nothing() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    guest_watches(&mut r, pid(1), topic("kept"), 10);
+    let bad = [
+        vec![Watch::Ports; 2],
+        topic("a\nb"),
+        vec![Watch::Ports, Watch::Path { glob: "../x".into(), commits: true, edits: true }],
+        (0..=coroh_proto::WATCH_MAX).map(|i| Watch::Topic(format!("t{i}"))).collect(),
+    ];
+    for list in bad {
+        assert!(guest_watches(&mut r, pid(1), list.clone(), 10).is_empty(), "{list:?}");
+        assert!(r.handle(RoomInput::HostWatches(list.clone()), 10).is_empty(), "{list:?}");
+    }
+    assert_eq!(r.watches(), [(pid(1), topic("kept"))]);
+
+    let mut chat = room();
+    join(&mut chat, pid(1), "alice");
+    assert!(guest_watches(&mut chat, pid(1), topic("x"), 10).is_empty());
+    assert!(chat.handle(RoomInput::HostWatches(topic("x")), 10).is_empty());
+    assert!(chat.watches().is_empty());
+}
+
+fn commits_to(to: EndpointId, paths: &[&str]) -> GuestMsg {
+    GuestMsg::Commits { to, count: 2, paths: paths.iter().map(|p| p.to_string()).collect(), more: false }
+}
+
+#[test]
+fn commits_go_only_to_the_member_whose_watches_match_every_path() {
+    let mut r = coclaude();
+    for (n, name) in [(1, "alice"), (2, "bob"), (3, "cy")] {
+        join(&mut r, pid(n), name);
+    }
+    let on = |glob: &str, commits| Watch::Path { glob: glob.into(), commits, edits: !commits };
+    let list = vec![on("src/**", true), on("docs/*.md", true), on("web/**", false), Watch::Topic("lib".into())];
+    guest_watches(&mut r, pid(2), list.clone(), 10);
+    r.handle(RoomInput::HostWatches(list), 10);
+    let tell = |r: &mut Room, from, msg, now| r.handle(RoomInput::Guest { peer: from, msg }, now);
+    let is = |from| {
+        HostMsg::Commits { from, count: 2, paths: vec!["src/a.rs".into(), "docs/b.md".into()], more: false }
+    };
+    let both = ["src/a.rs", "docs/b.md"];
+    let to = |to, from| vec![Effect::SendTo(to, is(from))];
+    assert_eq!(tell(&mut r, pid(1), commits_to(pid(2), &both), 10), to(Target::Peer(pid(2)), pid(1)));
+    assert_eq!(tell(&mut r, pid(1), commits_to(HOST, &both), 10), to(Target::Host, pid(1)));
+    let paths = both.map(String::from).to_vec();
+    let own = RoomInput::HostCommits { to: pid(2), count: 2, paths: paths.clone(), more: false };
+    assert_eq!(r.handle(own, 10), to(Target::Peer(pid(2)), HOST));
+
+    let bad = [
+        commits_to(pid(2), &["src/a.rs", "secret/plan.md"]),
+        commits_to(pid(2), &["web/x.ts"]),
+        commits_to(pid(2), &["src/a\nb"]),
+        commits_to(pid(2), &[]),
+        commits_to(pid(2), &["src/a"; coroh_proto::UPDATE_PATHS_MAX + 1]),
+        GuestMsg::Commits { to: pid(2), count: 0, paths: paths.clone(), more: false },
+        GuestMsg::Commits { to: pid(2), count: 1001, paths: paths.clone(), more: false },
+        commits_to(pid(3), &both),
+        commits_to(pid(9), &both),
+    ];
+    for (i, msg) in bad.into_iter().enumerate() {
+        // Far apart, so that the rate is not what stops them.
+        let now = 1_000_000 * (i as u64 + 1);
+        assert!(tell(&mut r, pid(1), msg.clone(), now).is_empty(), "{msg:?}");
+    }
+    assert!(tell(&mut r, pid(2), commits_to(pid(2), &both), 1).is_empty(), "to oneself");
+    let fx = tell(&mut r, pid(9), commits_to(pid(2), &both), 1);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Commits { .. }))), "not a member: {fx:?}");
+    let own = RoomInput::HostCommits { to: HOST, count: 2, paths, more: false };
+    assert!(r.handle(own, 1).is_empty(), "the host to itself");
+}
+
+#[test]
+fn what_a_guest_tells_is_limited_and_the_hosts_own_is_not() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let all = vec![Watch::Path { glob: "**".into(), commits: true, edits: false }];
+    guest_watches(&mut r, pid(2), all, 10);
+    guest_does(&mut r, pid(2), editing("src/a.rs"), 10);
+    let tell = |r: &mut Room, now| r.handle(RoomInput::Guest { peer: pid(1), msg: commits_to(pid(2), &["a"]) }, now).len();
+    let overlap = || RoomInput::Guest { peer: pid(1), msg: GuestMsg::Overlap { with: pid(2), path: "src/a.rs".into() } };
+    for i in 0..TELL_BURST {
+        assert_eq!(tell(&mut r, 10), 1, "{i}");
+    }
+    assert_eq!(tell(&mut r, 10), 0, "the seventh");
+    assert!(r.handle(overlap(), 10).is_empty(), "one allowance for both kinds");
+    // One that was stopped by the rate is not remembered as said.
+    assert_eq!(r.handle(overlap(), 10 + TELL_REFILL_MS).len(), 1);
+    for i in 0..TELL_BURST * 2 {
+        let own = RoomInput::HostCommits { to: pid(2), count: 1, paths: vec!["a".into()], more: false };
+        assert_eq!(r.handle(own, 10).len(), 1, "the host's: {i}");
+    }
+}
+
+#[test]
+fn an_overlap_is_said_once_and_only_of_the_path_being_edited() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let does = |verb| Activity { doing: Some(Doing { verb, path: "src/a.rs".into() }), ..BUSY };
+    let said = |r: &mut Room, from, with, path: &str, now| {
+        r.handle(RoomInput::Guest { peer: from, msg: GuestMsg::Overlap { with, path: path.into() } }, now)
+    };
+    let is = |editor, other| {
+        vec![Effect::Broadcast(HostMsg::Overlap { editor, other, path: "src/a.rs".into() })]
+    };
+    guest_does(&mut r, pid(2), does(Verb::Read), 10);
+    assert!(said(&mut r, pid(1), pid(2), "src/a.rs", 10).is_empty(), "only read");
+    guest_does(&mut r, pid(2), does(Verb::Edit), 10);
+    assert!(said(&mut r, pid(1), pid(2), "src/b.rs", 10).is_empty(), "another path");
+    assert!(said(&mut r, pid(1), pid(1), "src/a.rs", 10).is_empty(), "with itself");
+    let fx = said(&mut r, pid(9), pid(2), "src/a.rs", 10);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Broadcast(HostMsg::Overlap { .. }))), "not a member: {fx:?}");
+    assert!(said(&mut r, pid(1), pid(9), "src/a.rs", 10).is_empty(), "with no member");
+    assert_eq!(said(&mut r, pid(1), pid(2), "src/a.rs", 10), is(pid(2), pid(1)));
+    assert!(said(&mut r, pid(1), pid(2), "src/a.rs", 9 + OVERLAP_QUIET_MS).is_empty(), "said already");
+    // The host's own is another pair; so is the other way round.
+    let own = |with| RoomInput::HostOverlap { with, path: "src/a.rs".into() };
+    assert_eq!(r.handle(own(pid(2)), 20), is(pid(2), HOST));
+    assert!(r.handle(own(pid(2)), 20).is_empty());
+    r.handle(RoomInput::HostSession(does(Verb::Write)), 20);
+    assert_eq!(said(&mut r, pid(2), HOST, "src/a.rs", 20), is(HOST, pid(2)));
+    assert_eq!(said(&mut r, pid(1), pid(2), "src/a.rs", 10 + OVERLAP_QUIET_MS), is(pid(2), pid(1)), "later");
+
+    let mut chat = room();
+    join(&mut chat, pid(1), "alice");
+    assert!(chat.handle(own(pid(1)), 10).is_empty());
+}
+
+#[test]
+fn an_overlap_found_a_little_late_is_still_said() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    guest_does(&mut r, pid(2), editing("src/a.rs"), 1_000);
+    // It was at it for long, then went on to another file, then stopped.
+    guest_does(&mut r, pid(2), editing("src/b.rs"), 100_000);
+    guest_does(&mut r, pid(2), BUSY, 101_000);
+    let own = |path: &str| RoomInput::HostOverlap { with: pid(2), path: path.into() };
+    let said = |path: &str| {
+        vec![Effect::Broadcast(HostMsg::Overlap { editor: pid(2), other: HOST, path: path.into() })]
+    };
+    assert!(r.handle(own("src/c.rs"), 110_000).is_empty(), "never edited");
+    assert_eq!(r.handle(own("src/a.rs"), 110_000), said("src/a.rs"));
+    assert!(r.handle(own("src/b.rs"), 101_000 + 30_000).is_empty(), "too late");
+    // Who left has edited nothing.
+    guest_does(&mut r, pid(2), editing("src/d.rs"), 140_000);
+    r.handle(RoomInput::Disconnected { peer: pid(2) }, 140_000);
+    join(&mut r, pid(2), "bob");
+    assert!(r.handle(own("src/d.rs"), 140_001).is_empty());
+}
+
+#[test]
+fn the_hosts_overlaps_are_limited_for_each_editor() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let mut ask = |p, i: u64, now| {
+        let path = format!("f{i}");
+        guest_does(&mut r, p, editing(&path), now);
+        r.handle(RoomInput::HostOverlap { with: p, path }, now).len()
+    };
+    // Slowly enough for the live line's own rate.
+    let told = (0..TELL_BURST + 4).map(|i| ask(pid(1), i, 1_000 + i * 500)).sum::<usize>() as u64;
+    assert_eq!(told, TELL_BURST);
+    assert_eq!(ask(pid(2), 0, 6_000), 1, "another's own");
+    assert_eq!(ask(pid(1), 50, 6_000 + TELL_REFILL_MS), 1);
+}
+
+#[test]
+fn watch_list_changes_are_limited_for_guests_only() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    for i in 0..WATCH_SET_BURST {
+        assert_eq!(guest_watches(&mut r, pid(1), topic(&format!("t{i}")), 10).len(), 1, "{i}");
+    }
+    assert!(guest_watches(&mut r, pid(1), topic("over"), 10).is_empty(), "the thirteenth");
+    assert_eq!(r.watches(), [(pid(1), topic("t11"))]);
+    assert_eq!(guest_watches(&mut r, pid(1), topic("later"), 10 + WATCH_SET_REFILL_MS).len(), 1);
+    for i in 0..WATCH_SET_BURST * 2 {
+        assert_eq!(r.handle(RoomInput::HostWatches(topic(&format!("t{i}"))), 10).len(), 1, "the host's: {i}");
+    }
+}
+
+#[test]
+fn a_note_is_addressed_to_another_member_only() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let note = |n: u32, to: EndpointId| {
+        let mut d = draft(n, RowKind::Note, "for you");
+        d.draft.to = Some(to);
+        d
+    };
+    let got = |fx: Vec<Effect>| rows_of(&fx)[0].to;
+    assert_eq!(got(guest_rows(&mut r, pid(1), vec![note(1, HOST)], 10)), Some(HOST));
+    assert_eq!(got(guest_rows(&mut r, pid(1), vec![note(2, pid(2))], 10)), Some(pid(2)));
+    assert_eq!(got(guest_rows(&mut r, pid(1), vec![note(3, pid(1))], 10)), None, "to oneself");
+    assert_eq!(got(guest_rows(&mut r, pid(1), vec![note(4, pid(9))], 10)), None, "to a stranger");
+    assert_eq!(got(push(&mut r, note(5, pid(1)))), Some(pid(1)));
+    assert_eq!(got(push(&mut r, note(6, HOST))), None, "the host to itself");
+    r.handle(RoomInput::Disconnected { peer: pid(2) }, 11);
+    assert_eq!(got(push(&mut r, note(7, pid(2)))), None, "someone who left");
+    // On any other kind the row is refused, and a guest's frame with it.
+    let mut end = draft(8, RowKind::End, "x");
+    end.draft.to = Some(pid(1));
+    assert_eq!(batch(&mut r, vec![end.clone()]).0.refused, [(0, coroh_proto::RowError::BadTo)]);
+    end.draft.to = Some(HOST);
+    assert_eq!(guest_rows(&mut r, pid(1), vec![end], 12), none_taken(pid(1)));
+}
+
 #[test]
 fn a_waiting_guests_rows_and_activity_are_ignored() {
     let mut c = cfg();
@@ -1795,7 +2076,7 @@ fn host_rows_carry_their_author() {
 #[test]
 fn each_author_has_their_own_keys_and_last_row() {
     let mut r = coclaude();
-    let add = |r: &mut Room, n: u8, d: NewRow| r.add_row(&(id(pid(n)), pid(n), format!("p{n}")), d, 10);
+    let add = |r: &mut Room, n: u8, d: NewRow| r.add_row(&(id(pid(n)), pid(n), format!("p{n}")), d, true, 10);
     assert_eq!(add(&mut r, 1, reply(1, "one")).unwrap().unwrap().seq, 1);
     let two = add(&mut r, 2, reply(1, "two")).unwrap().unwrap();
     assert_eq!((two.seq, two.from, two.from_name.as_str()), (2, pid(2), "p2"), "the same id from another author");

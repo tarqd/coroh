@@ -16,12 +16,11 @@
 //! - A received pack ([`Repo::ingest`]) is held in a quarantine folder,
 //!   walked in full and checked against [`IngestLimits`]; a refused pack
 //!   leaves no object, no ref and no file behind.
-//! - A guest's copy of the host's code ([`clone`]) goes only to a path
-//!   derived from the data folder and the room, outside every repository,
-//!   is made in a staging folder and renamed into place without replacing
-//!   anything, is created and checked out with the copy's own fixed
-//!   configuration only, and leaves the files Claude Code loads by itself
-//!   ([`is_engine_setting`]) in git, not on disk.
+//! - A guest's copy of the host's code ([`clone`]) goes only to a new or
+//!   empty folder outside every repository, is made in a staging folder and
+//!   renamed into place without replacing anything but that empty folder,
+//!   is created and checked out with the copy's own fixed configuration
+//!   only, and holds every file the host's commit tracks.
 //! - Offering work back (protocol v11): on the guest, [`Repo::offer_plan`]
 //!   only reads (what an offer would send, counted and refused past its
 //!   bounds); on the host, a taken offer's pack goes through the same
@@ -35,6 +34,7 @@
 
 pub mod clone;
 mod diff;
+mod dirs;
 mod info;
 mod ingest;
 mod ledger;
@@ -48,7 +48,6 @@ mod summary;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod walk;
-pub mod workspace;
 
 #[cfg(test)]
 mod clone_tests;
@@ -60,8 +59,6 @@ mod offer_tests;
 mod pack_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod workspace_tests;
 
 pub use diff::Diff;
 pub use gix::ObjectId;
@@ -74,7 +71,7 @@ pub use pack::PackBuild;
 pub use refs::{PeerId, RoomId};
 pub use snapshot::{LeftOut, LeftOutReason, Snapshot};
 pub use status::{Entry, State, Status};
-pub use summary::{FetchSummary, OfferPlan, OfferRefusal, is_engine_setting, is_project_setting};
+pub use summary::{FetchSummary, OfferPlan, OfferRefusal, OwnWork, is_project_setting};
 
 /// Bounds this crate applies on its own. Those the protocol also has (in
 /// `coroh_proto::sync`) must equal it; coroh-cli's `tests/bounds.rs` pins
@@ -161,7 +158,7 @@ pub mod limits {
     // the wire.
     /// Most bytes (summed object sizes) a copy writes out.
     pub const CLONE_TREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-    /// Most files a copy writes out, and most it withholds.
+    /// Most files a copy writes out.
     pub const CLONE_TREE_FILES: usize = 200_000;
     /// Most folders a copy's checkout makes.
     pub const CLONE_TREE_FOLDERS: usize = 200_000;

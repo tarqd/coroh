@@ -18,11 +18,12 @@ never run). What only a person at the desktop app can check is listed in
 and Linux only.
 
 Phase 3 (code sync) is built, in the same terminal-and-mock-API way: code
-shared by default with guests in the same repository, the guest's fetch and read tools, and the
-guest's worktree with leave and discard, over protocol v9 and the new crate
-`coroh-git`. The guest with no folder was built after Phase 4: `/coroh clone`
-makes a copy of the host's committed code in a folder of coroh's own, with no
-protocol change (§3, §10). Offering work back (a guest's commits to the
+shared by default with guests in the same repository, and the guest's fetch and read tools, over
+protocol v9 and the new crate `coroh-git`. (It also moved a guest's session
+into a worktree coroh made; that is gone: an agent makes its own worktrees,
+with git.) The guest with no folder was built after Phase 4, and rebuilt around the
+guest's own Claude: `code_clone` copies the host's repository into a folder
+it chooses, with no protocol change (§3, §10). Offering work back (a guest's commits to the
 host as a ref) was built last, over protocol v11 (below). Nothing was run
 on the desktop app, on Linux or over a relay; the hand-run steps are in
 [docs/phase3-desktop-checklist.md](docs/phase3-desktop-checklist.md) and
@@ -36,9 +37,9 @@ musl, a relayed link, real browsers and dev servers; the hand-run steps are
 in [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
 
 Offering work back is built the same way, over protocol v11, with nothing
-to turn on: while the host shares its code, a guest's Claude (or the
-guest) in the same repository offers a
-commit, and the host's Claude (or the host) takes it as one ref,
+to turn on: while the host shares its code, a guest's Claude in the same
+repository offers a commit, and the host's Claude (or the host, by a button)
+takes it as one ref,
 `refs/coroh/<room16>/from/<guest16>/<n>`, in the host's repository; coroh
 merges and checks out nothing. Tested on one Mac, on loopback, in a
 terminal against the mock Messages API (§9, §13). Not run: the desktop
@@ -51,7 +52,12 @@ row log says who wrote each row, a turn ends with a row
 that says how its reply opens, and what the host's Claude is doing travels
 as state instead of tool rows; a guest's session is shared the same way,
 from the moment they are let in; and each side's Claude posts notes and
-reads the others' rows with the same three tools (§7, §8, §10). The host and
+reads the others' rows with the same tools (§7, §8, §10). A Claude can also
+say what it wants to hear about (`watch`: edits and commits by path, ports,
+turn ends, a topic), and what matches, or a note addressed to it, goes in
+beside its person's next prompt. Two Claudes changing one file are both told
+that way with no watch set, and everyone's pane says so at once (§10
+"Updates" and "Overlaps and commits"). The host and
 every guest see it in one pane, the same for both: who is here, what each
 Claude is doing, prompts, notes and chat in one timeline (§12). Joining has
 the invite copied at the share, a `Join request` dialog and a row above the
@@ -84,8 +90,8 @@ Decisions that came later:
 
 - **Where a guest may join from (as built):** anywhere. A session in a
   different repository, or in none, joins and chats, and reads none of the
-  host's code; `/coroh worktree` needs a repository. Such a guest can ask
-  for a copy of the host's committed code with `/coroh clone` (next items).
+  host's code. Such a guest's Claude can clone the host's repository once the host allows full clones
+  (next items).
   "Same repo" is checked by shared history, never by remote URL, and is
   weak evidence (§10, "What the simplified model trusts").
 - **Code sharing needs no consent step in the same repository (as built,
@@ -94,21 +100,44 @@ Decisions that came later:
   admits every guest, sharing the session shares its repository, commits
   and uncommitted changes, with admitted guests who are in the same
   repository, from the start and with nothing to turn on. The host has two
-  switches that narrow it (`/coroh code off`, `/coroh code uncommitted
-  off`), each undone in one step. Guests' offers follow the same switch
-  (below). For code, one consent of the host's is left: a **full copy** for a
-  guest who is not in the repository, given to that guest alone, in two
-  person-only steps. Several repositories at once, each with a consent of
+  switches in the pane that narrow it (commits, and uncommitted changes
+  alone), each undone in one step. Guests' offers follow the same switch
+  (below). For code, one consent of the host's is left: the box
+  **allow full clones** in the pane, off at the start, one press, for
+  everyone in the room. It decides what a guest who is not in the repository
+  gets. Several repositories at once, each with a box of
   its own, is a later idea, not built.
-- **The guest with no folder (as built): `/coroh clone`.** Two person-only
-  runs, one second to five minutes apart, and the host's consent to a full
-  copy for that guest make a new repository at
-  `<plugin data>/clone/coroh-<room8>` holding the full history of the host's
-  HEAD, on branch `coroh/<room8>`, with the files Claude Code loads by itself
-  left out of the checkout. The session never moves, nothing runs from the
-  folder, and the daemon's clone job asks the same SYNC pack a fetch does. One history mode; no destination argument; never
-  uncommitted work; a guest whose folder already shares history is told to
-  fetch instead. Design and threats: §10, "The guest with no folder".
+- **Verbs are for people and rooms (as built, the owner's rule).** `/coroh`
+  opens, joins, moderates and ends a room, forwards a port and installs or
+  trusts the binary. Everything about code, clones, offers and worktrees is a
+  pane button or an agent's tool: people and paths do not mix. The earlier
+  code, clone, worktree, take and offer verbs are gone, answered with the
+  usage line like any unknown word, and with them the worktree coroh made and
+  moved a guest's session into. An agent makes worktrees itself, with git.
+- **The guest with no folder (as built): the agent clones, nothing is
+  withheld.** While the host allows full clones, `mcp__coroh__code_clone`
+  makes a new repository in the folder the guest's Claude names, holding the
+  full history of the host's HEAD on branch `coroh/<room8>`, with every file
+  the commit tracks on disk, `.claude/`, `CLAUDE.md` and `.env` files
+  included (the owner's rule: use `.gitignore`; ignored and untracked files
+  never travel). That clone is then the guest's code repository: fetches go
+  into it, offers come from it, and its worktrees are made with git. No
+  person types a command or handles a path; the guest's person approves the
+  tool call. The session never moves. One history mode, never uncommitted
+  work; a guest whose folder already shares history is told to fetch
+  instead. It replaced a two-step command that kept the files Claude
+  Code loads by itself off disk. Design and threats: §10, "The guest with no
+  folder".
+- **Claudes tell each other what matters, and nothing starts a turn (as
+  built).** A Claude says what it wants to hear about with `watch` (paths,
+  for edits, commits or both; ports; turn ends; a topic in a few words), and
+  everyone sees the list. Two Claudes changing one file are warned by
+  default. What comes of it waits for the person's own next prompt: an idle
+  session stays idle. Matching is by path patterns, never by a model call;
+  a topic is matched by the other Claudes, who address a note to who asked.
+  Each match happens on the machine that has the facts, so nobody's list of
+  changed files travels. Threats and limits: §10, "Updates" and "Overlaps
+  and commits".
 - **Not handled, and said so in the UI or the README:** submodules (their
   contents are not shared), LFS and line-ending filters (they refuse the
   uncommitted level), sparse indexes, shallow and partial clones.
@@ -155,13 +184,13 @@ host's Claude Code                         guest's Claude Code
   `N asking to join` and the sentences that name a side. Its regions, top to bottom:
   a header (the people, each with a dot in a colour picked from their peer
   id, and the buttons), a live line for each Claude that is not idle, an
-  attention block (only faults, a guest who asked for a full copy, and
+  attention block (only faults, and
   before a guest is let in the code to read out or the end sentence), the
   body, the last notice
   and the chat input. The body is the timeline (prompts, notes and chat,
   oldest first, the newest just above the chat input, as the engine's own)
-  or the `Room` view (people, Code, Offers or Offer, Ports, the worktree or
-  copy, the invite, and Details with the identity and what is shared). The
+  or the `Room` view (people, Repositories, Offers or Offer, Ports,
+  the invite, and Details with the identity and what is shared). The
   view is the person's own choice, changed only by their press on one
   button named after the other view (`tab`), which writes that choice
   alone, calls no daemon route and shares no prefix with a consent key.
@@ -206,9 +235,9 @@ host's Claude Code                         guest's Claude Code
 | Crate | What it is |
 | --- | --- |
 | [coroh-proto](crates/coroh-proto/src/lib.rs) | Wire types, codec, signatures, text cleaning. |
-| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, the guest's worktree, the guest's copy, an offer's plan and a taken offer's ref. |
+| [coroh-git](crates/coroh-git/src/lib.rs) | Every git operation, with `gix` and no git binary and no networking: opening exactly one folder, status, diff, snapshot, building and ingesting packs, the ref ledger and sweep, a guest's clone, an offer's plan and a taken offer's ref, branch tips and what a tip moved on by. |
 | [coroh-net](crates/coroh-net/src/lib.rs) | iroh transport: tickets, the host endpoint, dialing, framed streams. |
-| [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes, the authored row log and what each Claude is doing, shared ports, offers. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
+| [coroh-room](crates/coroh-room/src/lib.rs) | The room, sans-IO: admission, chat, presence, kick, lock, join codes, the authored row log, what each Claude is doing and watches, commits and overlaps passed on, shared ports, offers. Also the parked inbox-socket adapter ([delivery.rs](crates/coroh-room/src/delivery.rs), §11). |
 | [coroh-cli](crates/coroh-cli/src/main.rs) | The `coroh` binary: identities, saved rooms, known peers, `host`, `join`, the daemon and its feed client (`coroh bridge watch`). |
 | [coroh-testkit](crates/coroh-testkit/src/lib.rs) | Dev-only: a mock Messages API, a throwaway Claude Code home, a PTY driver, an HTTP client over a Unix socket. |
 | [plugin/coroh](plugin/coroh) | The Claude Code mod: hooks module `hooks/register.tsx` and its siblings (daemon client, feed, capture, pane, host actions, session tools, guest tools, install), its own tests, and a [README](plugin/coroh/README.md). |
@@ -219,16 +248,15 @@ is the head comment of each file in `plugin/coroh/hooks`.
 **Commands** (`coroh --help` is authoritative): `coroh id` (identities),
 `coroh room` (saved rooms, which keep their ticket), `coroh peer` (labels
 for other people's identities), `coroh host`, `coroh join <ticket> [code]`,
-`coroh daemon start|stop` (the per-session daemon, §8), the one-shot
-`coroh workspace add|status|release|hold|sweep` (the guest's worktree, run by the
-mod, JSON on stdout), and the hidden `coroh bridge watch`.
+`coroh daemon start|stop` (the per-session daemon, §8), and the hidden `coroh bridge watch`.
 
 **The mod's command** (`/coroh`, never registered `immediate`; every
 answer display-only, a fixed sentence plus host-owned values): `share`,
-`join <ticket>`, `lock`, `unlock`, `kick <name>`, `code [off]`,
-`forward [<port> | off [<port>]]`, `worktree`, `clone [cancel]`,
-`take [<n> | drop <n>|all]`, `offer [send [<commit>] | withdraw
-<n>|all]`, `stop`, `trust`, `install`; `say` refuses and points at the pane. Chat, pairing codes, the
+`join <ticket>`, `lock`, `unlock`, `kick <name>`,
+`forward [<port> | off [<port>]]`, `stop`, `trust`, `install`; `say` refuses
+and points at the pane, and any other word is answered with the usage line.
+The code switches, the clones box and the offers are buttons in the pane or
+tools of an agent's. Chat, pairing codes, the
 invite and moderation (Reject, Kick, Lock) live in the pane. The
 [README](plugin/coroh/README.md) is the person-facing summary.
 
@@ -347,8 +375,9 @@ bump. A proto unit test pins both.
   bounds are `coroh_proto::Row::check` (layout-keeping `text::clean_block`),
   and a guest hangs up on a frame that fails them. The room keeps a bounded
   row log, dedupes on the author, entry id and block index, takes notes at
-  a bounded rate (a burst of 5, one more per 20 s), takes a turn's end over
-  its own rate (10, one more per 10 s) without its text, and reports per batch
+  a bounded rate (a burst of 5, one more per 20 s), takes a guest's turn end
+  over its own rate (10, one more per 10 s; guests only, the host's own are
+  never limited) without its text, and reports per batch
   what it accepted, counted as a duplicate or refused (coroh-room
   `Room::host_rows`).
 - **Activity** (`CoClaude` only): what a member's Claude is doing, as state
@@ -364,6 +393,43 @@ bump. A proto unit test pins both.
   included. A frame with a draft that fails its check, or over the guest's
   rate (§10), is dropped whole, the second with a notice; an activity over
   its rate is dropped with no answer.
+- `HostMsg::RowsAck { taken, duplicates }` (20) answers each `Rows` frame, to
+  its author alone and after the `Rows` it caused: how many of its rows the
+  room took and how many it already held, `0, 0` for a frame dropped whole.
+  A guest's daemon waits at most 5 s for one and then counts the frame as not
+  taken. Protocol v13 means this whole set of frames: a build from before one
+  of them was added is not supported, though it says 13 too, and either side
+  drops the connection at the first frame it does not know.
+- **Watches** (`CoClaude` only): what each member's Claude asked to hear
+  about. `GuestMsg::Watch { watches }` (8) sets a guest's whole list and
+  `HostMsg::Watches { from, watches }` (21) tells everyone a member's; a
+  joiner gets one for each member who has any, and an empty list is none. A
+  watch is a path pattern with commits, edits or both, the host's ports, turn
+  ends, or a topic. At most `WATCH_MAX` (16) a member, a pattern of
+  `WATCH_GLOB_MAX` (120) characters, a topic of `WATCH_TOPIC_MAX` (160), each
+  one clean line ([watch.rs](crates/coroh-proto/src/watch.rs), which also
+  matches patterns: `*` within a folder, `**` any run, `**/` any number of
+  folders or none, a trailing `/` for all under it; a brace is refused, since
+  `{a,b}` is not supported and would silently match nothing). A list outside these is ignored by the room and ends the
+  connection at a guest. Changes are rate-limited (12, one more per 5 s) and
+  dropped over it with no answer.
+- **Commits and overlaps** (`CoClaude` only): the two facts only the member
+  that has them can say. `GuestMsg::Commits { to, count, paths, more }` (9)
+  is for one member and reaches it alone as `HostMsg::Commits { from, count,
+  paths, more }` (22): 1 to 1000 commits (`UPDATE_COMMITS_MAX`), 1 to 5 paths
+  (`UPDATE_PATHS_MAX`), and only if every path matches a `commits` pattern in
+  the list the room holds for `to`. `GuestMsg::Overlap { with, path }` (10)
+  says the sender has changes in the file `with` is editing, and goes to
+  everyone as `HostMsg::Overlap { editor, other, path }` (23), only while the
+  editor's `Activity` is an edit or a write of exactly that path or was within
+  the last 30 s (`EDITED_MS`), and not again for the same two and path within 10 minutes. Anything else is dropped
+  with no answer; a guest may send 6 of the two kinds at once, one more per
+  10 s (`TELL_BURST`, `TELL_REFILL_MS`), and the host's own overlaps have the
+  same allowance for each editor. A frame out of bounds ends the
+  connection at a guest. Pinned by `commits_and_overlap_frames_are_pinned`.
+- **An addressed note:** a `Row` and a draft have `to`, a member's endpoint.
+  The room keeps it only on a note, for another member who is in the room;
+  everyone still gets the row.
 - **Guest queues:** each guest's outbound queue on the host is bounded by
   frames (`GUEST_QUEUE`, 256) and by bytes of frame cost
   (`GUEST_QUEUE_BYTES`, 8 MiB: row text plus a per-row overhead). A guest
@@ -545,14 +611,13 @@ bump. A proto unit test pins both.
   commit ids (`INFO_IDS_MAX`: its HEAD, then roots and sparse ancestors);
   the host answers with its HEAD, roots and ancestors, and `same`, only when
   one of them is a commit with history in common with its HEAD, or when the
-  host allowed that guest a full copy (`same` says which). Anything else, and
-  every other op from a guest that is neither, is `Refused(not_same)`, or
-  `Refused(copy_denied)` for a `Fetch` within three minutes of a person's
-  no; `Status` or `Diff` while the host's index has
+  host allows full clones (`same` says which). Anything else, and
+  every other op from a guest that is neither, is `Refused(not_same)`
+  (`copy_denied` is still a reason on the wire; no host sends it); `Status` or `Diff` while the host's index has
   unmerged entries is `Refused(unmerged)` ("try again later"). A `Fetch` answer is `Pack { tip, wip, objects }`
   followed by the raw pack until the stream finishes; a `wip` (snapshot)
   is sent only while both levels are on, and narrowing either resets the
-  stream, as taking a guest's full copy back resets that guest's. A pack the host cannot finish after its header (byte cap, a
+  stream, as unticking the box resets the stream of every guest outside the repository. A pack the host cannot finish after its header (byte cap, a
   failed read) is reset with `SYNC_ABORTED`.
 - v7 dropped the recipient from chat lines and signatures, and everything
   that served the terminal mirror and `@claude` delivery (snapshots, output,
@@ -565,8 +630,11 @@ bump. A proto unit test pins both.
   drops the sharing of what tools answer (the row kind that carried it and
   the flag in `Session`), takes the HEAD out of `HostMsg::Code`, and gates
   every code answer on `Info { ids }` (`not_same`). v13 gives rows an
-  author, drops tool rows, adds notes and turn ends, and puts `Activity`
-  in the place of `Session`.
+  author, drops tool rows, adds notes and turn ends, puts `Activity`
+  in the place of `Session`, answers a guest's rows with `RowsAck`, and adds
+  `Watch`, `Commits` and `Overlap` (guest 8 to 10; host 21 to 23), and `to`
+  on a note. That is the whole of v13: guest frames 0 to 10, host frames 0
+  to 23.
 - Nothing on the wire changed after v8 in Phase 2: the mod, the guest tools
   and `framed` on `GET /v1/rows` are HTTP between a mod and its own daemon.
 
@@ -590,7 +658,7 @@ copy them):
   becomes for the host's Claude, and code sharing: the share names the
   session's repository (`repo_root`, `work_tree`) and turns on every level
   it can, `POST /v1/sync/grant` is the person's two switches, `POST
-  /v1/sync/copy` allows one guest a full copy or takes that back, and the
+  /v1/sync/clones` is the box `allow full clones`, and the
   daemon answers guests' SYNC streams (§10); and
   port sharing: `GET /v1/forward/preview` (does something listen on the
   port on loopback, and on which family), `POST /v1/forward` (share, needs
@@ -614,8 +682,11 @@ copy them):
   outside a `framed` block.
 - **Both roles** send their own session's rows (`POST /v1/rows`) and
   activity (`POST /v1/session`): the host once it shares, a guest while
-  joined (409 `wrong_state` before and after, and in a chat room). A
-  guest's activity is coalesced, one frame each 250 ms at most. Its
+  joined (409 `wrong_state` before and after, and in a chat room). Both get
+  true counts back: a guest's request waits for the room's `RowsAck` of each
+  frame (§7), so `accepted` is what the room took, `duplicates` what it held
+  already (both 0 for a frame dropped over the rate) and `seq` the newest row
+  held here after. A guest's activity is coalesced, one frame each 250 ms at most. Its
   `/v1/state` has `last_row`, its own newest prompt or reply as the room
   echoed it, which capture resumes after. Only a row this daemon sent on this
   connection counts, and only a newer one: a host can't name an older row of
@@ -631,6 +702,23 @@ copy them):
   same choice) and a `session` event with `from` for each activity;
   `/v1/state` has `sessions`, one per member, and `session`, the host's
   status.
+- **Both roles** keep this session's watches and what they bring:
+  `GET /v1/watches` (its own with ids, the others' by member; `framed=1` for
+  the list, `framed=topics` for the others' topics alone), `POST
+  /v1/watches` (add, remove or clear; `by: "person"` when the pane's `Remove`
+  did it), `GET /v1/updates` (what waits, `framed`; it removes nothing) and
+  `POST /v1/updates/ack` (takes off what was read). `/v1/state` has
+  `watches`, and a `watches` feed event tells the pane of a change; the feed
+  never says that an update waits. The matching is here, on the machine
+  whose Claude asked, over what every member gets anyway
+  ([watch.rs](crates/coroh-cli/src/daemon/watch.rs)); only commits are matched
+  by the daemon whose repository they are in, every 5 s while someone watches
+  for them, and overlaps found by the daemon that has the changes
+  ([changes.rs](crates/coroh-cli/src/daemon/changes.rs)). An `overlap` feed
+  event, `{editor, other, path}`, is the pane's line. A row takes and shows
+  `to`; `doing` takes `file`, a file's absolute path, which this daemon alone
+  sees: inside the room's code repository (a linked worktree's too) the live
+  line names the path there, else the mod's own `path`.
 - **Which identity.** A share and a join run as the identity `as` names
   (one of the person's own saved identities, by its exact name: another
   casing is unknown even where the file system ignores case), else the
@@ -655,7 +743,8 @@ copy them):
   `<coroh-session host="…">` block of every guest tool's answer, the
   `<coroh-code …>` blocks of the code tools, and the host's
   `<coroh-offer kind="list">` and `<coroh-offer kind="take" from="…">`
-  blocks of the offer tools. The mod passes them on untouched and has no
+  blocks of the offer tools, and `<coroh-updates>`, `<coroh-watches>` and
+  `<coroh-topics>` (§10). The mod passes them on untouched and has no
   escaping code of its own.
 - **Single-use.** One role and one room per daemon, never reused: after the
   room ends the daemon lingers 30 s (its `/v1/hello` still names the old
@@ -720,12 +809,11 @@ a `/probe` line sent from another session arrived as ordinary text.
   both opened and stopped. No prompt was sent while one ran.
 - **Probe 3:** the mod's EnterWorktree call went through with no dialog.
   Claude's tools, `cwd` and `root` moved to the copy. The engine repeats the
-  `branch` the mod's `vcs.isolate` answer gives without checking it, so the
-  mod must report the real one.
+  `branch` the mod's `vcs.isolate` answer gives without checking it, so a
+  mod must report the real one. (No longer used: §12.)
 - **Probe 4:** the app does not follow all the way. The person's own `!`
   shell stays in the original checkout until they `cd` themselves, and the
-  Changes panel still read "main → working tree". So the guest mod tells the
-  guest to `cd` into the worktree after the move. Whether the Changes panel
+  Changes panel still read "main → working tree". Whether the Changes panel
   follows a copy made on a real branch was not tested.
 - **Probe 5:** `$.process` works on desktop. On this Mac the app had the
   login shell's full PATH. A plugin's `bin/` is still not on it, and
@@ -738,7 +826,7 @@ into their own prompt box and sends it with Enter, kicks, unlocks and
 stops; `/clear` ends the room; a mod hot reload keeps the room and resumes
 capture with nothing sent twice; a prompt entered while a turn runs is
 captured once; a guest's own Claude reads the session only
-through the three tools, which exist only while it is in the room. No chat
+through the session tools, which exist only while it is in the room. No chat
 line or pairing code reached any model request except the one line the
 host forwarded. Not verified: anything on the desktop app
 ([docs/phase2-desktop-checklist.md](docs/phase2-desktop-checklist.md)), a
@@ -751,36 +839,31 @@ API; §13 lists the tests). Built:
 
 - **Host.** Two levels, `commits` and `uncommitted`, on from the share
   (at first the host turned each on in two steps; dropped by the owner's
-  simplification, §3), narrowed by `/coroh code` or the pane's two
-  switches; the daemons of admitted guests in the same repository are
+  simplification, §3), narrowed by the pane's two switches; the daemons of admitted guests in the same repository are
   served over SYNC streams (§7, §10). What a repository's state refuses
   (`filters`, `sparse`, `unmerged`) comes back by itself when it clears.
-  Turning a switch back on and allowing a full copy need the share's grant
+  Turning a switch back on and allowing full clones need the share's grant
   key, held in the mod's memory, which the plan did not have: a mod reload
   loses it, after which code can be turned off but not on in that room.
 - **Guest.** Three tools, `code_changes`, `code_diff` and `code_fetch`, and a
-  Code section in the pane; a fetch stores the host's commits under a
+  Repositories section in the pane; a fetch stores the host's commits under a
   private ref and merges nothing. The guest's daemon shows the host which
   commits it has at join, and the tools appear once the host has answered
   that it is the same repository.
-- **Guest worktree.** `/coroh worktree` moves the session into a coroh-made
-  worktree on branch `coroh/<room8>`; `leave` goes back; `discard` removes
-  it, two steps. Quitting inside it releases an untouched copy and keeps one
-  with work. This is stricter than the plan in one place: the quit dialog's
-  Remove does not discard work (§10). Ignored files do not count as work and
-  go with a released copy, as with `git worktree remove`.
+- **Guest worktree** (removed since). The mod moved the guest's session into
+  a worktree coroh made, with commands to leave and discard it and `vcs.*`
+  hooks to keep it at quit. An agent makes its own worktrees with git now; one
+  left from then is an ordinary worktree, removed with `git worktree remove`.
 - **Where the code departs from the plan:** the grant key; three more bounds
   (tree entry names at most 1024 bytes at ingest, the fetch summary's 32 MiB
   of name and path bytes, and 1 GiB of kept packs per room join on the guest);
   a fetch summary that counts from an earlier unread fetch's base; the
-  `same_repo` feed event; the quit dialog's Remove; the
-  engine's refusal to remove a mod's copy after a resume. A guest in a
+  `same_repo` feed event. A guest in a
   different repository joins instead of being refused.
 - **Deferred** at first and built later (results after Phase 4): offering
   work back to the host (protocol v11) and the guest with no folder.
 
-Not verified: the desktop app (the Code section, the switches, the move, the
-cd notice, the Changes panel, quit dialogs), Linux, a relayed or slow link,
+Not verified: the desktop app (the Repositories section, the switches), Linux, a relayed or slow link,
 the 512 MiB and 1 GiB limits at real size (tests lower them), and the engine's
 `$.session.repo()` for a session in a subfolder of a repository or in a plain
 folder inside an outer one. The checklist for the manual part is
@@ -928,40 +1011,33 @@ no relay; §13 lists the tests). Built:
   [docs/phase4-desktop-checklist.md](docs/phase4-desktop-checklist.md).
 
 **The guest with no folder, results** (macOS, terminal, mock Messages API,
-loopback iroh with no relay; §13 lists the tests). Built after Phase 4; the
-host's consent came with protocol v12:
+loopback iroh with no relay; §13 lists the tests). Built after Phase 4 and
+rebuilt, still over protocol v13, around the guest's own Claude:
 
-- **coroh-git** (`src/clone.rs`): where the copy goes and the checks on that
-  place, the staging folder, the per-room lock, a `.git` written by coroh,
-  the withheld set, the sparse checkout and the atomic rename (§10).
+- **coroh-git** (`src/clone.rs`): the checks on the folder it is given, the
+  staging folder, the per-room lock, a `.git` written by coroh, a checkout of
+  every tracked file and the atomic rename (§10); `open_copy` opens a finished
+  clone again by the marker in its `.git`.
 - **Daemon** (`daemon/clone_guest.rs`, `daemon/http/sync.rs`): `POST
-  /v1/sync/clone` (a dry run, then the real one), `GET /v1/sync/clone?wait=`,
-  `POST /v1/sync/clone/cancel`, a `clone` feed event and `code.clone` in the
+  /v1/sync/clone { folder, data_dir, join_key }`, `GET
+  /v1/sync/clone?wait=`, `POST /v1/sync/clone/cancel`, a `clone` feed event,
+  and `code.clone` (the job) and `code.copy` (the clone this join has) in the
   state. A clone is a job of its own in its own slot; a fetch during one
-  answers `clone_running`. When the host answers `not_same` the job waits in
-  phase `asking_host` for up to two minutes (`COROH_COPY_ASK_MS`), asking
-  again every 2 s, and then fails `not_same`; a person's Refuse ends it at the
-  next ask as `copy_denied`, and so does a retry within three minutes. Stop on
-  an allowed copy ends one being made as `revoked`; cancelling works throughout, and no pack byte moves before
-  the host allows it.
-- **Mod** (`hooks/clone.ts`): `/coroh clone` (two person-only runs, one
-  second to five minutes apart, waiting at most 15 s for the job) and
-  `/coroh clone cancel` (any origin); the host gets a toast of fixed words and
-  its pane opened again without the focus, and who asked in
-  a box in the pane, with `Allow a full copy` and `Refuse`; the guest's pane draws the copy's line,
-  its `cd` command and a "Copy cd command" button.
-- **Where the code departs from the plan:** a daemon path is accepted when it
-  names the same folder as the one the mod derived (the daemon canonicalises
-  the data folder's parent, which on macOS adds `/private`), not only when
-  the strings are equal; one withheld file is told in the singular; the
-  pane's clone lines are drawn while joined whatever the grant, so a revoke
-  does not hide a finished copy; a finished job whose object count is
-  missing (the copy was already there) is answered as already made; a wait
-  that gets no answer is answered as still running.
-- **Not verified.** Everything in a real engine session opened in the copy
-  (no engine was started there), the desktop app, Linux and case-sensitive
-  file systems, real git versions other than the local one, the caps at real
-  size, a slow or relayed link. The hand steps are in
+  answers `clone_running`. A host that does not allow clones refuses at once
+  (`not_allowed`) and its person is told who asked; unticking the box ends
+  one being made as `revoked`.
+- **Mod** (`hooks/clone.ts`, `hooks/guestcode.ts`): `code_clone`, there while
+  the host shares commits and this session's own folder is not a repository
+  they can be fetched into; `code_fetch` and `code_offer` once a clone is
+  made. The host gets a toast of fixed words, its pane opened again without
+  the focus, `! see Room` in the header, and who asked under the box.
+- **Not verified.** A Claude Code session opened in a clone (none was
+  started there: the clone's hooks and MCP servers then load), the desktop
+  app, Linux and case-sensitive file systems, real git versions other than
+  the local one, the caps at real size, a slow or relayed link, a folder on a
+  really different disk (tests stand in for the device), and a folder that is
+  some session's own current directory (the rename replaces it). The hand
+  steps are in
   [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md).
 
 **Offering work back, results** (macOS, terminal, mock Messages API,
@@ -994,14 +1070,14 @@ removed with protocol v12:
   only; the offer waits at most 4 minutes for it, and the fetch may go on
   after that); the push on `Take`.
 - **Mod** (`hooks/offers.ts` on the host, `hooks/guestoffer.ts` on the
-  guest): `/coroh take` and `/coroh offer` (bare, they list) with their
-  one-shot forms, the tools, registered only while they can work: the
+  guest): the tools, registered only while they can work: the
   host's (`offers_list`, `offer_take`, `offer_drop`) while it hosts and
   offers are open, so from the share on; the guest's (`code_offer`,
   `code_offer_status`) while it is joined, the host takes offers and there
   is something to offer from (the same repository, or a finished copy of
   this room). One appended row per room on each side, and the pane's Offers
-  and Offer sections (lists with keyed Buttons, no switch). The host's
+  and Offer sections (lists with keyed Buttons, no switch; `Withdraw all`
+  with two or more open offers). The host's
   standing `shared` line says guests may offer commits.
 - **Where the code departs from the plan:** the host counts a take's
   commits again in quarantine, the way the guest counted them (the commits
@@ -1030,7 +1106,7 @@ removed with protocol v12:
   again (its frame read once more). An offer the guest could not build
   and one the host never answers (60 s) are `withdrawn` with a code,
   not left open. Offer lists run oldest first everywhere (the pane, the
-  list frame, `/coroh take`, `code_offer_status`), as the transcript does.
+  list frame, `code_offer_status`), as the transcript does.
   The guest's tools stay at least 5 s once registered when only the host
   closes offers, so a host flipping code sharing cannot churn the guest's
   tool list.
@@ -1052,14 +1128,14 @@ removed with protocol v12:
   1. **Admit** (host): each guest, by their pairing code. It gives the
      conversation since the share and, in the same repository, the code
      shared, and lets the guest offer commits.
-  2. **A full copy** (host): for one guest who is not in this repository
-     (`/coroh code allow <name>` twice, or two presses).
-  3. **Receiving a copy** (guest): `/coroh clone`, twice, since it writes a
-     new folder on the guest's machine.
+  2. **Full clones** (host): the box `allow full clones` in the pane, one
+     press, for everyone in the room who is not in this repository.
+  3. **Receiving a clone** (guest): the engine's own permission prompt for
+     the `code_clone` call, which names the folder. coroh asks nothing more.
   4. **Ports** (both ends): the host shares each port in two steps, the
      guest opens each one with a press.
-  (`/coroh install`, `/coroh trust` and `/coroh worktree discard` ask about
-  this machine's own binary and files, not about another person.)
+  (`/coroh install` and `/coroh trust` ask about this machine's own binary,
+  not about another person.)
 - **Admission is the boundary.** Being admitted means being trusted to read
   (plan decision "Trust"). Approval, signed identities, kick and lock are
   the controls (§6). Rooms the mod opens are approval rooms only.
@@ -1081,18 +1157,15 @@ removed with protocol v12:
   sentences plus host-owned values (counts, the local daemon's
   own error text, the binary's path), never peer text.
 - **Person-only verbs.** `share`, `join`, `trust`, `install`, `unlock`
-  and `code` run only from the person's own Enter or their Remote Control
+  and `forward <port>` run only from the person's own Enter or their Remote Control
   (origin `composer` or `bridge`); from a channel, a peer session, a
   schedule, the SDK or another plugin they answer a fixed refusal and
-  change nothing. `lock`, `stop`, `kick`, `code off`, `code uncommitted
-  off` and `code deny <name>` only narrow or end a room and run from any
-  origin. `/coroh code on`, `code uncommitted on` and the pane's two
-  switches are one step each: they undo what the person turned off. A full
-  copy takes two: `/coroh code allow <name>` twice, or two presses of that
-  guest's Button. The first only says what it gives; the second counts from
-  one second to five minutes after it, for the same guest in the same room
-  (sooner, it was not read and starts over), and any other `/coroh` verb
-  and every room boundary drops it. No answer repeats the guest's name.
+  change nothing. `lock`, `stop`, `kick` and `forward off` only narrow or end
+  a room and run from any origin. No verb touches code, clones, offers or
+  worktrees. The pane's two code switches are one step each: turning one on
+  undoes what the person turned off. The box
+  `allow full clones` is a press in the host's pane and nothing else: no
+  command and no tool ticks it, and the daemon wants the share's key.
 - **What a join request shows, and where.** The name of whoever asks is
   drawn in the dialog, the band and the pane, by Text alone; no control's
   key, label or property holds it. The toast, the notification (at most one
@@ -1144,8 +1217,8 @@ removed with protocol v12:
   was let in: they can read this conversation since you started sharing",
   until the room ends; "..., and the code you share" when code was shared
   at the admit), `unlocked` (until the room is locked again) and `copy`
-  ("a guest outside this repository may take a full copy of it", while any
-  guest is allowed one). The `shared` line says "anyone you admit" for code
+  ("anyone in this session can take a full clone of this repository, with
+  its history", while the box is ticked). The `shared` line says "anyone you admit" for code
   too: it claims more than a guest outside the repository gets, never less.
   Reads of uncommitted work also put up a plain activity notice, at most
   once a minute per guest. A guest admitted later reads the backlog since the share
@@ -1190,7 +1263,9 @@ removed with protocol v12:
   row.** What leaves of a call is state, replaced by the next response's
   (`doingOf`): a verb of a closed list and, for the tools that read or
   change one file, its path, relative to the project root or the name alone
-  outside it, passed through redaction (left out when that fails). Never a
+  outside it, passed through redaction (left out when that fails). The mod
+  gives its own daemon the file's whole path as well, unless redaction changed
+  any of it, and the daemon sends only the path in the repository (§8). Never a
   command, a pattern, an address or a tool's name. There
   is no switch for it. Capture reads no answer from the transcript and
   never hooks the door `tool-result`: a hook that may run there marks every
@@ -1230,7 +1305,7 @@ removed with protocol v12:
   (`SYNC_REVOKED`) and interrupts the read in progress. For each op it then
   checks what that guest is: `same` (its `Info` named a commit with history
   in common with HEAD; one that is only in the object store, as after
-  fetching another project's remote, does not count), `copy` (the host allowed it a full copy) or neither,
+  fetching another project's remote, does not count), `copy` (the host allows full clones) or neither,
   which is `not_same` and gets no id, path or byte. The answer is kept per
   identity for the room. Ops the grant does
   not cover never reach the repository. No path a guest sends is joined to
@@ -1260,27 +1335,32 @@ removed with protocol v12:
   taking the pack slower than 16 KiB a second (after 30 s of waiting on
   it) each stop it at once. Diffs are not redacted and nothing is checked for
   secrets; the standing `shared` line says so.
-- **The full copy.** `POST /v1/sync/copy { identity, allow }` allows one
-  guest, by identity, what a guest in the repository gets, whose `Info`
-  named nothing related to the host's HEAD or who has no repository. Taking
-  it back resets what is being answered to that guest then, a running copy
-  included (`SYNC_REVOKED`; an unmodified guest keeps nothing of it; a modified client keeps
-  the bytes already sent), and makes it
-  `not_same` again; kicking the guest closes its connection. After that it stays refused for the room even if it names a commit, until
-  the host allows it. A guest who leaves politely and comes back keeps an
-  allowance; the Code section lists it, with its Stop, whether or not the
-  guest is there. Each `/coroh clone` from a guest that is not allowed asks
-  the host in the pane; after a `Refuse`, further asks from that guest do
-  not reach the pane for three minutes, and are answered `copy_denied`.
-- **The grant key.** Turning a switch back on and allowing a full copy need,
+- **Full clones: one box for the room.** `POST /v1/sync/clones { allow }`
+  lets every guest outside the repository, whose `Info` named nothing related
+  to the host's HEAD or who has no repository, get what a guest in it gets:
+  the commits with their history, and the uncommitted changes while those are
+  shared. It is off at the start, needs commits shared (`commits_off`), and
+  goes off with them: turning commits on again does not tick it. It is one
+  press and room-wide: anyone the host admits, now or later, can clone while
+  it is ticked, and the standing `copy` line says so. Unticking resets what is
+  being answered to those guests then, a running clone included
+  (`SYNC_REVOKED`; an unmodified guest keeps nothing of it; a modified client
+  keeps the bytes already sent), and makes them `not_same` again. The ids the
+  host itself told a guest while the box was ticked, or sent it in a clone, do
+  not count afterwards as proof that the guest is in the repository, so a
+  fetch into a finished clone is refused once the box is off; a guest whose
+  own folder is the repository is not affected. A guest refused a clone is
+  shown under the box (`asked`), and one that was sent a whole one while it
+  is ticked (`cloned`), also after they left.
+- **The grant key.** Turning a switch back on and allowing full clones need,
   besides the token, the share's grant key: 32
   random bytes the mod makes at `/coroh share`, sends in `POST /v1/share`
   and holds in memory only (never `$.state`, the info file, an answer or a
   log). So a same-uid process that reads the info file (the host's own
   Claude, through Bash, included) can turn levels off, and admit guests
-  (the socket trust above), but not undo a narrowing or allow a copy; it cannot point
+  (the socket trust above), but not undo a narrowing or allow clones; it cannot point
   the grant at another folder either. A mod reload loses the key: in that
-  room code sharing can be turned off but not back on, and no copy allowed
+  room code sharing can be turned off but not back on, and clones not allowed
   (the mod says so; a new share makes a new key). A same-uid process that can read the mod's or
   the daemon's memory, or type into the person's terminal, is beyond
   this.
@@ -1300,12 +1380,12 @@ removed with protocol v12:
     no consent asked. Forks, and anything else that shares a root commit,
     count as the same repository too. A checkout on a branch with a history
     of its own (an orphan branch, `gh-pages` say) counts as another
-    repository, on either side: that guest needs a full copy allowed.
+    repository, on either side: that guest needs full clones allowed.
   - **A shallow or partial clone of the host's repository is `same` too.**
     It names the commits it has and may read the uncommitted changes; it
-    cannot fetch or offer (`shallow`, `partial`), but may make a copy with
-    `/coroh clone` and offer from that.
-  - **So the full-copy consent is not a defence against an admitted
+    cannot fetch or offer (`shallow`, `partial`), but its Claude may clone
+    into another folder, while the box is ticked, and offer from that.
+  - **So the box is not a defence against an admitted
     adversary.** It guards against honest mistakes (the wrong folder, no
     folder) and against a guest who has never seen an id of that
     repository. Do not admit someone you would not hand the repository.
@@ -1323,7 +1403,7 @@ removed with protocol v12:
     modified host can echo one back and pass it. What such a host gains is
     one quarantined, capped pack under `refs/coroh/<room>/host`, nothing
     else. Not tested against a hostile host. Every
-    byte cap, the quarantine, the withheld files and the rule that coroh
+    byte cap, the quarantine and the rule that coroh
     writes only refs it names and their packs hold for `same` and `copy`
     alike.
 - **Code sharing, guest side: the fetch**
@@ -1353,8 +1433,7 @@ removed with protocol v12:
   daemon-built block: ref names, ids, a count, cleaned subjects and paths,
   and a warning naming changed project settings (`.claude/`, `.mcp.json`,
   `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.gitmodules`, `.gitattributes`,
-  `.env…` at any depth; one table, `summary::is_project_setting`, shared with
-  the clone's withheld set), since
+  `.env…` at any depth; one table, `summary::is_project_setting`), since
   those act on the session only once merged or checked out. The summary
   behind it is bounded in commits, tree entries and bytes of names and
   paths (32 MiB; no path past 4096 bytes is built), since a small pack can
@@ -1364,172 +1443,95 @@ removed with protocol v12:
   on: the next fetch counts and warns from there, and says so. Two guest
   sessions of one room in one repository share `host-wip` and its ledger
   entry; one leaving removes the other's ref (accepted; the next fetch
-  sets it again). On the guest's worktree: a release also counts commits
-  kept beyond HEAD (the recorded branch, the copy's private refs); a copy
-  is held by the Claude Code process working in it (`--pid`, `coroh
-  workspace hold`), and one held by another live process is not entered
-  and not released, discard included; `add` writes its record first and
-  an unfinished one is cleared later; mutating one-shots take a per-copy
-  lock. While a clone runs a fetch answers `clone_running`, and while a
-  fetch runs a clone answers `fetch_running`; the two never share the slot.
-- **The guest's worktree** (`plugin/coroh/hooks/workspace.ts`, the
-  one-shot `coroh workspace add`). `/coroh worktree` is person-only and
-  needs a joined room and a repository; no grant. It arms the mod's
-  `vcs.isolate` hook for one `EnterWorktree` call of its own (cleared in a
-  `finally`). The hook, registered in `register()`, passes every other ask
-  on with `next(e)` before reading anything (not armed, a subagent's ask,
-  another name), so a session that is not moving cannot tell it exists.
-  An armed ask from a folder outside the repository the join named (kept
-  in `$.state`, so a reload between join and move keeps the guard), or
-  outside the linked worktree of it the session runs in, is refused rather
-  than passed on, since `next` would make the engine's own worktree under
-  coroh's name wherever a shell `cd` had gone. The one-shot makes branch
-  `coroh/<room8>` at the HEAD of the asking folder (a linked worktree's
-  own HEAD for a session in one) and a linked worktree under the plugin's
-  data folder; nothing of the host's is checked out. The engine keeps the
-  session id, raises no `session.end` and keeps the mod loaded, so the room
-  and its tools carry on (`e2e_code.rs`). In a session that runs in a
-  linked worktree, `$.session.repo().root` is the main checkout, which is
-  what the join names and the daemon opens. The one-shot refuses a base
-  repository that is a coroh clone (`clone_base`, answered as
-  `WT_CLONE_BASE`): its worktree would be a full checkout, the withheld
-  files included, with the session moved into it.
-- **Leaving, quitting and discarding the guest's worktree** (C9b, the
-  same file; the one-shots `coroh workspace status`, `release`, `add
-  --existing`, `sweep`). `vcs.status` and `vcs.release` are registered with
-  `{ vcs: 'coroh' }`, so they hear only copies the mod answered; each
-  passes on for a name that is not `coroh-<8 hex>`, an agent's ask, no data
-  folder or no trusted binary (the engine then keeps a mod's copy), and
-  calls the one-shot with arguments derived from the data folder and the
-  name only, run from the data folder, within the exit budget (an installed
-  binary verified once per load is reused at exit; the large-copy test in
-  `tests/workspace.rs` measures status plus release well under 1.5 s).
-  Release decides clean from the copy's actual HEAD and status, and from the
-  commits the copy keeps beyond HEAD (on the recorded branch once HEAD has
-  left it, and on its private `refs/worktree/`, `refs/bisect/` and
-  `refs/rewritten/`, which go with its registration); `status` counts all
-  of them in `unpublished`, so the discard question and the quit dialog
-  name them. A clean copy goes with its record and branch (to `trash/`,
-  swept later), a copy with work is kept with a fixed reason. Ignored files
-  are not work: a copy whose only new files are ignored is clean, and they
-  are deleted with it, as `git worktree remove` does. One session works in
-  a copy at a time: each one-shot gets `--pid` (the engine's `CLAUDE_PID`),
-  the session that enters a copy holds it (`wt/<name>.hold`) until it
-  leaves (`coroh workspace hold --drop`) or its process ends, and while
-  another live process holds it the move and a reopen are refused
-  (`in_use`), the start names it as in use, and release keeps it with or
-  without `--discard` (the engine leaves this to the mod for a mod's
-  copies). `add` writes its record first, marked as being made, and
-  `add`, `release` and `hold` run one at a time per copy (a `flock`, `busy`
-  otherwise); an `add` stopped part way is finished if its marker was
-  written, else cleared by the next `add` or `release` (the start runs
-  one and says so): the folder, the registration for the derived path, and
-  the branch only while it is still at the base with `add`'s one reflog
-  line. `--discard` is passed only while
-  the person's second `/coroh worktree discard` runs for that copy, so an
-  `isDiscard` from anywhere else (the model's ExitWorktree `remove` with
-  `discard_changes`, the quit dialog's Remove) keeps a copy with work and
-  says how to discard it. This is stricter than the plan, which let the
-  dialog's Remove discard: the dialog is the person's, but the same event
-  also comes from the model's tool call, and the hook cannot tell them
-  apart. Discard is person-only and two-step like `/coroh code` (1 s to
-  5 min apart, what the copy holds unchanged, any other `/coroh` run in
-  between drops the first step). `leave` (any origin) is ExitWorktree
-  `keep`. Both find the copy from `$.session.cwd()` under `<data>/wt/`, not
-  from mod state, so they work after a reload or a resume. The room's end
-  moves nothing. An ask under a `coroh-<8 hex>` name that `/coroh worktree`
-  did not arm (a launch's or resume's `--worktree`) is answered only with
-  the copy the record names, through `add --existing`, which makes nothing
-  and refuses a folder of another repository; else it passes on. After a
-  hard kill, `--resume ID` alone is back in the copy and the engine will
-  not remove it (it can't check a mod's copy it did not see made): discard
-  says to restart with `--worktree NAME`, and quitting keeps it. At each
-  start the mod names every copy it kept (a transcript line, never sent to
-  a model), and runs the sweep when only trash is left or when
-  `<data>/clone` holds a staging folder a stopped clone left. The
-  real-engine runs are in `e2e_code.rs`.
+  sets it again). While a clone runs a fetch answers `clone_running`, and
+  while a fetch runs a clone answers `fetch_running`; the two never share
+  the slot.
+- **Worktrees are the agent's own.** coroh makes, enters, keeps and removes
+  none, and hooks none of the engine's `vcs.*` events: an agent that wants
+  one makes it with git, under its person's own permission rules. A session
+  that runs in a linked worktree joins with the main checkout as the
+  repository (`$.session.repo().root`) and its own folder as the work tree.
 - **The guest with no folder** (`crates/coroh-git/src/clone.rs`,
-  `daemon/clone_guest.rs`, `plugin/coroh/hooks/clone.ts`). `/coroh clone`
-  copies the host's committed code into a new repository of coroh's making;
-  the session never moves and coroh never runs anything from the folder.
-  - **Where.** `<data>/clone/coroh-<room8>`, derived only from the plugin's
-    data folder and the checked room id; no argument and no peer text names
-    a path. Every folder from the data folder down must be a real folder at
-    its canonical path, and none from `<data>/clone` up to the root may hold
-    a `.git` entry, else `clone_place`. Something already there that is not
-    a copy coroh made for this room is never touched (`exists`). The copy is
-    made in `<data>/clone/.making-coroh-<room8>-<16 hex>` under a per-room
-    `flock` (`clone_busy` for a second maker) and renamed into place with
-    `RENAME_NOREPLACE` only once whole, so a folder made meanwhile is not
-    replaced. A staging folder left by a killed daemon is deleted, under its
-    room's lock, by the next clone or `coroh workspace sweep`. coroh never
-    changes, updates, lists or deletes a finished copy; a further `/coroh
-    clone` reports it.
+  `daemon/clone_guest.rs`, `plugin/coroh/hooks/clone.ts`). The guest's own
+  Claude calls `mcp__coroh__code_clone { folder }`, and coroh copies the
+  host's repository into that folder; the session never moves and coroh never
+  runs anything from the folder.
+  - **Where.** An absolute path with no `.` or `..` part (`bad_folder`) that
+    does not exist or is an empty folder (`not_empty`), whose parent is a real
+    folder (`no_parent`), with no `.git` entry in any folder above it and none
+    of them a bare repository (`in_repo`), not itself named `.git`
+    (`bad_folder`), on the same disk as the plugin's data folder (`other_disk`).
+    A folder that holds this room's own clone already is reported, not made
+    again. The clone is made in `<data>/clone/.making-coroh-<room8>-<16 hex>`
+    under a per-room `flock` (`clone_busy` for a second maker; the data
+    folder's own place is checked too, `clone_place`) and renamed into place
+    with `RENAME_NOREPLACE`, or over the empty folder that was there, only
+    once whole, so nothing else is ever replaced. A staging folder left by a
+    killed daemon is deleted, under its room's lock, by the next clone of any
+    room; until then it stays on the disk. No byte of the host's names a path: the folder is
+    the guest's Claude's choice.
   - **What is in it.** The full history of the host's HEAD through the same
     SYNC pack and ingest walk as a fetch (512 MiB, the 1 GiB room budget it
     shares with fetches), never uncommitted work, on branch `coroh/<room8>`.
     `.git` is coroh's: its `config` is fixed text (no remote, include,
-    filter, hooks path or fsmonitor; `symlinks=false`, sparse checkout on),
+    filter, hooks path or fsmonitor; `symlinks=false`),
     there is no `hooks/` folder, and the repository is opened with its own
     configuration only, so no filter driver of the guest's or the host's
     runs and LFS stays as pointer files. A marker,
-    `.git/coroh-clone`, records the room, tip and withheld count.
-  - **What is left out.** The files Claude Code loads by itself, at any
-    depth and by the folded name: a `.claude` path part, `.mcp.json`,
-    `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (loaded when there is no
-    `CLAUDE.md`) and `.env*`. They are in the index with skip-worktree and
-    kept out by fixed sparse patterns (no host byte), so `git status` is
-    clean and a Claude Code opened there finds none of them. Names that only
-    imitate them (other than an ASCII case variant) fail the clone
-    (`odd_names`), names the file system cannot tell apart fail it
-    (`collision`), symbolic links are written as plain files, submodules are
-    empty folders, and the files, folders and bytes are counted from the
-    trees (each read once, however often it is named) before the index is
-    built or any file is written (200,000 files, 200,000 folders, 2 GiB;
-    `tree_too_big`). Each file holds exactly its committed bytes: the
-    host's `.gitattributes` converts nothing (no `ident`, line-ending or
-    `working-tree-encoding` conversion; the checkout is given the index
-    without the `.gitattributes` entries, which coroh writes itself), so
-    what is written is what was counted.
-  - **Who can start it.** Only the person: two runs of a bare `/coroh clone`
-    one second to five minutes apart in one room for one path (the first is
-    a dry run that makes nothing and shows what will happen); from any other
-    origin it answers the person-only refusal. The daemon also needs the
-    join key held in the joining session's memory and a join the host
-    person pressed (`rejoin` otherwise), and the host has to have allowed
-    this guest a full copy (`not_same` when it does not within two minutes). `/coroh clone cancel` and the
-    daemon token alone can only stop one. The guest's Claude has no clone
-    tool, and answers, the job, the state and the feed event carry only the
-    guest's own path, counts, hex ids and fixed codes; nothing in the copy is
-    read into a frame, a tool answer, a command answer or the pane.
-  - **Threats and answers** (each with a test, §13): a committed
-    `.claude/settings.json` hook, `env` or `.mcp.json` server, and a
-    `CLAUDE.md`, `AGENTS.md` or `.claude/commands` that would steer the
-    guest's model: not on disk (the unit and e2e tests check each file is
-    absent from disk and present in the index; no engine is started in the
-    copy, so the e2e canaries prove nothing by not firing; and no marker
-    reaches a request). Disguised names: `odd_names`. Links: plain files.
-    Colliding names: `collision`. A small pack naming a huge tree, or a
-    deep one many times over: counted from the trees before the index or
-    checkout. Host attributes that would grow the files (`ident`,
-    `eol=crlf`, `working-tree-encoding`): not applied. The guest's own `filter.*`, a host `.lfsconfig`: not
-    read. A revoke, cancel, room end, lost host or stopped daemon during the
-    copy: nothing is renamed into place and staging goes. Something at the
-    destination, a link above it, a data folder inside a repository
-    (including a home or Claude configuration folder kept in git, as a
-    dotfiles setup does: refused, with no way around it, README):
-    `exists` or `clone_place`. The model calling `code_fetch` during a
-    clone: `clone_running`. `/coroh worktree` from a session later opened in
-    the copy: `clone_base`. Two makers of one room: `clone_busy`. A hostile
-    pack: the fetch's walk, unchanged. No wire change.
-  - **What stays the person's own act**, and the ask and the README say so:
-    opening the copy in Claude Code, an editor or a shell; running anything
-    in it (build files, `mise.toml`, `.tool-versions`, `.vscode`,
-    `package.json` scripts are ordinary host-written files; `.envrc`, like
-    every `.env*` name, is withheld); `git sparse-checkout disable`;
-    a worktree or second clone made from it with other tools, which may
-    write the withheld files; and an engine that one day loads a project
-    file not in the withheld set.
+    `.git/coroh-clone`, records the room and tip.
+  - **Nothing is withheld.** Every file the commit tracks is written; what is
+    ignored or untracked on the host never travels. Names the file system
+    cannot tell apart fail the clone (`collision`), symbolic links are written
+    as plain files, submodules are empty folders, and the files, folders and
+    bytes are counted from the trees (each read once, however often it is
+    named) before the index is built or any file is written (200,000 files,
+    200,000 folders, 2 GiB; `tree_too_big`). Each file holds exactly its
+    committed bytes: the host's `.gitattributes` converts nothing (no
+    `ident`, line-ending or `working-tree-encoding` conversion), so what is
+    written is what was counted.
+  - **Who can start it.** The guest's Claude, through the tool; the engine
+    asks its person about the call, with the folder in it. The daemon also
+    needs the join key held in the joining session's memory and a join the
+    host person pressed (`rejoin` otherwise), so another process with the
+    token alone can only stop one; and the host has to allow full clones
+    (`not_allowed` at once when it does not). The answers, the job, the state
+    and the feed event carry only the guest's own path, counts, hex ids and
+    fixed codes: nothing in the clone is read into a frame, a tool answer or
+    the pane.
+  - **Then it is the guest's code repository.** While the session's own
+    folder is not the host's repository, `code_fetch` fetches into the clone
+    and `code_offer` offers from it (a commit made in one of its worktrees
+    too). coroh writes only its own refs there and never changes, updates or
+    deletes the clone otherwise.
+  - **Accepted: tracked hooks in a clone.** `code_clone` writes every file
+    the host has committed, `.claude/settings.json`, `.mcp.json`, `CLAUDE.md`
+    and `.env` files included. When the guest's Claude then works in that
+    folder, Claude Code may load those settings, and a hook or MCP server the
+    host committed then runs on the guest's machine with the guest's rights,
+    as after any `git clone` from a colleague. coroh does not withhold those
+    files and does not ask the guest's person about them. What remains: the
+    host person ticked the box, the guest's person approved the tool call
+    that names the folder, the clone's own `.git` has no hooks and coroh's own
+    config, checkout runs no filter, and the agent is told to look at the
+    clone's `.claude/` settings before relying on them. Claude Code's own
+    trust prompt for a new folder, where it has one, is the engine's and is
+    not changed by coroh. Two more things are accepted with it: the box is one
+    press for the whole room, so anyone the host admits, now or later, can
+    clone while it is ticked (the standing line says so); and beyond the
+    tool's permission prompt nobody asks the guest's person whether they want
+    a clone.
+  - **Other threats and answers** (each with a test, §13). Links: plain
+    files. Colliding names: `collision`. A small pack naming a huge tree, or
+    a deep one many times over: counted from the trees before the index or
+    checkout. Host attributes that would grow the files: not applied. The
+    guest's own `filter.*`, a host `.lfsconfig`: not read. An untick, cancel,
+    room end, lost host or stopped daemon during the clone: nothing is
+    renamed into place and staging goes. A plugin data folder inside a
+    repository (a home or Claude configuration folder kept in git, as a
+    dotfiles setup does): refused, with no way around it (README). The model
+    calling `code_fetch` during a clone: `clone_running`. Two makers of one
+    room: `clone_busy`. A hostile pack: the fetch's walk, unchanged. No wire
+    change.
 - **A guest daemon treats everything the host sends as untrusted.** The
   connection checks every row frame against the protocol's bounds (per-row
   checks, seqs that only go up, a backlog of at most 500 rows and 2 MiB plus
@@ -1560,16 +1562,18 @@ removed with protocol v12:
   cleaned, and the `<coroh-code>` frame escapes like the session block and
   is cut at a line to 60,000 characters with a mark. Busy and over-rate
   answers are retried a few times within 4 s.
-- **Each side's Claude reaches the others only through three tools**
+- **Each side's Claude reaches the others only through six tools**
   ([plugin/coroh/hooks/session.ts](plugin/coroh/hooks/session.ts)), the
   same for the host and a guest, registered only while in a room and taken
   off on every end path. `session_search` and `session_read` read this
   machine's own daemon, never this session's own rows, and return its
   `<coroh-session>` frame unchanged; a failed read returns a fixed error,
-  never raw text. `note` posts one row and answers `noted`, with nothing of
-  anyone else's. Nothing of another person's is ever put in front of a model
-  unasked: no system prompt, no tool description and no appended row holds
-  a name or a word of theirs. `notes_and_replies_cross_only_inside_frames`
+  never raw text. `note` posts one row and answers in fixed words, then the
+  topics the others' Claudes asked about, framed. `watch`, `unwatch` and
+  `updates` ([watch.ts](plugin/coroh/hooks/watch.ts)) are the next
+  subsection's. No system prompt, no tool description and no appended row holds
+  a name or a word of another person's; the one thing of theirs a model gets
+  unasked is a `<coroh-updates>` block beside its own person's prompt (next). `notes_and_replies_cross_only_inside_frames`
   in e2e_guest.rs checks every request of two real sessions for it, and
   `each_sides_text_is_only_in_rows_and_framed` in tests/daemon.rs the
   daemon's answers. One fixed appended row per room, on each side, says what
@@ -1581,11 +1585,117 @@ removed with protocol v12:
 - **A note is peer text like any row.** It is written by someone else's
   Claude, which their files and web pages can steer, so it is framed and
   escaped, and never shown or sent as this side's own.
-- **The three tools run without asking** (`tool.check` answers `allow` for
+- **Updates: peer text that arrives unasked.** What a Claude's watches match,
+  and notes addressed to it, wait in its own daemon and go in as one
+  `<coroh-updates>` block: beside the next prompt its person types (the
+  `prompt.submit` hook adds it to `context` and takes it off the queue once the
+  prompt entered), or as the answer of `updates`. **Nothing is delivered to an
+  idle session and no turn is ever started**
+  (`a_watch_match_waits_for_the_next_prompt_and_starts_no_turn` in
+  e2e_watch.rs). Before this, another person's words reached a model only when
+  that model's own user asked (a tool call) or the host pressed to forward a
+  chat line. The block can hold text a peer chose: names, file paths, a
+  topic (160 characters), the first line of a turn's end (200) and an
+  addressed note (400).
+  - *What bounds it.* Only this person's own daemon builds the block; every
+    peer string is cleaned to one line, cut, and escaped so it cannot close
+    the block or open another; at most 12 items and 4 KiB a turn, 32 waiting,
+    and 400 items and 256 KiB a join from any one identity; the same member at
+    the same file is one item in five minutes, and so are all of one member's
+    topics together; the room rate-limits every frame that can cause an item;
+    the fixed first line and the standing row say the block is data.
+  - *One member cannot silence another.* Every item is charged to the identity
+    that caused it. What does not fit, in the queue or in a block, is dropped
+    from whoever has the most there, and reaching the limit for a join stops
+    that identity's items alone. There is no limit for all together: reaching
+    it would stop everyone's (at most 32 identities have a share, which only a
+    host inventing members could reach).
+  - *Taking it back.* When the host kicks someone, all they had waiting for
+    its Claude is dropped and nothing more of theirs is queued. When a member
+    leaves, its topics, edits and overlaps go; a note or a commit it told of
+    stays.
+  - *What is accepted.* A guest the host admitted can put up to those amounts
+    of chosen text in front of another member's model at that member's next
+    prompt, by addressing a note or setting a topic, and neither needs a
+    watch on the receiving side; nor does the overlap line, whose path the
+    editor chose. A model may act on it
+    despite the framing. The person sees every such text in the pane: the
+    Watching list, and a note with its `→` mark.
+  - *What a watch tells the others.* Everyone in the room sees what each
+    Claude watches; a topic passes redaction first. The person can remove any
+    watch of their own Claude's in the pane, and that Claude is told so.
+  - *What newly travels, in full.* Each member's watch list, to everyone;
+    per matched commit event up to five matched paths and a count, to the
+    member that asked; per overlap one path the editor had already announced,
+    and that the sender has changes in it; `to` on a note; the two counts of
+    `RowsAck`.
+  - *It is not said again.* A prompt row never holds a block (`classify` in
+    capture.ts), so one side's text is not sent on as another's.
+- **Overlaps and commits**
+  ([changes.rs](crates/coroh-cli/src/daemon/changes.rs)). When a Claude starts
+  an edit or a write, each other member's daemon asks whether its own side has
+  changed that path: its Claude edited it since the join (the last 2000
+  paths), or git shows it uncommitted in the daemon's checkout or changed by
+  this side's own commits between HEAD at the start and HEAD now. If so it says
+  that one fact, and the room passes it on only for a path the editor announced
+  it is editing (or was, seconds ago).
+  - *It is an answer, so it is gated.* The editor picks the path it announces,
+    and no file need be there: whoever may edit may ask whether any path has
+    changed. So what git knows at the host answers a guest only as far as that
+    guest could read it: nothing to one outside the repository (unless the box
+    is ticked), committed changes while commits are shared, uncommitted and
+    untracked ones while those are, asked again just before it is said, and at
+    most six answers at once for each editor. What the host's Claude edited
+    answers anyone: its live line showed it to everyone. The host's commits go
+    to the same guests, while commits are shared
+    (`a_guest_cannot_ask_what_the_host_changed_past_the_switches`).
+  - *A guest speaks only of the host's repository:* its own folder once the
+    host's answer and its own history say it is the same one (`same`), else
+    this join's clone, else nothing. A guest in an unrelated repository tells
+    no path of it, neither by a commit nor by an overlap
+    (`a_guests_own_other_repository_says_nothing`), and nor does one that
+    can't know, because the host shares no commits. In that repository a
+    guest's commits go to whoever watches, and its overlaps answer whoever
+    edits: a guest has no switches of its own.
+  - *Taken commits are not one's own.* What this room's refs hold
+    (`refs/coroh/<room>/host` and `host-wip` at a guest, `from/*` at the host)
+    is left out of both, and a merge counts only for paths in which it differs
+    from every parent. So a guest that fetches and merges, as the tools tell
+    it to, reports none of the host's work back
+    (`commits_taken_from_the_host_are_not_the_guests_own`).
+  - *What cannot be detected.*
+    1. An edit made by a shell command, a script, a formatter or a person's
+       editor raises no live line, so nobody is warned when it happens. Such a
+       change still counts as changed on its own side when it is in the
+       daemon's checkout.
+    2. A subagent's edits (the live line is the main loop's only).
+    3. On the side that has the change: work in a worktree other than the
+       daemon's checkout counts only if its own Claude edited it in this room.
+    4. Paths are compared as text, each from the top of its own repository:
+       two unrelated repositories with a file at the same path warn falsely,
+       and a renamed file does not match.
+    5. A denied or failed edit still shows as an edit (the line is posted
+       before the tool runs).
+    6. Commits made before entering the room that the other side never got.
+    7. Commit watches miss a rewritten or switched branch, a new branch's
+       first commits, and on the host commits on a branch that is not checked
+       out.
+    8. A model in a long turn sees its updates only when it calls `updates` or
+       at its user's next prompt; people see the pane's line at once.
+    9. A guest's changes while its folder is not known to be the host's
+       repository and it has no clone (above).
+    10. A change found more than 30 s after the editor went on, or past the
+        rate. The side that found it has noted it as said, so that file and
+        editor stay quiet for the ten minutes too.
+
+    The other way round, work of someone else's that did not come through the
+    room counts as one's own: commits pulled from a shared remote, a rebased or
+    squashed copy, or changes applied without a commit.
+- **The six tools run without asking** (`tool.check` answers `allow` for
   exactly those names, only while in a room, and never over a `deny` from
   the settings or another mod). What they reach is what the person agreed to
-  by sharing or joining: the two reads change nothing, and a note says less
-  than the replies that are already shared. A prompt at each milestone would
+  by sharing or joining: the reads change nothing outside coroh, and a note or
+  a topic says less than the replies that are already shared. A prompt at each milestone would
   teach people to press yes.
 - **Accepted: an admitted guest can flood the log.** The room bounds a
   guest's rows (256 at once then 16 a second, 512 KiB of text at once then
@@ -1660,8 +1770,7 @@ removed with protocol v12:
     `refs/coroh/<room>/wip`; the guest's holds `refs/coroh/<room>/host` after
     a fetch (it stays after the room ends, until the guest deletes it) and
     `host-wip` (removed at room end). They show in `git log --all` and `git
-    for-each-ref`, and `git push --mirror` would send them. The guest's
-    worktree branch `refs/heads/coroh/<room8>` is an ordinary visible branch.
+    for-each-ref`, and `git push --mirror` would send them.
   - **Pack size.** gix sends no new deltas, so a pack is larger than git's
     for a long history. A pack over 512 MiB, or one that takes the guest's
     1 GiB per-room budget past its end, is refused; a very large history may
@@ -1847,9 +1956,9 @@ removed with protocol v12:
   `daemon/host_role.rs`, `daemon/offer_host.rs`, `daemon/offer_guest.rs`,
   `hooks/offers.ts`, `hooks/guestoffer.ts`). Offers are open exactly while
   the host shares its commits in a repository that can take one: open from
-  the share on, closed by `/coroh code off` (open offers are dropped, a
-  take under way is revoked, taken refs stay), open again by `/coroh code
-  on`. No route turns them on or off alone. Like code sharing they exist
+  the share on, closed by the pane's commits switch (open offers are dropped, a
+  take under way is revoked, taken refs stay), open again by the same
+  switch. No route turns them on or off alone. Like code sharing they exist
   only in a room that admits every guest, and a join code set later closes
   them. While they are closed the room answers offers `Refused(closed)`
   within the identity's offer rate (over it, no answer) and stores nothing.
@@ -1859,8 +1968,7 @@ removed with protocol v12:
   Each side's row says to use the tools only when the person asks; the
   guest's pane lists every offer with a Withdraw. A guest in another
   repository has nothing to count an offer on: its daemon refuses with
-  `no_base` and fetches nothing, unless the host allowed it a full copy and
-  it made one. The host's side checks what is taken, whoever sent it (next
+  `no_base` and fetches nothing, unless its Claude made a clone. The host's side checks what is taken, whoever sent it (next
   item).
 - **An offer may fetch first.** With none of the host's commits fetched yet,
   the guest's daemon runs the same commits-only fetch as `code_fetch`, with
@@ -2071,7 +2179,9 @@ exec bit; a detached child outlives Claude Code; a mod's EnterWorktree call
 goes through with no dialog, and the engine repeats the `branch` the mod's
 `vcs.isolate` answer gives without checking it; on desktop the person's own
 `!` shell does not follow the move, and a slash command line sent from
-another session arrives as ordinary text.
+another session arrives as ordinary text. (The `vcs.isolate`, `vcs.status`
+and `vcs.release` hooks and a mod's EnterWorktree call are facts about the
+engine only: the mod has used none of them since its worktree was removed.)
 
 Found in Phase 2 (Claude Code 2.1.353, terminal; each one is checked by
 the test named):
@@ -2159,6 +2269,14 @@ the test named):
   `editing`), which read as one sentence, `gus's Claude ⠋ is editing
   src/retry.rs`; the name and the path are Texts around it, and off the
   terminal the words are a plain Text.
+- **`context` a `prompt.submit` hook adds is an entry of its own, beside the
+  prompt** (2.1.355, e2e_watch.rs): in the request it is a text block of the
+  same user message, before the typed text, inside a `<system-reminder>` that
+  opens `prompt.submit hook additional context:`; in the transcript an
+  `attachment` of type `hook_additional_context`, not part of the prompt's
+  entry, so the prompt row the room gets is the line as typed. It is not on
+  the person's screen. It stays in the conversation: later requests hold that
+  one block again.
 - **`$.prompt.fill` only fills the composer**: no messages request is made
   until the person presses Enter, and the request then holds the filled
   text byte for byte (`host_shares_and_people_chat`).
@@ -2169,7 +2287,7 @@ the test named):
   `/clear` the list no longer has it.
 - **A `tool.check` hook that answers `allow` is enough for a mod's own
   tool:** e2e_guest.rs names no tool on the command line and both sessions
-  run the three with no permission prompt, in auto mode, whose own check
+  run `note` and the two reads with no permission prompt, in auto mode, whose own check
   cannot reach the mock.
 - **A `prompt.compose` section does not reach a conversation that has
   begun.** Tried on 2.1.354 in e2e_guest.rs: with the section returned while
@@ -2215,16 +2333,14 @@ The plan's testing approach is under
   `--profile directory`), the repository's marketplace file and the
   test-only immediate fixture.
 - Phase 3 adds: `coroh-git`'s own tests (status, diff, snapshot, packs, the
-  hostile-pack cases, the ledger and sweep, the worktree one-shots);
+  hostile-pack cases, the ledger and sweep);
   [tests/bounds.rs](crates/coroh-cli/tests/bounds.rs), which pins
-  coroh-git's limits to the protocol's; [tests/workspace.rs](crates/coroh-cli/tests/workspace.rs)
-  (the one-shots, including the exit-budget check on a 10,000-file copy);
-  in [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a raw hostile guest
+  coroh-git's limits to the protocol's; in [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a raw hostile guest
   against the host's SYNC server and a hostile host against the guest
   (`the_packs_one_room_keeps_are_bounded_in_all`,
   `a_fetch_needs_the_same_full_repository`,
   `turning_code_sharing_back_on_needs_the_share_key`,
-  `a_copy_waits_for_the_hosts_person`, `a_copy_not_allowed_is_not_made`,
+  `a_clone_needs_the_hosts_box`, `unticking_the_box_cuts_a_clone`,
   `an_unread_fetch_result_is_carried_into_the_next_fetch`); in the host's
   server tests, `a_trickling_reader_meets_the_minimum_rate` and
   `the_minimum_rate_counts_after_its_grace` (the 16 KiB/s floor);
@@ -2232,10 +2348,11 @@ The plan's testing approach is under
   `snapshot_leaves_out_large_new_files_and_reports_them` (8 MiB, 64 MiB),
   `filters_sparse_and_unmerged_each_refuse_the_uncommitted_level` and
   `a_configuration_change_is_noticed_and_reopen_reads_it`. The mod's tests
-  cover the two switches (one press each, the key, person-only), the two
-  steps of a full copy, the guest tools by grant and relation, their end paths and the worktree
-  hooks (`code`, `guestcode` and `workspace` in `host.test.tsx`,
-  `guest.test.tsx` and `workspace.test.tsx`).
+  cover the two switches (one press each, the key, person-only), the box
+  `allow full clones`, the guest tools by grant and relation, and their end paths
+  (`code` and `guestcode` in `host.test.tsx` and `guest.test.tsx`); and that a
+  removed verb gets the usage line and does nothing, and that `vcs.*` and
+  ExitWorktree pass the mod by (`register.test.tsx`).
 - Phase 4 adds, in coroh-proto, `ports_frame_is_pinned`, the request's
   pinned bytes and bounds; in coroh-net, the window invariant over the
   constants, a forward stream handed over unread, the per-connection cap,
@@ -2276,43 +2393,42 @@ The plan's testing approach is under
   recorded request of both mocks is scanned: neither marker appears, and the
   host's port number only in the host's own command arguments.
 - The guest with no folder adds, in `coroh-git`, `src/clone_tests.rs` (the
-  place checks, the lock, the staging sweep, `engine_settings_are_not_written`,
-  `disguised_setting_names_fail`, `symlinks_are_plain_files`,
+  checks on the folder it is given and on the data folder, the lock, the
+  staging sweep, `every_tracked_file_is_written_with_its_committed_bytes`,
+  `ignored_and_untracked_files_never_come`, `symlinks_are_plain_files`,
   `colliding_names_fail`, the tree caps, `low_disk`,
-  `clone_git_dir_is_corohs`, interrupts leaving nothing,
-  `an_empty_folder_made_meanwhile_is_not_replaced`, and a sparse copy real
-  git reads as clean, a tree bomb and a deep fan-out refused before the
-  index, blobs written as they are under `ident`/`eol`/encoding attributes,
-  the watchdog stopping a running checkout, stale lock files swept) and
+  `clone_git_dir_is_corohs`, interrupts leaving nothing, folders made or
+  filled meanwhile not replaced, a tree bomb and a deep fan-out refused
+  before the index, the watchdog stopping a running checkout,
+  `real_git_sees_a_clean_copy_and_makes_worktrees_of_it`,
+  `open_copy_opens_only_this_rooms_copy`) and
   `tests/clone_environment.rs` (no user filter runs); in
   [tests/daemon.rs](crates/coroh-cli/tests/daemon.rs), a real guest daemon
-  against a real or scripted host (the route's refusals making nothing, a guest with no folder and
-  one in an unrelated repository cloning the host's HEAD, never uncommitted
-  work, cancel, revoke, room end and a lost host each leaving nothing, a
-  fetch and a clone refusing each other, the shared room budget, a second
-  clone reporting the first, the job's own `same_repo` check, two daemons
-  copying one room into one data folder taking turns); in
-  [tests/workspace.rs](crates/coroh-cli/tests/workspace.rs), `clone_base`
-  and the staging sweep; in `daemon/clone_guest.rs`, the mod's sentence
-  codes pinned to the daemon's; and the mod's `clone.test.tsx` (origins, the
-  two steps and their window, every code's sentence, paths the daemon
-  answers, the join key's reach, no tool, process or `vcs` call, the pane).
+  against a real or scripted host (the route's refusals making nothing,
+  `a_clone_needs_the_hosts_box`,
+  `a_clone_is_where_fetches_go_and_offers_come_from`,
+  `unticking_the_box_cuts_a_clone`, cancel, room end and a lost host each
+  leaving nothing, a fetch and a clone refusing each other, the shared room
+  budget, two daemons cloning one room taking turns); in `daemon/clone_guest.rs`, the mod's sentence
+  codes pinned to the daemon's; and the mod's `clone.test.tsx` (when the tool
+  is there, every code's sentence, what is posted, the join key's reach, no
+  process or `vcs` call) and `host.test.tsx` (the box, who asked, the short
+  pane).
 - [e2e_clone.rs](crates/coroh-cli/tests/e2e_clone.rs), with a `claude` and
-  `git` on PATH and the mock API: a host whose commit holds
-  `.claude/settings.json` with canary hooks, `.mcp.json`, `CLAUDE.md`,
-  `AGENTS.md` and `.env`, and a guest launched in a folder in no
-  repository. Join, `/coroh clone` asking and making nothing, the second run
-  waiting for the host with no byte received and nothing on disk, the host's
-  pane naming who asked, two presses there, and the copy made (HEAD, branch, clean status, withheld files in
-  the index but not on disk, no hooks folder), no canary, the guest's
-  session not moved and offered no `code_fetch`, a third run reporting the
-  copy, and the copy kept after the room and the daemon end. Every request
-  of both mocks is scanned for the instruction-file, `.env`, command and file
-  body markers, and the guest's for the commit marker and the copy's path.
-  It starts no engine in the copy. A second test has a guest in an unrelated
-  repository: no code tool and `not_same` from its own daemon until the host
-  types `/coroh code allow <name>` twice, then the two reads and no fetch;
-  no offer tool, and an offer from its daemon refused, throughout.
+  `git` on PATH and the mock API. In the first test a guest starts in a folder
+  in no repository; the host clicks the box once; the guest's Claude calls
+  `code_clone` (its person approves the engine's prompt in the terminal),
+  makes a worktree of the clone with git, writes and commits a file there
+  and calls `code_offer`; the host presses `Take`. No `/coroh` command after
+  the share and the join, and no path typed by a person. The clone holds
+  every tracked file (`.claude/settings.json`, `CLAUDE.md` and `.env` too) and
+  neither the ignored nor the untracked one; the host's branches, index and
+  work tree are unchanged; no file content of the clone and no name of the
+  other person is in any model request. In the second, a guest in an
+  unrelated repository is refused without the box, the host's pane names who
+  asked, the same call works once it is ticked (a full folder and one in a
+  repository still refused), a fetch lands in the clone, and after the untick
+  it is refused. No engine is started in a clone.
 - Offering work back adds, in coroh-proto, `offer_frames_are_pinned` (the
   five frames' bytes and `PushHead`'s bound); in coroh-net, a PUSH stream
   handed over unread past its kind byte, a second one busy while the first
@@ -2357,8 +2473,8 @@ The plan's testing approach is under
   its log, and the rest is as before the launch, with no hook, canary or
   instruction file run or written. A second take
   makes no tool row on the guest, and the host's
-  refs are then those of the share plus exactly the two. `/coroh code
-  off` drops a third offer, a further `code_offer` is refused and offers
+  refs are then those of the share plus exactly the two. The pane's commits
+  switch drops a third offer, a further `code_offer` is refused and offers
   nothing, `/coroh stop` keeps both refs, and after `/clear` neither side's
   request lists an offer tool. Every request of both mocks is scanned:
   chat and instruction and `.env` markers in neither, the guest's name
@@ -2367,12 +2483,8 @@ The plan's testing approach is under
 - [e2e_code.rs](crates/coroh-cli/tests/e2e_code.rs), with a `claude` on
   PATH and the mock API: a host and a guest in real Claude Codes. The share
   and the join alone, then the guest's tools (every `code` event of the room
-  is checked to show no switch used and no copy allowed), a fetch, the settings warning, `/coroh
-  worktree` and the guest's tools from inside the copy, the room ending, a
-  clean quit releasing the copy, then (in a second test) a commit in the copy,
-  the model's remove keeping it, one discard only asking, the quit dialog,
-  `--resume ID --worktree NAME` reopening it, a hard kill and `--resume ID`
-  alone, and two discards removing it; also a guest in a linked worktree.
+  is checked to show no switch used and no copy allowed), a fetch that moves nothing but its ref, and the room ending with the
+  tools gone in a new thread.
 - With a `claude` on PATH (required in CI with `COROH_E2E_REQUIRE_CLAUDE=1`,
   skipped otherwise), each against the mock Messages API (no key, nothing
   billed):
@@ -2396,6 +2508,17 @@ The plan's testing approach is under
     host and guest, each on its own mock: join, rows in the guest's pane,
     chat, the guest's Claude reading the session through a coroh tool, the
     leave row and the tools gone after the room ends.
+  - [e2e_watch.rs](crates/coroh-cli/tests/e2e_watch.rs): two Claude Codes in
+    clones of one repository: the guest's Claude watches a folder, the host's
+    edits a file there, no request of the guest's follows, and the guest's
+    next prompt carries the one block. In
+    `two_claudes_in_one_file_are_both_told_at_their_next_turn` nothing is
+    watched: the host has an uncommitted change in the file the guest's Claude
+    edits, both panes show the line, the idle host's model gets no request,
+    and each person's next prompt carries their side of it. The daemons' side
+    of these is `watches_and_updates_between_two_daemons`,
+    `commits_reach_only_who_watches_their_paths` and
+    `both_sides_are_told_of_two_claudes_in_one_file` in tests/daemon.rs.
 - CI ([.github/workflows](.github/workflows)): fmt (advisory), clippy and
   tests on Linux and macOS, an MSRV check, and the Claude-dependent tests
   and plugin checks ([claude-code.yml](.github/workflows/claude-code.yml))
@@ -2454,25 +2577,19 @@ being answered one way:
 
 Phase 3 left these open (none is answered by a test):
 
-- Everything about code sync on the desktop app: the Code section and its
-  two-press switches, the move, the cd notice, the Changes panel, the quit
-  dialogs, and whether the desktop's worktree session gives the engine's
-  "Already in a worktree session" answer.
+- Everything about code sync on the desktop app: the Repositories section, its
+  box and its switches.
 - A relayed or slow link: every test is loopback. The 16 KiB/s floor and the
   30 s idle bound decide whether a remote guest can fetch at all.
 - What `$.session.repo()` reports for a session in a subfolder of a
   repository, or in a plain folder inside an outer one. If the engine reports
   the outer repository, that repository is shared with guests who are in it
-  too, and the folder in the pane's Code section is the only sign. (For a session in a linked worktree it reports the main
-  checkout; `e2e_code.rs` checks that.)
-- Real auto mode, `/clear` and compaction inside the copy, and a mod enabled
-  only by the copy's own settings.
+  too, and its folder's name in the pane's Repositories section is the only sign. (For a session in a linked worktree it reports the main
+  checkout.)
 - Linux, and the musl builds with the reduced gix features (CI builds them;
   nothing here ran them).
 - The 512 MiB pack cap, the 1 GiB room budget and the 10-minute header wait
   at real size.
-- The engine's own "Removed worktree" line after the model's remove, which
-  says removed although coroh kept the copy; coroh cannot change it.
 - Before the first release, a person adds the `v*` tag ruleset (§13,
   Release): nothing in the repository can do it.
 
@@ -2498,25 +2615,16 @@ The guest with no folder left these open (none is answered by a test; the
 hand steps are in
 [docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md)):
 
-- How the real engine behaves in a coroh-made folder: a trust prompt or
-  none (including trust carried from a parent folder), and whether any
-  setting, hook, MCP server, instruction file or `env` of the host's loads.
-  No engine session was started in a copy; the design does not depend on it.
-- That `AGENTS.md` is loaded when a project has no `CLAUDE.md`: read from the
-  text of the local engine binary (2.1.353), not seen in a run. It is
-  withheld either way.
-- Whether the engine loads `bunfig.toml` or `.env` from its working folder.
-  `.env*` is withheld; `bunfig.toml` is not.
-- What the engine does after `git sparse-checkout disable`, and what its own
-  worktree commands (`EnterWorktree`, `claude -w`) write from a session in
-  the copy (git 2.36 and later copy the sparse patterns to a new worktree;
-  older git does not).
-- Real git's handling of the sparse patterns across versions (tests use the
-  local `git` and skip without it), and `RENAME_NOREPLACE` on file systems
-  other than APFS (Linux untested; the fallback for a file system that
-  refuses the flag has never run).
+- How the real engine behaves when a session is opened in a clone, or in a
+  worktree of one: whether it asks for trust first (also when a parent folder
+  is trusted), and which of the host's settings, hooks, MCP servers and
+  instructions load. No engine session was started in a clone; §10 takes
+  it that they load.
+- `RENAME_NOREPLACE` on file systems other than APFS (Linux untested; the
+  fallback for a file system that refuses the flag has never run).
 - The caps at real size, slow links and relays, Linux, case-sensitive file
-  systems, and the desktop app's pane lines and copy button.
+  systems, and the desktop app: the box, the tool's permission prompt and the
+  guest's Repositories lines.
 
 Offering work back left these open (none is answered by a test; the hand
 steps are 11 to 14 of
@@ -2537,11 +2645,27 @@ steps are 11 to 14 of
   stays in `objects/pack` until `git gc` and still counts against the
   room's 1 GiB; "nothing was kept" there means no ref was kept.
 
+Watches and the overlap warning left these open (none is answered by a test;
+the hand steps are 9 to 11 of
+[docs/phase5-desktop-checklist.md](docs/phase5-desktop-checklist.md)):
+
+- The desktop app: the Watching section with `Remove`, the overlap's line, and
+  whether a prompt sent there takes the update block as the terminal's does.
+- Whether a real model follows the framing: uses an update when it helps and
+  never as an instruction. Every test's model is a mock.
+- How often the warning is a false one in real use (the other side's commits
+  pulled from a shared remote, unrelated repositories), and whether 10 minutes of quiet and a
+  look every 5 s are the right numbers.
+- What `git status` and the comparison cost in a very large repository, where
+  they run on another member's edit; they are off the async threads, one at a
+  time, and a warning that comes more than 30 s after the editor moved on is
+  dropped.
+
 One product question is open for later: a room over several repositories
 (say, one person on the frontend and one on the backend). It can reuse the
 per-guest relation: a guest that is not `same` for a repository is the case
-that needs consent, given for that repository and that guest, as a full
-copy is today.
+that needs consent, given by a box for that repository, as full
+clones are today.
 
 ## 15. References
 

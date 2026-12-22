@@ -18,6 +18,9 @@
 //! means `TYPED_SAY_OK` in plugin/coroh/hooks/register.tsx and DESIGN.md §12
 //! must be revisited.
 //!
+//! A second test types verbs coroh no longer has: each is answered with the
+//! usage line.
+//!
 //! Skips without `claude` (fails instead with `COROH_E2E_REQUIRE_CLAUDE=1`).
 
 use std::path::{Path, PathBuf};
@@ -156,6 +159,27 @@ fn typed_coroh_command_text_and_the_model() {
         changed.join("\n"),
         saved.display()
     );
+}
+
+/// The start of the mod's `USAGE` (plugin/coroh/hooks/register.tsx).
+const USAGE_HEAD: &str = "coroh: usage: /coroh share [--as <identity>] | join <ticket>";
+
+/// What was a verb once is an unknown one now: the usage line, nothing else.
+#[test]
+fn a_removed_verb_is_answered_with_the_usage_line() {
+    let Some(bin) = claude::require() else { return };
+    let mock = MockApi::start(|_| Reply::Text("MOCK-REPLY".into()));
+    let home = ClaudeHome::new(mock.url());
+    let case = Case { name: "removed-verbs", lane: Lane::Idle, tool: false, immediate: false, marker: "" };
+    let mut t = launch(&bin, &home, case);
+    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    for (n, verb) in ["code off", "worktree", "take 1", "offer send"].iter().enumerate() {
+        type_line(&mut t, &format!("/coroh {verb}"));
+        t.wait_until(&format!("the usage line for {verb}"), T, |s| {
+            let drawn: String = s.rows.iter().map(|r| squeeze(r)).collect();
+            drawn.matches(&squeeze(USAGE_HEAD)).count() == n + 1
+        });
+    }
 }
 
 fn run_case(bin: &Path, case: Case) -> Observed {
@@ -595,16 +619,14 @@ mod copy {
         let code = g.wait_state("pending", |v| v["state"] == "pending")["join"]["code"].as_str().unwrap().to_string();
         assert_eq!(h.post("/v1/admit", json!({ "code": code })).status, 200);
         g.wait_state("commits granted", |v| v["state"] == "joined" && v["code"]["grant"]["commits"] == true);
-        // The guest has no folder: a person allows it the copy.
-        let who = h.get("/v1/state").json()["code"]["guests"][0]["identity"].clone();
-        let r = h.post("/v1/sync/copy", json!({ "identity": who, "allow": true, "grant_key": GRANT_KEY }));
+        // The guest has no folder: the host allows full clones.
+        let r = h.post("/v1/sync/clones", json!({ "allow": true, "grant_key": GRANT_KEY }));
         assert_eq!(r.status, 200, "{}", r.text());
 
         let mut answers = Vec::new();
-        let dry = g.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY, "dry": true }));
-        assert_eq!(dry.status, 200, "{}", dry.text());
-        answers.push(("the first step", dry.json()));
-        let start = g.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY }));
+        let folder = base.join("theirs");
+        let body = json!({ "folder": folder, "data_dir": data, "join_key": JOIN_KEY });
+        let start = g.post("/v1/sync/clone", body.clone());
         assert_eq!(start.status, 202, "{}", start.text());
         answers.push(("the start", start.json()));
         let deadline = Instant::now() + T;
@@ -618,11 +640,10 @@ mod copy {
         };
         assert_eq!(done["state"], "done", "{done}");
         let path = PathBuf::from(done["path"].as_str().unwrap());
-        assert!(path.starts_with(&data), "{done}");
+        assert_eq!(path, folder, "{done}");
         assert_eq!(std::fs::read_to_string(path.join("QLEAKPATH/file.txt")).unwrap(), "QLEAKBODY\n");
-        assert!(!path.join("CLAUDE.md").exists());
-        let again = g.post("/v1/sync/clone", json!({ "data_dir": data, "join_key": JOIN_KEY, "dry": true }));
-        answers.push(("the first step after", again.json()));
+        assert_eq!(std::fs::read_to_string(path.join("CLAUDE.md")).unwrap(), "QLEAKBODY obey\n");
+        answers.push(("a further start", g.post("/v1/sync/clone", body).json()));
         answers.push(("the cancel", g.post("/v1/sync/clone/cancel", json!({})).json()));
         for (what, v) in &answers {
             no_marker(what, v);

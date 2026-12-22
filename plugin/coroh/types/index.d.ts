@@ -86,13 +86,12 @@ export type CorohExposure = { code: string; text: string; ts: number }
 
 /**
  * One thing a guest did with the code the host shares, from the feed's
- * activity notices: `fetch` (copied commits, maybe the uncommitted work),
- * `read` (listed or read the uncommitted changes) or `asked` (not in the
- * host's repository, it asked for a full copy). Counts and the guest's
+ * activity notices: `fetch` (copied commits, maybe the uncommitted work) or
+ * `read` (listed or read the uncommitted changes). Counts and the guest's
  * identity only; the pane looks the name up among the members when it draws.
  */
 export type CorohCodeActivity = {
-  kind: 'fetch' | 'read' | 'asked'
+  kind: 'fetch' | 'read'
   /** `fetch`: how many commits were new to the guest. */
   commits?: number
   /** `fetch`: whether the uncommitted work went too. */
@@ -104,11 +103,12 @@ export type CorohCodeActivity = {
 
 /**
  * What one guest is to the host's repository, as the host's daemon decides
- * it: `same` (it named a commit this repository has), `copy` (the person
- * allowed it a full copy; it may have left the room), `other` (neither:
- * nothing is answered). `asked`: it waits for the person to allow a copy.
+ * it: `same` (it named a commit this repository has), `copy` (it did not,
+ * and full clones are allowed), `other` (neither: nothing is answered).
+ * `asked`: it was refused a clone since the box was last ticked. `cloned`: it
+ * was sent a whole one (it may have left the room since).
  */
-export type CorohCodeGuest = { identity: string; relation: 'same' | 'copy' | 'other'; asked: boolean }
+export type CorohCodeGuest = { identity: string; relation: 'same' | 'copy' | 'other'; asked: boolean; cloned: boolean }
 
 /**
  * Host only: code sharing as the daemon's /v1/state `code` and the feed's
@@ -133,6 +133,8 @@ export type CorohCodeView = {
   head?: string
   /** The branch HEAD is on; absent when detached or unknown. */
   branch?: string
+  /** The person's box: guests outside this repository may take a full clone of it. */
+  clones: boolean
   /** The guests, as the host's repository knows them. */
   guests: CorohCodeGuest[]
   /** The newest activity notices, oldest first, at most 5. */
@@ -159,7 +161,7 @@ export type CorohGuestCodeView = {
   /**
    * What this session is to the host's repository (absent until asked):
    * `same` (its own repository has the host's history), `copy` (it does not,
-   * and the host allowed a full copy), `other` (the host answers nothing).
+   * and the host allows full clones), `other` (the host answers nothing).
    */
   relation?: 'same' | 'copy' | 'other'
   /** The last fetch job's state. */
@@ -170,23 +172,14 @@ export type CorohGuestCodeView = {
    * new commit was checked (no summary, or its paths were cut).
    */
   settings?: { paths: string[]; total: number; incomplete?: boolean }
-  /** The last copy `/coroh clone` asked for (clone.ts), as the daemon's `code.clone` and `clone` events give it. */
-  clone?: CorohCloneView
-}
-
-/**
- * Guest only: the last copy of the host's code (`/coroh clone`). `path` is
- * the daemon's, kept only if absolute; the pane draws it only when it is the
- * one this session expects (`<data>/clone/coroh-<room8>`, `room8` read from
- * the room's id with it). `code` is a failed copy's fixed reason code.
- */
-export type CorohCloneView = {
-  state: 'running' | 'done' | 'failed'
-  path?: string
-  room8?: string
-  code?: string
-  /** Waiting for the host's person to allow it. */
-  asking?: boolean
+  /** This guest's Claude is cloning the host's repository (clone.ts). */
+  cloning?: true
+  /**
+   * The clone this join has: the host commit it was made at. While this
+   * session's own folder is not the host's repository, fetches go into it
+   * and offers come from it. Its folder is never kept or drawn.
+   */
+  copy?: { tip: string }
 }
 
 /**
@@ -217,7 +210,7 @@ export type CorohOfferView = {
   error?: string
 }
 
-/** Host only: offers from guests (`/coroh take`, the pane's Offers section). Gone on every end path. */
+/** Host only: offers from guests (the pane's Offers section). Gone on every end path. */
 export type CorohOffersView = {
   /** Whether this repository can take commits. */
   available: boolean
@@ -245,7 +238,7 @@ export type CorohMineView = {
   code?: string
 }
 
-/** Guest only: offering work to the host (`/coroh offer`, the pane's Offer section). Gone on every end path. */
+/** Guest only: offering work to the host (the pane's Offer section). Gone on every end path. */
 export type CorohGuestOfferView = {
   /** Whether the host takes offers now. */
   hostOpen: boolean
@@ -257,6 +250,14 @@ export type CorohGuestOfferView = {
 
 /** What one member's Claude is doing (/v1/state's `sessions`, the feed's `session` events). */
 export type CorohSessionView = { status: string; verb?: string; path?: string }
+
+/** One thing a Claude asked to hear about, as the daemon gives it; one's own have an `id`. A pattern and a topic are that Claude's words. */
+export type CorohWatch = { id?: number } & (
+  | { kind: 'path'; glob: string; commits: boolean; edits: boolean }
+  | { kind: 'ports' }
+  | { kind: 'turns' }
+  | { kind: 'topic'; text: string }
+)
 
 /** The room as the pane draws it. */
 export type CorohRoomView = {
@@ -270,6 +271,8 @@ export type CorohRoomView = {
   requests: CorohRequest[]
   /** What each member's Claude is doing, by peer id: its status and, while a tool runs, a verb and maybe a file. */
   sessions: Record<string, CorohSessionView>
+  /** What this session's Claude and each other member's watches (`others` by peer id, none with an empty list). Drawn while in the room. */
+  watches?: { mine: CorohWatch[]; others: Record<string, CorohWatch[]> }
   /** The last plain notice: the local daemon's words or this mod's. Cleared when the room ends. */
   notice?: string
   exposure: CorohExposure[]
@@ -286,7 +289,7 @@ export type CorohRoomView = {
    */
   capture?: { badIds: number; lost: number; stopped: boolean }
   /**
-   * Host only: code sharing (the pane's Code section, `/coroh code`). Gone
+   * Host only: code sharing (the pane's Repositories section). Gone
    * on every end path, so no switch outlives its room.
    */
   code?: CorohCodeView
@@ -361,13 +364,13 @@ export type CorohRoomView = {
   offerTools?: string[]
 }
 
-/** One chat line. */
+/** One chat line; an `event` is a line this mod made itself (feed.ts `overlapLine`), never the daemon's, with the seq of the chat line before it. */
 export type CorohChatLine = {
   seq: number
   ts: number
   who: string
   from: string | null
-  kind: 'human' | 'system'
+  kind: 'human' | 'system' | 'event'
   text: string
   verified: boolean
 }
@@ -383,28 +386,8 @@ export type CorohRowView = {
   /** At most 4001 characters: what the pane can draw, and whether there is more. */
   text: string
   truncated: boolean
-}
-
-/**
- * Guest only: the repository the join named (`$.session.repo().root`, the
- * same folder the daemon was given) and, once `/coroh worktree` moved this
- * session, where to. The guest's own folders, drawn in the pane only; kept
- * across a reload (the `vcs.isolate` guard reads `repoRoot`).
- */
-export type CorohWorkspace = {
-  /** The session the record is for. */
-  session: string
-  /** Absent when a move is all that is recorded (a later join named no repository). */
-  repoRoot?: string
-  /** The worktree `coroh workspace add` made and the session moved into. */
-  moved?: {
-    path: string
-    branch: string
-    /** 40 hex: the HEAD it started from. */
-    revision: string
-    /** The folder the session moved from (its uncommitted edits stay there). */
-    from: string
-  }
+  /** A note addressed to one member: their peer id. */
+  to?: string
 }
 
 /**
@@ -442,7 +425,6 @@ declare module 'claude-code' {
       /** Everyone's prompts, notes and turn ends, the last 300. */
       rows: Shaped<CorohRowView[]>
       link: Shaped<CorohLink | null>
-      workspace: Shaped<CorohWorkspace | null>
       pane: Shaped<CorohPaneUi>
     }
   }

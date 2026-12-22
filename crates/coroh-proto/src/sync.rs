@@ -205,8 +205,8 @@ pub enum SyncReq {
     /// the host's HEAD is. `ids`: commits the guest's own repository has
     /// (its HEAD, roots and spaced ancestors), at most [`INFO_IDS_MAX`],
     /// empty when it has none to show. The host answers with its own ids
-    /// only once one of these is related to its HEAD (or its person allowed this
-    /// guest a full copy); otherwise [`SyncRefusal::NotSame`], which names
+    /// only once one of these is related to its HEAD (or it allows full
+    /// clones); otherwise [`SyncRefusal::NotSame`], which names
     /// nothing. Needs `commits`.
     Info { ids: Vec<Oid> },
     /// The list of changed files. Needs `uncommitted`.
@@ -299,10 +299,10 @@ pub enum SyncRefusal {
     /// itself; ask again later.
     Unmerged,
     /// This guest has shown no commit of the host's repository, and the
-    /// host's person has not allowed it a full copy.
+    /// host does not allow full clones.
     NotSame,
-    /// `Fetch` from a guest whose full copy the host's person said no to (or
-    /// took back) a short while ago: they are not asked again yet.
+    /// No host sends this any more ([`SyncRefusal::NotSame`] says it); kept so
+    /// that the frames stay as they are.
     CopyDenied,
 }
 
@@ -329,7 +329,7 @@ pub enum SyncResp {
     /// [`INFO_ROOTS_MAX`], empty when the walk passed [`INFO_WALK_MAX`].
     /// `ancestors`: HEAD~1, ~2, ~4, ~8, …, at most [`INFO_ANCESTORS_MAX`].
     /// `same`: the guest named a commit of the host's history; `false` when
-    /// only an allowed full copy got it this answer. A guest with its whole
+    /// only the host allowing full clones got it this answer. A guest with its whole
     /// history decides for itself; one whose history is cut short can't.
     Info { head: Oid, branch: String, roots: Vec<Oid>, ancestors: Vec<Oid>, same: bool },
     /// `truncated`: more changed paths exist than are listed.

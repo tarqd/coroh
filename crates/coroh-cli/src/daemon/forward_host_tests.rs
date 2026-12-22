@@ -145,7 +145,7 @@ fn texts() {
         format!("{talk}, copy the commits your checkout is on, and offer you commits, and read your uncommitted changes, including new files that .gitignore does not exclude; they are not checked for secrets")
     );
     assert_eq!(Exposure::Copy.code(), "copy");
-    assert_eq!(Exposure::Copy.text(), "a guest outside this repository may take a full copy of it");
+    assert_eq!(Exposure::Copy.text(), "anyone in this session can take a full clone of this repository, with its history");
     assert!(Refused::TooMany.message().contains(&coroh_proto::forward::PORTS_MAX.to_string()));
     assert_eq!(PORT_MIN, 1024);
 }

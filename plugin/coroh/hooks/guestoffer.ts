@@ -1,6 +1,5 @@
 // Offering work to the host, guest side (protocol v11, DESIGN.md §10
-// "Offering work back"): `/coroh offer`, the pane's Offer section, the
-// guest's two offer tools and the one row that tells the guest's Claude, and
+// "Offering work back"): the pane's Offer section, the guest's two offer tools and the one row that tells the guest's Claude, and
 // the view of the guest daemon's `offer` state and feed events.
 //
 // - Nothing turns it on. While the host takes offers (it does while it
@@ -19,9 +18,8 @@
 
 import { count, hex40, word } from './code'
 import { call, errorCode, readState } from './daemon'
-import { S, cancelPending, getRoom, setRoom } from './shared'
+import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
-import { dataFolder } from './workspace'
 import type { CorohGuestOfferView, CorohMineView, CorohRoomView } from '../types'
 
 /** The guest's offer tools as registered, and as the model calls them. */
@@ -31,18 +29,16 @@ type GuestOfferName = (typeof GUEST_OFFER_TOOL_NAMES)[number]
 
 // ---- Fixed texts ---------------------------------------------------------------------
 
-export const OFFER_USAGE = 'usage: /coroh offer (lists your offers) | offer send [<commit>] | offer withdraw <n>|all'
-export const OFFER_NOT_GUEST = 'only a guest of a room can offer work'
 /** Each fixed sentence of an offer that was not made, by the daemon's code. */
 export const OFFER_SENTENCES: Readonly<Record<string, string>> = {
   wrong_state: 'not in the room; nothing was offered',
   host_closed: 'the host is not taking offers right now; nothing was offered',
-  no_repository: 'this session has no git repository or coroh copy to offer from; nothing was offered',
+  no_repository: 'this session has no git repository or clone to offer from; nothing was offered',
   shallow: 'this clone is shallow; nothing was offered',
   partial: 'this clone is partial; nothing was offered',
   no_base:
     "coroh could not fetch the host's commits, so it does not know which ones the host has; nothing was offered. " +
-    "An offer works only from the host's repository, or from a copy made with /coroh clone",
+    "An offer works only from the host's repository, or from a clone of it",
   bad_commit: 'that is not a commit in this repository; give the full 40-character id, or leave it out for the current HEAD',
   nothing_new: 'the host already has that commit; nothing was offered',
   too_many: 'that would send more than 1000 commits the host does not have; nothing was offered',
@@ -174,7 +170,7 @@ export function stateWords(m: CorohMineView): string {
   return words
 }
 
-/** One offer as `code_offer_status` and `/coroh offer` say it: own values and fixed words. */
+/** One offer as `code_offer_status` says it: own values and fixed words. */
 export function mineLine(m: CorohMineView): string {
   return `offer ${m.n} · ${m.tip.slice(0, 7)} · ${commitsText(m.commits)} · ${stateWords(m)}`
 }
@@ -241,10 +237,10 @@ function handle(name: GuestOfferName, r: { dispose: () => Promise<void> }): { di
   }
 }
 
-/** Something to offer from: the session's own repository when it is the host's too, or a copy `/coroh clone` made in this room. */
+/** Something to offer from: the session's own repository when it is the host's too, or this join's clone of it. */
 export function hasSource(v: CorohRoomView): boolean {
   const gc = v.guestCode
-  return (gc?.repo === 'ok' && gc.relation === 'same') || gc?.clone?.state === 'done'
+  return (gc?.repo === 'ok' && gc.relation === 'same') || !!gc?.copy
 }
 
 /** Whether this load should hold the guest's offer tools: joined, the host taking offers, something to offer from. */
@@ -333,31 +329,29 @@ async function syncOnce($: $T, opts: { end?: boolean; reload?: boolean }): Promi
 /** How long an offer waits for the daemon, which may fetch the host's commits first (its own wait is 4 minutes). */
 const OFFER_TIMEOUT_MS = 5 * 60_000
 
-/** The folders an offer names: the session's folder and coroh's data folder (for this room's copy). */
-async function folders($: $T): Promise<{ work_tree?: string; data_dir?: string }> {
-  let cwd: string | undefined
+/** The folder this session works in: it picks the checkout a missing commit is read from. */
+async function workTree($: $T): Promise<{ work_tree?: string }> {
   try {
     const c = await $.session.cwd()
-    if (typeof c === 'string' && c.startsWith('/') && !/(^|\/)\.\.?(\/|$)/.test(c)) cwd = c
+    if (typeof c === 'string' && c.startsWith('/') && !/(^|\/)\.\.?(\/|$)/.test(c)) return { work_tree: c }
   } catch {
-    cwd = undefined
+    // The daemon goes by the repository's main checkout.
   }
-  const dataDir = await dataFolder($)
-  return { ...(cwd ? { work_tree: cwd } : {}), ...(dataDir ? { data_dir: dataDir } : {}) }
+  return {}
 }
 
 function fail(code: string): string {
   return Object.hasOwn(OFFER_SENTENCES, code) ? OFFER_SENTENCES[code]! : OFFER_OTHER
 }
 
-/** POST /v1/offer: the answer the tool and `/coroh offer send` give (own values and fixed words). */
+/** POST /v1/offer: the tool's answer (own values and fixed words). */
 async function makeOffer($: $T, commit: string | undefined): Promise<{ answer: string } | { deny: string }> {
   const conn = guestConn()
   if (!conn) return { deny: OFFER_SENTENCES.wrong_state! }
   if (commit !== undefined && !hex40(commit)) return { deny: OFFER_SENTENCES.bad_commit! }
   let r
   try {
-    r = await call($, conn, 'POST', '/v1/offer', { ...(commit ? { commit } : {}), ...(await folders($)) }, OFFER_TIMEOUT_MS)
+    r = await call($, conn, 'POST', '/v1/offer', { ...(commit ? { commit } : {}), ...(await workTree($)) }, OFFER_TIMEOUT_MS)
   } catch {
     return { deny: OFFER_OTHER }
   }
@@ -421,11 +415,10 @@ export async function runGuestOfferTool($: $T, e: { tool: string } & Record<stri
   }
 }
 
-// ---- The command -----------------------------------------------------------------------
+// ---- The pane's buttons ------------------------------------------------------------------------
 
-/** A number as typed: digits only, 1 to 2^32 - 1. */
-function typedN(w: string | undefined): number | undefined {
-  return w !== undefined && /^[1-9][0-9]{0,9}$/.test(w) ? offerNumber(Number(w)) : undefined
+async function note($: $T, notice: string): Promise<void> {
+  await setRoom($, v => (v ? { ...v, notice } : v))
 }
 
 /** POST /v1/offer/withdraw: one offer, or every open one. */
@@ -444,33 +437,8 @@ async function withdraw($: $T, n: number | 'all'): Promise<string> {
   }
 }
 
-/** `/coroh offer` and its forms (register.tsx has checked the origin for all but the bare list and `offer withdraw <n>|all`). */
-export async function offerVerb($: $T, words: readonly string[]): Promise<string> {
-  if (S.mode === 'host') return OFFER_NOT_GUEST
-  const v = await getRoom($).catch(() => null)
-  if (!guestConn() || v?.role !== 'guest' || v.state !== 'joined') return OFFER_SENTENCES.wrong_state!
-  if (words.length === 0) return statusAnswer($)
-  if (words[0] === 'send' && words.length <= 2) {
-    const r = await makeOffer($, words[1])
-    return 'answer' in r ? r.answer : r.deny
-  }
-  if (words[0] === 'withdraw' && words.length === 2) {
-    if (words[1] === 'all') return withdraw($, 'all')
-    const n = typedN(words[1])
-    if (n !== undefined) return withdraw($, n)
-  }
-  return OFFER_USAGE
-}
-
-// ---- The pane's buttons ------------------------------------------------------------------------
-
-async function note($: $T, notice: string): Promise<void> {
-  await setRoom($, v => (v ? { ...v, notice } : v))
-}
-
-/** An offer's Withdraw: one press, the token is enough. */
-export async function offerWithdrawPress($: $T, n: number): Promise<void> {
-  await cancelPending($)
+/** An offer's Withdraw, or `Withdraw all`: one press, the token is enough. */
+export async function offerWithdrawPress($: $T, n: number | 'all'): Promise<void> {
   if (!guestConn()) return
   await note($, await withdraw($, n))
 }

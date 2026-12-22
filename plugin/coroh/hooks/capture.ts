@@ -18,7 +18,11 @@
 // - No tool call and nothing a tool returned makes a row. What leaves of a
 //   call is state, not a row: `doingOf`'s verb and, for a tool that names one
 //   file, its path (inside the project; the name alone outside it), replaced
-//   by the next response's.
+//   by the next response's. Beside it, for this machine's own daemon alone,
+//   goes that file's absolute path (`toolFile`, left out when any of it is
+//   masked): the daemon turns it into the path in the shared repository.
+// - A prompt row never holds a coroh block (`classify`): what this mod hands
+//   the model beside a prompt is the others' text, not the person's.
 // - Every text goes through `$.session.redact` (pieces of at most 100,000
 //   characters); a piece that rejects withholds the whole row's text.
 // - Cut before posting (the daemon's cut is a backstop), posted in order, one
@@ -100,6 +104,8 @@ export type RowDraft = {
   idx: number
   kind: RowKind
   text: string
+  /** A note's addressee, a peer id. */
+  to?: string
 }
 
 /** A row as POST /v1/rows takes it. */
@@ -108,7 +114,7 @@ export type WireRow = RowDraft & { truncated: boolean }
 // ---- The allow-list -------------------------------------------------------------
 
 /** Origins at door `prompt` that are the person's own gesture. */
-const PERSON = ['composer', 'bridge']
+export const PERSON: readonly string[] = ['composer', 'bridge']
 
 type Block = { type?: unknown; [k: string]: unknown }
 
@@ -170,6 +176,9 @@ const OTHER_TOOLS: Record<string, Verb> = {
   Agent: 'agent',
 }
 
+/** Talking to coroh itself: no work of this Claude's to show. */
+const QUIET_TOOLS: readonly string[] = ['note', 'watch', 'unwatch', 'updates'].map(n => `mcp__coroh__${n}`)
+
 /**
  * What guests are told of a tool that runs: a verb of a closed list and, for
  * the tools that read or change one file, its path as `showPath` gives it.
@@ -184,10 +193,17 @@ export function doingOf(name: string, input: unknown, root: string | undefined):
   }
   const verb = Object.hasOwn(OTHER_TOOLS, name) ? OTHER_TOOLS[name] : undefined
   if (verb) return { verb }
-  if (name === 'mcp__coroh__note') return undefined
+  if (QUIET_TOOLS.includes(name)) return undefined
   if (name.startsWith('mcp__coroh__session_')) return { verb: 'session' }
   if (name.startsWith('mcp__coroh__code_')) return { verb: 'code' }
   return { verb: 'tool' }
+}
+
+/** The one file a tool names, as an absolute path; `undefined` for a tool that names none. */
+function toolFile(name: string, input: unknown, root: string | undefined): string | undefined {
+  const file = Object.hasOwn(FILE_TOOLS, name) ? FILE_TOOLS[name] : undefined
+  const path = file && input && typeof input === 'object' ? (input as Record<string, unknown>)[file.field] : undefined
+  return typeof path === 'string' && path ? normalize(path, root) : undefined
 }
 
 /**
@@ -225,7 +241,8 @@ export function classify(entry: CaptureEntry): RowDraft[] {
   if (entry.agentId !== undefined || entry.message?.isMeta) return []
   const kind = typeof entry.origin?.kind === 'string' ? entry.origin.kind : ''
   const row = (kind: RowKind): RowDraft[] => {
-    const text = textOf(blocks(entry.message?.content))
+    const bs = blocks(entry.message?.content)
+    const text = textOf(kind === 'prompt' ? bs.filter(b => typeof b.text !== 'string' || !b.text.startsWith('<coroh-')) : bs)
     return text ? [{ id: String(entry.uuid ?? '').toLowerCase(), idx: 0, kind, text }] : []
   }
   if (entry.door === 'prompt') return PERSON.includes(kind) && entry.message?.type === 'user' ? row('prompt') : []
@@ -348,7 +365,7 @@ export function pieces(s: string, max: number): string[] {
  * The text through `$.session.redact`, or undefined when any piece rejects
  * (or answers something that is not text).
  */
-async function redact($: $T, text: string): Promise<{ text: string; cut: boolean } | undefined> {
+export async function redact($: $T, text: string): Promise<{ text: string; cut: boolean } | undefined> {
   if (!text) return { text, cut: false }
   let src = text
   let cut = false
@@ -535,8 +552,8 @@ function enqueue($: $T, item: (typeof C.queue)[number]): void {
 }
 
 /** A row made here, not taken from the transcript: a random id, then as any other. */
-function captureMade($: $T, kind: 'note' | 'end', text: string): void {
-  if (isCapturing()) enqueue($, { made: { id: randomHex(16), idx: 0, kind, text } })
+function captureMade($: $T, kind: 'note' | 'end', text: string, to?: string): void {
+  if (isCapturing()) enqueue($, { made: { id: randomHex(16), idx: 0, kind, text, ...(to ? { to } : {}) } })
 }
 
 /** The `turn.complete` hook's half: a main-loop turn's end, while capture is live; how its answer opens, unless a note said it. */
@@ -546,10 +563,10 @@ export function captureTurnEnd($: $T, e: { agentId?: string; answer: string }): 
   C.noted = false
 }
 
-/** The `note` tool's text as a row; false while capture is not live. A subagent's note does not stand for the turn's end. */
-export function captureNote($: $T, text: string, agentId?: string): boolean {
+/** The `note` tool's text as a row, addressed to the member `to` if given; false while capture is not live. A subagent's note does not stand for the turn's end. */
+export function captureNote($: $T, text: string, agentId?: string, to?: string): boolean {
   if (!isCapturing()) return false
-  captureMade($, 'note', text)
+  captureMade($, 'note', text, to)
   if (agentId === undefined) C.noted = true
   return true
 }
@@ -557,13 +574,18 @@ export function captureNote($: $T, text: string, agentId?: string): boolean {
 /** A response row came: what its first tool call does, or nothing running for a row with none. */
 function captureDoing($: $T, bs: Block[]): void {
   const use = bs.find(b => b.type === 'tool_use')
-  const doing = use ? doingOf(typeof use.name === 'string' ? use.name : '', use.input, C.root) : null
+  const name = typeof use?.name === 'string' ? use.name : ''
+  const doing = use ? doingOf(name, use.input, C.root) : null
   if (doing === undefined) return
   postSession($, async () => {
     if (!doing?.path) return { doing }
     // A path is text like any other: masked, or left out when it can't be.
     const r = await redact($, doing.path)
-    return { doing: r ? { verb: doing.verb, path: wellFormed(r.text) } : { verb: doing.verb } }
+    if (!r) return { doing: { verb: doing.verb } }
+    const path = wellFormed(r.text)
+    const file = path === doing.path ? toolFile(name, use?.input, C.root) : undefined
+    const whole = file !== undefined && (await redact($, file))?.text === file && wellFormed(file) === file
+    return { doing: { verb: doing.verb, path, ...(whole ? { file } : {}) } }
   })
 }
 

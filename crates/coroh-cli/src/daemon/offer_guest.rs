@@ -5,15 +5,14 @@
 //!   and the host takes offers (`HostMsg::Offers`, which follows its code
 //!   sharing).
 //! - **An offer** ([`offer()`]) names a commit of the source repository
-//!   (this room's coroh copy in `data_dir` when the join named no whole
-//!   repository, or one known not to be the host's; else the join's) and the host commit it builds on (the room's
-//!   `refs/coroh/<room>/host`, or the copy's recorded tip). With no such
+//!   (the join's, or this join's clone when that one is not the host's:
+//!   [`super::fetch_guest::code_repo`]) and the host commit it builds on,
+//!   the room's `refs/coroh/<room>/host` there. With no such
 //!   ref yet the ordinary commits-only fetch runs first ([`fetch_base`]).
-//!   With the join's
-//!   repository the session's folder (`work_tree`) picks the checkout: the
+//!   The session's folder (`work_tree`) picks the checkout: the
 //!   main one or one of the repository's own linked worktrees; with no
 //!   commit given the offer is of that checkout's HEAD, and a folder in
-//!   neither is [`OfferFail::OtherFolder`]. coroh-git's `offer_plan` counts
+//!   neither is [`OfferFail::OtherFolder`], or the clone's own HEAD. coroh-git's `offer_plan` counts
 //!   what it would send (only a commit on a branch; a tip the host already
 //!   took is [`OfferFail::AlreadyTaken`]); then `GuestMsg::Offer { n, tip,
 //!   base, commits }` goes (no text). One the host has not answered within
@@ -33,7 +32,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use coroh_git::clone::{CloneLayout, open_copy};
 use coroh_git::{Checkout, OfferRefusal, Repo};
 use coroh_net::{PushError, PushReset};
 use coroh_proto::offer::{self, OfferState};
@@ -41,7 +39,7 @@ use coroh_proto::{Oid, PushHead};
 use serde_json::{Value, json};
 
 use super::feed::{Feed, event};
-use super::fetch_guest::{self, Relation, object_id, oid, room_id};
+use super::fetch_guest::{self, FetchFailure, Relation, object_id, oid, room_id};
 use super::guest_role::{GuestCtl, GuestState};
 use crate::body::{Body, Chunk};
 use crate::guest::GuestCmd;
@@ -123,7 +121,7 @@ impl OfferFail {
             OfferFail::WrongState => "not in the room; nothing was offered",
             OfferFail::HostClosed => "the host is not taking offers right now; nothing was offered",
             OfferFail::NoRepository => {
-                "this session has no git repository or coroh copy to offer from; nothing was offered"
+                "this session has no git repository or clone to offer from; nothing was offered"
             }
             OfferFail::Shallow => "this clone is shallow; nothing was offered",
             OfferFail::Partial => "this clone is partial; nothing was offered",
@@ -292,66 +290,42 @@ pub(crate) fn push_event(ctl: &GuestCtl, feed: &Feed) {
 /// on, and whether the session's folder is in it.
 type Source = (Arc<Repo>, Oid, bool);
 
-/// This room's copy as a source, if there is one (blocking).
-fn copy_source(room: &coroh_git::RoomId, data_dir: Option<&str>) -> Result<Option<Source>, OfferFail> {
-    let Some(layout) = data_dir.and_then(|d| CloneLayout::derive(Path::new(d), room).ok()) else { return Ok(None) };
-    match open_copy(&layout) {
-        Ok(copy) => Ok(copy.map(|(repo, marker)| (Arc::new(repo), oid(marker.tip), true))),
-        Err(e) => {
-            tracing::warn!("opening this room's copy: {e}");
-            Err(OfferFail::Local)
-        }
-    }
-}
-
-/// The source of an offer (blocking). With the join's repository,
-/// `work_tree` (the folder the session works in) picks which of its
-/// checkouts: one of its own linked worktrees, or the main checkout
-/// ([`coroh_git::Repo::checkout_of`]); a folder in neither is
-/// [`Checkout::Elsewhere`]. The base is the room's fetched host ref, shared
-/// by every checkout.
-fn source(ctl: &GuestCtl, work_tree: Option<&str>, data_dir: Option<&str>) -> Result<Source, OfferFail> {
+/// The source of an offer (blocking): the repository this guest holds the
+/// host's code in ([`fetch_guest::code_repo`]). `work_tree` (the folder the
+/// session works in) picks which of its checkouts: one of its own linked
+/// worktrees, or the main checkout ([`coroh_git::Repo::checkout_of`]); a
+/// folder in neither is [`Checkout::Elsewhere`], which is where a session
+/// that made a clone usually is: the clone's own HEAD is meant then. The base
+/// is the room's fetched host ref, shared by every checkout.
+fn source(ctl: &GuestCtl, work_tree: Option<&str>) -> Result<Source, OfferFail> {
     let room = room_id(ctl).ok_or(OfferFail::Local)?;
-    // The join's repository is known not to be the host's: the copy, if any.
-    if not_the_hosts(ctl)
-        && let Some(copy) = copy_source(&room, data_dir)?
-    {
-        return Ok(copy);
-    }
-    match (ctl.repo.state, &ctl.repo.repo) {
-        ("ok", Some(r)) => {
-            let host = r.fetched_refs(&room).map_err(|_| OfferFail::Local)?.host.ok_or(OfferFail::NoBase)?;
-            let (repo, here) = match work_tree.map(|w| r.checkout_of(Path::new(w))) {
-                None | Some(Ok(Checkout::This)) => (r.clone(), true),
-                Some(Ok(Checkout::Other(linked))) => (Arc::new(*linked), true),
-                Some(Ok(Checkout::Elsewhere)) => (r.clone(), false),
-                Some(Err(u)) => {
-                    return Err(match u {
-                        coroh_git::Unavailable::Shallow => OfferFail::Shallow,
-                        coroh_git::Unavailable::Partial => OfferFail::Partial,
-                        _ => OfferFail::Local,
-                    });
-                }
-            };
-            Ok((repo, oid(host), here))
+    let (r, clone) = fetch_guest::code_repo(ctl).map_err(|e| match e {
+        FetchFailure::Shallow => OfferFail::Shallow,
+        FetchFailure::Partial => OfferFail::Partial,
+        _ => OfferFail::NoRepository,
+    })?;
+    let host = r.fetched_refs(&room).map_err(|_| OfferFail::Local)?.host.ok_or(OfferFail::NoBase)?;
+    let (repo, here) = match work_tree.map(|w| r.checkout_of(Path::new(w))) {
+        None | Some(Ok(Checkout::This)) => (r, true),
+        Some(Ok(Checkout::Other(linked))) => (Arc::new(*linked), true),
+        Some(Ok(Checkout::Elsewhere)) => (r, clone),
+        Some(Err(u)) => {
+            return Err(match u {
+                coroh_git::Unavailable::Shallow => OfferFail::Shallow,
+                coroh_git::Unavailable::Partial => OfferFail::Partial,
+                _ => OfferFail::Local,
+            });
         }
-        ("shallow", _) => copy_source(&room, data_dir)?.ok_or(OfferFail::Shallow),
-        ("partial", _) => copy_source(&room, data_dir)?.ok_or(OfferFail::Partial),
-        _ => copy_source(&room, data_dir)?.ok_or(OfferFail::NoRepository),
-    }
-}
-
-/// Whether the join's folder is known not to be the host's repository.
-fn not_the_hosts(ctl: &GuestCtl) -> bool {
-    matches!(ctl.mirror.lock().unwrap().same_repo, Some(Relation::Copy | Relation::Other))
+    };
+    Ok((repo, oid(host), here))
 }
 
 /// Count what offering `commit` (else HEAD of the session's checkout)
 /// would send (blocking). With no commit, a session folder outside the
 /// repository's checkouts is [`OfferFail::OtherFolder`]: coroh does not
 /// guess which commit is meant.
-fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>, data_dir: Option<&str>) -> Result<Plan, OfferFail> {
-    let (repo, base, here) = source(ctl, work_tree, data_dir)?;
+fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>) -> Result<Plan, OfferFail> {
+    let (repo, base, here) = source(ctl, work_tree)?;
     let tip = match commit {
         Some(c) => object_id(&c),
         None if !here => return Err(OfferFail::OtherFolder),
@@ -375,25 +349,25 @@ fn plan_blocking(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<&str>, d
 }
 
 /// What an offer of `commit` would send; sends nothing.
-async fn plan(ctl: &GuestCtl, commit: Option<Oid>, (work_tree, data_dir): (Option<String>, Option<String>)) -> Result<Plan, OfferFail> {
+async fn plan(ctl: &GuestCtl, commit: Option<Oid>, work_tree: Option<String>) -> Result<Plan, OfferFail> {
     if ctl.state() != GuestState::Joined {
         return Err(OfferFail::WrongState);
     }
     let c = ctl.clone();
-    tokio::task::spawn_blocking(move || plan_blocking(&c, commit, work_tree.as_deref(), data_dir.as_deref()))
+    tokio::task::spawn_blocking(move || plan_blocking(&c, commit, work_tree.as_deref()))
         .await
         .map_err(|_| OfferFail::Local)?
 }
 
-/// Fetch the host's commits into the join's repository, as
-/// `mcp__coroh__code_fetch` would, for an offer that found no base: only
+/// Fetch the host's commits as `mcp__coroh__code_fetch` would, for an offer that found no base: only
 /// `refs/coroh/<room>/host` and its pack are written. A fetch already
-/// running is waited for instead. Not where the host's repository is known
-/// to be another one (the fetch would refuse). How it went is for the next
+/// running is waited for instead. Not where the only repository
+/// here is known to be another one (the fetch would refuse). How it went is for the next
 /// [`plan`] to find; its summary stays unread, so the next fetch the model
 /// asks for still counts these commits and warns about their settings.
 async fn fetch_base(ctl: &GuestCtl) {
-    if not_the_hosts(ctl) {
+    let another = matches!(ctl.mirror.lock().unwrap().same_repo, Some(Relation::Copy | Relation::Other));
+    if another && !matches!(fetch_guest::code_repo(ctl), Ok((_, true))) {
         return;
     }
     match fetch_guest::start(ctl, false) {
@@ -409,7 +383,7 @@ pub(crate) async fn offer(
     ctl: &GuestCtl,
     feed: &Arc<Feed>,
     commit: Option<Oid>,
-    folders: (Option<String>, Option<String>),
+    work_tree: Option<String>,
 ) -> Result<(u32, Plan, bool), OfferFail> {
     if ctl.state() != GuestState::Joined {
         return Err(OfferFail::WrongState);
@@ -417,10 +391,10 @@ pub(crate) async fn offer(
     if !ctl.offers.inner.lock().unwrap().host_open {
         return Err(OfferFail::HostClosed);
     }
-    let plan = match plan(ctl, commit, folders.clone()).await {
+    let plan = match plan(ctl, commit, work_tree.clone()).await {
         Err(OfferFail::NoBase) => {
             fetch_base(ctl).await;
-            plan(ctl, commit, folders).await?
+            plan(ctl, commit, work_tree).await?
         }
         r => r?,
     };

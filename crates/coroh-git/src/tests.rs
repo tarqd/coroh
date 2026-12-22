@@ -282,12 +282,8 @@ fn ref_names_are_ours_only() {
         "refs/coroh/0123456789abcdef/from/fedcba9876543210/4294967295"
     );
     assert_eq!(
-        refs::guest_branch(&r, 1).as_bstr(),
+        refs::guest_branch(&r).as_bstr(),
         "refs/heads/coroh/01234567"
-    );
-    assert_eq!(
-        refs::guest_branch(&r, 3).as_bstr(),
-        "refs/heads/coroh/01234567-3"
     );
     for name in [
         refs::wip(&r),
@@ -1796,4 +1792,126 @@ fn a_worktree_setting_pointing_elsewhere_is_not_served() {
         let e = open_scoped(folder, None, Scope::Isolated).unwrap_err();
         assert_eq!(e, Unavailable::NoRepo, "{}", folder.display());
     }
+}
+
+#[test]
+fn a_branch_that_moved_on_says_how_many_commits_and_which_paths() {
+    let fx = fixture();
+    let no = std::sync::atomic::AtomicBool::new(false);
+    let c = linear(&fx);
+    let r = op(&fx.root);
+    let on = |old, new| r.moved_on(old, new).unwrap();
+    let work = |old, new, received: &[ObjectId], caps| {
+        let w = r.own_work(old, new, received, caps, &no).unwrap();
+        (w.commits, w.paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(), w.complete)
+    };
+    let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    // Straight on, counted to the cap; back again, or nowhere, is no move.
+    assert_eq!((on(c[0], c[9]), on(c[9], c[0]), on(c[3], c[3])), (true, false, false));
+    assert_eq!(work(c[0], c[9], &[], (50, 5)), (9, names(&["n.txt"]), true));
+    assert_eq!(work(c[0], c[9], &[], (4, 5)), (4, names(&["n.txt"]), false));
+    assert_eq!(work(c[9], c[0], &[], (50, 5)), (0, vec![], true));
+
+    write(&fx.root, "src/a.rs", "a");
+    write(&fx.root, "src/deep/b.rs", "b");
+    let two = commit(&fx.root, &["src/a.rs", "src/deep/b.rs"]);
+    assert_eq!(work(c[9], two, &[], (50, 5)), (1, names(&["src/a.rs", "src/deep/b.rs"]), true));
+    assert_eq!(work(c[9], two, &[], (50, 1)), (1, names(&["src/a.rs"]), false), "the cap");
+
+    // A merge is a descendant of both sides; the sides of neither.
+    let side = bare_commit(&fx.root, &[c[9]], "side");
+    let merge = bare_commit(&fx.root, &[two, side], "merge");
+    assert_eq!((on(two, merge), on(side, merge), on(two, side), on(side, two)), (true, true, false, false));
+    // An unknown commit is no move, and hides nothing.
+    let unknown = ObjectId::from([7u8; 20]);
+    assert!(!on(unknown, two));
+    assert_eq!(work(c[9], two, &[unknown], (50, 5)).0, 1);
+}
+
+/// What came from the other side of the room is not one's own, however it
+/// got into the branch.
+#[test]
+fn work_received_from_the_room_is_not_ones_own() {
+    let fx = fixture();
+    let no = std::sync::atomic::AtomicBool::new(false);
+    write(&fx.root, "both.txt", "start");
+    let start = commit(&fx.root, &["both.txt"]);
+    let raw = raw(&fx.root);
+    let point = |name: gix::refs::FullName, at| {
+        raw.reference(name.as_ref(), at, PreviousValue::Any, "t").unwrap();
+    };
+    // Theirs, on a line of its own.
+    write(&fx.root, "theirs.txt", "t");
+    let theirs = commit(&fx.root, &["theirs.txt"]);
+    write(&fx.root, "both.txt", "theirs");
+    let theirs2 = commit(&fx.root, &["both.txt"]);
+    let r = op(&fx.root);
+    let (room, guest) = (room(), PeerId::parse("fedcba9876543210").unwrap());
+    let received = || {
+        let mut t = r.received_tips(&room).unwrap();
+        t.sort();
+        t
+    };
+    assert!(received().is_empty());
+    // The host's own snapshot, and another room's refs, are not received.
+    point(refs::wip(&room), theirs2);
+    point(refs::host(&RoomId::parse("ffffffffffffffff").unwrap()), theirs2);
+    assert!(received().is_empty());
+    point(refs::host(&room), start);
+    point(refs::host_wip(&room), theirs);
+    point(refs::offer(&room, &guest, 3), theirs2);
+    let mut want = vec![start, theirs, theirs2];
+    want.sort();
+    assert_eq!(received(), want);
+
+    let work = |new| {
+        let w = r.own_work(start, new, &received(), (50, 50), &no).unwrap();
+        (w.commits, w.paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(), w.complete)
+    };
+    assert_eq!(work(theirs2), (0, vec![], true), "a fast-forward");
+    let tree = |rows: &[(&str, &str)]| {
+        let mut e: Vec<_> = rows
+            .iter()
+            .map(|(name, text)| gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: (*name).into(),
+                oid: raw.write_blob(text).unwrap().detach(),
+            })
+            .collect();
+        e.sort();
+        raw.write_object(gix::objs::Tree { entries: e }).unwrap().detach()
+    };
+    let make = |tree, parents: &[ObjectId]| {
+        let sig = gix::actor::SignatureRef { name: "t".into(), email: "t@example.invalid".into(), time: "1700000000 +0000" };
+        raw.new_commit_as(sig, sig, "m", tree, parents.iter().copied()).unwrap().id
+    };
+    let own = make(tree(&[("both.txt", "start"), ("own.txt", "o")]), &[start]);
+    assert_eq!(work(own), (1, vec!["own.txt".into()], true));
+    let clean = make(tree(&[("both.txt", "theirs"), ("own.txt", "o"), ("theirs.txt", "t")]), &[own, theirs2]);
+    assert_eq!(work(clean), (1, vec!["own.txt".into()], true), "a clean merge adds nothing");
+    let solved = make(tree(&[("both.txt", "both"), ("own.txt", "o"), ("theirs.txt", "t")]), &[own, theirs2]);
+    assert_eq!(work(solved), (2, vec!["both.txt".into(), "own.txt".into()], true), "one resolved by hand");
+    // Undone again: as it was.
+    let undone = make(tree(&[("both.txt", "start")]), &[own]);
+    assert_eq!(work(undone), (2, vec![], true));
+}
+
+#[test]
+fn branch_tips_are_the_local_branches_of_every_worktree() {
+    let fx = fixture();
+    let c = linear(&fx);
+    let repo = raw(&fx.root);
+    let head = repo.head_name().unwrap().unwrap();
+    for (name, at) in [("refs/heads/feat/x", c[4]), ("refs/coroh/x", c[1]), ("refs/tags/t", c[2])] {
+        repo.reference(name, at, PreviousValue::Any, "t").unwrap();
+    }
+    let mut tips = op(&fx.root).branch_tips().unwrap();
+    tips.sort();
+    let mut want = vec![(head.as_bstr().to_owned(), c[9]), (BString::from("refs/heads/feat/x"), c[4])];
+    want.sort();
+    assert_eq!(tips, want);
+    for i in 0..crate::summary::BRANCH_TIPS {
+        repo.reference(format!("refs/heads/b{i}"), c[0], PreviousValue::Any, "t").unwrap();
+    }
+    assert_eq!(op(&fx.root).branch_tips().unwrap().len(), crate::summary::BRANCH_TIPS);
 }

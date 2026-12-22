@@ -126,7 +126,7 @@ fn no_user_filter_runs() {
 
     let data = base.join("data");
     let room = RoomId::parse("0123456789abcdef").unwrap();
-    let layout = CloneLayout::derive(&data, &room).unwrap();
+    let layout = CloneLayout::to(&data, &room, &base.join("copy")).unwrap();
     let Begun::Making(m) = begin(&layout, &CloneLimits::default()).unwrap() else {
         panic!("a fresh place");
     };

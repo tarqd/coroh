@@ -38,7 +38,7 @@
 
 import { age, count, roomKey } from './code'
 import { call, errorCode, readState } from './daemon'
-import { S, cancelPending, getRoom, setRoom } from './shared'
+import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
 import type { CorohPortActivity, CorohPortView, CorohPortsView, CorohRoomView } from '../types'
 
@@ -432,7 +432,6 @@ export function forwardCommand($: $T, words: readonly string[]): Promise<string>
 
 /** A port's Stop in the pane: one press, the token is enough. */
 export async function portStopPress($: $T, port: number): Promise<void> {
-  await cancelPending($)
   // A change to the list ends a pending first step.
   S.pendingPort = undefined
   const conn = hostConn()

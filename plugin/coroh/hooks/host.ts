@@ -24,7 +24,7 @@ import { closeJoin } from './join'
 import { syncHostOfferTools } from './offers'
 import { portsOff } from './ports'
 import { syncSessionTools } from './session'
-import { PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
+import { PANE, S, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
 export const COPIED = 'Invite copied'
@@ -61,7 +61,6 @@ async function act($: $T, path: string, body: unknown, done: string | undefined,
 
 /** The chat Input: POST /v1/say with the text as typed; whether the daemon took it. */
 export async function say($: $T, text: string): Promise<boolean> {
-  await cancelPending($)
   const conn = S.conn
   if (!conn || !isLive()) return false
   try {
@@ -100,7 +99,6 @@ export async function putInvite($: $T, surface?: Parameters<$T['ui']['copy']>[0]
 
 /** `Copy again`, `Copy invite` and Room's `Copy`. */
 export async function copyInvite($: $T, surface: Parameters<$T['ui']['copy']>[0]['surface']): Promise<void> {
-  await cancelPending($)
   if (!S.ticket || S.mode !== 'host') return
   if (!(await putInvite($, surface))) return note($, NOT_COPIED)
   try {
@@ -112,13 +110,11 @@ export async function copyInvite($: $T, surface: Parameters<$T['ui']['copy']>[0]
 
 /** `Kick` on a guest: POST /v1/kick with that row's peer. */
 export async function kick($: $T, peer: string): Promise<void> {
-  await cancelPending($)
   await act($, '/v1/kick', { peer }, 'guest removed', 'not removed')
 }
 
 /** `Lock` / `Unlock`. */
 export async function setLock($: $T, locked: boolean): Promise<void> {
-  await cancelPending($)
   await act($, '/v1/lock', { locked }, undefined, locked ? 'not locked' : 'not unlocked')
 }
 
@@ -127,7 +123,6 @@ export async function setLock($: $T, locked: boolean): Promise<void> {
  * host's own prompt box, byte for byte, never submitted.
  */
 export async function forward($: $T, seq: number): Promise<void> {
-  await cancelPending($)
   const conn = hostConn()
   if (!conn) return
   let r

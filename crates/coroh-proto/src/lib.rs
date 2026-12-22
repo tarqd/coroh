@@ -17,7 +17,12 @@
 //! [`HostMsg::Rows`], [`HostMsg::RowHistory`]; protocol v13: every row says
 //! whose session it is from) and what each member's Claude is doing now
 //! ([`Activity`]); rows are host-sequenced in their own space, apart from
-//! chat. A `CoClaude` room can also share the host's
+//! chat. Each member's Claude can say what it wants to hear about
+//! ([`watch`], [`GuestMsg::Watch`], [`HostMsg::Watches`]), and a note can be
+//! addressed to one member ([`Row::to`]). A member whose commits touch paths
+//! another watches says so to that one ([`HostMsg::Commits`]), and one with
+//! changes in the file another is editing says so to everyone
+//! ([`HostMsg::Overlap`]). A `CoClaude` room can also share the host's
 //! code ([`sync`], protocol v9): the grant travels on the control stream
 //! ([`HostMsg::Code`]), requests and answers on their own SYNC streams
 //! (coroh-net's stream contract). It can share TCP ports on the host's
@@ -44,11 +49,16 @@ pub mod forward;
 pub mod offer;
 pub mod sync;
 pub mod text;
+pub mod watch;
 
 pub use crypto::{HostProof, IdentityProof, MsgSig, Sig, Signed};
 pub use forward::FwdReq;
 pub use offer::{OfferEntry, OfferPhase, OfferRefusal, OfferState, PushHead};
 pub use sync::{CodeGrant, Oid, SyncReq, SyncResp};
+pub use watch::{
+    UPDATE_COMMITS_MAX, UPDATE_PATHS_MAX, WATCH_GLOB_MAX, WATCH_MAX, WATCH_TOPIC_MAX, Watch, WatchError, check_commits,
+    check_watches, glob_matches,
+};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
 pub const PROTO_VERSION: u16 = 13;
@@ -260,6 +270,17 @@ pub enum GuestMsg {
     /// `CoClaude` rooms (protocol v13): what this guest's Claude is doing
     /// now ([`Activity::check`]).
     Activity(Activity),
+    /// `CoClaude` rooms (protocol v13): this member's whole watch list
+    /// ([`check_watches`]; replaces the last one, may be empty).
+    Watch(Vec<Watch>),
+    /// `CoClaude` rooms (protocol v13), for the member `to` alone: `count`
+    /// new commits of this guest's touch `paths`, each of which `to` watches
+    /// ([`check_commits`]). `more`: other paths match too, or not every
+    /// commit was looked at.
+    Commits { to: EndpointId, count: u32, paths: Vec<String>, more: bool },
+    /// `CoClaude` rooms (protocol v13): this guest has changes in `path`
+    /// ([`check_path`]), the file the Claude of `with` is editing now.
+    Overlap { with: EndpointId, path: String },
 }
 
 /// host → guest.
@@ -345,6 +366,22 @@ pub enum HostMsg {
     /// Host only (never sent to guests): the room's offers, as
     /// `JoinRequests` is for join requests.
     OfferList(Vec<OfferEntry>),
+    /// To the author of a [`GuestMsg::Rows`] frame, after it (and after the
+    /// `Rows` it caused): how many of its rows the room took and how many it
+    /// already held. Every such frame gets one, in order; `0, 0` for one
+    /// dropped whole.
+    RowsAck { taken: u16, duplicates: u16 },
+    /// `CoClaude` rooms: what `from`, a member, watches ([`check_watches`]).
+    /// A joiner gets one after the `Activity` frames for each member whose
+    /// list is not empty, and everyone gets one whenever a list changes. It
+    /// goes with the member: nothing is sent when they leave.
+    Watches { from: EndpointId, watches: Vec<Watch> },
+    /// `CoClaude` rooms, to one member only: [`GuestMsg::Commits`] of `from`
+    /// (or the host's own), which this member's watches match.
+    Commits { from: EndpointId, count: u32, paths: Vec<String>, more: bool },
+    /// `CoClaude` rooms, to everyone: the Claude of `editor` is editing
+    /// `path`, in which `other` has changes. Two members.
+    Overlap { editor: EndpointId, other: EndpointId, path: String },
 }
 
 /// One row of a member's Claude Code session, as a `CoClaude` room shares
@@ -377,6 +414,9 @@ pub struct Row {
     pub text: String,
     /// The author's client cut `text` to fit its bound.
     pub truncated: bool,
+    /// The member a `Note` is addressed to; every other member still gets
+    /// it. `None` on any other kind.
+    pub to: Option<EndpointId>,
 }
 
 /// A row as its author's client makes it: no seq, no time and no author (the
@@ -388,6 +428,8 @@ pub struct RowDraft {
     pub kind: RowKind,
     pub text: String,
     pub truncated: bool,
+    /// See [`Row::to`].
+    pub to: Option<EndpointId>,
 }
 
 /// What a [`Row`] holds. A tool call has no row, and neither does what a
@@ -440,6 +482,9 @@ pub enum RowError {
     /// [`Row::from_name`] is empty, too long or not clean.
     #[error("row author's name is empty, too long or not clean")]
     BadAuthor,
+    /// [`Row::to`] on a row that is no note.
+    #[error("only a note is addressed")]
+    BadTo,
     /// A note over its author's rate (the room's own refusal).
     #[error("too many notes just now")]
     Rate,
@@ -459,6 +504,11 @@ fn check_batch<'a>(texts: impl ExactSizeIterator<Item = &'a String>) -> Result<(
     Ok(())
 }
 
+/// Whether a row of `kind` may carry `to`: only a note.
+fn check_to(kind: RowKind, to: &Option<EndpointId>) -> Result<(), RowError> {
+    if to.is_some() && kind != RowKind::Note { Err(RowError::BadTo) } else { Ok(()) }
+}
+
 /// Checks a [`HostMsg::Rows`] batch: not empty, at most [`ROW_BATCH_MAX`]
 /// rows and [`ROW_BATCH_BYTES`] of summed text, seqs strictly ascending, and
 /// every row passing [`Row::check`].
@@ -471,18 +521,19 @@ pub fn check_rows(rows: &[Row]) -> Result<(), RowError> {
 }
 
 /// Checks a [`GuestMsg::Rows`] batch: the size bounds of [`check_rows`], and
-/// every draft's text passing [`RowKind::check`].
+/// every draft's text passing [`RowKind::check`], `to` only on a note.
 pub fn check_drafts(drafts: &[RowDraft]) -> Result<(), RowError> {
     check_batch(drafts.iter().map(|d| &d.text))?;
-    drafts.iter().try_for_each(|d| d.kind.check(&d.text))
+    drafts.iter().try_for_each(|d| d.kind.check(&d.text).and_then(|()| check_to(d.kind, &d.to)))
 }
 
 impl Row {
     /// Size and cleanliness of the text ([`RowKind::check`]) and of the
     /// author's name (not empty, at most [`ROW_NAME_MAX`] characters, equal
-    /// to its [`text::clean_line`]).
+    /// to its [`text::clean_line`]); [`Row::to`] only on a note.
     pub fn check(&self) -> Result<(), RowError> {
         self.kind.check(&self.text)?;
+        check_to(self.kind, &self.to)?;
         let name = &self.from_name;
         if name.is_empty() || name.chars().count() > ROW_NAME_MAX || text::clean_line(name) != *name {
             return Err(RowError::BadAuthor);
@@ -582,10 +633,7 @@ pub struct BadDoing;
 impl Doing {
     /// The path's bounds: see [`Doing::path`].
     pub fn check(&self) -> Result<(), BadDoing> {
-        let ok = self.path.is_empty()
-            || (self.verb.has_path()
-                && self.path.chars().count() <= DOING_PATH_MAX
-                && text::clean_line(&self.path) == self.path);
+        let ok = self.path.is_empty() || (self.verb.has_path() && check_path(&self.path));
         if ok { Ok(()) } else { Err(BadDoing) }
     }
 }
@@ -594,6 +642,12 @@ impl Activity {
     pub fn check(&self) -> Result<(), BadDoing> {
         self.doing.as_ref().map_or(Ok(()), Doing::check)
     }
+}
+
+/// Whether `path` may name a file on the wire: one [`text::clean_line`] of 1
+/// to [`DOING_PATH_MAX`] characters.
+pub fn check_path(path: &str) -> bool {
+    watch::is_line(path, DOING_PATH_MAX)
 }
 
 /// A guest waiting for the host's approval.
@@ -679,11 +733,12 @@ mod tests {
             kind,
             text: text.into(),
             truncated: false,
+            to: None,
         }
     }
 
     fn draft(kind: RowKind, text: &str) -> RowDraft {
-        RowDraft { id: [9; 16], idx: 3, kind, text: text.into(), truncated: false }
+        RowDraft { id: [9; 16], idx: 3, kind, text: text.into(), truncated: false, to: None }
     }
 
     fn idle() -> HostMsg {
@@ -840,7 +895,7 @@ mod tests {
             assert_eq!(&codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
             b[4..].to_vec()
         };
-        // seq, ts, author, name, id, idx, kind, text, truncated.
+        // seq, ts, author, name, id, idx, kind, text, truncated, to.
         let want = |kind: u8, text: &[u8]| {
             let mut w = vec![12, 1, 1, 2];
             w.extend_from_slice(&[7; 32]);
@@ -848,7 +903,7 @@ mod tests {
             w.extend_from_slice(&[9; 16]);
             w.extend_from_slice(&[3, kind, text.len() as u8]);
             w.extend_from_slice(text);
-            w.push(0);
+            w.extend_from_slice(&[0, 0]);
             w
         };
         for (kind, n, text) in
@@ -881,9 +936,131 @@ mod tests {
 
         let mut w = vec![6, 1];
         w.extend_from_slice(&[9; 16]);
-        w.extend_from_slice(&[3, 2, 2, b'h', b'i', 0]);
+        w.extend_from_slice(&[3, 2, 2, b'h', b'i', 0, 0]);
         assert_eq!(g(&GuestMsg::Rows(vec![draft(RowKind::Note, "hi")])), w);
         assert_eq!(g(&GuestMsg::OfferWithdraw { n: 1 })[0], 5, "everything before keeps its number");
+    }
+
+    /// Appended after `OfferList` (19), still v13.
+    #[test]
+    fn rows_ack_frame_is_pinned() {
+        assert_eq!(PROTO_VERSION, 13);
+        let m = HostMsg::RowsAck { taken: 64, duplicates: 300 };
+        let b = codec::encode(&m).unwrap();
+        assert_eq!(&b[4..], &[20, 64, 0xac, 0x02]);
+        assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+        assert_eq!(codec::encode(&HostMsg::OfferList(vec![])).unwrap()[4], 19, "nothing before it moved");
+    }
+
+    /// `Row` and `RowDraft` end in `to` (a flag, then the peer), `Watch` is
+    /// `GuestMsg` 8 and `Watches` `HostMsg` 21, still v13.
+    #[test]
+    fn watch_frames_and_addressed_notes_are_pinned() {
+        assert_eq!(PROTO_VERSION, 13);
+        let g = |m: &GuestMsg| {
+            let b = codec::encode(m).unwrap();
+            assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        let h = |m: &HostMsg| {
+            let b = codec::encode(m).unwrap();
+            assert_eq!(&codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        let to = Some(EndpointId([5; 32]));
+        let plain = h(&HostMsg::Rows(vec![row(RowKind::Note, "hi")]));
+        assert_eq!(plain.last(), Some(&0));
+        let mut want = plain[..plain.len() - 1].to_vec();
+        want.push(1);
+        want.extend_from_slice(&[5; 32]);
+        assert_eq!(h(&HostMsg::Rows(vec![Row { to, ..row(RowKind::Note, "hi") }])), want);
+        let mut want = vec![6, 1];
+        want.extend_from_slice(&[9; 16]);
+        want.extend_from_slice(&[3, 2, 2, b'h', b'i', 0, 1]);
+        want.extend_from_slice(&[5; 32]);
+        assert_eq!(g(&GuestMsg::Rows(vec![RowDraft { to, ..draft(RowKind::Note, "hi") }])), want);
+
+        let watches = vec![
+            Watch::Path { glob: "a/".into(), commits: true, edits: false },
+            Watch::Ports,
+            Watch::Turns,
+            Watch::Topic("x".into()),
+        ];
+        let tail = [4, 0, 2, b'a', b'/', 1, 0, 1, 2, 3, 1, b'x'];
+        let mut want = vec![8];
+        want.extend_from_slice(&tail);
+        assert_eq!(g(&GuestMsg::Watch(watches.clone())), want);
+        assert_eq!(g(&GuestMsg::Watch(vec![])), [8, 0]);
+        let mut want = vec![21];
+        want.extend_from_slice(&[7; 32]);
+        want.extend_from_slice(&tail);
+        assert_eq!(h(&HostMsg::Watches { from: EndpointId([7; 32]), watches }), want);
+        // Nothing before them moved.
+        assert_eq!(g(&GuestMsg::Activity(Activity::default()))[0], 7);
+        assert_eq!(h(&HostMsg::RowsAck { taken: 0, duplicates: 0 })[0], 20);
+        assert_eq!(h(&idle())[0], 14);
+
+        // The longest list, and the longest addressed notes, fit a guest's frame.
+        let full: Vec<Watch> = (0..WATCH_MAX).map(|_| Watch::Topic("\u{10FFFF}".repeat(WATCH_TOPIC_MAX))).collect();
+        assert!(codec::encode(&GuestMsg::Watch(full)).unwrap().len() < GUEST_FRAME_MAX);
+        let text = "x".repeat(GUEST_ROWS_BYTES);
+        let rest = (1..ROW_BATCH_MAX).map(|_| RowDraft { idx: u16::MAX, to, ..draft(RowKind::Note, "") });
+        let rows: Vec<RowDraft> = std::iter::once(draft(RowKind::Reply, &text)).chain(rest).collect();
+        assert!(codec::encode(&GuestMsg::Rows(rows)).unwrap().len() <= GUEST_FRAME_MAX);
+    }
+
+    /// `Commits` and `Overlap` are 9 and 10 from a guest, 22 and 23 from the
+    /// host, still v13.
+    #[test]
+    fn commits_and_overlap_frames_are_pinned() {
+        assert_eq!(PROTO_VERSION, 13);
+        let peer = EndpointId([7; 32]);
+        let g = |m: GuestMsg| {
+            let b = codec::encode(&m).unwrap();
+            assert_eq!(codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        let h = |m: HostMsg| {
+            let b = codec::encode(&m).unwrap();
+            assert_eq!(codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        let framed = |tag: u8, peers: &[u8], tail: &[u8]| {
+            let mut out = vec![tag];
+            peers.iter().for_each(|p| out.extend_from_slice(&[*p; 32]));
+            out.extend_from_slice(tail);
+            out
+        };
+        let paths = vec!["a".to_string(), "b/c".to_string()];
+        let tail = [0xac, 0x02, 2, 1, b'a', 3, b'b', b'/', b'c', 1];
+        assert_eq!(g(GuestMsg::Commits { to: peer, count: 300, paths: paths.clone(), more: true }), framed(9, &[7], &tail));
+        assert_eq!(h(HostMsg::Commits { from: peer, count: 300, paths, more: true }), framed(22, &[7], &tail));
+        assert_eq!(g(GuestMsg::Overlap { with: peer, path: "a".into() }), framed(10, &[7], &[1, b'a']));
+        let m = HostMsg::Overlap { editor: peer, other: EndpointId([5; 32]), path: "a".into() };
+        assert_eq!(h(m), framed(23, &[7, 5], &[1, b'a']));
+        // Nothing before them moved.
+        assert_eq!(g(GuestMsg::Watch(vec![])), [8, 0]);
+        assert_eq!(h(HostMsg::Watches { from: peer, watches: vec![] }), framed(21, &[7], &[0]));
+        let paths = vec!["\u{10FFFF}".repeat(DOING_PATH_MAX); UPDATE_PATHS_MAX];
+        assert!(codec::encode(&GuestMsg::Commits { to: peer, count: 1000, paths, more: true }).unwrap().len() < GUEST_FRAME_MAX);
+    }
+
+    #[test]
+    fn only_a_note_is_addressed() {
+        let to = Some(EndpointId([5; 32]));
+        for kind in [RowKind::Prompt, RowKind::Reply, RowKind::Note, RowKind::End] {
+            let want = if kind == RowKind::Note { Ok(()) } else { Err(RowError::BadTo) };
+            assert_eq!(Row { to, ..row(kind, "x") }.check(), want, "{kind:?}");
+            assert_eq!(check_drafts(&[RowDraft { to, ..draft(kind, "x") }]), want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn check_path_bounds() {
+        assert!(check_path("src/a b.rs") && check_path(&"é".repeat(DOING_PATH_MAX)));
+        for bad in ["", " a", "a\nb", "a\u{1b}b", &"x".repeat(DOING_PATH_MAX + 1)] {
+            assert!(!check_path(bad), "{bad:?}");
+        }
     }
 
     #[test]

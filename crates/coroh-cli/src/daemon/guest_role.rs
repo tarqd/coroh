@@ -19,7 +19,7 @@
 //!   never the error text (which can carry what the host wrote);
 //! - rows are kept in memory only and nothing in them is run or followed;
 //!   this guest's own come back from the room the same way (`POST /v1/rows`
-//!   only sends them, and keeps none);
+//!   sends them and waits for the room's count of each frame, and keeps none);
 //! - the code grant (`HostMsg::Code`, checked by the connection) is kept
 //!   with its HEAD and cleaned branch and goes on the feed as a `code`
 //!   event, so the mod can register the code tools by level; what the host
@@ -46,24 +46,26 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_chat, clean_line};
 use coroh_proto::{
-    Activity, ChatEntry, ChatKind, CodeGrant, Doing, EndpointId, IdentityId, Member, Oid, Role, RoomKind, RowDraft, RowKind,
-    SessionStatus,
+    Activity, ChatEntry, ChatKind, CodeGrant, Doing, EndpointId, IdentityId, Member, Oid, Role, RoomKind, Row, RowDraft,
+    RowKind, SessionStatus,
 };
 use coroh_room::{DenyCode, MAX_LINE_CHARS, MAX_NAME_CHARS, RowKey};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use super::changes::{Changes, May, Tips};
 use super::feed::{Feed, event};
 use super::fetch_guest::{self, Fetcher};
 use super::forward_guest::{GuestPorts, PortView, PortsConfig};
-use super::host_role::{grant_json, member_json};
+use super::host_role::{HEAD_POLL, grant_json, member_json};
 use super::offer_guest::{self, GuestOffers, PushConfig};
 use super::store::{ChatStore, RowStore, activity_event, keep_rows, last_row_json, sessions_json, status_json};
+use super::watch::{Room, Sender, Watching, overlap_event, watches_event};
 use crate::guest::{self, GuestCmd, GuestEvent, GuestHandle, GuestSetup};
 use crate::identity::Identity;
 
@@ -98,6 +100,10 @@ impl GuestState {
         }
     }
 }
+
+/// Longest wait for the room's `RowsAck` of one frame. A frame with none by
+/// then counts as not taken.
+const ROWS_ACK_WAIT: Duration = Duration::from_secs(5);
 
 /// Most rows remembered as sent and not yet echoed ([`GuestMirror::sent`]);
 /// more than a guest's rate lets through at once.
@@ -135,6 +141,10 @@ pub(crate) struct GuestMirror {
     /// The `Prompt` and `Reply` rows sent on this connection and newer than
     /// `last_row`, in order; the newest [`SENT_MAX`].
     pub sent: VecDeque<RowKey>,
+    /// Who waits for the `RowsAck` of each `Rows` frame sent and not yet
+    /// answered for, oldest first. One who stopped waiting keeps its place,
+    /// so a late ack is never taken for the next frame's.
+    pub acks: VecDeque<oneshot::Sender<(u16, u16)>>,
     /// Why it ended.
     pub ended: Option<Ended>,
     /// The daemon is ending: a connection made now leaves at once.
@@ -153,6 +163,13 @@ pub(crate) struct GuestMirror {
     /// What the room's refs name: the host commit, its snapshot, and when
     /// this role fetched them (`None`: left by an earlier session).
     pub fetched: Option<(Oid, Option<Oid>, Option<u64>)>,
+}
+
+impl GuestMirror {
+    /// Who is here, for the watches; `None` until let in.
+    fn room(&self) -> Option<Room<'_>> {
+        self.me.map(|me| Room { me, members: &self.members })
+    }
 }
 
 /// Why a guest role ended: no host-written text in it.
@@ -244,6 +261,8 @@ pub(crate) struct GuestCtl {
     pub chat: Arc<Mutex<ChatStore>>,
     pub rows: Arc<Mutex<RowStore>>,
     cmd: Arc<Mutex<Option<mpsc::Sender<GuestCmd>>>>,
+    /// Held for one `POST /v1/rows`: its frames go one at a time.
+    rows_lock: Arc<tokio::sync::Mutex<()>>,
     /// What this guest's Claude is doing, as `POST /v1/session` last set it
     /// ([`send_activity`] sends it on).
     doing: Arc<watch::Sender<Activity>>,
@@ -272,6 +291,10 @@ pub(crate) struct GuestCtl {
     pub offers: Arc<GuestOffers>,
     /// The bounds on pushing an offer.
     pub push_cfg: PushConfig,
+    /// This guest's own watches, everyone else's, and the updates that wait.
+    pub watching: Arc<Watching>,
+    /// What this session changed in the repository.
+    pub changes: Arc<Changes>,
 }
 
 impl GuestCtl {
@@ -294,16 +317,50 @@ impl GuestCtl {
         now
     }
 
-    /// Remember the `Prompt` and `Reply` rows of a frame about to go: only
-    /// their echo moves `last_row`.
-    pub fn note_sent(&self, drafts: &[RowDraft]) {
+    /// Send `frames` one at a time, each after the room answered for the one
+    /// before: how many of their rows it took, and how many it held already.
+    /// `None` if the connection is gone before a frame goes. Once one frame has waited out
+    /// [`ROWS_ACK_WAIT`], the rest of the call is sent without waiting.
+    pub async fn send_rows(&self, frames: Vec<Vec<RowDraft>>) -> Option<(usize, usize)> {
+        let _one = self.rows_lock.lock().await;
+        let (mut taken, mut duplicates, mut wait) = (0, 0, ROWS_ACK_WAIT);
+        for frame in frames {
+            let tx = self.cmd.lock().unwrap().clone()?;
+            // A place first: from here to the send nothing waits, so every
+            // ack asked for is of a frame that goes.
+            let place = tx.reserve().await.ok()?;
+            let ack = self.note_sent(&frame)?;
+            place.send(GuestCmd::Rows(frame));
+            match tokio::time::timeout(wait, ack).await {
+                Ok(Ok((t, d))) => {
+                    taken += usize::from(t);
+                    duplicates += usize::from(d);
+                }
+                // The role ended: never answered for.
+                Ok(Err(_)) => {}
+                Err(_) => wait = Duration::ZERO,
+            }
+        }
+        Some((taken, duplicates))
+    }
+
+    /// Queue for the ack of a frame about to go, and remember its `Prompt`
+    /// and `Reply` rows: only their echo moves `last_row`. `None` once the
+    /// role has ended.
+    fn note_sent(&self, drafts: &[RowDraft]) -> Option<oneshot::Receiver<(u16, u16)>> {
         let mut m = self.mirror.lock().unwrap();
+        if m.ended.is_some() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        m.acks.push_back(tx);
         for d in drafts.iter().filter(|d| is_place(d.kind)) {
             if m.sent.len() == SENT_MAX {
                 m.sent.pop_front();
             }
             m.sent.push_back((d.id, d.idx));
         }
+        Some(rx)
     }
 
     /// Whether this join may widen what it reaches of the host's (open a
@@ -329,6 +386,7 @@ impl GuestCtl {
         // then the mirror.
         let job = self.fetch.current().map(|j| j.json());
         let clone = self.fetch.current_clone().map(|j| j.json());
+        let copy = self.fetch.copy_json();
         let m = self.mirror.lock().unwrap();
         let joined = m.host_identity.is_some();
         json!({
@@ -355,6 +413,7 @@ impl GuestCtl {
             "last_row": last_row_json(m.last_row),
             "ports": ports_json(&self.ports.view(), m.host_identity),
             "offer": self.offers.json(),
+            "watches": self.watching.json(Room { me: m.me.unwrap_or(self.room), members: &m.members }),
             "can_open_ports": self.join_key.is_some() && m.pressed,
             "code": {
                 "grant": grant_json(m.code.grant),
@@ -369,6 +428,7 @@ impl GuestCtl {
                 "repo": self.repo.state,
                 "job": job,
                 "clone": clone,
+                "copy": copy,
             },
             "ended": m.ended.as_ref().map(ended_json),
         })
@@ -417,13 +477,15 @@ pub(crate) fn start(
     on_end: impl FnOnce() + Send + 'static,
 ) -> GuestRole {
     let conn: Arc<Mutex<Option<iroh::endpoint::Connection>>> = Default::default();
+    let room = EndpointId(*ticket.addr.id.as_bytes());
     let ctl = GuestCtl {
-        room: EndpointId(*ticket.addr.id.as_bytes()),
+        room,
         identity_name: Arc::from(me_id.name.as_str()),
         mirror: Default::default(),
         chat: Default::default(),
         rows: Default::default(),
         cmd: Default::default(),
+        rows_lock: Default::default(),
         doing: Default::default(),
         ports: Arc::new(GuestPorts::new(ports, conn.clone())),
         conn,
@@ -435,6 +497,8 @@ pub(crate) fn start(
         last_ports: Default::default(),
         offers: Default::default(),
         push_cfg,
+        watching: Default::default(),
+        changes: Arc::new(Changes::of(room)),
     };
     let task = tokio::spawn(run(ctl.clone(), feed.clone(), ticket, me_id, name, no_relay, on_end));
     GuestRole { ctl, feed, task }
@@ -485,6 +549,7 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<&'static str
         m.members.clear();
         m.code = HostCode::default();
         m.same_repo = None;
+        m.acks.clear();
         // Every listener closed and every forwarded connection cut, under
         // the same lock: a state that says `ended` never has a port still
         // listening. (Mirror, then ports: the order state reads take.)
@@ -494,6 +559,8 @@ fn finish(ctl: &GuestCtl, feed: &Feed, reason: &str, detail: Option<&'static str
     ctl.conn.lock().unwrap().take();
     fetch_guest::end_room(ctl);
     offer_guest::end_room(ctl);
+    ctl.watching.end();
+    ctl.changes.end();
     feed.push(event("ended", json!({ "reason": reason })));
     true
 }
@@ -535,12 +602,14 @@ async fn run(
     }
     let pump = Pump { ctl: &ctl, feed: &feed };
     let sender = send_activity(&ctl);
-    tokio::pin!(sender);
+    let commits = tell_commits(&ctl);
+    tokio::pin!(sender, commits);
     let mut sending = true;
     loop {
         // Polled side by side: a full command queue never holds up events.
         let ev = tokio::select! {
             ev = events.recv() => ev,
+            () = &mut commits => continue,
             () = &mut sender, if sending => {
                 sending = false;
                 continue;
@@ -568,6 +637,29 @@ async fn send_activity(ctl: &GuestCtl) {
         }
         tokio::time::sleep(ACTIVITY_GAP).await;
     }
+}
+
+/// Every [`HEAD_POLL`], tell the members that watch for them of the commits
+/// made here on any local branch since the last look, in the host's
+/// repository as this guest has it ([`fetch_guest::room_repo`]). Never ends.
+async fn tell_commits(ctl: &GuestCtl) {
+    loop {
+        let repo = fetch_guest::room_repo(ctl);
+        let looked = repo.clone();
+        for c in ctl.changes.poll(move || looked, Tips::Branches, ctl.watching.commit_globs()).await {
+            // The host may have said meanwhile that it is another.
+            if !repo.as_ref().is_some_and(|r| still(ctl, r)) {
+                break;
+            }
+            ctl.send(GuestCmd::Commits { to: c.to, count: c.count, paths: c.paths, more: c.more }).await;
+        }
+        tokio::time::sleep(HEAD_POLL).await;
+    }
+}
+
+/// Whether `repo` is still the one the room may be told about.
+fn still(ctl: &GuestCtl, repo: &Arc<coroh_git::Repo>) -> bool {
+    fetch_guest::room_repo(ctl).is_some_and(|now| Arc::ptr_eq(&now, repo))
 }
 
 /// How [`Pump::on`] ends the role.
@@ -655,6 +747,9 @@ impl Pump<'_> {
                     let room = self.ctl.room;
                     m.sessions.retain(|p, _| *p == room || members.iter().any(|x| x.peer == *p));
                     m.members = members;
+                    if let Some(room) = m.room() {
+                        self.ctl.watching.on_presence(room);
+                    }
                 }
                 self.feed.push(event("presence", json!({ "members": v })));
             }
@@ -670,32 +765,57 @@ impl Pump<'_> {
             // can't grow this without a bound.
             GuestEvent::Activity { from, activity } => {
                 let ev = activity_event(from, &activity);
-                {
+                let is_me = {
                     let mut m = self.ctl.mirror.lock().unwrap();
                     if !m.members.iter().any(|x| x.peer == from) {
                         return None;
                     }
-                    m.sessions.insert(from, activity);
+                    if let Some(room) = m.room() {
+                        self.ctl.watching.on_activity(room, from, &activity, Instant::now());
+                    }
+                    m.sessions.insert(from, activity.clone());
+                    m.me == Some(from)
+                };
+                if !is_me && let Some(repo) = fetch_guest::room_repo(self.ctl) {
+                    let (ctl, asked, looked) = (self.ctl.clone(), self.ctl.clone(), repo.clone());
+                    let may = move || if still(&asked, &looked) { May::ALL } else { May::default() };
+                    self.ctl.changes.on_activity(from, &activity, move || Some(repo), may, move |path| async move {
+                        ctl.send(GuestCmd::Overlap { with: from, path }).await;
+                    });
                 }
                 self.feed.push(ev);
             }
-            GuestEvent::Rows(rows) | GuestEvent::RowHistory { rows, .. } => {
-                let me = {
-                    let mut m = self.ctl.mirror.lock().unwrap();
-                    let me = m.me;
-                    for r in rows.iter().filter(|r| Some(r.from) == me && is_place(r.kind)) {
-                        // Forward only: an echo said again names nothing.
-                        if let Some(at) = m.sent.iter().position(|k| *k == (r.id, r.idx)) {
-                            m.sent.drain(..=at);
-                            m.last_row = Some((r.id, r.idx));
-                        }
-                    }
-                    me
+            GuestEvent::Watches { from, watches } => {
+                let kept = {
+                    let m = self.ctl.mirror.lock().unwrap();
+                    m.room().is_some_and(|room| self.ctl.watching.on_watches(room, from, &watches, Instant::now()))
                 };
-                for v in keep_rows(&self.ctl.rows, rows, me) {
-                    self.feed.push(event("row", json!({ "row": v })));
+                if kept {
+                    self.feed.push(watches_event(from, &watches));
                 }
             }
+            GuestEvent::Commits { from, count, paths, more } => {
+                if let Some(room) = self.ctl.mirror.lock().unwrap().room() {
+                    self.ctl.watching.on_commits(room, from, count, &paths, more);
+                }
+            }
+            GuestEvent::Overlap { editor, other, path } => {
+                let shown = {
+                    let m = self.ctl.mirror.lock().unwrap();
+                    m.room().is_some_and(|room| self.ctl.watching.on_overlap(room, editor, other, &path))
+                };
+                if shown {
+                    self.feed.push(overlap_event(editor, other, &path));
+                }
+            }
+            GuestEvent::Rows(rows) => {
+                if let Some(room) = self.ctl.mirror.lock().unwrap().room() {
+                    self.ctl.watching.on_rows(room, &rows);
+                }
+                self.rows(rows);
+            }
+            // What was said before this guest came is no update.
+            GuestEvent::RowHistory { rows, .. } => self.rows(rows),
             // Which commit the host is on comes with the answer to the
             // question asked here; until then the last one stands.
             GuestEvent::Code { grant } => {
@@ -719,8 +839,19 @@ impl Pump<'_> {
             // Already checked by the connection (a `CoClaude` room only).
             GuestEvent::Offers { open } => offer_guest::on_open(self.ctl, self.feed, open),
             GuestEvent::OfferState { n, state } => offer_guest::on_state(self.ctl, self.feed, n, state),
+            GuestEvent::RowsAck { taken, duplicates } => {
+                // None waiting: a host answering more than it was asked.
+                if let Some(tx) = self.ctl.mirror.lock().unwrap().acks.pop_front() {
+                    let _ = tx.send((taken, duplicates));
+                }
+            }
             GuestEvent::Ports(list) => {
-                if self.ctl.ports.offer(list) {
+                let was: Vec<u16> = self.ctl.ports.view().iter().map(|p| p.port).collect();
+                if self.ctl.ports.offer(list.clone()) {
+                    let host = self.ctl.mirror.lock().unwrap().host_identity;
+                    if let Some(identity) = host {
+                        self.ctl.watching.on_ports(Sender { peer: self.ctl.room, identity }, &was, &list);
+                    }
                     push_ports(self.ctl, self.feed);
                     predict_soon(self.ctl, self.feed);
                 }
@@ -746,6 +877,26 @@ impl Pump<'_> {
             }
         }
         None
+    }
+
+    /// Rows of the room into the store and onto the feed; this guest's own
+    /// among them say where its capture stands.
+    fn rows(&self, rows: Vec<Row>) {
+        let me = {
+            let mut m = self.ctl.mirror.lock().unwrap();
+            let me = m.me;
+            for r in rows.iter().filter(|r| Some(r.from) == me && is_place(r.kind)) {
+                // Forward only: an echo said again names nothing.
+                if let Some(at) = m.sent.iter().position(|k| *k == (r.id, r.idx)) {
+                    m.sent.drain(..=at);
+                    m.last_row = Some((r.id, r.idx));
+                }
+            }
+            me
+        };
+        for v in keep_rows(&self.ctl.rows, rows, me) {
+            self.feed.push(event("row", json!({ "row": v })));
+        }
     }
 
     /// One chat entry into the store and onto the feed (an entry the store

@@ -1,12 +1,12 @@
 // Offers from guests, host side (protocol v11, DESIGN.md §10 "Offering
-// work back"): `/coroh take`, the pane's Offers section, the host's three
+// work back"): the pane's Offers section, the host's three
 // offer tools and the one row that tells the host's Claude, and the view of
 // the daemon's `offers` state, feed `offers` and `take` events and the new
 // offer notices.
 //
 // - Nothing turns it on. The daemon takes offers exactly while the host
 //   shares its commits (code.ts), so guests in this repository can offer from
-//   the share on, and `/coroh code off` closes it (open offers are dropped).
+//   the share on, and turning commits off closes it (open offers are dropped).
 // - The host's Claude may list (`offers_list`), take (`offer_take`) and drop
 //   (`offer_drop`) offers when its user asks: a take adds checked objects and
 //   one ref under refs/coroh/, and changes no branch, HEAD, index, file,
@@ -21,13 +21,12 @@
 //   unchanged. Every other answer is a fixed sentence of this file's plus
 //   own-machine values (ids, counts, hex ids, a ref the daemon built from its
 //   own values). The daemon's messages are never passed on: a code picks
-//   the sentence. Command answers name no guest (an identity's short hex
-//   only); the pane alone draws a name, looked up by identity.
+//   the sentence. The pane alone draws a guest's name, looked up by identity.
 
 import { count, hex40, word } from './code'
 import { call, errorCode, readState } from './daemon'
 import { bytesText } from './ports'
-import { S, cancelPending, getRoom, setRoom } from './shared'
+import { S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
 import type { CorohOfferView, CorohOffersView, CorohRoomView } from '../types'
 
@@ -38,8 +37,6 @@ type OfferName = (typeof OFFER_TOOL_NAMES)[number]
 
 // ---- Fixed texts ---------------------------------------------------------------------
 
-export const TAKE_USAGE = 'usage: /coroh take (lists the offers) | take <n> | take drop <n>|all'
-export const TAKE_NOT_HOST = 'only the host of a room can take offers'
 /** A call to an offer tool while offers are closed (or this session hosts no room). */
 export const OFFERS_OFF = 'no offers are taken in this session: it hosts no room, or it is sharing no code'
 /** Each fixed sentence a take answers, by the daemon's code (DESIGN.md §10; the daemon's own words, as a table here). */
@@ -69,7 +66,6 @@ export const TAKE_OTHER = 'the offer could not be copied just now; try again'
 export const STILL_COPYING = 'the offer is still being copied; call mcp__coroh__offer_take again to wait for it (it goes on meanwhile)'
 export const OFFERS_READ_OTHER = 'the offers could not be read just now; try again'
 export const BAD_OFFER = 'give offer as the number mcp__coroh__offers_list shows (a whole number from 1)'
-export const NOTHING_OFFERED = 'no guest has offered anything'
 /** The notice line when a guest offers something (no name: the pane's Room view shows who). */
 export const OFFER_NOTICE = 'a guest offered work: see Room'
 /** The Offers section's fixed lines. */
@@ -113,8 +109,6 @@ const DROP_SCHEMA = {
 
 /** How long `offer_take` waits for its copy. */
 export const TAKE_WAIT_MS = 5 * 60_000
-/** How long `/coroh take <n>` waits before saying the pane shows the rest. */
-export const TAKE_COMMAND_WAIT_MS = 15_000
 /** Each wait asked of the daemon (its cap is 25 s). */
 const JOB_WAIT_S = 20
 const POLL_GAP_MS = 500
@@ -214,14 +208,6 @@ export function sentence(code: string | undefined): string {
 }
 
 const commitsText = (n: number) => (n === 1 ? '1 commit' : `${n} commits`)
-
-/** One offer as `/coroh take` lists it: ids, counts and fixed words (never a name). */
-export function offerLine(o: CorohOfferView): string {
-  const who = `guest ${o.identity.slice(0, 8)}`
-  if (o.state === 'taken') return `offer ${o.id} · ${who} · taken as ${o.ref ?? 'a ref under refs/coroh/'} · tip ${o.tip.slice(0, 7)}`
-  const state = o.state === 'taking' ? 'being copied' : 'open'
-  return `offer ${o.id} · ${who} · ${commitsText(o.commits)} on ${o.base.slice(0, 7)} · tip ${o.tip.slice(0, 7)} · ${state}`
-}
 
 /** One offer as the pane draws it; `who` is the guest's name when the pane knows it. */
 export function paneOfferLine(o: CorohOfferView, who: string, take: CorohOffersView['take']): string {
@@ -336,13 +322,13 @@ async function syncOnce($: $T, opts: { end?: boolean; reload?: boolean }): Promi
 
 // ---- Taking an offer ----------------------------------------------------------------------
 
-type Taken = { done: { framed?: string; ref?: string; tip?: string; commits?: number } } | { fail: string } | { running: true }
+type Taken = { framed: string } | { fail: string } | { running: true }
 
 /**
  * POST /v1/offers/take, then the take waited for up to `waitMs`: its result
- * (with the take block when `framed`), the failure's code, or still running.
+ * (the daemon's take block), the failure's code, or still running.
  */
-async function takeAndWait($: $T, id: number, waitMs: number, framed: boolean): Promise<Taken> {
+async function takeAndWait($: $T, id: number, waitMs: number): Promise<Taken> {
   const conn = hostConn()
   if (!conn) return { fail: 'not_accepting' }
   let job: number
@@ -363,7 +349,7 @@ async function takeAndWait($: $T, id: number, waitMs: number, framed: boolean): 
     const wait = Math.max(1, Math.min(JOB_WAIT_S, Math.ceil(left / 1000)))
     let r
     try {
-      r = await call($, conn, 'GET', `/v1/offers/take?wait=${wait}${framed ? '&framed=1' : ''}`, undefined, (wait + 15) * 1000)
+      r = await call($, conn, 'GET', `/v1/offers/take?wait=${wait}&framed=1`, undefined, (wait + 15) * 1000)
     } catch {
       if (++misses >= 3) return { fail: 'other' }
       await $.clock.sleep(1000)
@@ -383,20 +369,7 @@ async function takeAndWait($: $T, id: number, waitMs: number, framed: boolean): 
       await $.clock.sleep(POLL_GAP_MS)
       continue
     }
-    if (t.state === 'done') {
-      const res = t.result
-      const ref = typeof res?.ref === 'string' && OFFER_REF.test(res.ref) ? res.ref : undefined
-      const tip = hex40(res?.tip)
-      const commits = count(res?.commits)
-      return {
-        done: {
-          ...(framed && typeof r.json.framed === 'string' ? { framed: r.json.framed } : {}),
-          ...(ref ? { ref } : {}),
-          ...(tip ? { tip } : {}),
-          ...(commits !== undefined ? { commits } : {}),
-        },
-      }
-    }
+    if (t.state === 'done') return typeof r.json.framed === 'string' ? { framed: r.json.framed } : { fail: 'other' }
     return { fail: typeof t.error?.code === 'string' ? t.error.code : 'other' }
   }
 }
@@ -430,10 +403,10 @@ export async function runHostOfferTool($: $T, e: { tool: string } & Record<strin
     case 'mcp__coroh__offer_take': {
       const id = offerId(e.offer)
       if (id === undefined) return { deny: BAD_OFFER }
-      const got = await takeAndWait($, id, TAKE_WAIT_MS, true)
+      const got = await takeAndWait($, id, TAKE_WAIT_MS)
       if ('running' in got) return { result: STILL_COPYING }
       if ('fail' in got) return { deny: sentence(got.fail) }
-      return typeof got.done.framed === 'string' ? { result: got.done.framed } : { deny: TAKE_OTHER }
+      return { result: got.framed }
     }
     case 'mcp__coroh__offer_drop': {
       const id = offerId(e.offer)
@@ -463,69 +436,6 @@ async function dropOne($: $T, id: number): Promise<{ answer: string } | { deny: 
   }
 }
 
-// ---- The command -----------------------------------------------------------------------
-
-/** Bare `/coroh take`: the offers after a fresh read, one line each. */
-async function listAnswer($: $T): Promise<string> {
-  await refreshOffers($).catch(() => undefined)
-  const offers = (await getRoom($).catch(() => null))?.offers
-  const list = offers?.list ?? []
-  if (list.length === 0) return offers?.accept ? NOTHING_OFFERED : OFFERS_OFF
-  // The newest 48, oldest first (as the pane, the list block and the transcript run).
-  return list.slice(-48).map(offerLine).join('\n')
-}
-
-/** `/coroh take <n>`: start it, wait up to 15 s, say how it stands. */
-async function takeCommand($: $T, id: number): Promise<string> {
-  const v = await getRoom($).catch(() => null)
-  if (!v?.offers?.accept) return TAKE_SENTENCES.not_accepting!
-  const got = await takeAndWait($, id, TAKE_COMMAND_WAIT_MS, false)
-  if ('running' in got) return `offer ${id} is being copied; the coroh pane shows it`
-  if ('fail' in got) return sentence(got.fail)
-  const { ref, tip, commits } = got.done
-  const what = [tip ? `tip ${tip.slice(0, 7)}` : '', commits !== undefined ? commitsText(commits) : ''].filter(Boolean).join(', ')
-  return `copied offer ${id} as ${ref ?? 'a ref under refs/coroh/'}${what ? ` (${what})` : ''}; nothing was merged or checked out`
-}
-
-/** `/coroh take drop <n>|all`. */
-async function dropCommand($: $T, w: string): Promise<string> {
-  if (w === 'all') {
-    const conn = hostConn()
-    if (!conn) return 'not sharing'
-    try {
-      const r = await call($, conn, 'POST', '/v1/offers/drop', { all: true }, 60_000)
-      if (!r.ok) return sentence(errorCode(r))
-      const n = Array.isArray(r.json?.dropped) ? r.json.dropped.length : 0
-      await refreshOffers($).catch(() => undefined)
-      return n === 0 ? 'there was no offer to drop' : `dropped ${n === 1 ? '1 offer' : `${n} offers`}; the commits of taken ones stay in the object store until git gc`
-    } catch {
-      return TAKE_OTHER
-    }
-  }
-  const id = typedId(w)
-  if (id === undefined) return TAKE_USAGE
-  const r = await dropOne($, id)
-  return 'answer' in r ? r.answer : r.deny
-}
-
-/** A number as typed: digits only, 1 to 2^32 - 1. */
-function typedId(w: string | undefined): number | undefined {
-  return w !== undefined && /^[1-9][0-9]{0,9}$/.test(w) ? offerId(Number(w)) : undefined
-}
-
-/** `/coroh take` and its forms (register.tsx has checked the origin for all but the bare list). */
-export async function takeVerb($: $T, words: readonly string[]): Promise<string> {
-  if (S.mode === 'guest') return TAKE_NOT_HOST
-  if (!hostConn()) return 'not sharing'
-  if (words.length === 0) return listAnswer($)
-  if (words.length === 1) {
-    const id = typedId(words[0])
-    if (id !== undefined) return takeCommand($, id)
-  }
-  if (words.length === 2 && words[0] === 'drop') return dropCommand($, words[1]!)
-  return TAKE_USAGE
-}
-
 // ---- The pane's buttons ------------------------------------------------------------------------
 
 async function note($: $T, notice: string): Promise<void> {
@@ -534,7 +444,6 @@ async function note($: $T, notice: string): Promise<void> {
 
 /** An offer's Take: one press; the feed says how it ends. */
 export async function offerTakePress($: $T, id: number): Promise<void> {
-  await cancelPending($)
   const conn = hostConn()
   if (!conn) return
   try {
@@ -551,7 +460,6 @@ export async function offerTakePress($: $T, id: number): Promise<void> {
 
 /** An offer's Drop: one press, the token is enough. */
 export async function offerDropPress($: $T, id: number): Promise<void> {
-  await cancelPending($)
   if (!hostConn()) return
   const r = await dropOne($, id)
   await note($, 'answer' in r ? r.answer : `offer ${id} was not dropped: ${r.deny}`)
@@ -559,7 +467,6 @@ export async function offerDropPress($: $T, id: number): Promise<void> {
 
 /** Cancel the running take: one press. */
 export async function offerCancelPress($: $T): Promise<void> {
-  await cancelPending($)
   const conn = hostConn()
   if (!conn) return
   try {
@@ -572,7 +479,6 @@ export async function offerCancelPress($: $T): Promise<void> {
 
 /** A taken offer's Copy ref: exactly its ref onto the pressing surface's clipboard. */
 export async function offerCopyPress($: $T, id: number, surface: Parameters<$T['ui']['copy']>[0]['surface']): Promise<void> {
-  await cancelPending($)
   const ref = (await getRoom($).catch(() => null))?.offers?.list.find(o => o.id === id)?.ref
   if (!ref || S.mode !== 'host') return
   let copied = false

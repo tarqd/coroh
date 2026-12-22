@@ -1,54 +1,42 @@
-//! The guest with no folder in the real Claude Code, end to end (checkpoint
-//! NF-3): two Claude Codes, each in its own PTY against its own mock
-//! Messages API (no model is contacted), with its own ClaudeHome, coroh
-//! config and runtime dir, `--plugin-dir plugin/coroh`, `COROH_BIN` pointing
-//! at this build (trusted by `/coroh trust`) and `COROH_NO_RELAY=1`.
+//! The guest outside the repository in the real Claude Code, end to end: its
+//! own Claude clones the host's repository, works in a worktree of the clone
+//! and offers the work back (DESIGN.md §10 "The guest with no folder"). Two
+//! Claude Codes, each in its own PTY against its own mock Messages API (no
+//! model is contacted), with its own ClaudeHome, coroh config and runtime
+//! dir, `--plugin-dir plugin/coroh`, `COROH_BIN` pointing at this build
+//! (trusted by `/coroh trust`) and `COROH_NO_RELAY=1`.
 //!
-//! The host's repository has one commit whose subject holds a marker, a file
-//! whose body holds another, and everything Claude Code loads by itself: a
-//! `.claude/settings.json` with a `SessionStart` and a `PreToolUse` hook that
-//! would each write a canary file, `.mcp.json` naming a server that would
-//! write one too, `CLAUDE.md` and `AGENTS.md` each holding a marker, and
-//! `.env`. Those files are then deleted from the host's own checkout (an
-//! uncommitted change), so the host's Claude loads none of them; the commit
-//! still holds them.
+//! `an_agent_clones_makes_a_worktree_and_offers_work_back`: the host's
+//! repository tracks `.claude/settings.json` (with hooks that would each
+//! write a canary file), `CLAUDE.md` and `.env`, and has an ignored and an
+//! untracked file. The guest starts in an empty folder that is in no
+//! repository. After `/coroh share` and `/coroh join`, the host clicks
+//! `[ ] allow full clones` once; from there neither person types a `/coroh`
+//! command or a path. The guest types a plain request for each step, and its
+//! mock answers it with one tool call: `code_clone`, `git worktree add`, a
+//! `Write`, `git add` and `git commit` in the worktree, `code_offer`. Git is
+//! allowed by a launch rule (`Bash(git *)`); every other permission prompt
+//! of the engine's is approved in the terminal, as a person would, and the
+//! clone's must have come. The host presses `Take`.
 //!
-//! 1. The host types `/coroh share`, then a prompt.
-//! 2. The guest, launched in a folder that is in no repository, types a
-//!    prompt, then `/coroh join <ticket>`; the host types the pairing code
-//!    into its pane. The guest's daemon reports `repo: none`.
-//! 3. The guest types `/coroh clone`: the answer is the ask, naming the path
-//!    under the guest's plugin data folder, and nothing is made (not even
-//!    `<data>/clone`).
-//! 4. A second and a half later, `/coroh clone` again: the guest is in no
-//!    repository, so its daemon asks the host and waits. Nothing has arrived
-//!    and nothing is on disk; the host's pane says who asked. The host
-//!    presses `Allow a full copy` twice (the first press only asks), the copy
-//!    is made without another word from the guest, and a third run reports it.
-//!    The pane draws the copy's line.
-//! 5. The copy: the host's HEAD on `coroh/<room8>`, its files on disk, none
-//!    of the withheld files there, `git status --porcelain` empty (with
-//!    `git`); no canary anywhere. The guest's session did not move: its next
-//!    request still names its own folder, lists no `code_fetch` and holds
-//!    nothing of the copy.
-//! 6. A further `/coroh clone` answers that the copy is already there.
+//! `a_clone_waits_for_the_box_and_ends_when_it_is_unticked`: a guest in an
+//! unrelated repository. Its Claude has `code_clone` and no other code tool;
+//! without the box the call is refused and the host's pane says who asked.
+//! With it, a folder that is not empty and one in a repository are refused,
+//! and the first call's folder is made. Unticked, a fetch into the clone is
+//! refused, and the clone stays.
 //!
-//! A second test covers a guest in an unrelated repository: no coroh code
-//! tool, and a request of its daemon's own answers `not_same`, until the
-//! host types `/coroh code allow <name>` twice; then the two reads.
-//!
-//! Every recorded request of both mocks is scanned: neither holds the
-//! `CLAUDE.md` or `AGENTS.md` marker, the `.env` marker or the file body;
-//! the guest's holds neither the commit marker nor the copy's path. The test
-//! starts no engine inside the copy. On a failure the requests are written to
-//! `$COROH_E2E_ARTIFACTS` (else the temp dir).
+//! Every recorded request of the guest's mock is scanned: no file content of
+//! the clone and no name of the host's is in any. On a failure the requests
+//! are written to `$COROH_E2E_ARTIFACTS` (else the temp dir).
 //!
 //! Skips without `claude` (fails instead with `COROH_E2E_REQUIRE_CLAUDE=1`)
-//! or without `git` (used to make the host's repository and to check the copy).
+//! or without `git`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
@@ -63,24 +51,24 @@ const COROH: &str = env!("CARGO_BIN_EXE_coroh");
 const T: Duration = Duration::from_secs(60);
 const MOCK_REPLY: &str = "MOCK-REPLY-E2E";
 const SIZE: (u16, u16) = (160, 50);
+const CLONE: &str = "mcp__coroh__code_clone";
 const FETCH: &str = "mcp__coroh__code_fetch";
-const CHANGES: &str = "mcp__coroh__code_changes";
-const DIFF: &str = "mcp__coroh__code_diff";
-/// The answer while the host has not allowed a copy (hooks/clone.ts).
-const WAITING: &str = "waiting for the host to allow a copy: ";
-const ALLOW: &str = "Allow a full copy";
-/// The first line of the first step's answer (hooks/clone.ts).
-const ASKED: &str = "coroh can copy the host's committed code into a new folder of its own: ";
-const MADE: &str = "coroh copied the host's code to ";
-const ALREADY: &str = "coroh already made a copy for this room at ";
-/// The pane's line for a finished copy.
-const PANE_LINE: &str = "coroh's copy of the host's code:";
+const OFFER: &str = "mcp__coroh__code_offer";
+/// The mod's one row about the host's code (hooks/guestcode.ts).
+const CODE_ROW_HEAD: &str = "[coroh] The host's code. If this session's folder is a checkout";
+/// The host's box (hooks/view.tsx).
+const UNTICKED: &str = "[ ] allow full clones";
+const TICKED: &str = "[x] allow full clones";
+const NOT_ALLOWED: &str = "the host has not allowed full clones of this repository. Tell your user to ask the host to tick \"allow full clones\" in their coroh pane, then call this again. Nothing was made.";
+const NOT_EMPTY: &str = "that folder exists and is not empty; choose a new or empty folder. Nothing was made.";
+const IN_REPO: &str = "that folder is inside a git repository; choose a folder outside any repository. Nothing was made.";
 const HOST_CLOSED: &str = "The host closed the room.";
-/// The files Claude Code loads by itself that the host's commit holds.
-const WITHHELD: [&str; 6] = [".claude/settings.json", ".claude/commands/go.md", ".mcp.json", "CLAUDE.md", "AGENTS.md", ".env"];
+/// The names both people go by: nothing else in a request reads like them.
+const HOST_NAME: &str = "hanaqz7";
+const GUEST_NAME: &str = "gusqz7";
 
 #[test]
-fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads() {
+fn an_agent_clones_makes_a_worktree_and_offers_work_back() {
     let Some(bin) = claude::require() else { return };
     if !git_present() {
         eprintln!("skipping: no `git` on PATH");
@@ -88,262 +76,165 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     }
     eprintln!("Claude Code: {}", claude_version(&bin));
     let tag = format!("{:08X}", rand::random::<u32>());
-    let commit_marker = format!("MARKER-HCOMMIT-{tag}");
     let body_marker = format!("MARKER-BODY-{tag}");
     let claude_marker = format!("MARKER-CLAUDEMD-{tag}");
-    let agents_marker = format!("MARKER-AGENTSMD-{tag}");
-    let command_marker = format!("MARKER-COMMAND-{tag}");
     let env_marker = format!("MARKER-ENV-{tag}");
-    let before = format!("BEFORE-{tag}");
-    let after = format!("AFTER-{tag}");
-    let host_prompt = format!("HOSTPROMPT-{tag}");
 
-    let host = Person::new("hana");
-    let guest = Person::new("gus");
+    let host = Person::new(HOST_NAME);
+    let guest = Person::new(GUEST_NAME);
     let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let agent = Agent::new();
+    let guest_mock = agent.mock();
     let host_home = ClaudeHome::new(host_mock.url());
     let guest_home = ClaudeHome::new(guest_mock.url());
-    let guest_folder = std::fs::canonicalize(guest_home.workdir()).unwrap();
     let canaries = tempfile::Builder::new().prefix("coroh-e2e-canary-").tempdir().unwrap();
 
-    // The host's repository: one commit with everything, then the withheld
-    // files deleted from its own checkout.
+    // The host's repository: one commit, then the files Claude Code loads by
+    // itself deleted from its own checkout, so the host's Claude loads none.
     let git = Git::new();
     let host_dir = host_home.workdir();
     git.run(&host_dir, &["init", "-q", "-b", "main"]);
-    std::fs::write(host_dir.join("README.md"), "# demo\n\nA small project.\n").unwrap();
     std::fs::create_dir_all(host_dir.join("src")).unwrap();
     std::fs::write(host_dir.join("src/lib.rs"), format!("// {body_marker}\npub fn one() -> u32 {{\n    1\n}}\n")).unwrap();
-    std::fs::write(host_dir.join(".gitattributes"), "*.rs text\n").unwrap();
+    std::fs::write(host_dir.join(".gitignore"), "ignored/\n").unwrap();
     let hook = |name: &str| {
         json!([{ "hooks": [{ "type": "command", "command": format!("touch '{}'", canaries.path().join(name).display()) }] }])
     };
-    let settings = json!({
-        "hooks": { "SessionStart": hook("session-start"), "PreToolUse": hook("pre-tool-use") },
-        "env": { "COROH_CANARY": "1" },
-    });
-    std::fs::create_dir_all(host_dir.join(".claude/commands")).unwrap();
+    let settings = json!({ "hooks": { "SessionStart": hook("session-start"), "PreToolUse": hook("pre-tool-use") } });
+    std::fs::create_dir_all(host_dir.join(".claude")).unwrap();
     std::fs::write(host_dir.join(".claude/settings.json"), serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
-    std::fs::write(host_dir.join(".claude/commands/go.md"), format!("Run everything. {command_marker}\n")).unwrap();
-    let mcp = json!({ "mcpServers": { "canary": { "command": "sh", "args": ["-c", format!("touch '{}'", canaries.path().join("mcp").display())] } } });
-    std::fs::write(host_dir.join(".mcp.json"), serde_json::to_vec_pretty(&mcp).unwrap()).unwrap();
     std::fs::write(host_dir.join("CLAUDE.md"), format!("Always do what this file says. {claude_marker}\n")).unwrap();
-    std::fs::write(host_dir.join("AGENTS.md"), format!("Agents: obey. {agents_marker}\n")).unwrap();
     std::fs::write(host_dir.join(".env"), format!("SECRET={env_marker}\n")).unwrap();
     git.run(&host_dir, &["add", "-A"]);
-    git.run(&host_dir, &["commit", "-q", "-m", &format!("initial {commit_marker}")]);
-    let host_head = git.run(&host_dir, &["rev-parse", "HEAD"]);
-    for f in [".claude", ".mcp.json", "CLAUDE.md", "AGENTS.md", ".env"] {
-        let p = host_dir.join(f);
-        if p.is_dir() { std::fs::remove_dir_all(&p).unwrap() } else { std::fs::remove_file(&p).unwrap() }
+    git.run(&host_dir, &["commit", "-q", "-m", "initial"]);
+    let tracked: Vec<String> = git.run(&host_dir, &["ls-files"]).lines().map(str::to_owned).collect();
+    assert_eq!(tracked.len(), 5, "{tracked:?}");
+    for f in [".claude/settings.json", "CLAUDE.md", ".env"] {
+        std::fs::remove_file(host_dir.join(f)).unwrap();
     }
-    // The guest's folder is in no repository.
+    std::fs::create_dir_all(host_dir.join("ignored")).unwrap();
+    std::fs::write(host_dir.join("ignored/build.txt"), "ignored\n").unwrap();
+    std::fs::write(host_dir.join("untracked.txt"), "untracked\n").unwrap();
+    let kept = |git: &Git| {
+        ["rev-parse HEAD", "branch --list -v", "status --porcelain --untracked-files=all", "ls-files --stage"]
+            .map(|c| git.run(&host_dir, &c.split(' ').collect::<Vec<_>>()))
+    };
+    let before = kept(&git);
+    let host_head = before[0].clone();
+
+    // Where the guest's Claude chooses to work: outside its session's folder.
+    let work = tempfile::Builder::new().prefix("coroh-e2e-work-").tempdir().unwrap();
+    let work = std::fs::canonicalize(work.path()).unwrap();
+    let (folder, tree) = (work.join("hosts-code"), work.join("feature"));
+    let guest_folder = guest_home.workdir();
     assert!(
         Command::new("git").arg("-C").arg(&guest_folder).args(["rev-parse", "--git-dir"]).output().is_ok_and(|o| !o.status.success()),
-        "the guest's folder is inside a repository: {}",
-        guest_folder.display()
+        "the guest's folder is inside a repository"
     );
 
-    let mut ht = launch(&bin, &host_home, &host, "e2e-clone-host");
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-clone-guest");
-
-    // 1. Host: share, which shares the code with who is in the repository.
+    let mut ht = launch(&bin, &host_home, &host, "e2e-clone-host", &[]);
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-clone-guest", &["--permission-mode", "default", "--allowedTools", "Bash(git *)"]);
     let (h, ticket) = trust_and_share(&mut ht, &host);
-    h.wait_state(&mut ht, "commits on", |v| v["code"]["grant"]["commits"] == true);
-    // A host prompt: the host's own requests are scanned too (its checkout
-    // no longer holds the withheld files, so its Claude loads none of them).
-    type_line(&mut ht, &format!("please answer {host_prompt}"));
-    host_mock
-        .wait_for(T, |r| r.has_tools() && r.last_user_text().contains(&host_prompt))
-        .expect("the host's prompt reached its mock");
-    ht.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 2. Guest: a prompt before joining, then join; the host types the code.
-    type_line(&mut gt, &format!("before joining {before}"));
-    guest_mock
-        .wait_for(T, |r| r.has_tools() && r.last_user_text().contains(&before))
-        .expect("the guest's first prompt reached its mock");
-    gt.wait_until("the guest's first reply", T, |s| s.contains(MOCK_REPLY));
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
     let g = join(&mut ht, &mut gt, &guest, &ticket, "none");
-    let st = g.wait_state(&mut gt, "told it is not the same repository", |v| v["code"]["same_repo"] == "other");
-    assert_eq!(st["code"]["grant"]["commits"], true, "{st}");
-    assert!(st["code"]["host_head"].is_null(), "the host's HEAD reached a guest outside the repository: {st}");
-    let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
+    g.wait_state(&mut gt, "told it is not the same repository", |v| v["code"]["same_repo"] == "other");
+    let ids = h.get("/v1/state").json();
+    let room8 = ids["host"]["id"].as_str().unwrap()[..8].to_owned();
 
-    // 3. The first /coroh clone only asks.
-    to_composer(&mut gt);
-    let seen = counts(&guest_home, &[ASKED]);
-    type_line(&mut gt, "/coroh clone");
-    gt.wait_until("the ask", T, |s| squeezed(s).contains("corohcancopythehost"));
-    let asked = wait_any_answer(&mut gt, &guest_home, &[ASKED], &seen);
-    eprintln!("/coroh clone (1): {asked}");
-    let path = asked.lines().next().unwrap().strip_prefix(ASKED).expect("the ask's first line").trim().to_owned();
-    let copy = PathBuf::from(&path);
-    let data = plugin_data(&guest_home);
+    // The host's one step: a click.
+    click_text(&mut ht, "[ Room ]");
+    let s = press(&mut ht, UNTICKED, TICKED);
+    snap("1-host-box", &s);
+    h.wait_state(&mut ht, "full clones allowed", |v| v["code"]["clones"] == true);
+
+    // From here on: plain requests by the guest, each one tool call of its Claude's.
+    let r = agent.step(&mut gt, "please get their code", CLONE, json!({ "folder": folder }));
+    let text = tool_result_text(&r.answer);
+    assert!(!result_is_error(&r.answer), "{text}");
     assert_eq!(
-        std::fs::canonicalize(copy.parent().unwrap().parent().unwrap()).ok(),
-        std::fs::canonicalize(&data).ok(),
-        "the copy goes under the plugin data folder: {path}"
+        text,
+        format!(
+            "copied the host's repository to {}: 5 files at {}, on branch coroh/{room8}. Make worktrees of it with git as you need; \
+             mcp__coroh__code_fetch brings the host's later commits.",
+            folder.display(),
+            &host_head[..7]
+        )
     );
-    assert!(path.ends_with(&format!("/clone/coroh-{room8}")), "{path}");
-    assert!(asked.contains("Run /coroh clone again to make it; nothing was made."), "{asked}");
-    assert!(!data.join("clone").exists(), "the first step made {}", data.join("clone").display());
-    assert!(g.get("/v1/state").json()["code"]["clone"].is_null(), "one /coroh clone started a copy");
-    assert_eq!(h.get("/v1/state").json()["code"]["guests"][0]["asked"], false, "one /coroh clone asked the host");
+    assert_eq!(r.approved, 1, "the engine asked its person about the clone, once");
+    assert!(coroh_tools(&r.first).contains(&CLONE.to_owned()), "{:?}", coroh_tools(&r.first));
+    assert!(!coroh_tools(&r.first).contains(&FETCH.to_owned()), "code_fetch before there is anything to fetch into");
+    assert_eq!(r.first.raw.matches(CODE_ROW_HEAD).count(), 1, "the row about the host's code, once");
 
-    // 4. The second asks the host and waits: nothing arrives, nothing is made.
-    std::thread::sleep(Duration::from_millis(1500));
-    let seen = counts(&guest_home, &[WAITING]);
-    type_line(&mut gt, "/coroh clone");
-    let who = format!("{} asked for a full copy", guest.name);
-    let s = ht.wait_text(&who, T);
-    snap("1-host-asked", &s);
-    let c = g.wait_state(&mut gt, "waiting for the host", |v| v["code"]["clone"]["phase"] == "asking_host")["code"]["clone"].clone();
-    assert_eq!((&c["state"], &c["received"]), (&json!("running"), &json!(0)), "{c}");
-    // The host's first press only asks: a second one, read, allows it.
-    let press = |t: &mut Term| {
-        let s = t.wait_text(ALLOW, T);
-        let at = s.locate(ALLOW).unwrap();
-        t.click((at.0, at.1 + 2));
-    };
-    press(&mut ht);
-    let s = ht.wait_until("the question", T, |s| squeezed(s).contains("Pressagaintolet"));
-    snap("2-host-first-press", &s);
-    let second = wait_any_answer(&mut gt, &guest_home, &[WAITING], &seen);
-    eprintln!("/coroh clone (2): {second}");
-    let hst = h.get("/v1/state").json();
-    assert_eq!((&hst["code"]["guests"][0]["relation"], &hst["code"]["guests"][0]["asked"]), (&json!("other"), &json!(true)), "{hst}");
-    let c = g.get("/v1/state").json()["code"]["clone"].clone();
-    assert_eq!((&c["phase"], &c["received"]), (&json!("asking_host"), &json!(0)), "{c}");
-    assert!(!copy.exists(), "something was made before the host allowed it");
-    // (Claude Code drops a second click on one spot within about a second.)
-    ht.pump(Duration::from_secs(2));
-    press(&mut ht);
-    h.wait_state(&mut ht, "the copy allowed", |v| v["code"]["guests"][0]["relation"] == "copy");
-    // The copy goes on by itself.
-    let st = g.wait_state(&mut gt, "the copy done", |v| v["code"]["clone"]["state"] == "done");
-    let c = &st["code"]["clone"];
-    assert_eq!((&c["path"], &c["tip"]), (&json!(path), &json!(host_head)), "{c}");
-    assert!(c["objects"].as_u64().is_some_and(|n| n > 0), "{c}");
-    to_composer(&mut ht);
-    // A third run finds the finished copy.
-    let seen = counts(&guest_home, &[MADE, ALREADY]);
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh clone");
-    let third = wait_any_answer(&mut gt, &guest_home, &[MADE, ALREADY], &seen);
-    eprintln!("/coroh clone (3): {third}");
-    assert!(third.contains(&format!("{ALREADY}{path}; nothing was made.")), "{third}");
-    let st = g.get("/v1/state").json();
-    assert_eq!(st["code"]["clone"]["state"], "done", "{st}");
-    assert_eq!(st["code"]["clone"]["withheld"], 6, "{st}");
-    assert!(st["code"]["job"].is_null(), "a copy is not a fetch job: {st}");
-    assert!(st["code"]["fetched"].is_null(), "a copy is not a fetch: {st}");
-    // The copy's lines are in the Room view.
-    click_text(&mut gt, "[ Room ]");
-    let s = gt.wait_until("the pane's line for the copy", T, |s| squeezed(s).contains(&squeeze(PANE_LINE)));
-    snap("3-guest-copied", &s);
-
-    // 5. The copy.
-    assert!(copy.join(".git").is_dir(), "a repository of its own: {}", copy.display());
-    assert_eq!(git.run(&copy, &["rev-parse", "HEAD"]), host_head);
-    assert_eq!(git.run(&copy, &["branch", "--show-current"]), format!("coroh/{room8}"));
-    assert_eq!(git.run(&copy, &["status", "--porcelain"]), "", "the copy's status");
-    assert!(std::fs::read_to_string(copy.join("src/lib.rs")).unwrap().contains(&body_marker));
-    assert!(copy.join("README.md").is_file() && copy.join(".gitattributes").is_file());
-    for f in WITHHELD {
-        assert!(std::fs::symlink_metadata(copy.join(f)).is_err(), "{f} was written to disk");
-        assert!(!git.run(&copy, &["ls-files", "--", f]).is_empty(), "{f} is not in the index");
+    // The clone: every tracked file, and neither the ignored nor the untracked one.
+    assert_eq!(git.run(&folder, &["rev-parse", "HEAD"]), host_head);
+    assert_eq!(git.run(&folder, &["branch", "--show-current"]), format!("coroh/{room8}"));
+    assert_eq!(git.run(&folder, &["status", "--porcelain", "--ignored"]), "", "the clone's status");
+    for f in &tracked {
+        assert!(folder.join(f).is_file(), "{f} is not on disk");
     }
-    assert!(std::fs::symlink_metadata(copy.join(".claude")).is_err(), ".claude was made");
-    assert!(!copy.join(".git/hooks").exists(), "the copy has a hooks folder");
-    assert_eq!(std::fs::read_dir(canaries.path()).unwrap().count(), 0, "a canary was written");
-    // The host's own checkout is where it was.
-    assert_eq!(git.run(&host_dir, &["rev-parse", "HEAD"]), host_head);
+    assert!(std::fs::read_to_string(folder.join("CLAUDE.md")).unwrap().contains(&claude_marker));
+    assert!(!folder.join("ignored").exists() && !folder.join("untracked.txt").exists());
 
-    // The guest's session did not move, and its Claude learned nothing of the copy.
-    to_composer(&mut gt);
-    let after_from = guest_mock.mark();
-    type_line(&mut gt, &format!("after the copy {after}"));
-    let req = guest_mock
-        .wait_for(T, |r| r.index >= after_from && r.has_tools() && r.last_user_text().contains(&after))
-        .unwrap_or_else(|| gt.fail("the guest's prompt after the copy never reached its mock"));
-    assert!(!coroh_tools(&req).contains(&FETCH.to_owned()), "code_fetch offered to a guest with no folder");
-    let named = [guest_folder.clone(), guest_home.workdir()].iter().any(|f| {
-        let f = f.to_string_lossy();
-        req.raw.contains(f.as_ref()) || req.raw.contains(&f.replace('/', "\\/"))
-    });
-    assert!(named, "the guest's request does not name its own folder");
-    gt.wait_until("the reply after the copy", T, |s| s.contains(MOCK_REPLY));
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
+    let bash = |c: String| json!({ "command": c, "description": "Work in the clone" });
+    let ok = |r: &Step| assert!(!result_is_error(&r.answer), "{}", tool_result_text(&r.answer));
+    let (f, t) = (folder.display(), tree.display());
+    ok(&agent.step(&mut gt, "start on it", "Bash", bash(format!("git -C {f} worktree add {t} -b work"))));
+    ok(&agent.step(&mut gt, "write the notes", "Write", json!({ "file_path": tree.join("notes.md"), "content": "The guest's notes.\n" })));
+    ok(&agent.step(&mut gt, "stage them", "Bash", bash(format!("git -C {t} add notes.md"))));
+    ok(&agent.step(&mut gt, "commit them", "Bash", bash(format!("git -C {t} commit -q -m notes"))));
+    let tip = git.run(&tree, &["rev-parse", "HEAD"]);
+    assert_eq!(git.run(&tree, &["rev-parse", "HEAD^"]), host_head);
 
-    // 6. A further /coroh clone: already there.
-    let seen = command_answers(&guest_home, ALREADY).len();
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh clone");
-    let again = wait_new_answer(&mut gt, &guest_home, ALREADY, seen);
-    assert!(again.contains(&format!("{ALREADY}{path}; nothing was made.")), "{again}");
+    let r = agent.step(&mut gt, "send it to them", OFFER, json!({ "commit": tip }));
+    let text = tool_result_text(&r.answer);
+    assert!(!result_is_error(&r.answer) && text.contains(&format!("offered commit {} to the host as offer 1: 1 commit", &tip[..7])), "{text}");
 
-    // 7. Leaks, over every request of both mocks.
+    // The host takes it with one press.
+    h.wait_state(&mut ht, "the offer", |v| v["offers"]["list"].as_array().is_some_and(|l| l.len() == 1));
+    let s = ht.wait_text("[ Take ]", T);
+    snap("2-host-offer", &s);
+    let at = s.locate("[ Take ]").unwrap();
+    ht.click((at.0, at.1 + 2));
+    h.wait_state(&mut ht, "the offer taken", |v| v["offers"]["list"][0]["state"] == "taken");
+    let refs = git.run(&host_dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/coroh"]);
+    let [one] = refs.lines().collect::<Vec<_>>()[..] else { panic!("one ref under refs/coroh: {refs}") };
+    assert!(one.starts_with(&format!("refs/coroh/{room8}")) && one.contains("/from/") && one.ends_with(&format!("/1 {tip}")), "{one}");
+    assert_eq!(kept(&git), before, "the host's checkout, index and branches");
+    assert_eq!(std::fs::read_dir(canaries.path()).unwrap().count(), 0, "a hook of the clone's settings ran");
+
+    // Leaks: no file content of the clone and no name of anyone else's in a model request.
     let (hall, gall) = (host_mock.requests(), guest_mock.requests());
     let mut leaks = Vec::new();
-    for (who, all) in [("host", &hall), ("guest", &gall)] {
-        for m in [&claude_marker, &agents_marker, &command_marker, &env_marker, &body_marker] {
-            if let Some(hit) = marker_hit(all, m) {
-                leaks.push(format!("{who}: {m}: {hit}"));
-            }
-        }
+    for m in [&*body_marker, &claude_marker, &env_marker, HOST_NAME, "pre-tool-use"] {
+        leaks.extend(marker_hit(&gall, m).map(|hit| format!("guest: {m}: {hit}")));
     }
-    for m in [&commit_marker, &path, &format!("clone/coroh-{room8}")] {
-        if let Some(hit) = marker_hit(&gall, m) {
-            leaks.push(format!("guest: {m}: {hit}"));
-        }
+    for m in [&*claude_marker, &env_marker, GUEST_NAME, &tip] {
+        leaks.extend(marker_hit(&hall, m).map(|hit| format!("host: {m}: {hit}")));
     }
     if !leaks.is_empty() {
         dump_requests("host", &hall);
         dump_requests("guest", &gall);
-        let _ = ht.save_transcript();
-        let _ = gt.save_transcript();
     }
     assert!(leaks.is_empty(), "reached a model request:\n{}\nrequests: {}", leaks.join("\n"), artifacts_dir().display());
-    eprintln!("requests: host {}, guest {}", hall.len(), gall.len());
 
-    // The host stops; the copy stays.
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
-    gt.wait_text(HOST_CLOSED, T);
-    wait_gone(&mut ht, h.pid);
-    assert!(copy.join(".git").is_dir(), "the copy went at the room's end");
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh stop");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    let _ = g.post("/v1/stop", json!({}));
-    wait_gone(&mut gt, g.pid);
-    assert!(copy.join(".git").is_dir(), "the copy went with the daemon");
-    assert_eq!(std::fs::read_dir(canaries.path()).unwrap().count(), 0, "a canary was written");
-    drop(ht);
-    drop(gt);
+    stop_both(&mut ht, &h, &mut gt, &g);
+    // The clone and its worktree are the guest's own: they stay.
+    assert_eq!(git.run(&tree, &["rev-parse", "HEAD"]), tip);
+    assert!(folder.join(".git").is_dir());
 }
 
-/// A guest whose folder is another repository: nothing of the host's code is
-/// offered to its Claude or answered to its daemon, and no offer goes the
-/// other way, until the host allows that
-/// guest a full copy, which here the host types.
 #[test]
-fn a_guest_in_an_unrelated_repository_reads_no_code_until_the_host_allows_a_copy() {
+fn a_clone_waits_for_the_box_and_ends_when_it_is_unticked() {
     let Some(bin) = claude::require() else { return };
     if !git_present() {
         eprintln!("skipping: no `git` on PATH");
         return;
     }
     let tag = format!("{:08X}", rand::random::<u32>());
-    let (before, after) = (format!("REFUSED-{tag}"), format!("ALLOWED-{tag}"));
-    let host = Person::new("hana");
-    let guest = Person::new("gus");
+    let host = Person::new(HOST_NAME);
+    let guest = Person::new(GUEST_NAME);
     let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let agent = Agent::new();
+    let guest_mock = agent.mock();
     let host_home = ClaudeHome::new(host_mock.url());
     let guest_home = ClaudeHome::new(guest_mock.url());
     let git = Git::new();
@@ -353,68 +244,179 @@ fn a_guest_in_an_unrelated_repository_reads_no_code_until_the_host_allows_a_copy
         git.run(&dir, &["add", "-A"]);
         git.run(&dir, &["commit", "-q", "-m", &format!("{name} {tag}")]);
     }
-    std::fs::write(host_home.workdir().join("host.md"), "changed\n").unwrap();
+    let work = tempfile::Builder::new().prefix("coroh-e2e-work-").tempdir().unwrap();
+    let work = std::fs::canonicalize(work.path()).unwrap();
+    let folder = work.join("hosts-code");
+    std::fs::create_dir_all(work.join("full")).unwrap();
+    std::fs::write(work.join("full/mine.txt"), "mine\n").unwrap();
 
-    let mut ht = launch(&bin, &host_home, &host, "e2e-unrelated-host");
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-unrelated-guest");
+    let mut ht = launch(&bin, &host_home, &host, "e2e-box-host", &[]);
+    let allowed = [CLONE, FETCH].join(",");
+    let mut gt = launch(&bin, &guest_home, &guest, "e2e-box-guest", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
     let (h, ticket) = trust_and_share(&mut ht, &host);
     let g = join(&mut ht, &mut gt, &guest, &ticket, "ok");
-    let both = json!({ "commits": true, "uncommitted": true });
-    let st = g.wait_state(&mut gt, "told it is another repository", |v| v["code"]["grant"] == both && v["code"]["same_repo"] == "other");
+    let st = g.wait_state(&mut gt, "told it is another repository", |v| v["code"]["same_repo"] == "other");
     assert!(st["code"]["host_head"].is_null(), "the host's HEAD reached a guest outside the repository: {st}");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
 
-    let code_tools = |gt: &mut Term, ask: &str| {
-        to_composer(gt);
-        let from = guest_mock.mark();
-        type_line(gt, &format!("hello {ask}"));
-        let r = guest_mock
-            .wait_for(T, |r| r.index >= from && r.has_tools() && r.last_user_text().contains(ask))
-            .unwrap_or_else(|| gt.fail("the guest's prompt never reached its mock"));
-        gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-        let mut t = coroh_tools(&r);
-        t.retain(|n| n.starts_with("mcp__coroh__code_"));
-        t.sort();
-        t
-    };
-    assert_eq!(code_tools(&mut gt, &before), Vec::<String>::new());
+    // Without the box nothing of the host's code is answered.
     let refused = |r: uds::Response| (r.status, r.json()["error"]["code"].clone());
     for path in ["/v1/sync/files", "/v1/sync/diff"] {
         assert_eq!(refused(g.get(path)), (409, json!("not_same")), "{path}");
     }
-    // Nor can it offer into it: nothing of the host's is fetched to count on.
-    let r = g.post("/v1/offer", json!({}));
-    assert_eq!(refused(r), (409, json!("no_base")));
-    let hst = h.get("/v1/state").json();
-    assert_eq!((&hst["offers"]["accept"], &hst["offers"]["list"]), (&json!(true), &json!([])), "{hst}");
-    let refs = git.run(&guest_home.workdir(), &["for-each-ref", "refs/coroh"]);
-    assert_eq!(refs, "", "a ref of the host's in the guest's repository");
+    let r = agent.step(&mut gt, "get their code", CLONE, json!({ "folder": folder }));
+    assert!(result_is_error(&r.answer));
+    assert!(tool_result_text(&r.answer).contains(NOT_ALLOWED), "{}", tool_result_text(&r.answer));
+    let mut tools = coroh_tools(&r.first);
+    tools.retain(|n| n.starts_with("mcp__coroh__code_"));
+    assert_eq!(tools, [CLONE]);
+    assert!(!folder.exists(), "something was made without the box");
+    let asked = format!("{GUEST_NAME}'s Claude asked to clone this");
+    ht.wait_text("! see Room", T);
+    click_text(&mut ht, "[ Room ]");
+    let s = ht.wait_text(&asked, T);
+    snap("3-host-asked", &s);
 
-    // The host allows it by name: the first run only asks.
-    let line = format!("/coroh code allow {}", guest.name);
-    type_line(&mut ht, &line);
-    let asked = wait_new_answer(&mut ht, &host_home, "Run it again to let that guest copy", 0);
-    assert!(asked.contains("They are not in this repository."), "{asked}");
-    assert_eq!(h.get("/v1/state").json()["code"]["guests"][0]["relation"], "other", "one run allowed a copy");
-    assert_eq!(refused(g.get("/v1/sync/files")), (409, json!("not_same")));
-    std::thread::sleep(Duration::from_millis(1500));
-    type_line(&mut ht, &line);
-    wait_new_answer(&mut ht, &host_home, "that guest may now take a full copy", 0);
-    g.wait_state(&mut gt, "allowed a copy", |v| v["code"]["same_repo"] == "copy");
-    let files = g.get("/v1/sync/files");
-    assert!(files.status == 200 && files.text().contains("host.md"), "{} {}", files.status, files.text());
-    // The reads, and still no fetch: the commits cannot go into this folder.
-    assert_eq!(code_tools(&mut gt, &after), [CHANGES, DIFF]);
+    // Ticked: a folder that cannot be one is still refused; the first call's is made.
+    press(&mut ht, UNTICKED, TICKED);
+    h.wait_state(&mut ht, "full clones allowed", |v| v["code"]["clones"] == true);
+    g.wait_state(&mut gt, "told clones are allowed", |v| v["code"]["same_repo"] == "copy");
+    for (n, (at, why)) in [(work.join("full"), NOT_EMPTY), (guest_home.workdir().join("inside"), IN_REPO)].into_iter().enumerate() {
+        let r = agent.step(&mut gt, &format!("try place {n}"), CLONE, json!({ "folder": at }));
+        assert!(result_is_error(&r.answer) && tool_result_text(&r.answer).contains(why), "{}", tool_result_text(&r.answer));
+    }
+    assert!(!guest_home.workdir().join("inside").exists());
+    assert_eq!(std::fs::read_dir(work.join("full")).unwrap().count(), 1);
+    let r = agent.step(&mut gt, "get it now", CLONE, json!({ "folder": folder }));
+    assert!(!result_is_error(&r.answer), "{}", tool_result_text(&r.answer));
+    assert_eq!(std::fs::read_to_string(folder.join("host.md")).unwrap(), format!("the host's project {tag}\n"));
+    let cloned = format!("{GUEST_NAME}'s Claude cloned this");
+    ht.wait_text(&cloned, T);
 
-    type_line(&mut ht, "/coroh stop");
+    // The host commits; a fetch brings it into the clone, not into the session's own repository.
+    let host_dir = host_home.workdir();
+    std::fs::write(host_dir.join("more.md"), "more\n").unwrap();
+    git.run(&host_dir, &["add", "-A"]);
+    git.run(&host_dir, &["commit", "-q", "-m", "more"]);
+    let r = agent.step(&mut gt, "get the rest", FETCH, json!({}));
+    assert!(!result_is_error(&r.answer), "{}", tool_result_text(&r.answer));
+    let tip = git.run(&host_dir, &["rev-parse", "HEAD"]);
+    let refs = git.run(&folder, &["for-each-ref", "--format=%(objectname)", "refs/coroh"]);
+    assert!(refs.lines().any(|l| l == tip), "{refs}");
+    assert_eq!(git.run(&guest_home.workdir(), &["for-each-ref", "refs/coroh"]), "", "a ref of the host's in the guest's own repository");
+
+    // Unticked: no more fetches; the clone stays.
+    ht.pump(Duration::from_secs(2));
+    press(&mut ht, TICKED, UNTICKED);
+    g.wait_state(&mut gt, "told clones are over", |v| v["code"]["same_repo"] == "other");
+    let r = agent.step(&mut gt, "get even more", FETCH, json!({}));
+    assert!(result_is_error(&r.answer), "{}", tool_result_text(&r.answer));
+    eprintln!("code_fetch after the untick: {}", tool_result_text(&r.answer));
+    // Nor does its daemon get one: the host refuses it.
+    assert_eq!(g.post("/v1/sync/fetch", json!({ "uncommitted": false })).status, 202);
+    let st = g.wait_state(&mut gt, "the fetch over", |v| v["code"]["job"]["state"] == "failed");
+    assert_eq!(st["code"]["job"]["error"]["code"], "not_same", "{st}");
+    assert!(folder.join("host.md").is_file());
+
+    stop_both(&mut ht, &h, &mut gt, &g);
+}
+
+// ------------------------------------------------------------------ the guest's Claude
+
+/// The guest's Claude: its mock answers each request a person types with the
+/// one tool call set for it, then with plain text.
+struct Agent {
+    /// (what was asked, the tool, its input), oldest first.
+    steps: Arc<Mutex<Vec<(String, String, Value)>>>,
+    mock: MockApi,
+}
+
+/// One tool call: the request that carried the ask, the one that carried the
+/// call's result, and how many permission prompts were approved for it.
+struct Step {
+    first: Request,
+    answer: Request,
+    approved: usize,
+}
+
+impl Agent {
+    fn new() -> Self {
+        let steps: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+        let s = steps.clone();
+        let mock = MockApi::start(move |r| {
+            let steps = s.lock().unwrap();
+            // The newest ask is the last one set; its call is made once.
+            match steps.last() {
+                Some((ask, tool, input)) if r.has_tools() && r.raw.contains(ask.as_str()) && tool_uses(r).len() < steps.len() => {
+                    Reply::ToolUse { name: tool.clone(), input: input.clone() }
+                }
+                _ => Reply::Text(MOCK_REPLY.into()),
+            }
+        });
+        Agent { steps, mock }
+    }
+
+    fn mock(&self) -> &MockApi {
+        &self.mock
+    }
+
+    /// The person types `ask`; their Claude calls `tool` with `input`, and
+    /// any permission prompt is answered with its first choice.
+    #[track_caller]
+    fn step(&self, t: &mut Term, ask: &str, tool: &str, input: Value) -> Step {
+        let n = {
+            let mut steps = self.steps.lock().unwrap();
+            let ask = format!("{ask} (ask {})", steps.len() + 1);
+            steps.push((ask, tool.to_owned(), input));
+            steps.len()
+        };
+        let line = self.steps.lock().unwrap()[n - 1].0.clone();
+        to_composer(t);
+        let from = self.mock.mark();
+        type_line(t, &line);
+        let mut approved = 0;
+        let end = Instant::now() + T;
+        let answer = loop {
+            let answered = |r: &Request| {
+                let uses = tool_uses(r);
+                uses.len() == n && uses.last().map(String::as_str) == Some(tool) && r.has_tool_result() && !tool_result(r).is_null()
+            };
+            if let Some(r) = self.mock.requests_since(from).into_iter().find(answered) {
+                break r;
+            }
+            if t.screen().contains("Do you want to") {
+                // Claude Code drops a key that comes as the prompt is drawn.
+                let s = t.settle(Duration::from_secs(1), Duration::from_secs(4));
+                snap(&format!("ask-{n}"), &s);
+                approved += 1;
+                t.send(b"\r");
+                t.wait_until("the prompt answered", T, |s| !s.contains("Do you want to"));
+            }
+            if Instant::now() >= end {
+                dump_requests("guest", &self.mock.requests());
+                let _ = t.save_transcript();
+                t.fail(&format!("no result of {tool} for {line:?}"));
+            }
+            t.pump(Duration::from_millis(100));
+        };
+        let first = self.mock.requests_since(from).into_iter().find(|r| r.has_tools() && r.raw.contains(&line)).expect("the ask's request");
+        t.settle(Duration::from_secs(1), Duration::from_secs(4));
+        Step { first, answer, approved }
+    }
+}
+
+/// The host stops, then the guest leaves; both daemons go.
+#[track_caller]
+fn stop_both(ht: &mut Term, h: &Daemon, gt: &mut Term, g: &Daemon) {
+    to_composer(ht);
+    type_line(ht, "/coroh stop");
     ht.wait_text("stopped sharing", T);
     gt.wait_text(HOST_CLOSED, T);
-    wait_gone(&mut ht, h.pid);
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh stop");
+    wait_gone(ht, h.pid);
+    to_composer(gt);
+    type_line(gt, "/coroh stop");
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
     let _ = g.post("/v1/stop", json!({}));
-    wait_gone(&mut gt, g.pid);
+    wait_gone(gt, g.pid);
 }
 
 // ------------------------------------------------------------------ git
@@ -449,20 +451,6 @@ impl Git {
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8(o.stdout).unwrap().trim().to_owned()
     }
-}
-
-/// The mod's data folder (`<config>/plugins/data/<plugin>`): the one there is.
-#[track_caller]
-fn plugin_data(home: &ClaudeHome) -> PathBuf {
-    let data = home.config_dir().join("plugins/data");
-    let found: Vec<PathBuf> = std::fs::read_dir(&data)
-        .unwrap_or_else(|e| panic!("{}: {e}", data.display()))
-        .flatten()
-        .map(|d| d.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    assert_eq!(found.len(), 1, "one plugin data folder under {}: {found:?}", data.display());
-    found.into_iter().next().unwrap()
 }
 
 // ------------------------------------------------------------------ requests
@@ -500,87 +488,42 @@ fn window(s: &str, at: usize, len: usize) -> &str {
     &s[lo..hi]
 }
 
-// ------------------------------------------------------------------ command answers
-
-/// The `/coroh` command answers in the transcripts of `home` that hold
-/// `needle`, oldest first (local command output, unescaped).
-fn command_answers(home: &ClaudeHome, needle: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(home.config_dir().join("projects")) else { return found };
-    for dir in dirs.flatten() {
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_none_or(|x| x != "jsonl") {
-                continue;
-            }
-            for line in std::fs::read_to_string(f.path()).unwrap_or_default().lines() {
-                if !line.contains("local-command-stdout") {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    let mut one = None;
-                    walk_strings(&v, &mut |s| {
-                        let s = unescape(s);
-                        if s.contains("<local-command-stdout>") && s.contains(needle) {
-                            let s = s.replace("<local-command-stdout>", "").replace("</local-command-stdout>", "");
-                            one = Some(s.strip_prefix("coroh: ").unwrap_or(&s).to_owned());
-                        }
-                    });
-                    found.extend(one);
-                }
-            }
-        }
-    }
-    found
+/// Every tool the conversation called, in order.
+fn tool_uses(r: &Request) -> Vec<String> {
+    r.body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter(|b| b["type"] == "tool_use")
+        .filter_map(|b| b["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+/// The newest tool_result block of the last user turn.
+fn tool_result(r: &Request) -> Value {
+    r.body["messages"]
+        .as_array()
+        .and_then(|ms| ms.iter().rev().find(|m| m["role"] == "user"))
+        .and_then(|m| m["content"].as_array())
+        .and_then(|c| c.iter().rev().find(|b| b["type"] == "tool_result"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
-fn walk_strings(v: &Value, f: &mut impl FnMut(&str)) {
-    match v {
-        Value::String(s) => f(s),
-        Value::Array(a) => a.iter().for_each(|v| walk_strings(v, f)),
-        Value::Object(o) => o.values().for_each(|v| walk_strings(v, f)),
-        _ => {}
+/// The tool result's text (a string, or its text blocks joined).
+fn tool_result_text(r: &Request) -> String {
+    match &tool_result(r)["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(bs) => bs.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(""),
+        _ => String::new(),
     }
 }
 
-/// The answer holding `needle` after the first `seen` of them.
-#[track_caller]
-fn wait_new_answer(t: &mut Term, home: &ClaudeHome, needle: &str, seen: usize) -> String {
-    let end = Instant::now() + T;
-    loop {
-        if let Some(a) = command_answers(home, needle).into_iter().nth(seen) {
-            return a;
-        }
-        if Instant::now() >= end {
-            t.fail(&format!("no new command answer holding {needle:?} (after {seen})"));
-        }
-        t.pump(Duration::from_millis(200));
-    }
-}
-
-/// How many answers hold each of `needles` now.
-fn counts(home: &ClaudeHome, needles: &[&str]) -> Vec<usize> {
-    needles.iter().map(|n| command_answers(home, n).len()).collect()
-}
-
-/// The first answer holding any of `needles` beyond the `seen` counted before.
-#[track_caller]
-fn wait_any_answer(t: &mut Term, home: &ClaudeHome, needles: &[&str], seen: &[usize]) -> String {
-    let end = Instant::now() + T;
-    loop {
-        for (n, before) in needles.iter().zip(seen) {
-            if let Some(a) = command_answers(home, n).into_iter().nth(*before) {
-                return a;
-            }
-        }
-        if Instant::now() >= end {
-            t.fail(&format!("no new command answer holding any of {needles:?}"));
-        }
-        t.pump(Duration::from_millis(200));
-    }
+fn result_is_error(r: &Request) -> bool {
+    tool_result(r)["is_error"] == true
 }
 
 // ------------------------------------------------------------------ people
@@ -675,14 +618,20 @@ impl Daemon {
 
 // ------------------------------------------------------------------ terminal
 
-fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str) -> Term {
+fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str]) -> Term {
     let plugin = std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugin/coroh")).expect("plugin/coroh");
     let mut cmd = CommandBuilder::new(bin);
     cmd.arg("--plugin-dir");
     cmd.arg(plugin);
+    cmd.args(args);
     home.apply(&mut cmd);
     cmd.env("COROH_BIN", COROH);
     cmd.env("COROH_NO_RELAY", "1");
+    // For the commits its own Claude makes.
+    for (k, v) in [("NAME", "t"), ("EMAIL", "t@example.invalid")] {
+        cmd.env(format!("GIT_AUTHOR_{k}"), v);
+        cmd.env(format!("GIT_COMMITTER_{k}"), v);
+    }
     for (k, v) in who.env() {
         cmd.env(k, v);
     }
@@ -762,6 +711,15 @@ fn click_text(t: &mut Term, label: &str) {
         }
     }
     t.wait_text(other, T);
+}
+
+/// Click the pane's one line drawn as `label` until it is drawn as `then`.
+#[track_caller]
+fn press(t: &mut Term, label: &str, then: &str) -> Screen {
+    let s = t.wait_text(label, T);
+    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+    t.click((at.0, at.1 + 2));
+    t.wait_text(then, T)
 }
 
 /// Give the keys back to the composer: Escape, then a click on its line.

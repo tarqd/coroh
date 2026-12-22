@@ -38,6 +38,19 @@ const DISTINCT_MAX: usize = 100_000;
 /// Most local branches an offered commit is looked for on.
 const BRANCHES_LOOKED_AT: usize = 256;
 
+/// Most local branches [`Repo::branch_tips`] lists.
+pub const BRANCH_TIPS: usize = 200;
+
+/// See [`Repo::own_work`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnWork {
+    pub commits: usize,
+    /// Sorted.
+    pub paths: Vec<BString>,
+    /// Whether that is all of it.
+    pub complete: bool,
+}
+
 /// The commits reachable from `tip` and not from `base` in `repo`, with
 /// [`Repo::offer_plan`]'s refusals for the walk.
 fn count_offer(repo: &gix::Repository, tip: ObjectId, base: ObjectId, interrupt: &AtomicBool) -> Result<u32, OfferRefusal> {
@@ -131,7 +144,7 @@ pub fn is_project_setting(path: &BStr) -> bool {
 
 /// The file names Claude Code loads from a project by itself, compared
 /// folded ([`fold_name`]).
-pub(crate) const ENGINE_FILES: [&str; 4] = [".mcp.json", "claude.md", "claude.local.md", "agents.md"];
+const ENGINE_FILES: [&str; 4] = [".mcp.json", "claude.md", "claude.local.md", "agents.md"];
 
 /// Whether a path is one Claude Code loads by itself when a session starts
 /// in the folder holding it: a component named `.claude`, or a file named
@@ -142,7 +155,7 @@ pub(crate) const ENGINE_FILES: [&str; 4] = [".mcp.json", "claude.md", "claude.lo
 /// spaces, and the code points HFS+ ignores, since a checkout on macOS or
 /// Windows would treat those as the same name. One table drives the fetch
 /// warning ([`is_project_setting`]) and what a clone leaves out.
-pub fn is_engine_setting(path: &BStr) -> bool {
+fn is_engine_setting(path: &BStr) -> bool {
     let parts: Vec<String> = path.split(|b| *b == b'/').map(fold_name).collect();
     let Some(last) = parts.last() else {
         return false;
@@ -153,7 +166,7 @@ pub fn is_engine_setting(path: &BStr) -> bool {
 /// A name as a case-insensitive, HFS+/NTFS-tolerant file system sees it:
 /// the HFS+-ignored code points dropped, each character mapped through
 /// upper case then lower case, trailing dots and spaces trimmed.
-pub(crate) fn fold_name(raw: &[u8]) -> String {
+fn fold_name(raw: &[u8]) -> String {
     let lossy = String::from_utf8_lossy(raw);
     let kept: String = lossy
         .chars()
@@ -357,6 +370,118 @@ impl Repo {
             if let Ok(id) = r.peel_to_id() {
                 take(id.detach(), &mut out);
             }
+        }
+        Ok(out)
+    }
+
+    /// The local branches and the commit each is at, at most
+    /// [`BRANCH_TIPS`]. Linked worktrees share them, so a commit made in any
+    /// of them on a branch moves one.
+    pub fn branch_tips(&self) -> Result<Vec<(BString, ObjectId)>> {
+        let repo = self.local();
+        let platform = repo.references().map_err(Error::git)?;
+        let mut out = Vec::new();
+        for r in platform.local_branches().map_err(Error::git)?.take(BRANCH_TIPS) {
+            let Ok(mut r) = r else { continue };
+            let name = r.name().as_bstr().to_owned();
+            if let Ok(id) = r.peel_to_id() {
+                out.push((name, id.detach()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `new` is a descendant of `old` (not `old` itself).
+    pub fn moved_on(&self, old: ObjectId, new: ObjectId) -> Result<bool> {
+        let repo = self.local();
+        if old == new || !self.has_commit(old) || !self.has_commit(new) {
+            return Ok(false);
+        }
+        let cache = repo.commit_graph_if_enabled().map_err(Error::git)?;
+        let mut graph = repo.revision_graph(cache.as_ref());
+        Ok(repo.merge_base_with_graph(old, new, &mut graph).map_err(Error::git)?.is_some_and(|b| b.detach() == old))
+    }
+
+    /// The commits here that came from the other side of `room`: what a
+    /// guest fetched of the host's, and the offers a host took. (Not the
+    /// host's own snapshot, `wip`, which sits on its own HEAD.)
+    pub fn received_tips(&self, room: &RoomId) -> Result<Vec<ObjectId>> {
+        let mut out = Vec::new();
+        for name in [refs::host(room), refs::host_wip(room)] {
+            out.extend(self.read_ref(name)?);
+        }
+        let repo = self.local();
+        let platform = repo.references().map_err(Error::git)?;
+        for r in platform.prefixed(refs::offers(room).as_str()).map_err(Error::git)? {
+            let Ok(mut r) = r else { continue };
+            if let Ok(id) = r.peel_to_id() {
+                out.push(id.detach());
+            }
+        }
+        Ok(out)
+    }
+
+    /// What `new` has that neither `old` nor any of `received` does: at most
+    /// `commits` commits are looked at, and `paths` paths listed. A merge
+    /// counts, with the paths in which it differs from every parent, only
+    /// when there is one: the rest of it is its parents' work. A path that
+    /// is in `new` as it was in `old` is left out.
+    pub fn own_work(
+        &self,
+        old: ObjectId,
+        new: ObjectId,
+        received: &[ObjectId],
+        (commits, paths): (usize, usize),
+        interrupt: &AtomicBool,
+    ) -> Result<OwnWork> {
+        let repo = self.local();
+        let mut out = OwnWork { complete: true, ..OwnWork::default() };
+        let hidden: Vec<ObjectId> =
+            std::iter::once(old).chain(received.iter().copied()).filter(|h| self.has_commit(*h)).collect();
+        let mut budget = Bounds::default();
+        let mut found: HashSet<BString> = HashSet::new();
+        for (n, info) in repo.rev_walk([new]).with_hidden(hidden).all().map_err(Error::git)?.enumerate() {
+            if interrupt.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            if n == commits {
+                out.complete = false;
+                break;
+            }
+            let info = info.map_err(Error::git)?;
+            let tree = read_commit(&repo, info.id)?.0;
+            let mut parents = info.parent_ids.iter().map(|p| read_commit(&repo, *p).map(|c| c.0));
+            let first = parents.next().transpose()?;
+            let mut touched = Vec::new();
+            out.complete &= changed_paths(&repo, first, Some(tree), &mut budget, &mut touched, interrupt)?;
+            for p in parents {
+                let mut other = Vec::new();
+                out.complete &= changed_paths(&repo, Some(p?), Some(tree), &mut budget, &mut other, interrupt)?;
+                let other: HashSet<BString> = other.into_iter().collect();
+                touched.retain(|t| other.contains(t));
+            }
+            if info.parent_ids.len() < 2 || !touched.is_empty() {
+                out.commits += 1;
+            }
+            found.extend(touched);
+        }
+        let tree = |id| -> Result<gix::Tree<'_>> { repo.find_tree(read_commit(&repo, id)?.0).map_err(Error::git) };
+        let (was, now) = (tree(old)?, tree(new)?);
+        let mut found: Vec<BString> = found.into_iter().collect();
+        found.sort();
+        for p in found {
+            let at = |t: &gix::Tree<'_>| -> Result<Option<_>> {
+                let e = t.lookup_entry(p.split(|b| *b == b'/')).map_err(Error::git)?;
+                Ok(e.map(|e| (e.mode().kind(), e.object_id())))
+            };
+            if at(&was)? == at(&now)? {
+                continue;
+            }
+            if out.paths.len() == paths {
+                out.complete = false;
+                break;
+            }
+            out.paths.push(p);
         }
         Ok(out)
     }

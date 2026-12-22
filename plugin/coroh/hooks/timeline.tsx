@@ -5,7 +5,8 @@
 //
 // Drawn: a prompt under `› NAME`, a note under `● NAME's Claude`, and a
 // turn's end that has text (how its reply opens) as a note too; an end that
-// says nothing is not drawn. The last note of an ended turn, and an end with
+// says nothing is not drawn. A note addressed to someone ends with whom it
+// is for. The last note of an ended turn, and an end with
 // text, open that turn's final reply (notes.ts).
 //
 // Everything a person or their Claude wrote is drawn as written, in Text
@@ -24,7 +25,7 @@ import type { RenderChildren, RenderInput } from 'claude-code'
 import { clip } from './notes'
 import { peerColor } from './shared'
 import type { $T } from './shared'
-import type { CorohChatLine, CorohOpenNote, CorohRowView } from '../types'
+import type { CorohChatLine, CorohMember, CorohOpenNote, CorohRowView } from '../types'
 
 /** Most items the timeline draws, and most characters of their text. */
 export const TIMELINE_ITEMS = 200
@@ -55,6 +56,8 @@ export function replyGoesOn(seq: number, mine: boolean): string {
 export type TimelineOpts = {
   /** This person's own peer id. */
   me?: string
+  /** The members now: whom an addressed note is for. */
+  members?: readonly CorohMember[]
   /** One row an item (view.tsx `isShort`). */
   short?: boolean
   /** The first line, dim (what one's own Claude can read). */
@@ -148,6 +151,9 @@ function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opensReply: boo
       {prompt ? '' : "'s Claude"}
     </Text>
   )
+  // Nothing once whom it is for has left.
+  const to = r.to ? opts.members?.find(m => m.peer === r.to)?.name : undefined
+  const addressed = to ? <Text dimColor> → {to}'s Claude</Text> : null
   const open = opts.open?.seq === r.seq ? opts.open : undefined
   const toggle = opensReply ? opts.toggle : undefined
   const label = opts.short ? (open ? 'less' : 'more') : open ? HIDE_REPLY : SHOW_REPLY
@@ -165,6 +171,7 @@ function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opensReply: boo
             {who}
             {'  '}
             {oneLine(text)}
+            {addressed}
           </Text>
           {button}
         </Box>
@@ -179,18 +186,21 @@ function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opensReply: boo
         {button}
       </Box>
       <Box paddingLeft={2}>
-        <Text>{text}</Text>
+        <Text>
+          {text}
+          {addressed}
+        </Text>
       </Box>
       {reply}
     </Box>
   )
 }
 
-/** A chat line: the name in its person's colour, the text as written, `→ Claude` on another person's where the host may forward it. */
+/** A chat line: what coroh says itself, dim; else the name in its person's colour, the text as written, `→ Claude` on another person's where the host may forward it. */
 function drawChatLine($: $T, e: RenderInput<'Pane'>, l: CorohChatLine, after: boolean, column: number, opts: TimelineOpts): RenderChildren {
   const { Box, Text, Button } = $.ui.resolve(e)
   const top = after && !opts.short ? { marginTop: 1 } : {}
-  if (l.kind === 'system') {
+  if (l.kind !== 'human') {
     return (
       <Box {...top}>
         <Text dimColor>· {l.text}</Text>
@@ -233,14 +243,14 @@ export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly Coroh
     chars += 40
     if ('line' in it) chars += it.line.who.length + it.line.text.length
     else {
-      chars += it.row.who.length + (it.row.kind === 'prompt' ? Math.min(it.row.text.length, PROMPT_CHARS) : it.row.text.length)
+      chars += (it.row.to ? 64 : 0) + it.row.who.length + (it.row.kind === 'prompt' ? Math.min(it.row.text.length, PROMPT_CHARS) : it.row.text.length)
       if (opts.open?.seq === it.row.seq) chars += opts.open.text.length + 100
     }
     if (chars > TIMELINE_CHARS) break
     from--
   }
   const shown = items.slice(from)
-  const names = shown.map(it => ('line' in it && it.line.kind !== 'system' ? Array.from(it.line.who).length + (it.line.verified ? 0 : 1) : 0))
+  const names = shown.map(it => ('line' in it && it.line.kind === 'human' ? Array.from(it.line.who).length + (it.line.verified ? 0 : 1) : 0))
   const column = Math.min(NAME_COLUMN, Math.max(0, ...names))
   return [
     opts.first && !opts.short ? <Text dimColor>{opts.first}</Text> : null,

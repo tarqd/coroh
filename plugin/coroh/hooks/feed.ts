@@ -37,7 +37,8 @@ import { OFFER_NOTICE, applyOffersEvent, applyTakeEvent, offersFromState, syncHo
 import { syncSessionTools } from './session'
 import { DENY_CODES, KEEP, PANE_OPEN, S, codeOff, dropPending, exposureLine, exposureLines, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
-import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView, CorohSessionView } from '../types'
+import { watchesOf } from './watch'
+import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView, CorohSessionView, CorohWatch } from '../types'
 
 export type Transport = CorohLink['transport']
 
@@ -81,11 +82,6 @@ const F: {
   abort: AbortController | undefined
   child: ReturnType<$T['process']['spawn']> | undefined
 } = { gen: 0, transport: 'stream', cursor: 0, chatSeq: 0, rowSeq: 0, abort: undefined, child: undefined }
-
-/** For tests and the pane: where the loop stands. */
-export function feedStatus(): { transport: Transport; cursor: number; chatSeq: number; rowSeq: number } {
-  return { transport: F.transport, cursor: F.cursor, chatSeq: F.chatSeq, rowSeq: F.rowSeq }
-}
 
 /** Stop the loop (whatever it is waiting on). */
 export function stopFeed(): void {
@@ -339,6 +335,25 @@ function sessionView(v: any): CorohSessionView {
   return { status: str(v?.status, 16) || 'idle', ...(verb ? { verb } : {}), ...(verb && path ? { path } : {}) }
 }
 
+/** `watches` of a state answer. */
+function watchesFromState(v: any): NonNullable<CorohRoomView['watches']> {
+  const others = (Array.isArray(v?.others) ? v.others : []).map((o: any): [string, CorohWatch[]] => [str(o?.peer, 64), watchesOf(o?.watches)])
+  return { mine: watchesOf(v?.mine), others: Object.fromEntries(others) }
+}
+
+/** A `watches` event: one's own list, or another member's (`[]`: none left). */
+function applyWatches(e: any): (v: CorohRoomView) => CorohRoomView {
+  const from = str(e?.from, 64)
+  return v => {
+    const w = v.watches ?? { mine: [], others: {} }
+    if (Array.isArray(e?.mine)) return { ...v, watches: { ...w, mine: watchesOf(e.mine) } }
+    if (!from) return v
+    const { [from]: _was, ...others } = w.others
+    const list = watchesOf(e?.watches)
+    return { ...v, watches: { ...w, others: list.length ? { ...others, [from]: list } : others } }
+  }
+}
+
 function chatLine(v: any): CorohChatLine | undefined {
   if (typeof v?.seq !== 'number') return undefined
   return {
@@ -350,6 +365,16 @@ function chatLine(v: any): CorohChatLine | undefined {
     text: str(v.text, 4000),
     verified: v.verified === true,
   }
+}
+
+/** How long the same two Claudes in the same file are not drawn again. */
+export const OVERLAP_QUIET_MS = 600_000
+
+/** An `overlap` event as the pane's own line: both names as the members are now, in their order. */
+function overlapLine(o: { editor: string; other: string; path: string }, members: readonly CorohMember[], ts: number): CorohChatLine {
+  const here = members.filter(m => m.peer === o.editor || m.peer === o.other).map(m => m.name)
+  const [a, b] = [...here, 'a guest', 'a guest']
+  return { seq: F.chatSeq, ts, who: '', from: null, kind: 'event', text: `${a}'s Claude and ${b}'s Claude are both changing ${o.path}`, verified: true }
 }
 
 /** A protocol version as the daemon parsed it: an integer 1 to 65535. */
@@ -392,7 +417,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
   // A host's shared ports (ports.ts); the activity seen is carried over.
   const ports = guest || st?.state === 'ended' ? undefined : portsFromState(st?.ports, kept?.role === 'host' ? kept.ports : undefined)
   // A guest's view of the host's code sharing (guestcode.ts).
-  const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code, st?.host?.id) : undefined
+  const guestCode = guest && st?.state !== 'ended' ? guestCodeFromState(st?.code) : undefined
   // A guest's offered ports (guestports.ts), and whether this join may open
   // one (read only once joined: before that the daemon's answer is false).
   const guestPorts = guest && st?.state !== 'ended' ? guestPortsOf(st?.ports) : undefined
@@ -414,6 +439,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     members: Array.isArray(st?.members) ? st.members.map(member) : [],
     requests: Array.isArray(st?.requests) ? st.requests.map(request) : [],
     sessions: Object.fromEntries((Array.isArray(st?.sessions) ? st.sessions : []).map((s: any) => [str(s?.peer, 64), sessionView(s)])),
+    ...(st?.state === 'ended' ? {} : { watches: watchesFromState(st?.watches) }),
     exposure: exposureLines(st?.exposure),
     bin,
     ...(identity ? { identity } : {}),
@@ -457,6 +483,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   const edits: ((v: CorohRoomView) => CorohRoomView)[] = []
   const lines: CorohChatLine[] = []
   const got: CorohRowView[] = []
+  // Two Claudes changing one file, as the daemon said it.
+  const overlaps: { editor: string; other: string; path: string }[] = []
   let endedWith: string | undefined
   let joinSeen = false
   let codeSeen = false
@@ -464,7 +492,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let hostCode = false
   let relationSeen = false
   let jobDone = false
-  // A guest's copy of the host's code changed (clone.ts): its path is read from /v1/state.
+  // This guest's clone started, finished or failed (clone.ts).
   let cloneSeen = false
   // A host's port list as the latest `ports` event gave it.
   let portsNow: number[] | undefined
@@ -476,7 +504,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let came = false
   // A host's requests were told, and whether anyone waits now.
   let waiting: boolean | undefined
-  // A guest of a host's now waits for a full copy and did not (set the same way).
+  // A guest of a host's was refused a clone, the first time (set the same way).
   let copyAsked = false
   // A host's `offers` or a guest's `offer` event came: the offer tools follow.
   let offersSeen = false
@@ -493,6 +521,11 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         }
         break
       }
+      case 'overlap': {
+        const o = { editor: str(e.editor, 64), other: str(e.other, 64), path: str(e.path, 200) }
+        if (o.editor && o.other && o.path) overlaps.push(o)
+        break
+      }
       case 'row': {
         const row = rowView(e.row)
         if (row && row.seq > F.rowSeq) {
@@ -507,7 +540,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           edits.push(v => {
             if (S.mode === 'host' && members.some(m => m.role === 'guest' && !v.members.some(h => h.peer === m.peer))) came = true
             // Someone who left does nothing here any more.
-            return { ...v, members, sessions: Object.fromEntries(Object.entries(v.sessions).filter(([peer]) => members.some(m => m.peer === peer))) }
+            const here = <T>(of: Record<string, T>) => Object.fromEntries(Object.entries(of).filter(([peer]) => members.some(m => m.peer === peer)))
+            return { ...v, members, sessions: here(v.sessions), ...(v.watches ? { watches: { ...v.watches, others: here(v.watches.others) } } : {}) }
           })
         }
         break
@@ -528,13 +562,15 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         break
       }
       case 'notice': {
-        // A guest's use of the shared code, or its asking for a copy: an activity line of the Code
+        // A guest's use of the shared code: an activity line of the Repositories
         // section (counts and an identity), never the notice line.
         const activity = activityOf(e, Date.now())
         if (activity) {
           edits.push(addActivity(activity))
           break
         }
+        // A guest was refused a clone: the `code` event says who (`asked`).
+        if (e.activity === 'copy_asked') break
         // A guest opening a shared port: an activity line of the Ports
         // section (a port and an identity), never the notice line.
         const portActivity = S.mode === 'host' ? portActivityOf(e, Date.now()) : undefined
@@ -621,7 +657,7 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         }
         break
       case 'clone':
-        // A guest's copy of the host's code (`/coroh clone`): its own job,
+        // A guest's clone of the host's repository (clone.ts): its own job,
         // never the fetch's (no `fetched` head, no settings warning).
         if (S.mode === 'guest') {
           cloneSeen = true
@@ -646,6 +682,9 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         })
         break
       }
+      case 'watches':
+        edits.push(applyWatches(e))
+        break
       case 'join': {
         joinSeen = true
         const join = typeof e.code === 'string' ? { code: str(e.code, 16), hostName: str(e.host_name, 64) } : undefined
@@ -706,17 +745,26 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   // Whether this join may open a port: read once per room, with the first ports.
   if (guestPortsSeen && !endedWith && needsCanOpen(await getRoom($))) await refreshGuestPorts($).catch(() => undefined)
   if (lines.length) await setChat($, list => [...list, ...lines].slice(-KEEP))
+  if (overlaps.length) {
+    const [members, ts] = [(await getRoom($))?.members ?? [], await $.clock.now()]
+    await setChat($, list =>
+      overlaps
+        .map(o => overlapLine(o, members, ts))
+        .reduce((held, l) => (held.some(h => h.kind === 'event' && h.text === l.text && ts - h.ts < OVERLAP_QUIET_MS) ? held : [...held, l]), list)
+        .slice(-KEEP),
+    )
+  }
   if (got.length) await setRows($, list => mergeRows(list, got))
   if (endedWith) {
     await finishEnded($, endedWith)
     return 'ended'
   }
   if (joinSeen) await guestJoined($).catch(() => undefined)
-  else if (codeSeen || relationSeen) await syncCodeTools($)
+  else if (codeSeen || relationSeen || cloneSeen) await syncCodeTools($)
   if (S.mode === 'host') {
     if (offersSeen) await syncHostOfferTools($)
   } else if (offersSeen || codeSeen || relationSeen || cloneSeen) await syncGuestOfferTools($)
-  // A finished fetch: its settings warning and `fetched` are read from /v1/state.
+  // A finished fetch or clone: `fetched`, and a fetch's settings warning, are read from /v1/state.
   if (jobDone || cloneSeen) await refreshGuestCode($).catch(() => undefined)
   if (fetched) await setNoBase($, false)
   await saveLink($)
@@ -725,11 +773,11 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
 
 /** The toast a guest's coming in raises on the host: fixed words only (no name). */
 export const SOMEONE_JOINED = 'Someone joined'
-/** The toast a guest's asking for a full copy raises: fixed words only, too. */
-export const COPY_TOAST = 'coroh: a guest asked for a full copy of this repository. Answer in the coroh pane.'
+/** The toast a guest's first refused clone raises: fixed words only, too. */
+export const COPY_TOAST = "coroh: a guest's Claude asked to clone this repository. The box is in the coroh pane's Room view."
 
 /**
- * A guest asks for a full copy: a fixed-text toast, and the pane opened
+ * A guest asks for a clone: a fixed-text toast, and the pane opened
  * again (it may have been closed) without taking the focus. Who asks is
  * drawn in the pane only.
  */

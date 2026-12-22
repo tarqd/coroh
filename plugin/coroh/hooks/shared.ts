@@ -5,17 +5,16 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohOpenNote, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
+import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohOpenNote, CorohPaneUi, CorohRoomView, CorohRowView } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-10' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-11' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
-const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-3' })
+const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-4' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
-const workspace = atom({ plugin: 'coroh', key: 'workspace' } as const, null as CorohWorkspace | null, { shape: 'workspace-1' })
 /** The default of the person's own view choices (`CorohPaneUi`). */
 export const PANE_UI: CorohPaneUi = { tab: 'chat' }
 const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-3' })
@@ -49,13 +48,6 @@ export function getLink($: $T) {
 }
 export function setLink($: $T, fn: (v: CorohLink | null) => CorohLink | null) {
   return update($, link, fn)
-}
-/** The guest's repository and worktree move (workspace.ts); kept across a reload. */
-export function getWorkspace($: $T) {
-  return read($, workspace)
-}
-export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorkspace | null) {
-  return update($, workspace, fn)
 }
 /** The person's own view choices, whatever was stored. */
 function paneUi(v: Partial<CorohPaneUi> | null | undefined): CorohPaneUi {
@@ -153,6 +145,7 @@ export function rowView(v: any): CorohRowView | undefined {
     kind,
     text: typeof v.text === 'string' ? v.text.slice(0, ROW_DRAW_CHARS + 1) : '',
     truncated: v.truncated === true,
+    ...(typeof v.to === 'string' && v.to ? { to: v.to.slice(0, 64) } : {}),
   }
 }
 
@@ -174,25 +167,6 @@ export type Conn = {
 }
 
 export type Mode = undefined | 'off' | 'host' | 'guest'
-
-/**
- * What `/coroh worktree` arms the `vcs.isolate` hook with (workspace.ts),
- * for one EnterWorktree call; the hook writes back what it made or why it
- * refused.
- */
-export type Armed = {
-  name: string
-  bin: string
-  dataDir: string
-  /** This Claude Code process (`CLAUDE_PID`), which then holds the copy; absent when the engine gave none. */
-  pid?: string
-  /** The folders an ask may come from: the recorded repository and, for a linked worktree, that worktree. */
-  folders: string[]
-  made?: { path: string; branch: string; revision: string; from: string }
-  /** The copy was already there (coroh kept it for this room): nothing was made. */
-  existing?: boolean
-  refused?: string
-}
 
 /**
  * This load's memory. `mode` undefined means not looked at yet: every hook
@@ -218,21 +192,6 @@ export const S: {
    */
   ticket: string | undefined
   /**
-   * The first run of `/coroh code allow <name>` (code.ts): the room, the
-   * guest it named and when (`$.clock`). Only the person's own run sets it;
-   * the next one for the same guest in the same room, one second to five
-   * minutes later, allows the copy. Any other `/coroh` run and every room
-   * boundary drop it.
-   */
-  pendingCopy: { room: string; identity: string; at: number } | undefined
-  /**
-   * The pending first press of a guest's `Allow a full copy`, with the
-   * question it put in the notice line (the same lifetime as `pendingCopy`).
-   * Every room boundary (begin, attach, a feed `ended`, clearLink) drops it,
-   * so a press made in one room is never the second press in the next.
-   */
-  pendingCopyPress: { room: string; identity: string; text: string; at: number } | undefined
-  /**
    * The first step of `/coroh forward <port>` (ports.ts): the room it was
    * asked in, the port, when (`$.clock`) and what its consent showed of the
    * preview (listening, the loopback address, the guest count; `guests`
@@ -245,7 +204,7 @@ export const S: {
   pendingPort: { room: string; port: number; at: number; seen: string; guests: number } | undefined
   /**
    * The key this load's share was made with (`grant_key` in POST
-   * /v1/share): the daemon turns code sharing back on, allows a full copy
+   * /v1/share): the daemon turns code sharing back on, allows full clones
    * and shares a port only with it. Random per
    * share, held here only, never in $.state or a file, so the daemon's
    * token (in its info file, readable by any process of this user, the
@@ -255,41 +214,13 @@ export const S: {
   grantKey: string | undefined
   /**
    * The key this load's join was made with (`join_key` in POST /v1/join,
-   * guestports.ts): the guest daemon opens a port only with it. Random per
+   * guestports.ts): the guest daemon opens a port, or clones, only with it. Random per
    * join, held here only, never in $.state or a file, so the daemon's token
-   * (readable by the guest's own Claude through Bash) cannot open one. A
-   * reload loses it: open ports can still be closed, and opening one needs a
+   * (readable by the guest's own Claude through Bash) cannot do either. A
+   * reload loses it: open ports can still be closed, and the rest needs a
    * new join. Every end path drops it.
    */
   joinKey: string | undefined
-  /**
-   * Set only while `/coroh worktree`'s own EnterWorktree call runs, and
-   * cleared in its `finally`: the `vcs.isolate` hook answers nothing else.
-   */
-  pendingMove: Armed | undefined
-  /**
-   * The first step of `/coroh worktree discard` (workspace.ts): the
-   * worktree it was asked for, when (`$.clock`) and what it showed (the
-   * one-shot's status). Only the person's own run sets it; the next
-   * `/coroh worktree discard` from the person, one second to five minutes
-   * later, with the worktree unchanged, is the second step. Any other
-   * `/coroh` run drops it.
-   */
-  pendingDiscard: { name: string; at: number; seen: string } | undefined
-  /**
-   * Set only while the second step's own ExitWorktree call runs, and
-   * cleared in its `finally`: the `vcs.release` hook discards work only for
-   * this name, and only then; it writes back what became of it.
-   */
-  discarding: { name: string; released?: boolean; code?: string } | undefined
-  /**
-   * The first step of `/coroh clone` (clone.ts): the room it was asked in
-   * (`roomKey()`), the path its ask named, and when (`$.clock`). Only the
-   * person's own run sets it; the next `/coroh clone` from the person in the
-   * same room for the same path, one second to five minutes later, makes the
-   * copy. Any other `/coroh` run and every room boundary drop it.
-   */
-  pendingClone: { room: string; path: string; at: number } | undefined
 } = {
   mode: undefined,
   conn: undefined,
@@ -299,15 +230,20 @@ export const S: {
   pendingInstall: undefined,
   options: { bin_path: '', chimes: true },
   ticket: undefined,
-  pendingCopy: undefined,
-  pendingCopyPress: undefined,
   pendingPort: undefined,
   grantKey: undefined,
   joinKey: undefined,
-  pendingMove: undefined,
-  pendingDiscard: undefined,
-  discarding: undefined,
-  pendingClone: undefined,
+}
+
+/** The plugin's data folder (absolute, no dots), or undefined. */
+export async function dataFolder($: $T): Promise<string | undefined> {
+  try {
+    const env = await $.process.hookEnv()
+    const d = env.CLAUDE_PLUGIN_DATA
+    return typeof d === 'string' && d.startsWith('/') && !/(^|\/)\.\.?(\/|$)/.test(d) ? d.replace(/\/+$/, '') : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** `n` random bytes as hex. */
@@ -322,29 +258,14 @@ export function newGrantKey(): string {
   return randomHex(32)
 }
 
-/**
- * Any pane action but `Allow a full copy` itself cancels its pending first
- * press (and takes its consent out of the notice line); with `keep`, that
- * button's own press decides what the pending one means.
- */
-export async function cancelPending($: $T, keep?: 'copy'): Promise<void> {
-  const pending = S.pendingCopyPress
-  if (!pending || keep === 'copy') return
-  S.pendingCopyPress = undefined
-  await setRoom($, v => (v && v.notice === pending.text ? { ...v, notice: undefined } : v))
-}
-
-/** Every pending first step and first press goes (a room boundary). */
+/** Every pending first step goes (a room boundary). */
 export function dropPending(): void {
-  S.pendingCopy = undefined
-  S.pendingCopyPress = undefined
   S.pendingPort = undefined
-  S.pendingClone = undefined
 }
 
 /**
- * A room view with code sharing gone: no Code section (a host's or a
- * guest's), and no line about an allowed copy. Every end path writes this, so no switch outlives its room.
+ * A room view with code sharing gone: no Repositories section (a
+ * host's or a guest's), and no line about full clones. Every end path writes this, so no switch outlives its room.
  */
 export function codeOff(v: CorohRoomView): CorohRoomView {
   const { code: _code, guestCode: _guestCode, ...rest } = v

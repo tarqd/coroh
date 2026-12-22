@@ -4,7 +4,6 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use coroh_proto::IdentityId;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -70,35 +69,24 @@ pub(super) async fn sync_grant(d: &Daemon, body: Value) -> Reply {
     }
 }
 
-/// `POST /v1/sync/copy {identity, allow, grant_key?}` (host): let one guest
-/// outside this repository take a full copy of it (and read the
-/// uncommitted level, if shared), or take that back. Allowing needs the
-/// share's `grant_key` and a guest in the room (404 `no_such_guest`);
-/// taking back needs the token only.
-pub(super) async fn sync_copy(d: &Daemon, body: Value) -> Reply {
+/// `POST /v1/sync/clones {allow, grant_key?}` (host): the person's one box:
+/// whether guests outside this repository may take a full clone of it (and
+/// read the uncommitted level, if shared). Allowing needs the share's
+/// `grant_key`; stopping needs the token only.
+pub(super) async fn sync_clones(d: &Daemon, body: Value) -> Reply {
     let ctl = host_ctl(d).await?;
-    let who = body
-        .get("identity")
-        .and_then(Value::as_str)
-        .filter(|s| s.len() == 64)
-        .and_then(|s| {
-            let mut id = [0u8; 32];
-            hex::decode_to_slice(s, &mut id).ok().map(|()| IdentityId(id))
-        })
-        .ok_or_else(|| bad_request("bad_request", "identity: 64 hex characters"))?;
     let allow = match body.get("allow") {
         Some(Value::Bool(b)) => *b,
         _ => return Err(bad_request("bad_request", "allow: true or false is required")),
     };
     if allow {
-        need_grant_key(&ctl, &body, "allowing a full copy")?;
+        need_grant_key(&ctl, &body, "allowing full clones")?;
     }
-    match host_role::set_copy(&ctl, who, allow)
+    match host_role::set_clones(&ctl, allow)
         .await
         .map_err(|_| wrong_state("the room has ended"))?
     {
-        Ok(()) => Ok(ok_json(json!({ "ok": true }))),
-        Err("no_such_guest") => Err(error(StatusCode::NOT_FOUND, "no_such_guest", "no guest with that identity is in the room")),
+        Ok(()) => Ok(ok_json(json!({ "ok": true, "clones": allow }))),
         Err(reason) => Err(code_unavailable(reason)),
     }
 }
@@ -229,21 +217,21 @@ fn clone_failure(f: CloneFailure) -> Resp {
     error(status, f.code(), f.message())
 }
 
-/// A copy's `data_dir`: absolute, with no `.` or `..` part.
-pub(super) fn data_dir_ok(p: &str) -> bool {
+/// An absolute path with no `.` or `..` part.
+pub(super) fn folder_ok(p: &str) -> bool {
     let path = Path::new(p);
     path.is_absolute()
         && p.split('/').all(|part| part != "." && part != "..")
         && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// `POST /v1/sync/clone {data_dir, join_key, dry?}` (guest): a copy of the
-/// host's committed code in `<data_dir>/clone/coroh-<room8>`. Checked in
-/// this order, the first failure answering and nothing created before the
-/// last passes: the join's key (403 `join_key`), the state (409
+/// `POST /v1/sync/clone {folder, data_dir, join_key}` (guest): a clone of
+/// the host's repository in `folder`, staged in `<data_dir>/clone`. Checked
+/// in this order, the first failure answering and nothing created before
+/// the last passes: the join's key (403 `join_key`), the state (409
 /// `wrong_state`), the host person's press (403 `rejoin`), the body (400
-/// `bad_request`), then [`clone_guest::start`]'s. `dry` (the first step)
-/// creates nothing.
+/// `bad_request` for `data_dir`, `bad_folder` for `folder`), then
+/// [`clone_guest::start`]'s.
 pub(super) async fn sync_clone(d: &Daemon, body: Value) -> Reply {
     let ctl = guest_ctl(d).await?;
     let given = body.get("join_key").and_then(Value::as_str).unwrap_or_default();
@@ -257,24 +245,15 @@ pub(super) async fn sync_clone(d: &Daemon, body: Value) -> Reply {
     if !ctl.can_widen() {
         return Err(clone_failure(CloneFailure::Rejoin));
     }
-    let data_dir = match body.get("data_dir") {
-        Some(Value::String(p)) if data_dir_ok(p) => p.clone(),
-        _ => return Err(clone_failure(CloneFailure::BadRequest)),
+    let path = |k: &str, bad: CloneFailure| match body.get(k) {
+        Some(Value::String(p)) if folder_ok(p) => Ok(p.clone()),
+        _ => Err(clone_failure(bad)),
     };
-    let dry = match body.get("dry") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(clone_failure(CloneFailure::BadRequest)),
-    };
-    match clone_guest::start(&ctl, Path::new(&data_dir), dry).await.map_err(clone_failure)? {
-        Started::Running(job) if dry => Ok(ok_json(json!({ "running": true, "path": job.json()["path"] }))),
+    let data_dir = path("data_dir", CloneFailure::BadRequest)?;
+    let folder = path("folder", CloneFailure::BadFolder)?;
+    match clone_guest::start(&ctl, Path::new(&data_dir), Path::new(&folder)).await.map_err(clone_failure)? {
         Started::Running(job) => Ok(json_resp(StatusCode::ACCEPTED, &json!({ "clone": job.json(), "new": false }))),
-        Started::Exists { path, tip, withheld } => {
-            Ok(ok_json(json!({ "exists": true, "path": path, "tip": tip.to_string(), "withheld": withheld })))
-        }
-        Started::Free { path, last_error } => {
-            Ok(ok_json(json!({ "exists": false, "path": path, "last_error": last_error })))
-        }
+        Started::Exists { path, tip } => Ok(ok_json(json!({ "exists": true, "path": path, "tip": tip.to_string() }))),
         Started::New(job) => Ok(json_resp(StatusCode::ACCEPTED, &json!({ "clone": job.json(), "new": true }))),
     }
 }
@@ -312,15 +291,15 @@ pub(super) async fn sync_clone_cancel(d: &Daemon) -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::data_dir_ok;
+    use super::folder_ok;
 
     #[test]
-    fn a_data_dir_is_absolute_with_no_dot_parts() {
+    fn a_folder_is_absolute_with_no_dot_parts() {
         for ok in ["/a", "/a/b", "/a/b/", "/a/.b", "/a/..b/c", "/a b/c"] {
-            assert!(data_dir_ok(ok), "{ok}");
+            assert!(folder_ok(ok), "{ok}");
         }
         for bad in ["", "a", "a/b", "./a", "/a/./b", "/a/../b", "/a/..", "/a/.", "/.."] {
-            assert!(!data_dir_ok(bad), "{bad}");
+            assert!(!folder_ok(bad), "{bad}");
         }
     }
 }

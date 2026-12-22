@@ -98,8 +98,8 @@ pub(crate) enum Failure {
     FetchRunning,
     /// Still busy after [`BACKOFF`].
     Busy,
-    /// To the host this guest is not in its repository, and no person there
-    /// allowed it a copy.
+    /// To the host this guest is not in its repository, and full clones are
+    /// not allowed there.
     NotSame,
     /// The host's repository can't share uncommitted changes now.
     Unavailable,
@@ -144,7 +144,7 @@ impl Failure {
             Failure::FetchRunning => "a fetch from the host is running; ask again when it has finished",
             Failure::Busy => "the host is busy; try again shortly",
             Failure::NotSame => {
-                "this session is not in the host's repository, and the host has not allowed it a copy; nothing was read"
+                "this session is not in the host's repository, and the host does not allow full clones; nothing was read"
             }
             Failure::Unavailable => "the host's repository can't share uncommitted changes right now",
             Failure::Unmerged => {

@@ -1,6 +1,6 @@
 # Phase 3 desktop checklist
 
-What the Phase 3 tests cannot show: code sharing and the guest's worktree in
+What the Phase 3 tests cannot show: code sharing in
 the Claude Code desktop app, and over a real network. Everything else in
 Phase 3 is proven in a terminal on one Mac, on loopback, against a mock
 Messages API (`DESIGN.md` §9 and §13). Nothing here has been run on the
@@ -17,10 +17,7 @@ Placeholders: `<coroh>` is the absolute path of a coroh binary
 `<ticket>` the ticket in the invite `/coroh share` copies, `<code>` the pairing code a
 guest's pane shows, `<host repo>` and `<guest repo>` two clones of the same
 repository (the guest's a full clone, not shallow or partial), `<room>` the
-first 16 hex characters of the host's endpoint id and `<room8>` the first 8
-(the guest's pane and the worktree's answer show `<room8>` in the branch
-`coroh/<room8>`), `<data>` the plugin's data folder (`CLAUDE_PLUGIN_DATA`:
-the worktree is under `<data>/wt/coroh-<room8>`), `<log>` a log file path of
+first 16 hex characters of the host's endpoint id, `<log>` a log file path of
 your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 
 ## Setup
@@ -32,23 +29,23 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 - Host: a Code session in `<host repo>`, with at least two commits, one
   changed tracked file, one new untracked file that `.gitignore` does not
   exclude, and one ignored file.
-- Guest: a Code session in `<guest repo>`, one commit behind the host. Steps
-  4 and 6 to 9 need the guest on the desktop app; step 10 needs two machines
-  on different networks.
+- Guest: a Code session in `<guest repo>`, one commit behind the host. Step 4
+  needs the guest on the desktop app; step 10 needs two machines on different
+  networks.
 - The host and the guest each keep a terminal open for `git` commands run by
   hand.
 
 ## Steps
 
-### 1. The host's Code section
+### 1. The host's Repositories section
 
-- Do: on the desktop host, `/coroh share`. Look at the pane's Code section.
+- Do: on the desktop host, `/coroh share`. Look at the pane's Repositories section.
   Then repeat in a second session whose folder is not a git repository (or is
   a subfolder of one).
-- Expect: in the repository, the section shows "Folder: `<host repo>`" and the
-  checkout (branch and short commit id), and two lines, "Code sharing: on" and
-  "Uncommitted changes: shared", each with a "Stop" button; nothing has to be
-  pressed. The answer to `/coroh share` says the same in words, and the warning
+- Expect: in the repository, the section names the folder of `<host repo>` (its last part) and the
+  checkout (branch and short commit id), and has switches for commits and
+  uncommitted changes, both on, and the box "[ ] allow full clones", off;
+  nothing has to be pressed. The answer to `/coroh share` says the same in words, and the warning
   line at the top of the pane is readable to its end. In
   the plain folder: "Code sharing is not available:" and a reason. Note
   whether the section is easy to find in the docked tab, and whether the folder
@@ -63,32 +60,29 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   pane before admitting, then at the guest's Room view.
 - Expect: it says "They'll see this conversation since you started sharing and
   can read this repository, uncommitted changes included."
-  Within a few seconds of joining, the guest's Code section says "Same
+  Within a few seconds of joining, the guest's Repositories section says "Same
   repository as the host" and "Uncommitted changes: shared by the host", and
   its Claude has the three tools of step 4. Nothing about code was asked of
   either person.
 - **Result:**
 
-### 3. The two switches, and a full copy for a guest outside the repository
+### 3. The two switches, and the box for guests outside the repository
 
-- Do: press "Stop" beside "Uncommitted changes", then "Turn on"; the same
-  for "Code sharing"; then the same by `/coroh code uncommitted off` and
-  `on`, and `/coroh code off` and `on`. Lock the room while code is shared.
-  Then join a second guest from a folder in no repository and type `/coroh
-  clone` there twice, a few seconds apart. On the host press "Refuse"; more
-  than three minutes later ask again from the guest and press "Allow a full
-  copy" once, read the notice, and press again after a second. Press "Stop"
-  beside that guest at the end.
+- Do: press the switch for uncommitted changes off, then on; the same for
+  commits. Lock the room while code is shared.
+  Then join a second guest from a folder in no repository and ask its Claude
+  to clone the host's repository into a new folder you name. On the host
+  look at the pane, then tick "allow full clones" and have the guest's Claude
+  try again. Untick the box at the end.
 - Expect: each switch takes one press either way, and the warning line at the
   top of the pane always says what is shared now. Lock says that guests
-  already in keep reading. While the guest waits, its pane says "Waiting for
-  the host to allow a copy." and the host's coroh pane shows "<name> asked for
-  a full copy"; a toast says that a guest asked for a full
-  copy (no name), a closed pane opens again without taking the focus, and the
-  status row says "1 copy asked". Refusing ends the guest's copy within a few
-  seconds with "the host said no to a full copy; asking again within three
-  minutes does not reach them; nothing was made". One press of Allow only asks; two quick presses do not count as
-  two. After the second the copy is made with nothing more from the guest.
+  already in keep reading. The guest's first try says that the host has not
+  allowed full clones and nothing was made; the host gets a toast without a
+  name, a closed pane opens again without taking the focus, the header says
+  "! see Room", and the Repositories section says who asked. One press
+  ticks the box. The second try makes the clone (the engine asks the guest's
+  person about the call, with the folder in it). After the untick the clone
+  is still there and a fetch into it is refused or no longer offered.
 - **Result:**
 
 ### 4. The guest's three tools
@@ -120,105 +114,41 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
   a different repository (a folder that is not a clone of `<host repo>`) and
   ask its Claude what the host changed.
 - Expect: before the fetch the pane shows the host's checkout against the last
-  fetch ("host is at ... ; you fetched ..."). After (a) the Code section lists
+  fetch ("host is at ... ; you fetched ..."). After (a) the Repositories section lists
   the changed settings paths under the warning "These commits change project
   settings or instructions. They take effect in your session only if you
   merge or check them out:" and the fetch's answer says the same. In (b) the
-  pane says "Not the host's repository: /coroh clone asks the host for a
-  copy", and that guest's Claude has no `code_*` tool. The host's Code
+  pane says that the host's repository is not in this session's folder and
+  that your Claude can clone it once the host allows full clones, and of the
+  `code_*` tools that guest's Claude has only `code_clone`. The host's Code
   section lists that guest as "not in this repository".
 - **Result:**
 
-### 6. `/coroh worktree` and the desktop's cd notice
-
-- Do: on the desktop guest, in `<guest repo>`, type `/coroh worktree`. Then
-  look at the answer and the pane; run `pwd` and `git branch --show-current`
-  with `!` in the composer; open the app's Changes panel; click "Copy cd
-  command" and paste it into the `!` shell; ask the guest's Claude to run
-  `pwd` and `git branch --show-current` through its Bash tool and to call a
-  coroh tool; reload the mod once, then ask again.
-- Expect: the answer reads "This session now works in `<data>`/wt/coroh-`<room8>`
-  on branch coroh/`<room8>`. Your own shell (! commands) and the Changes panel
-  may still be in the old folder: run cd '...'", and says it starts at your own
-  HEAD and holds committed files only, with your uncommitted edits staying in
-  the old folder. Claude's Bash and the coroh tools run in the copy; the
-  room carries on (the tools stay, the pane stays). Note, on desktop: whether
-  the `!` shell and the Changes panel stay in the old folder until you `cd`
-  (Phase 0 saw the shell stay and the panel still read "main → working tree"), whether "Copy cd command" copies or says
-  "could not copy here", whether the copy's branch `coroh/<room8>` is shown
-  by the Changes panel after the `cd`, and whether a session that is already
-  in one of Claude Code's own worktree sessions answers "this session is
-  already in a worktree; coroh did not move it". Also try `/coroh worktree`
-  from a session in a linked worktree of `<guest repo>`: the answer should
-  say the copy starts from that worktree's HEAD.
-- **Result:**
+### 6. (Removed: coroh makes no worktrees any more)
 
 ### 7. A mod reload in a live room
 
 - Do: first, on the host with code sharing on, reload the mod (edit a file
   under the loaded `plugin/coroh` and save, or the app's own reload). Then try
-  to turn each switch off and on from the pane and by `/coroh code off` and `on`. Second, on
-  the guest, in the worktree of step 6, with a fetch behind it, reload the mod
-  and ask the guest's Claude for `code_changes`, then try `/coroh worktree
-  leave`.
-- Expect: the host's room survives and the Code section comes back with the
+  to turn each switch off and on from the pane. Second, on the guest, with a
+  fetch behind it, reload the mod and ask the guest's Claude for
+  `code_changes`.
+- Expect: the host's room survives and the Repositories section comes back with the
   same grant, but code sharing can then only be turned **off**: a turn-on
   answers that coroh was reloaded since you shared and that the key that turns
   it on is kept only in the memory of the load that shared; `/coroh stop` and
   `/coroh share` again make a new key. The guest's tools come back (or are
-  re-registered once, with no duplicates), the pane shows the worktree line
-  again, and `leave` works from a reloaded mod. Note whether the engine
+  re-registered once, with no duplicates). Note whether the engine
   raised `session.start` and whether `<log>` shows a re-attach.
 - **Result:**
 
-### 8. Leave, discard and the room ending
-
-- Do: in the guest's worktree of step 6, make one commit and one uncommitted
-  change there. Have the host `/coroh stop`. Then type `/coroh worktree
-  leave`; then `/coroh worktree` again; then `/coroh worktree discard` once,
-  read it, and (only when you mean it) a second time a few seconds later.
-- Expect: after the room ends the session stays in the worktree and the pane
-  says "The room ended; this session stays in coroh's worktree, which is
-  yours." with the `leave` and `discard` line. `leave` goes back to the old
-  folder and keeps the worktree. The second `/coroh worktree` enters the
-  same copy ("the worktree coroh kept for this room"). The first `discard`
-  removes nothing and says what would be lost (the commit and the
-  uncommitted change); a second one less than a second later is refused; a
-  second after that removes the folder, its record and the branch
-  `coroh/<room8>`, and the session returns to the old folder. Check `git
-  worktree list` and `git branch` in `<guest repo>`. Also ask the guest's
-  Claude to use ExitWorktree with remove: the copy must stay.
-- **Result:**
-
-### 9. Quitting, with a clean and a dirty copy
-
-- Do: two runs. (a) Move into a copy (step 6), change nothing, quit the
-  desktop app or end the session. (b) Move into a copy, commit once in it,
-  quit, choosing in the app's dialog first "Keep" and then, in another run,
-  "Remove". Then start Claude Code again in `<guest repo>`.
-- Expect: (a) no dialog; the folder under `<data>/wt`, its record and the
-  branch are gone and the guest's checkout is as it was. (b) the engine's
-  dialog asks about the unpublished work; "Keep" keeps everything. "Remove"
-  also keeps the copy (coroh removes work only by `/coroh worktree discard`
-  typed twice) and says so; the engine's own transcript line may still say
-  "Removed worktree" (an engine display issue). The next start shows a
-  line naming the kept copy, its branch and `--worktree coroh-<room8>`;
-  `--resume <id> --worktree coroh-<room8>` reopens the same copy. Note
-  what the desktop app shows at quit and on resume (every run so far was in a
-  terminal). Also, with the copy open in one session, start a second one in
-  `<guest repo>` with `--worktree coroh-<room8>`: it is refused ("another
-  Claude Code session is working in coroh's worktree for this room"); a
-  second session started there without `--worktree` names the copy as in
-  use at its start, and nothing it does removes the first session's copy.
-  Note what the app shows for the refused launch.
-- **Result:**
+### 8 and 9. (Removed with step 6)
 
 ### 10. One real two-machine fetch over a relay
 
 - Do: two machines on different networks, neither with `COROH_NO_RELAY`
   set, each with a clone of one repository of at least a few hundred MB of
-  history if you have one. The host shares and turns code on; the guest
-  joins, then fetches. Note the time, and whether the guest's pane reaches
+  history if you have one. The host shares; the guest joins, then fetches. Note the time, and whether the guest's pane reaches
   "You fetched the host's current HEAD." Then, if you can, repeat over a
   slow link (a throttled connection below 128 kbit/s, which coroh cuts).
 - Expect: admission, chat, `code_changes`, `code_diff` and `code_fetch` work
@@ -242,23 +172,22 @@ first 16 hex characters of the guest's identity (the host's
 ### 11. Offers are open with nothing to turn on
 
 - Do: right after sharing and joining, look at the Offers section (host,
-  Room view) and the Offer section (guest, Room view), and type `/coroh take`
-  and `/coroh offer` once each. Then type `/coroh code off` on the host,
-  look again, and type `/coroh code on`.
-- Expect: neither section has a switch or a button. The host's says no
+  Room view) and the Offer section (guest, Room view). Then press `Stop` next to
+  commits in the host's Repositories section, look again, and press `Turn on`.
+- Expect: neither Offers section has a switch or a button. The host's says no
   guest has offered anything; the guest's says "The host is taking offers."
-  The two commands answer that nothing is offered. The host's standing line
+  The host's standing line
   at the top (and, in the desktop app, again right above the chat input)
-  says guests can offer commits. After `/coroh code off` the host's section
+  says guests can offer commits. After `Stop` the host's section
   says "Offers are closed while code sharing is off." and the guest's "The
-  host is not taking offers."; `/coroh code on` brings the first state
+  host is not taking offers."; `Turn on` brings the first state
   back.
 - **Result:**
 
 ### 12. The tools appear, and an offer reaches the pane
 
 - Do: on the guest, commit once on top of the fetched
-  `refs/coroh/<room>/host` (in coroh's worktree or a branch of your own),
+  `refs/coroh/<room>/host` (on a branch of your own),
   then ask the guest's Claude to offer that commit to the host. On the
   host, ask Claude what the guests offered.
 - Expect: the guest's Claude has `code_offer` and `code_offer_status` (and

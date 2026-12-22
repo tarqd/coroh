@@ -46,8 +46,12 @@
 //! | `POST /v1/reject` | `{peer}` | `{ok}`, or 404 `no_such_request` |
 //! | `POST /v1/kick` | `{peer}` | `{ok}`, or 404 `no_such_peer` |
 //! | `POST /v1/lock` | `{locked}` | `{ok}` |
-//! | `POST /v1/rows` | `{rows: [{id, idx, kind, text, truncated?, ts_ms?}]}`, 1 to 64 rows | `{accepted, duplicates, refused: [{i, code}], seq, last_row}`; host, or a guest once `joined` (else 409) |
+//! | `POST /v1/rows` | `{rows: [{id, idx, kind, text, truncated?, ts_ms?, to?}]}`, 1 to 64 rows | `{accepted, duplicates, refused: [{i, code}], seq, last_row}`; host, or a guest once `joined` (else 409), whose answer waits for the room's count of each frame |
 //! | `POST /v1/session` | `{status?, doing?}`, at least one | `{ok, session: {status, doing}}`; host, or a guest once `joined` (else 409) |
+//! | `GET /v1/watches` | `?framed=1` or `?framed=topics` | `{mine: [watch with id], others: [{peer, name, watches: [watch]}]}`, plus `framed` (the `<coroh-watches>` block, or the `<coroh-topics>` block, absent while no other member has a topic); host, or a guest once `joined` (else 409) |
+//! | `POST /v1/watches` | `{add: watch}`, `{remove: <id>, by?: "person"}` or `{clear: true}` | `{ok, mine}`; as above; 400 `bad_watch` with a `reason`; 404 `no_such_watch` |
+//! | `GET /v1/updates` | `?framed=1` | `{count, upto, dropped}`, plus `framed` (the `<coroh-updates>` block) while `count > 0`; as above; removes nothing |
+//! | `POST /v1/updates/ack` | `{upto}` | `{ok, left}`; as above |
 //! | `GET /v1/chat` | `?after=<seq>&limit=<n>` | `{entries: [{seq, ts, who, from, kind, text, verified}], first, last}`; host or guest |
 //! | `GET /v1/chat/framed` | `?seq=<chat seq>` | `{framed, cut}`; host; 404 `no_such_entry`, 400 `not_forwardable`, 400 `bad_query` |
 //! | `GET /v1/rows` | `?after=<seq>&limit=<n>`, or `?tail=<n>`; `&to=<seq>`, `&framed=1`, `&others=1`, `&view=pane` with either | `{rows: [row], first, last}`, plus `framed` when asked; host or guest |
@@ -56,13 +60,13 @@
 //! | `GET /v1/feed` | `?after=<n>`, or `?after=<n>&wait=<s>` | a stream, or one long-poll answer |
 //! | `POST /v1/stop` | `{reason?}` | `{ok}`; then the room ends (`ended` event; a guest leaves politely first, also while pending) and the daemon exits |
 //! | `POST /v1/sync/grant` | `{commits?, uncommitted?, grant_key?}` | `{ok, grant: {commits, uncommitted}, uncommitted_reason}`; host; 403 `grant_key` turning a level on without the share's key; 409 `code_unavailable` with a `reason` |
-//! | `POST /v1/sync/copy` | `{identity, allow, grant_key?}` | `{ok}`; host; 403 `grant_key` allowing without the share's key; 404 `no_such_guest`; 409 `code_unavailable` with a `reason` |
+//! | `POST /v1/sync/clones` | `{allow, grant_key?}` | `{ok, clones}`; host; 403 `grant_key` allowing without the share's key; 409 `code_unavailable` with a `reason` |
 //! | `GET /v1/sync/files` | `?framed=1` | `{host_head, host_branch, entries: [{state, path, alone}], truncated}`, plus `framed` when asked; guest |
 //! | `GET /v1/sync/diff` | `?path=<p>`, `&framed=1` | `{text, truncated, binary: [path], left_out: [{path, reason}]}`, plus `framed` when asked; guest |
 //! | `POST /v1/sync/fetch` | `{uncommitted?}` | 202 `{job, new}` (a running job is answered, `new: false`); guest; 409/502/503 with a fixed code |
 //! | `GET /v1/sync/job` | `?wait=<s>` (at most 25), `&framed=1` | `{job}` (`null` before the first), plus `framed` once it is done; guest |
 //! | `POST /v1/sync/cancel` | | `{cancelled}`; guest |
-//! | `POST /v1/sync/clone` | `{data_dir, join_key, dry?}` | 202 `{clone, new}`; with `dry` 200 `{exists: false, path, last_error}` or `{running: true, path}`; 200 `{exists: true, path, tip, withheld}` for this room's copy; guest; 403/400/409 with a fixed code |
+//! | `POST /v1/sync/clone` | `{folder, data_dir, join_key}` | 202 `{clone, new}`; 200 `{exists: true, path, tip}` for a clone this room made there; guest; 403/400/409 with a fixed code |
 //! | `GET /v1/sync/clone` | `?wait=<s>` (at most 25) | `{clone}` (`null` before the first); guest; no frame |
 //! | `POST /v1/sync/clone/cancel` | | `{cancelled}`; guest |
 //! | `GET /v1/forward/preview` | `?port=<n>` | `{port, listening, address, shared, guests}`; host; 400 `bad_port` below 1024, `bad_query` |
@@ -81,15 +85,19 @@
 //! Member: `{peer, identity, kind, name, role}`. Request:
 //! `{peer, identity, kind, name, known}`, and on a host `ports` (what
 //! admitting gives: the ports shared now). Row: `{seq, ts, from, who, mine,
-//! kind, text, truncated}` (`from` the author's peer id, `who` its name when
-//! the row was made, `mine` whether it is this daemon's own endpoint).
+//! kind, text, truncated, to?}` (`from` the author's peer id, `who` its name when
+//! the row was made, `mine` whether it is this daemon's own endpoint, `to` the
+//! peer id of the member a note is addressed to).
 //!
 //! **`POST /v1/rows`** (this session's own rows): `id` is the transcript entry's uuid (32 hex
 //! digits, bare or hyphenated; answered lowercase hyphenated), `idx` the
 //! content block (0 to 65535), `kind` one of `prompt`, `reply`, `note` (a
 //! step worth saying) and `end` (the turn is over; the text, which may be
 //! empty, is how its reply opens), `ts_ms` defaulting to the daemon's
-//! clock. The room makes each row's author from the connection.
+//! clock. The room makes each row's author from the connection. `to` (64
+//! hex, on a `note` only, else 400 `bad_request`) addresses the note to one
+//! member; everyone still gets it, and the room leaves `to` out when that
+//! is no other member now.
 //! A malformed request (not 1 to 64 rows, a row that is not an object, a
 //! missing or mistyped field, `id` missing or not a string, an unknown kind)
 //! is 400 `bad_request` and applies nothing. A row whose `id` is a string
@@ -108,24 +116,66 @@
 //! the host's last `prompt` or `reply` (what capture resumes after), or
 //! `null`.
 //!
-//! A guest's go to the room as one frame, which answers only by the rows it
-//! took coming back to everyone, the guest too: so `accepted` is how many
-//! were sent (none kept here until they come back), `duplicates` and `seq`
-//! are 0, `refused` holds the rows not sent (`bad_id`, and one the room
+//! A guest's go to the room in frames of at most 128 KiB of text, one after
+//! the other, and the room answers for each (`RowsAck`): `accepted` and
+//! `duplicates` are its counts added up, `seq` is the newest row held here
+//! after them (the rows come back to everyone, the guest too, and are kept
+//! only then). A frame it has not answered for within 5 s counts as none
+//! taken, and the rest of that request is then sent without waiting. `refused` holds the rows
+//! not sent (`bad_id`, and one the room
 //! would refuse for its text, which would drop the whole frame), `ts_ms` is
 //! ignored (the room's clock counts) and `last_row` is the guest's own last
 //! `prompt` or `reply` to have come back. The room drops a frame over its
-//! rate whole and says so in a `notice`; it refuses a note over its rate
-//! alone. 409 `wrong_state` too in a `chat` room.
+//! rate whole (none taken) and says so in a `notice`; it refuses a note over
+//! its rate alone, and takes a turn's end over its rate without its text:
+//! neither is in `refused`. 409 `wrong_state` too in a `chat` room.
 //!
 //! **`POST /v1/session`**: what this session's Claude is doing; everyone in
 //! the room receives it (a guest's daemon sends at most 4 changes a second,
 //! the newest always). `status` is `idle`, `busy` or `waiting`;
-//! `doing` is `{verb, path?}` for the tool that runs now, or `null` for
+//! `doing` is `{verb, path?, file?}` for the tool that runs now, or `null` for
 //! none. A field left out is unchanged; `idle` clears `doing`. `verb` is one
 //! of `coroh_proto::Verb`'s names (else 400 `bad_request`), so no tool's
 //! name or arguments go out; `path` is cleaned to one line, cut to 200
-//! characters, and dropped for a verb that names no file.
+//! characters, and dropped for a verb that names no file. `file` is the
+//! file's absolute path on this machine and goes no further: when it is in a
+//! checkout of the shared repository (on a guest, of the one it holds the
+//! host's code in; a linked worktree counts), `path` becomes its path from
+//! that checkout's top, so one file has one path for everyone.
+//!
+//! **Watches and updates** ([`watch`]; both roles). A watch is `{kind:
+//! "path", glob, commits, edits}` (each defaulting to `true` when added; one
+//! must be), `{kind: "ports"}`, `{kind: "turns"}` or `{kind: "topic",
+//! text}`; this session's own also have an `id`, from 1, never used again.
+//! Everyone in the room receives the whole list on each change. `bad_watch`
+//! has `reason` `bad_glob`, `bad_topic`, `no_events`, `too_many` (16) or
+//! `duplicate`. Text is made one clean line first, and a topic cut to 160
+//! characters. `by: "person"` says the person removed it in the pane, which
+//! is itself an update.
+//! - What waits for this session's Claude: another member's `edit` or
+//!   `write` of a path that an `edits` watch matches (the same member and
+//!   path at most once in 5 minutes), a port the host starts or stops
+//!   sharing (never on the host), another member's turn end, another
+//!   member's commits touching a path that a `commits` watch matches (at
+//!   most 5 paths named, matched by the daemon that has the commits), and
+//!   without a watch: a note addressed here, a topic another member newly
+//!   asks about, and an overlap. A joiner's backlog is none of it.
+//! - An **overlap** ([`changes`]): a member's Claude edits or writes a path
+//!   another member has changed in this session (its own Claude edited it, or
+//!   git says so). That other member's daemon tells the room, at most once in
+//!   10 minutes for the same path and member; both sides get an item and
+//!   everyone an `overlap` event.
+//! - At most 32 wait, the oldest pushed out and counted in `dropped`; one
+//!   about the same thing replaces the one held. After 400, or 256 KiB, in
+//!   one room a last one says so and nothing more is queued.
+//! - `<coroh-updates>` is a fixed first line, `(N earlier updates were
+//!   dropped)` when some are missing, then one line each for the newest 12
+//!   that fit in 4096 bytes, oldest first. `POST /v1/updates/ack` takes away
+//!   those numbered up to `upto`, shown or not, and clears `dropped`.
+//!   `<coroh-topics>` is a fixed first line and one line a topic, at most
+//!   2048 bytes. All three blocks are built and escaped as `<coroh-session>`
+//!   is. Nothing here starts a turn or puts text in a feed event but the
+//!   lists themselves.
 //!
 //! **Code sharing** (host; SYNC streams, served by
 //! [`sync_host`]). `repo_root` on `share` is the session's repository (the
@@ -159,18 +209,19 @@
 //!   and an empty allow list (the only kind the daemon opens). Turning
 //!   levels off always works.
 //! - **To whom.** A guest whose `Info` named a commit with history in common
-//!   with HEAD (one only in the object store does not count) is `same` for the room's life; one the person allowed a full copy is
-//!   `copy`; anyone else is `other` and gets `Refused(not_same)` to
-//!   everything, HEAD's id included (a `Fetch` within three minutes of a
-//!   person's no: `Refused(copy_denied)`). No frame carries HEAD: guests are told
-//!   only that something changed (`Code.rev`) and ask.
-//! - `POST /v1/sync/copy` allows the guest `identity` (64 hex; 404
-//!   `no_such_guest` when neither in the room nor allowed before) a full
-//!   copy, which is everything the grant covers, or takes that back;
-//!   `allow: true` needs `grant_key` as above. Taking
-//!   it back resets an answer still being sent to that guest (a running
-//!   copy ends as `revoked`, with nothing made). Taken back, what was copied stays with the guest, and commit ids no longer
-//!   count for it. A kick takes it back too.
+//!   with HEAD (one only in the object store does not count) is `same` for
+//!   the room's life; while full clones are allowed every other guest is
+//!   `copy`; else it is `other` and gets `Refused(not_same)` to everything,
+//!   HEAD's id included. No frame carries HEAD: guests are told only that
+//!   something changed (`Code.rev`) and ask.
+//! - `POST /v1/sync/clones` is the person's one box, for the whole room:
+//!   `allow: true` lets every guest take a full clone (everything the grant
+//!   covers) and needs `grant_key` as above, shared commits (`commits_off`)
+//!   and a room where the host admits every guest (`open_room`); turning
+//!   `commits` off unticks it. `allow: false` resets each answer still being
+//!   sent to a guest that is not `same` (a running clone ends as `revoked`,
+//!   with nothing made); what was cloned stays with its guest, and commit
+//!   ids a guest was told while the box was ticked never make it `same`.
 //! - What a guest that is `same` or `copy` can ask over SYNC, once admitted
 //!   and while the grant covers it (anything else: the stream is reset
 //!   unread, or `Refused(not_granted)`): `Info` (commits; it names up to 73
@@ -260,9 +311,9 @@
 //!   warning); state, events and logs carry ids, counts, codes and refs.
 //! - The guest needs no switch either: an offer sends no object by itself.
 //!   It names a commit (40 hex, or HEAD) of the join's repository (of this
-//!   room's copy in `data_dir` when the join has none, or one that is known
-//!   not to be the host's), and the host commit it builds on (the
-//!   room's `refs/coroh/<room>/host`, or the copy's recorded tip). With
+//!   join's clone when the join has none, or one that is known not to be
+//!   the host's), and the host commit it builds on (the room's
+//!   `refs/coroh/<room>/host` there). With
 //!   none fetched yet the ordinary commits-only fetch runs first, and
 //!   `no_base` is the answer only when that gave none. It is refused when
 //!   it sends nothing new, more than 1000 commits, a root commit, or more
@@ -339,7 +390,7 @@
 //! for the whole diff, to ask for one path. Every failure is a fixed code
 //! and sentence, never the host's text: 409 `wrong_state` until let in
 //! (and after the role ended), `not_granted`, `not_same` (this guest named
-//! no commit the host has, and nobody there allowed it a copy), `fetch_running` (a fetch
+//! no commit the host has, and full clones are not allowed there), `fetch_running` (a fetch
 //! holds the host's one SYNC stream for this guest), `unavailable`,
 //! `unmerged` ("try again later"), `revoked`; 404 `not_changed` (one
 //! path's diff only); 503 `busy` once `busy`, `SYNC_BUSY` and `SYNC_RATE`
@@ -350,15 +401,16 @@
 //! stream at a time. 403 `guest_only` on a host.
 //!
 //! **The guest's fetch** (guest; [`fetch_guest`]): the host's commits copied
-//! into the guest's own repository (the one `POST /v1/join` named as
-//! `repo_root`) as `refs/coroh/<room>/host`, and with `uncommitted: true`
+//! into the guest's repository (the one `POST /v1/join` named as
+//! `repo_root`, or this join's clone, below, when that one is not the
+//! host's or can't take a fetch) as `refs/coroh/<room>/host`, and with `uncommitted: true`
 //! (and that level granted) the host's snapshot as
 //! `refs/coroh/<room>/host-wip`; nothing is merged or checked out.
 //! `POST /v1/sync/fetch` starts a job; it runs on when the client hangs
 //! up, and while it runs the code reads answer `fetch_running`. Refused at
 //! the start: 409 `wrong_state`, `not_granted` (needs `commits`),
 //! `no_repository`, `shallow`, `partial`, `room_limit`, `clone_running` (a
-//! copy, below, is running). Job: `{id, state: "running"|
+//! clone is being made). Job: `{id, state: "running"|
 //! "done"|"failed", phase, received, uncommitted, result?, error?}`;
 //! `result` is `{host_ref, head, wip_ref, wip, uncommitted: "fetched"|
 //! "none"|"not_granted"|"not_asked", summary: {commits, commits_complete,
@@ -366,7 +418,7 @@
 //! settings, settings_total} | null}` (subjects and paths cleaned to one
 //! line); `error` is `{code, message}`, a fixed sentence: `not_same` (the
 //! host doesn't count this guest as in its repository), `different_repo`
-//! (it answered, but shares no history: a guest allowed a copy; both
+//! (it answered, but shares no history: full clones are allowed; both
 //! checked with `Info` before any pack is asked for), `busy`,
 //! `unavailable`, `too_big`, `room_limit` (the packs this room's fetches
 //! kept reached 1 GiB in all; also refused at the start once nothing is
@@ -384,60 +436,54 @@
 //! if this daemon set it. Two guest sessions of one room in one repository
 //! share `host-wip` (one leaving removes the other's; accepted).
 //!
-//! **The guest's copy** (guest; [`clone_guest`], the repository rules in
+//! **The guest's clone** (guest; [`clone_guest`], the repository rules in
 //! `coroh_git::clone`): for a guest whose session has no folder to fetch
 //! into, the host's HEAD with its whole history (one `Fetch` with no haves,
-//! never the snapshot) in a new repository at
-//! `<data_dir>/clone/coroh-<room8>`, derived from `data_dir` (the mod's
-//! data folder) and the room only, checked out on `coroh/<room8>` but for
-//! the files Claude Code loads by itself (`.claude/` at any depth,
-//! `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.env…`),
-//! which stay in git. The session never moves.
+//! never the snapshot) in a new repository at `folder`, checked out on
+//! `coroh/<room8>`, every file of it (settings Claude Code loads included).
+//! The session never moves. From then on it is where fetches go and offers
+//! come from while the session's own folder is not the host's repository;
+//! state's `code.copy` names it.
 //! - `POST /v1/sync/clone` checks, in this order, the first failure
 //!   answering and nothing created before the last passes: `join_key`
 //!   equal to the join's (constant-time; 403 `join_key`, always for a join
 //!   made without one), state `joined` (409 `wrong_state`), let in by the
 //!   host person's press (403 `rejoin`, as `/v1/forward/open`), the body
-//!   (`data_dir` an absolute path with no `.` or `..` part, `dry` absent,
-//!   null or a boolean; 400 `bad_request`), the grant has `commits` (409
-//!   `not_granted`), a copy running (`dry`: 200 `{running: true, path}`;
-//!   else 202 with `new: false`), a fetch running (409 `fetch_running`),
-//!   the join's own repository, if whole, known to share the host's
-//!   history (409 `same_repo`: fetch instead), the place (409 `clone_place`: a symbolic
-//!   link or a non-folder on the way, or a `.git` in `<data_dir>/clone` or
-//!   a folder above it), this room's copy already there (200 `{exists:
-//!   true, path, tip, withheld}`), anything else there (409 `exists`; never
-//!   touched), the room's byte budget used up (409 `room_limit`), then
-//!   `dry` (200 `{exists: false, path, last_error}`: the code of this
-//!   role's last copy if it failed) or the start (202 `{clone, new:
-//!   true}`). `dry` creates nothing, not even `data_dir`. `path` is the
-//!   derived path with its parent folders resolved.
+//!   (`data_dir`, 400 `bad_request`, then `folder`, 400 `bad_folder`: each
+//!   an absolute path with no `.` or `..` part), the grant has `commits`
+//!   (409 `not_granted`), a clone running (the same folder: 202 with `new:
+//!   false`; another: 409 `clone_running`), a fetch running (409
+//!   `fetch_running`), the join's own repository, if whole, known to share
+//!   the host's history (409 `same_repo`: fetch instead), the place (409
+//!   `clone_place`: `data_dir` is in a repository or no plain folder;
+//!   `no_parent`: `folder`'s parent is not a folder; `in_repo`: it is in a
+//!   repository; `other_disk`: it is not on `data_dir`'s disk), a clone this
+//!   room made there (200 `{exists: true, path, tip}`), anything else but an
+//!   empty folder there (409 `not_empty`; never touched), the room's byte
+//!   budget used up (409 `room_limit`), then the start (202 `{clone, new:
+//!   true}`). `path` is `folder` with its parent folders resolved.
 //! - The job is its own, in a slot of its own: never state's `job`, the
-//!   `job` event or `GET /v1/sync/job`. One copy or one fetch at a time;
-//!   while a copy runs the code reads answer `fetch_running` and a fetch
+//!   `job` event or `GET /v1/sync/job`. One clone or one fetch at a time;
+//!   while a clone runs the code reads answer `fetch_running` and a fetch
 //!   start `clone_running`. Job: `{id, state: "running"|"done"|"failed",
-//!   phase, received, path, tip?, objects?, withheld?, error?: {code,
+//!   phase, received, path, tip?, objects?, files?, error?: {code,
 //!   message}}`; `phase` `starting`, `checking` (a guest whose own
 //!   repository opened asks `Info`: sharing the host's history is
-//!   `same_repo`), `asking_host` (the host's person has not allowed this
-//!   guest a copy: asked again every 2 s for 2 minutes, then `not_same`; `copy_denied` at
-//!   once when they say no),
-//!   `preparing`, `waiting`, `receiving`, `storing`,
-//!   `finished`. `error` codes: the start's, `not_same`, `copy_denied`, and `clone_busy` (another
-//!   coroh is making this room's copy), `busy`, `unavailable`, `too_big`
-//!   (the pack), `tree_too_big` (2 GiB, 200,000 files or 200,000
-//!   folders to write), `odd_names`, `collision`, `revoked`, `timeout`,
-//!   `connection`,
-//!   `bad_answer` (also a snapshot named in the header), `bad_pack`,
-//!   `low_disk`, `cancelled`, `ended`, `local`. An accepted pack counts
-//!   against the room's 1 GiB with the fetches'; the host's fetch notice
-//!   counts it like a fetch.
+//!   `same_repo`), `preparing`, `waiting`, `receiving`, `storing`,
+//!   `finished`. `error` codes: the start's, `not_allowed` (full clones are
+//!   not allowed; the host's person was told that this guest asked),
+//!   `clone_busy` (another coroh is making a clone for this room), `busy`,
+//!   `unavailable`, `too_big` (the pack), `tree_too_big` (2 GiB, 200,000
+//!   files or 200,000 folders to write), `collision`, `revoked`, `timeout`,
+//!   `connection`, `bad_answer` (also a snapshot named in the header),
+//!   `bad_pack`, `low_disk`, `cancelled`, `ended`, `local`. An accepted pack
+//!   counts against the room's 1 GiB with the fetches'; the host's fetch
+//!   notice counts it like a fetch.
 //! - A failure, a cancel, a revoke, the room's end or the daemon's exit
 //!   deletes the staging folder (`<data_dir>/clone/.making-…`) before the
-//!   job finishes; the role's end waits up to 10 s for it. A finished copy
-//!   is never deleted, changed or entered. Every value shown is the
-//!   guest's own path, counts, hex and fixed codes and sentences: no host
-//!   text, no frame.
+//!   job finishes; the role's end waits up to 10 s for it. A finished clone
+//!   is never deleted. Every value shown is the guest's own path, counts,
+//!   hex and fixed codes and sentences: no host text, no frame.
 //! - `POST /v1/sync/clone/cancel` narrows: the token alone. `POST
 //!   /v1/sync/cancel` stops a fetch only.
 //!
@@ -535,12 +581,14 @@
 //!   members[], requests[], cursor, chat_seq, exposure[], session: {status},
 //!   sessions: [{peer, status, doing}], row_seq, last_row, anchor, code: {available, reason,
 //!   root, want: {commits, uncommitted}, grant: {commits, uncommitted},
-//!   uncommitted_reason, head, branch, guests: [{identity, relation,
-//!   asked}]}, ports: [{port, address, listening, open, bytes_in,
+//!   uncommitted_reason, head, branch, clones, guests: [{identity, relation,
+//!   asked, cloned}]}, ports: [{port, address, listening, open, bytes_in,
 //!   bytes_out}]}`. `code.want` is what the person left on, `grant` what is
-//!   served now; `code.guests` the guests in the room (and any absent one
-//!   still allowed a copy), `relation` `same`, `copy` or `other`, `asked`
-//!   while one waits for the person to allow a copy. `ports` lists the shared ports, ascending (`[]` once
+//!   served now; `code.clones` whether full clones are allowed;
+//!   `code.guests` the guests in the room (and any absent one that asked for
+//!   a clone or took one), `relation` `same`, `copy` (let in by the box) or
+//!   `other`, `asked` when it was refused a clone since the box was last
+//!   ticked, `cloned` once it was sent one whole. `ports` lists the shared ports, ascending (`[]` once
 //!   the room has ended): `address` the loopback the port keeps to (the
 //!   one the share found; every forwarded connection goes there and
 //!   nowhere else), `listening` whether the last connect found a server, `open` the
@@ -558,7 +606,8 @@
 //!   message}}`. `anchor` is the string `share` was given (1 to 128
 //!   printable ASCII characters, no space; opaque to the daemon: the newest
 //!   transcript id at share time), or `null`; fixed for the room's life,
-//!   never sent to guests, and absent from a guest's state.
+//!   never sent to guests, and absent from a guest's state. `watches`
+//!   (`{mine, others}`) is as `GET /v1/watches` gives it.
 //! - Guest: `{role: "guest", state: "connecting"|"pending"|"need_code"|
 //!   "joined"|"ended", identity_name, room: {kind: "co_claude"|"chat", locked} | null, me,
 //!   host: {id, identity, name} | null, join: {code, host_name} | null,
@@ -567,8 +616,8 @@
 //!   host_proto?, own_proto?} | null,
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
 //!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
-//!   repo, job, clone}, offer: {host_open, list:
-//!   [mine]}}`. `mine` is `{n, tip, base, commits, settings, state:
+//!   repo, job, clone, copy: {path, tip} | null}, offer: {host_open, list:
+//!   [mine]}, watches}`. `watches` is as `GET /v1/watches` gives it. `mine` is `{n, tip, base, commits, settings, state:
 //!   "sent"|"listed"|"pushing"|"taken"|"failed"|"dropped"|"refused"|
 //!   "withdrawn", code?}` (oldest first). A guest port is `{port, local, opened, loopback, links,
 //!   conns, bytes_sent, bytes_received, last_error}`, one per port the
@@ -585,7 +634,7 @@
 //!   (`http://127.0.0.1:<local>/` when only that family is bound), display
 //!   only; `conns` the local connections open; `bytes_sent` to the host and
 //!   `bytes_received` from it; `last_error` `{code, message}` or `null`.
-//!   `can_open_ports` whether this join may open a port or make a copy:
+//!   `can_open_ports` whether this join may open a port or clone:
 //!   made with a `join_key` and let in after the host asked it to wait
 //!   (its person's press). `code.grant` is the host's last
 //!   `Code` frame's (all off until one arrives and once the role ended);
@@ -595,12 +644,13 @@
 //!   own repository can't be used (`no_repo`, `bare`, `sha256`, `shallow`,
 //!   `partial`). `same_repo` is what this guest is to the host: `same`
 //!   (its repository has the host's history), `copy` (the host answers, but
-//!   it does not: allowed a copy), `other` (the host refuses it), `null`
+//!   it does not: full clones are allowed), `other` (the host refuses it), `null`
 //!   until an `Info` was answered (asked at each `Code` frame with `commits`
 //!   on, and at each fetch); `fetched` is what the room's
 //!   refs name (`ts` null when an earlier session set them); `job` the last
-//!   fetch job, as `GET /v1/sync/job` gives it; `clone` the last copy job,
-//!   as `GET /v1/sync/clone` gives it (a copy never sets `fetched`).
+//!   fetch job, as `GET /v1/sync/job` gives it; `clone` the last clone job,
+//!   as `GET /v1/sync/clone` gives it; `copy` this join's clone, once one
+//!   was made or found (its folder, and the host's commit it was made at).
 //!   `room`, `me` and `host` are set once let in (`host.identity` is the
 //!   one the host proved for this connection); `join` while `pending`;
 //!   `row_first`/`row_seq` are the oldest and newest row seq in the guest's
@@ -617,8 +667,8 @@
 //!   ts}]`, one entry per code with the newest `ts`: `shared` (until the room
 //!   ends; its text says what the grant covers now, corrected in place when
 //!   that narrows), `admitted` (each admit renews it; until the room ends),
-//!   `unlocked` (until the room is locked again), `copy` (while any guest
-//!   is allowed a full copy), `ports` (naming the ports shared now; until the
+//!   `unlocked` (until the room is locked again), `copy` (while full
+//!   clones are allowed), `ports` (naming the ports shared now; until the
 //!   last is stopped). `admitted` says so when code was shared at the admit,
 //!   and names the ports shared then ("and your local ports 3000, 5173").
 //!   `[]` with no role,
@@ -639,8 +689,8 @@
 //!   can now read more; always announced. A host's activity notice for a
 //!   guest's read of uncommitted work carries `activity: "code_read"` and
 //!   the guest's `identity` (hex) instead (at most one a minute per guest);
-//!   one for a guest asking for a full copy
-//!   `activity: "copy_asked"` and `identity` (once until answered);
+//!   one for a guest refused a full clone
+//!   `activity: "copy_asked"` and `identity` (once until the box is ticked);
 //!   one for a forwarded connection `activity: "port_open"`, `identity` and
 //!   `port` (at most one a minute per guest and port); one for a new offer
 //!   `activity: "offer"`, `identity`, `id` and `commits` (at most one a
@@ -663,6 +713,11 @@
 //!   (backlog and live alike), but never a `reply` (`/v1/rows` has them);
 //!   `{"n","t":"session","from","status","doing"?}`, what the Claude of the
 //!   member `from` is doing now;
+//!   `{"n","t":"watches","mine"}` (this session's own list after a change)
+//!   and `{"n","t":"watches","from","watches"}` (another member's; `[]` when
+//!   it has none left. Who leaves is told by `presence` alone);
+//!   `{"n","t":"overlap","editor","other","path"}` (the Claude of `editor` is
+//!   editing `path`, in which `other` has changes; two member ids);
 //! - guest daemons only: `{"n","t":"join","state","code"?,"host_name"?,"me"?}` (`state` `pending`
 //!   with the code and the host's name, `need_code`, or `joined` with this
 //!   guest's own peer id),
@@ -671,11 +726,10 @@
 //!   `Code` frame arrives and when an `Info` answer changed the last two),
 //!   `{"n","t":"job","id","state"}` (a fetch job started, `running`, or
 //!   finished: `done` with `head`, `wip`, `commits`, `settings`, or
-//!   `failed` with `code`), `{"n","t":"clone","id","state","code"?,"phase"?}` (a
-//!   copy job started, `running`, or finished, `done` or `failed` with
-//!   `code`; also `running` with `phase` `asking_host` when it starts to
-//!   wait for the host's person, and `waiting` when they allowed it; nothing
-//!   else), `{"n","t":"same_repo","relation"}` (state's `same_repo`
+//!   `failed` with `code`), `{"n","t":"clone","id"?,"state"}` (a
+//!   clone started, `running`, or finished: `done` with `path`, `tip` and
+//!   `files` (null when it was there already; no `id` when a start found
+//!   it), or `failed` with `code`), `{"n","t":"same_repo","relation"}` (state's `same_repo`
 //!   changed; the mod registers the guest's code tools by it and the
 //!   grant), and
 //!   `{"n","t":"ports","role":"guest","ports":[<guest port>]}` (when what
@@ -699,7 +753,7 @@
 //! guest daemon repeats host text; rows never touch disk, and nothing in
 //! them is run or followed. The only routes that reach the host are `say`,
 //! `code`, the code reads (`/v1/sync/files`, `/v1/sync/diff`), the fetch,
-//! the copy and leaving; and, once a port is opened, each local connection to it.
+//! the clone and leaving; and, once a port is opened, each local connection to it.
 //!
 //! **Stream** (`?after=<n>`, chunked NDJSON): first, at once,
 //! `{"t":"open","cursor":<newest n>}`; then `{"t":"reset"}` if `after` is
@@ -769,9 +823,8 @@
 //! own SYNC calls; the whole answer gets twice it), `COROH_FETCH_WAIT_MS`,
 //! `COROH_PACK_BYTES`, `COROH_INGEST_WALL_MS` and `COROH_ROOM_FETCH_BYTES`
 //! (lower a guest's wait for the `Pack` header, its pack byte cap, its
-//! ingest wall clock and what one room's fetches and copies may keep;
-//! never raise them), `COROH_COPY_ASK_MS` (lowers how long a guest's copy
-//! waits for the host's person; never raises it), `COROH_FETCH_READ_DELAY_MS` (a pause after each chunk a
+//! ingest wall clock and what one room's fetches and clones may keep;
+//! never raise them), `COROH_FETCH_READ_DELAY_MS` (a pause after each chunk a
 //! guest's fetch reads), `COROH_NO_RELAY=1` (every `share` and `join`
 //! as if it asked `no_relay: true`: direct and loopback addresses only, so
 //! a test can run the mod, which never asks for it, on loopback; it can
@@ -781,6 +834,7 @@
 //! IPv6 loopback; `::1` is still probed where it exists), `COROH_FWD_IDLE_MS` (lowers a host's idle bound on a
 //! forwarded connection; never raises it), and the feed's (see [`feed`]).
 
+mod changes;
 mod clone_guest;
 mod feed;
 mod fetch_guest;
@@ -795,6 +849,7 @@ mod paths;
 mod store;
 mod sync_guest;
 mod sync_host;
+mod watch;
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1082,8 +1137,6 @@ impl Config {
                 f.room_bytes = lower("COROH_ROOM_FETCH_BYTES", f.room_bytes);
                 let wall = lower("COROH_INGEST_WALL_MS", f.limits.wall_clock.as_millis() as u64);
                 f.limits.wall_clock = Duration::from_millis(wall);
-                f.ask_wait = Duration::from_millis(lower("COROH_COPY_ASK_MS", f.ask_wait.as_millis() as u64));
-                f.ask_every = f.ask_every.min(f.ask_wait / 4);
                 f.read_delay = std::env::var("COROH_FETCH_READ_DELAY_MS")
                     .ok()
                     .and_then(|v| v.parse().ok())

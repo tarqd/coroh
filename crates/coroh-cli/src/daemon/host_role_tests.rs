@@ -171,8 +171,8 @@ async fn an_open_room_shares_no_code() {
         assert_eq!(share_code(&r.ctl).await, CodeGrant::NONE, "{what}");
         assert_eq!(set_grant(&r.ctl, Some(true), None).await.unwrap(), Err("open_room"), "{what}");
         assert!(!r.ctl.offers.accepting(), "{what}: no offers either");
-        assert_eq!(set_copy(&r.ctl, someone, true).await.unwrap(), Err("open_room"), "{what}");
-        assert_eq!(set_copy(&r.ctl, someone, false).await.unwrap(), Ok(()), "{what}: narrowing");
+        assert_eq!(set_clones(&r.ctl, true).await.unwrap(), Err("open_room"), "{what}");
+        assert_eq!(set_clones(&r.ctl, false).await.unwrap(), Ok(()), "{what}: narrowing");
         assert_eq!(set_grant(&r.ctl, Some(false), None).await.unwrap(), Ok(CodeGrant::NONE), "{what}");
         r.end().await;
     }
@@ -187,6 +187,32 @@ async fn no_repository_shares_no_code() {
     assert_eq!(share_code(&r.ctl).await, CodeGrant::NONE);
     assert_eq!(set_grant(&r.ctl, Some(true), None).await.unwrap(), Err("no_repo"));
     assert!(!r.ctl.offers.accepting());
-    assert_eq!(set_copy(&r.ctl, IdentityId([7; 32]), true).await.unwrap(), Err("no_repo"));
+    assert_eq!(set_clones(&r.ctl, true).await.unwrap(), Err("no_repo"));
+    r.end().await;
+}
+
+/// The box needs shared commits, its notice stands exactly while it is
+/// ticked, and turning commits off unticks it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clones_box_follows_the_commits() {
+    let Some((_tmp, root)) = repo() else { return };
+    let mut r = room(&root, false, HashSet::new()).await;
+    let stands = |r: &HostRole| r.ctl.mirror.lock().unwrap().exposure.iter().any(|(x, _)| *x == Exposure::Copy);
+    let clones = |r: &HostRole| r.ctl.code.host().unwrap().clones();
+    assert_eq!(set_clones(&r.ctl, true).await.unwrap(), Err("commits_off"));
+    assert!(!clones(&r) && !stands(&r));
+    share_code(&r.ctl).await;
+    assert_eq!(set_clones(&r.ctl, true).await.unwrap(), Ok(()));
+    assert!(clones(&r) && stands(&r));
+    assert_eq!(set_clones(&r.ctl, false).await.unwrap(), Ok(()));
+    assert!(!clones(&r) && !stands(&r));
+    set_clones(&r.ctl, true).await.unwrap().unwrap();
+    // The uncommitted level is another matter.
+    set_grant(&r.ctl, None, Some(false)).await.unwrap().unwrap();
+    assert!(clones(&r) && stands(&r));
+    set_grant(&r.ctl, Some(false), None).await.unwrap().unwrap();
+    assert!(!clones(&r) && !stands(&r));
+    set_grant(&r.ctl, Some(true), None).await.unwrap().unwrap();
+    assert!(!clones(&r) && !stands(&r), "not back by itself");
     r.end().await;
 }

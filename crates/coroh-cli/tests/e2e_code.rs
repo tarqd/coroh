@@ -1,5 +1,5 @@
-//! Code sharing in the real Claude Code, end to end (Phase 3, checkpoints C8
-//! and C9a): two Claude Codes, each in its own PTY against its own
+//! Code sharing in the real Claude Code, end to end (Phase 3, checkpoint C8):
+//! two Claude Codes, each in its own PTY against its own
 //! mock Messages API, with its own ClaudeHome, coroh config and runtime dir,
 //! `--plugin-dir plugin/coroh`, `COROH_BIN` pointing at this build (trusted
 //! by `/coroh trust`) and `COROH_NO_RELAY=1`. Each runs in its own clone of
@@ -21,27 +21,14 @@
 //!    changed file, the diff holds the uncommitted marker, the fetch frame
 //!    names `refs/coroh/<room>/host` and the commit's subject. The guest's
 //!    Claude runs in `dontAsk` mode with `--allowedTools` naming the tools
-//!    it calls (auto mode's server-side check cannot reach the mock, and
-//!    auto mode sets a plain `Bash` rule aside). Neither person pressed or
-//!    typed anything for it: the host's switches are as the share left them
-//!    and no guest was allowed a full copy.
+//!    it calls (auto mode's server-side check cannot reach the mock).
+//!    Neither person pressed or typed anything for it: the host's switches
+//!    are as the share left them and full clones stayed off.
 //! 5. `refs/coroh/<room>/host` in the guest's clone is the host's HEAD;
 //!    the guest's HEAD, branches and files did not change.
-//! 6. The guest types `/coroh worktree` (C9a): the session moves into
-//!    `<plugin data>/wt/coroh-<room8>`, a linked worktree of the guest's
-//!    clone on `coroh/<room8>` at the guest's own HEAD, with nothing of the
-//!    host's checked out. The room is still joined: the same daemon, under
-//!    the same session id. The guest's Claude then calls
-//!    `mcp__coroh__session_read`, `code_changes` and Bash, and each answers
-//!    from the copy (Bash prints the copy's folder, branch and HEAD).
-//! 7. The host types `/coroh stop`: the guest's daemon ends and the ref
+//! 6. The host types `/coroh stop`: the guest's daemon ends and the ref
 //!    stays; after `/clear`, a guest prompt lists no coroh code tool (nor
 //!    did the one before the join).
-//!
-//! A second test covers a guest whose session runs in a linked worktree of
-//! its clone: `$.session.repo()` names the main checkout, the guest daemon
-//! reports `repo: ok`, and `/coroh worktree` starts the copy from the linked
-//! worktree's HEAD.
 //!
 //! Every recorded request of both mocks is scanned: the chat markers and the
 //! pairing code reach neither; the host's folder never reaches the guest's
@@ -56,7 +43,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coroh_testkit::claude::{self, ClaudeHome};
@@ -75,15 +61,9 @@ const CHANGES: &str = "mcp__coroh__code_changes";
 const DIFF: &str = "mcp__coroh__code_diff";
 const FETCH: &str = "mcp__coroh__code_fetch";
 const TOOLS: [&str; 3] = [CHANGES, DIFF, FETCH];
-const READ: &str = "mcp__coroh__session_read";
-const BASH: &str = "Bash";
-/// The start of `/coroh worktree`'s answer (hooks/workspace.ts).
-const MOVED: &str = "This session now works in ";
 /// The row the mod appends once per room for the guest's Claude (hooks/guestcode.ts).
-const CODE_ROW_HEAD: &str = "[coroh] The host shares this repository's commits and uncommitted changes;";
+const CODE_ROW_HEAD: &str = "[coroh] The host's code. If this session's folder is a checkout";
 const HOST_CLOSED: &str = "The host closed the room.";
-const STAYS: &str = "The room ended; this session stays in coroh's worktree, which is yours.";
-const EXIT_WT: &str = "ExitWorktree";
 /// The opening of a block the guest daemon framed.
 const BLOCK_OPEN: &str = "<coroh-code host=\"";
 const BLOCK_CLOSE: &str = "</coroh-code>";
@@ -106,42 +86,15 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let host_prompt = format!("HOSTPROMPT-{tag}");
     let fresh = format!("FRESH-{tag}");
     let answered = format!("GUEST-ANSWERED-{tag}");
-    let ask_wt = format!("ASK-WT-{tag}");
-    let answered_wt = format!("GUEST-WT-ANSWERED-{tag}");
 
     let host = Person::new("hana");
     let guest = Person::new("gus");
     let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    // How many tools the conversation had called when the question after
-    // the move first came: the calls past it are that question's.
-    let wt_base: Arc<Mutex<Option<usize>>> = Arc::default();
     let guest_mock = {
         let (ask, answered) = (ask.clone(), answered.clone());
-        let (ask_wt, answered_wt) = (ask_wt.clone(), answered_wt.clone());
-        let fresh = fresh.clone();
-        let wt_base = wt_base.clone();
         MockApi::start(move |r| {
             if !r.has_tools() {
                 return Reply::Text(MOCK_REPLY.into());
-            }
-            // The new thread after the room ended: Bash shows where it works.
-            if asked(r, &fresh) {
-                return match last_tool_use(r).as_deref() {
-                    Some(BASH) => Reply::Text(MOCK_REPLY.into()),
-                    _ => Reply::ToolUse { name: BASH.into(), input: json!({ "command": WHERE, "description": "Show where this session works" }) },
-                };
-            }
-            // After the move: a session tool, a code tool, then Bash, each
-            // after the last one's result came back.
-            if asked(r, &ask_wt) {
-                let uses = tool_uses(r);
-                let base = *wt_base.lock().unwrap().get_or_insert(uses.len());
-                return match uses.get(base..).and_then(<[String]>::last).map(String::as_str) {
-                    None => Reply::ToolUse { name: READ.into(), input: json!({}) },
-                    Some(READ) => Reply::ToolUse { name: CHANGES.into(), input: json!({}) },
-                    Some(CHANGES) => Reply::ToolUse { name: BASH.into(), input: json!({ "command": WHERE, "description": "Show where this session works" }) },
-                    _ => Reply::Text(format!("{MOCK_REPLY} {answered_wt}")),
-                };
             }
             if r.has_tool_result() {
                 // One tool after another: the next is decided by the last
@@ -174,9 +127,8 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
 
     let mut ht = launch(&bin, &host_home, &host, "e2e-code-host", &[]);
     // `dontAsk`: what is allowed runs, anything else is refused without a
-    // dialog. (Auto mode sets a plain `Bash` rule aside and its server-side
-    // check cannot reach the mock.)
-    let allowed = [&TOOLS[..], &[BASH]].concat().join(",");
+    // dialog. (Auto mode's server-side check cannot reach the mock.)
+    let allowed = TOOLS.join(",");
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-code-guest", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
 
     // 1. Host: share. That is all: code is shared from then on.
@@ -216,13 +168,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
         v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }) && v["code"]["same_repo"] == "same"
     });
     assert_eq!(st["code"]["host_head"], host_head.as_str(), "{st}");
-    // The Code section is in the Room view; the timeline's first line says what the
+    // The Repositories section is in the Room view; the timeline's first line says what the
     // guest's Claude can read.
     gt.wait_text("Your Claude can read this session and hana's code. Just ask.", T);
     click_text(&mut gt, "[ Room ]");
-    gt.wait_text("Same repository as the host", T);
-    let s = gt.wait_text("Uncommitted changes: shared by the host", T);
-    snap("2-guest-code-section", &s);
+    gt.wait_text("You have it. Your Claude can fetch from it", T);
+    let s = gt.wait_text("Uncommitted changes are shared.", T);
+    snap("2-guest-repositories", &s);
     // Back to Chat: the chat below is read from the transcript.
     click_text(&mut gt, "[ Chat ]");
     to_composer(&mut ht);
@@ -297,7 +249,7 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     snap("3-guest-answered", &gt.wait_text(&answered, T));
     // All of it with no gesture about code by either person: the switches
     // stand as the share left them, and in every `code` event of the room
-    // both levels are on and no guest was allowed a copy.
+    // both levels are on and full clones stayed off.
     let now = h.get("/v1/state").json()["code"].clone();
     assert_eq!((&now["want"], &now["grant"]), (&as_shared["want"], &as_shared["grant"]), "{now}");
     let relations: Vec<&Value> = now["guests"].as_array().unwrap().iter().map(|g| &g["relation"]).collect();
@@ -322,98 +274,12 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let st = g.get("/v1/state").json();
     assert_eq!(st["code"]["fetched"]["head"], host_head.as_str(), "{st}");
 
-    // 6. The move (C9a): `/coroh worktree` moves the guest's session into
-    // a worktree of its own clone, on `coroh/<room8>` at its own HEAD; the
-    // room stays joined (the same daemon, the same session) and the
-    // session's tools, a code tool and Bash all work in the copy.
-    let info = guest.info_file();
-    let room8 = &room[..8];
-    let wt_branch = format!("coroh/{room8}");
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh worktree");
-    gt.wait_until("the worktree answer", T, |s| squeezed(s).contains(&squeeze(MOVED)));
-    let answer = wait_answer(&mut gt, &guest_home, MOVED);
-    eprintln!("/coroh worktree: {answer}");
-    let copy = workspace_copy(&guest_home, &format!("coroh-{room8}"));
-    assert!(answer.contains(&format!("{} on branch {wt_branch}", copy.display())), "the answer names the copy: {answer}");
-    assert!(copy.join(".git").is_file(), "the copy is a linked worktree: {}", copy.display());
-    assert_eq!(repos.git(&copy, &["rev-parse", "HEAD"]), guest_head, "the copy starts at the guest's own HEAD");
-    assert_eq!(repos.git(&copy, &["branch", "--show-current"]), wt_branch);
-    assert_eq!(repos.git(&repos.guest, &["rev-parse", &format!("refs/heads/{wt_branch}")]), guest_head);
-    // Nothing of the host's is checked out there.
-    let lib = std::fs::read_to_string(copy.join("src/lib.rs")).unwrap();
-    assert!(!lib.contains("fn two"), "the host's commit is checked out in the copy: {lib}");
-    let readme = std::fs::read_to_string(copy.join("README.md")).unwrap();
-    assert!(!readme.contains(&wip_marker), "the host's uncommitted change is in the copy");
-    // The guest's own checkout did not move.
-    assert_eq!(repos.git(&repos.guest, &["rev-parse", "HEAD"]), guest_head, "the guest's HEAD moved");
-    assert_eq!(repos.git(&repos.guest, &["branch", "--show-current"]), "main");
-    // The same daemon, still joined: no session.end, the same session.
-    assert_eq!(guest.info_file(), info, "the guest's daemon changed");
-    let st = g.get("/v1/state").json();
-    assert_eq!(st["state"], "joined", "{st}");
-    snap("3b-guest-moved", &gt.screen());
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    let wt_from = guest_mock.mark();
-    type_line(&mut gt, &format!("now in the worktree {ask_wt}"));
-    guest_mock
-        .wait_for(T, |r| r.index >= wt_from && r.has_tools() && r.last_user_text().contains(&ask_wt))
-        .unwrap_or_else(|| gt.fail("the guest's question after the move never reached its mock"));
-    no_permission_prompt(&mut gt, &guest_mock, wt_from);
-    let mut wt_result = |tool: &str| {
-        let end = Instant::now() + T;
-        loop {
-            let base = wt_base.lock().unwrap().unwrap_or(usize::MAX);
-            let hit = guest_mock.requests_since(wt_from).into_iter().find(|r| {
-                r.has_tool_result() && tool_uses(r).get(base..).and_then(<[String]>::last).map(String::as_str) == Some(tool)
-            });
-            if let Some(r) = hit {
-                return r;
-            }
-            if Instant::now() >= end {
-                dump_requests("guest", &guest_mock.requests());
-                gt.fail(&format!("no request after the move carried the result of {tool}"));
-            }
-            gt.pump(Duration::from_millis(100));
-        }
-    };
-    let read = wt_result(READ);
-    let text = tool_result_text(&read);
-    assert!(!result_is_error(&read), "session_read failed in the copy: {text}");
-    assert!(text.starts_with("<coroh-session"), "no session block from the copy: {text}");
-    let changes = wt_result(CHANGES);
-    let text = tool_result_text(&changes);
-    assert!(!result_is_error(&changes), "code_changes failed in the copy: {text}");
-    assert!(text.starts_with(BLOCK_OPEN) && text.contains("README.md"), "no changes block from the copy: {text}");
-    let bash = wt_result(BASH);
-    let text = tool_result_text(&bash);
-    eprintln!("Bash in the copy: {text:?}");
-    assert!(!result_is_error(&bash), "Bash failed in the copy: {text}");
-    let canon = std::fs::canonicalize(&copy).unwrap();
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    assert!(lines.contains(&canon.to_str().unwrap()), "Bash did not run in the copy: {text}");
-    assert!(lines.contains(&wt_branch.as_str()), "Bash's branch: {text}");
-    assert!(lines.contains(&guest_head.as_str()), "Bash's HEAD: {text}");
-    gt.wait_text(&answered_wt, T);
-    assert_eq!(g.get("/v1/state").json()["state"], "joined");
-
-    // 7. The host stops; the guest's room ends; the ref stays. The session
-    // stays in coroh's worktree (C9b), and the pane says so and how to go
-    // back.
+    // 6. The host stops; the guest's room ends; the ref stays.
     type_line(&mut ht, "/coroh stop");
     ht.wait_text("stopped sharing", T);
     gt.wait_text(HOST_CLOSED, T);
     wait_gone(&mut ht, h.pid);
     assert_eq!(repos.git(&repos.guest, &["rev-parse", &host_ref]), host_head, "{host_ref} after the room ended");
-    gt.wait_until("the pane's line after the room ended", T, |s| squeezed(s).contains(&squeeze(STAYS)));
-    // The stays line is in the attention block; the way back is in the
-    // Room view's Worktree section.
-    click_text(&mut gt, "[ Room ]");
-    let s = gt.wait_until("the leave line in the pane", T, |s| squeezed(s).contains(&squeeze("/coroh worktree leave goes back to")));
-    snap("3c-guest-room-ended-in-copy", &s);
-    assert!(squeezed(&s).contains(&squeeze(STAYS)), "no stays line in the pane:\n{}", s.text());
-    assert!(copy.join(".git").is_file(), "the copy went at the room's end");
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
     // A new thread after the end: no coroh code tool.
     to_composer(&mut gt);
@@ -425,17 +291,9 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
         .wait_for(T, |r| r.index >= fresh_from && r.has_tools() && r.last_user_text().contains(&fresh))
         .unwrap_or_else(|| gt.fail("the guest's prompt after /clear never reached its mock"));
     assert_eq!(coroh_code_tools(&fresh_req), Vec::<String>::new(), "coroh code tools in a new thread after the end");
-    // Still in the copy, after the room ended and a new thread began.
-    let bash = guest_mock
-        .wait_for(T, |r| r.index >= fresh_from && r.has_tool_result() && last_tool_use(r).as_deref() == Some(BASH))
-        .unwrap_or_else(|| gt.fail("no Bash result in the new thread"));
-    let text = tool_result_text(&bash);
-    eprintln!("Bash after the room ended: {text:?}");
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    assert!(lines.contains(&canon.to_str().unwrap()), "the session left the copy when the room ended: {text}");
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
 
-    // 8. Leaks, over every request of both mocks.
+    // 7. Leaks, over every request of both mocks.
     let (hall, gall) = (host_mock.requests(), guest_mock.requests());
     let mut leaks = Vec::new();
     for (who, all, from) in [("host", &hall, host_before_join), ("guest", &gall, guest_before_join)] {
@@ -481,386 +339,9 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     let _ = g.post("/v1/stop", json!({}));
     wait_gone(&mut gt, g.pid);
     drop(ht);
-
-    // 9. Quit inside the clean copy (C9b): no dialog; the one-shot release
-    // removes the folder, its record and its branch.
-    let record = copy.with_extension("json");
-    assert!(record.is_file(), "the copy's record: {}", record.display());
-    quit(&mut gt);
-    assert!(!copy.exists(), "quitting left the clean copy: {}", copy.display());
-    assert!(!record.exists(), "quitting left the copy's record");
-    assert!(!has_branch(&repos, &repos.guest, &wt_branch), "quitting left the branch {wt_branch}");
-    assert_eq!(repos.git(&repos.guest, &["rev-parse", "HEAD"]), guest_head, "the guest's HEAD moved");
 }
 
 // ------------------------------------------------------------------ repositories
-
-/// C9a, the common desktop case: a guest whose session runs in a linked
-/// worktree of its clone (outside the main checkout) joins; its daemon opens
-/// the repository `$.session.repo()` names (`repo: ok`), and `/coroh
-/// worktree` makes coroh's worktree from the linked worktree's own HEAD,
-/// not the main checkout's. The move needs only the join.
-#[test]
-fn a_guest_in_a_linked_worktree_moves_from_that_worktrees_head() {
-    let Some(bin) = claude::require() else { return };
-    if !git_present() {
-        eprintln!("skipping: no `git` on PATH");
-        return;
-    }
-    let host = Person::new("hana");
-    let guest = Person::new("gus");
-    let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    let guest_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    let host_home = ClaudeHome::new(host_mock.url());
-    let guest_home = ClaudeHome::new(guest_mock.url());
-    let tag = format!("{:08X}", rand::random::<u32>());
-    let repos = Repos::new(&host_home, &guest_home, &format!("MARKER-HCOMMIT-{tag}"), &format!("MARKER-WIP-{tag}"));
-
-    // The guest's linked worktree, beside (not inside) its main checkout,
-    // on a branch with a commit of its own; trusted like the main folder.
-    let linked = guest_home.root().join("linked");
-    repos.git(&repos.guest, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
-    std::fs::write(linked.join("FEATURE.md"), "feature work\n").unwrap();
-    repos.git(&linked, &["add", "FEATURE.md"]);
-    repos.git(&linked, &["commit", "-q", "-m", "feature"]);
-    let linked_head = repos.git(&linked, &["rev-parse", "HEAD"]);
-    let main_head = repos.git(&repos.guest, &["rev-parse", "HEAD"]);
-    assert_ne!(linked_head, main_head);
-    let linked = std::fs::canonicalize(&linked).unwrap();
-    let main_root = std::fs::canonicalize(&repos.guest).unwrap();
-    trust_folder(&guest_home, &linked);
-
-    let mut ht = launch(&bin, &host_home, &host, "e2e-code-host-lw", &[]);
-    let mut gt = launch_in(&bin, &guest_home, &guest, "e2e-code-guest-lw", &[], Some(&linked));
-    let (h, ticket) = trust_and_share(&mut ht, &host);
-
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_text("not trusted yet", T);
-    type_line(&mut gt, "/coroh trust");
-    gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
-    let g = guest.daemon();
-    let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
-    // The join named `$.session.repo().root`; the daemon opened it.
-    assert_eq!(st["code"]["repo"], "ok", "a linked worktree's repository as the guest daemon opened it: {st}");
-    let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("{} wants to join", guest.name), T);
-    enter_code(&mut ht, &code);
-    g.wait_state(&mut gt, "joined", |v| v["state"] == "joined");
-    let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh worktree");
-    gt.wait_until("the worktree answer", T, |s| squeezed(s).contains(&squeeze(MOVED)));
-    let answer = wait_answer(&mut gt, &guest_home, MOVED);
-    eprintln!("/coroh worktree from a linked worktree: {answer}");
-    // What `$.session.repo()` reported at the join: the answer names it as
-    // the repository the linked worktree belongs to.
-    let linked_sentence = format!("This session's folder was the linked worktree {} of the repository at {}", linked.display(), main_root.display());
-    assert!(answer.contains(&linked_sentence), "expected {linked_sentence:?} in {answer:?}");
-    let copy = workspace_copy(&guest_home, &format!("coroh-{room8}"));
-    let wt_branch = format!("coroh/{room8}");
-    assert_eq!(repos.git(&copy, &["rev-parse", "HEAD"]), linked_head, "the copy starts at the linked worktree's HEAD");
-    assert_eq!(repos.git(&copy, &["branch", "--show-current"]), wt_branch);
-    assert!(copy.join("FEATURE.md").is_file(), "the linked worktree's commit is checked out in the copy");
-    assert_eq!(repos.git(&linked, &["rev-parse", "HEAD"]), linked_head, "the linked worktree moved");
-    assert_eq!(repos.git(&repos.guest, &["rev-parse", "HEAD"]), main_head, "the main checkout moved");
-    assert_eq!(g.get("/v1/state").json()["state"], "joined");
-    snap("lw-guest-moved", &gt.screen());
-
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
-    gt.wait_text(HOST_CLOSED, T);
-    wait_gone(&mut ht, h.pid);
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh stop");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    let _ = g.post("/v1/stop", json!({}));
-    wait_gone(&mut gt, g.pid);
-    drop(ht);
-    drop(gt);
-}
-
-/// C9b with the real engine: work in coroh's worktree is never deleted but by
-/// the person's two-step discard. The model's ExitWorktree `remove` with
-/// `discard_changes` leaves a commit in place; `/coroh worktree` enters the
-/// same copy again; one discard only asks; quitting asks the person (the
-/// engine's dialog) and Keep keeps it; the next start names it; `--resume ID
-/// --worktree NAME` reopens it; after a hard kill `--resume ID` is back in it
-/// and the hooks answer; two discards remove folder and branch.
-#[test]
-fn work_in_the_guests_worktree_goes_only_by_the_persons_two_step_discard() {
-    let Some(bin) = claude::require() else { return };
-    if !git_present() {
-        eprintln!("skipping: no `git` on PATH");
-        return;
-    }
-    let tag = format!("{:08X}", rand::random::<u32>());
-    let exit_ask = format!("ASK-EXIT-{tag}");
-    let exited = format!("EXITED-{tag}");
-    let where_ask = format!("ASK-WHERE-{tag}");
-    let host = Person::new("hana");
-    let guest = Person::new("gus");
-    let host_mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
-    let guest_mock = {
-        let (exit_ask, exited, where_ask) = (exit_ask.clone(), exited.clone(), where_ask.clone());
-        MockApi::start(move |r| {
-            if !r.has_tools() {
-                return Reply::Text(MOCK_REPLY.into());
-            }
-            if r.has_tool_result() {
-                return match last_tool_use(r).as_deref() {
-                    Some(EXIT_WT) => Reply::Text(format!("{MOCK_REPLY} {exited}")),
-                    _ => Reply::Text(MOCK_REPLY.into()),
-                };
-            }
-            let last = r.last_user_text();
-            if last.contains(&exit_ask) {
-                Reply::ToolUse { name: EXIT_WT.into(), input: json!({ "action": "remove", "discard_changes": true }) }
-            } else if last.contains(&where_ask) {
-                Reply::ToolUse { name: BASH.into(), input: json!({ "command": WHERE, "description": "Show where this session works" }) }
-            } else {
-                Reply::Text(MOCK_REPLY.into())
-            }
-        })
-    };
-    let host_home = ClaudeHome::new(host_mock.url());
-    let guest_home = ClaudeHome::new(guest_mock.url());
-    let repos = Repos::new(&host_home, &guest_home, &format!("MARKER-HCOMMIT-{tag}"), &format!("MARKER-WIP-{tag}"));
-    let guest_head = repos.git(&repos.guest, &["rev-parse", "HEAD"]);
-    let guest_root = std::fs::canonicalize(&repos.guest).unwrap();
-    let allowed = [BASH, EXIT_WT].join(",");
-    let perms = ["--permission-mode", "dontAsk", "--allowedTools", allowed.as_str()];
-
-    let mut ht = launch(&bin, &host_home, &host, "e2e-wt-host", &[]);
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-wt-guest", &perms);
-    let (h, ticket) = trust_and_share(&mut ht, &host);
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_text("not trusted yet", T);
-    type_line(&mut gt, "/coroh trust");
-    gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
-    type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
-    let g = guest.daemon();
-    let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
-    let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("{} wants to join", guest.name), T);
-    enter_code(&mut ht, &code);
-    g.wait_state(&mut gt, "joined", |v| v["state"] == "joined");
-    let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
-    let name = format!("coroh-{room8}");
-    let wt_branch = format!("coroh/{room8}");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 1. Move, then commit in the copy (as the person or their Claude would).
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh worktree");
-    gt.wait_until("the worktree answer", T, |s| squeezed(s).contains(&squeeze(MOVED)));
-    let copy = workspace_copy(&guest_home, &name);
-    let record = copy.with_extension("json");
-    let canon = std::fs::canonicalize(&copy).unwrap();
-    std::fs::write(copy.join("NOTES.md"), format!("work {tag}\n")).unwrap();
-    repos.git(&copy, &["add", "NOTES.md"]);
-    repos.git(&copy, &["commit", "-q", "-m", "guest work"]);
-    let work = repos.git(&copy, &["rev-parse", "HEAD"]);
-    assert_ne!(work, guest_head);
-    // The session holds the copy: the hold names a live process, the
-    // engine's CLAUDE_PID.
-    let hold = copy.with_extension("hold");
-    let holder = held_by(&hold).unwrap_or_else(|| gt.fail("the moved session does not hold its copy"));
-    assert!(process_alive(holder), "the hold names a process that is gone: {holder}");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 2. The model's ExitWorktree remove with discard_changes: the session
-    // goes back, the copy and its commit stay (no --discard but the person's).
-    let from = guest_mock.mark();
-    type_line(&mut gt, &format!("leave the worktree {exit_ask}"));
-    let r = guest_mock
-        .wait_for(T, |r| r.index >= from && r.has_tool_result() && last_tool_use(r).as_deref() == Some(EXIT_WT))
-        .unwrap_or_else(|| {
-            dump_requests("guest-wt", &guest_mock.requests());
-            gt.fail("no ExitWorktree result")
-        });
-    let text = tool_result_text(&r);
-    eprintln!("ExitWorktree remove: {text:?}");
-    gt.wait_text(&exited, T);
-    assert!(copy.join(".git").is_file(), "the model's remove deleted the copy: {text}");
-    assert_eq!(repos.git(&copy, &["rev-parse", "HEAD"]), work, "the commit in the copy");
-    assert!(has_branch(&repos, &repos.guest, &wt_branch), "the model's remove deleted the branch");
-    assert!(record.is_file(), "the model's remove deleted the record");
-    // Out of the copy: the session let go of it.
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    assert_eq!(held_by(&hold), None, "the session still holds the copy it left");
-
-    // 3. `/coroh worktree` again: the same copy, with the commit.
-    to_composer(&mut gt);
-    type_line(&mut gt, "/coroh worktree");
-    gt.wait_until("the answer for the kept copy", T, |s| squeezed(s).contains(&squeeze("It is the worktree coroh kept for this room")));
-    assert_eq!(repos.git(&copy, &["rev-parse", "HEAD"]), work);
-    assert_eq!(held_by(&hold), Some(holder), "the same session holds the copy again");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 4. One discard only asks, naming what would be lost.
-    type_line(&mut gt, "/coroh worktree discard");
-    let asked = wait_new_answer(&mut gt, &guest_home, ASKED, 0);
-    snap("wt-discard-asked", &gt.screen());
-    eprintln!("discard, first step: {asked}");
-    assert!(asked.contains("1 commit beyond where it started"), "{asked}");
-    assert!(copy.join(".git").is_file(), "one discard removed the copy");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 5. Quit inside the copy with a commit: the engine asks; Keep (the
-    // default) keeps folder, record and branch.
-    to_composer(&mut gt);
-    gt.send(b"\x03");
-    gt.pump(Duration::from_millis(300));
-    gt.send(b"\x03");
-    let s = gt.wait_until("the exit dialog", T, |s| s.contains("Keep worktree"));
-    snap("wt-exit-dialog", &s);
-    gt.send(b"\r");
-    gt.wait_exit(T);
-    drop(gt);
-    assert!(copy.join(".git").is_file(), "Keep removed the copy");
-    assert!(record.is_file(), "Keep removed the record");
-    assert!(has_branch(&repos, &repos.guest, &wt_branch), "Keep removed the branch");
-    assert_eq!(repos.git(&copy, &["rev-parse", "HEAD"]), work);
-    type_line(&mut ht, "/coroh stop");
-    ht.wait_text("stopped sharing", T);
-    wait_gone(&mut ht, h.pid);
-    drop(ht);
-
-    // 6. The next start names the kept copy, its branch and its commit.
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-wt-guest-2", &perms);
-    let s = gt.wait_until("the start's notice", T, |s| squeezed(s).contains(&squeeze("coroh kept a worktree with your work at")));
-    snap("wt-start-notice", &s);
-    let flat = squeezed(&s);
-    assert!(flat.contains(&squeeze(&format!("--worktree {name}"))), "the notice names how to open it:\n{}", s.text());
-    quit(&mut gt);
-    assert!(copy.join(".git").is_file(), "a plain start and quit touched the copy");
-
-    // 7. `--resume ID --worktree NAME`: the same copy, through `add --existing`.
-    let session_id = session_holding(&guest_home, &exit_ask);
-    let mut resume = perms.to_vec();
-    resume.extend(["--resume", session_id.as_str(), "--worktree", name.as_str()]);
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-wt-guest-3", &resume);
-    let from = guest_mock.mark();
-    to_composer(&mut gt);
-    type_line(&mut gt, &format!("where are we {where_ask}"));
-    let r = guest_mock
-        .wait_for(T, |r| r.index >= from && r.has_tool_result() && last_tool_use(r).as_deref() == Some(BASH))
-        .unwrap_or_else(|| gt.fail("no Bash result after the resume"));
-    let text = tool_result_text(&r);
-    eprintln!("Bash after --resume --worktree: {text:?}");
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    assert!(lines.contains(&canon.to_str().unwrap()), "the resume did not reopen coroh's copy: {text}");
-    assert!(lines.contains(&work.as_str()), "the copy's HEAD after the resume: {text}");
-    // The engine made no worktree of its own under that name.
-    assert!(!guest_root.join(".claude/worktrees").join(&name).exists(), "the engine made its own worktree");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 7b. Killed hard there (no hook runs), then `--resume ID` alone: the
-    // session is back in the copy with no worktree session of the engine's.
-    // The hooks still answer; the second discard says why it can't remove it
-    // from here, and removes nothing; quitting asks nothing and keeps it.
-    let pid = gt.pid().expect("claude's pid");
-    let killed = Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
-    assert!(killed.success());
-    gt.wait_exit(T);
-    drop(gt);
-    assert!(copy.join(".git").is_file(), "a hard kill removed the copy");
-    let mut plain = perms.to_vec();
-    plain.extend(["--resume", session_id.as_str()]);
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-wt-guest-4", &plain);
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    to_composer(&mut gt);
-    let seen = command_answers(&guest_home, ASKED).len();
-    type_line(&mut gt, "/coroh worktree discard");
-    let asked = wait_new_answer(&mut gt, &guest_home, ASKED, seen);
-    assert!(asked.contains("1 commit beyond where it started"), "the hooks after a hard kill and a resume: {asked}");
-    std::thread::sleep(Duration::from_millis(1500));
-    let seen = command_answers(&guest_home, "worktree").len();
-    type_line(&mut gt, "/coroh worktree discard");
-    let refused = wait_new_answer(&mut gt, &guest_home, "worktree", seen);
-    eprintln!("discard after a hard kill and --resume: {refused}");
-    assert!(refused.contains("did not enter coroh's worktree itself"), "{refused}");
-    assert!(copy.join(".git").is_file() && record.is_file(), "the refused discard removed the copy");
-    assert!(has_branch(&repos, &repos.guest, &wt_branch));
-    quit(&mut gt);
-    assert!(copy.join(".git").is_file(), "quitting the resumed session removed the copy");
-
-    // Back in with `--resume ID --worktree NAME`, for the person's discard.
-    let mut gt = launch(&bin, &guest_home, &guest, "e2e-wt-guest-5", &resume);
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-
-    // 8. Two discards, more than a second apart: folder, record and branch go.
-    to_composer(&mut gt);
-    let seen = command_answers(&guest_home, ASKED).len();
-    type_line(&mut gt, "/coroh worktree discard");
-    let asked = wait_new_answer(&mut gt, &guest_home, ASKED, seen);
-    eprintln!("discard after the resume, first step: {asked}");
-    assert!(asked.contains("1 commit beyond where it started"), "{asked}");
-    assert!(copy.join(".git").is_file(), "one discard removed the copy");
-    std::thread::sleep(Duration::from_millis(1500));
-    let seen = command_answers(&guest_home, "worktree").len();
-    type_line(&mut gt, "/coroh worktree discard");
-    let done = wait_new_answer(&mut gt, &guest_home, "worktree", seen);
-    snap("wt-discarded", &gt.screen());
-    eprintln!("discard, second step: {done}");
-    assert!(done.contains("coroh removed the worktree at"), "the second discard: {done}");
-    assert!(!copy.exists(), "two discards left the copy");
-    assert!(!record.exists(), "two discards left the record");
-    assert!(!has_branch(&repos, &repos.guest, &wt_branch), "two discards left the branch");
-    assert_eq!(repos.git(&repos.guest, &["rev-parse", "HEAD"]), guest_head, "the guest's HEAD moved");
-    gt.settle(Duration::from_secs(1), Duration::from_secs(4));
-    quit(&mut gt);
-}
-
-/// Ctrl-C twice: the session exits with no dialog.
-#[track_caller]
-fn quit(t: &mut Term) {
-    to_composer(t);
-    t.send(b"\x03");
-    t.pump(Duration::from_millis(300));
-    t.send(b"\x03");
-    t.wait_exit(Duration::from_secs(20));
-}
-
-/// The process id a copy's hold file (`<copy>.hold`) names.
-fn held_by(hold: &Path) -> Option<i32> {
-    std::fs::read_to_string(hold).ok()?.strip_prefix("pid ")?.trim_end().parse().ok()
-}
-
-/// Whether `pid` exists.
-fn process_alive(pid: i32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-/// The id of the session whose transcript holds `marker` (its file's name).
-#[track_caller]
-fn session_holding(home: &ClaudeHome, marker: &str) -> String {
-    let mut ids = Vec::new();
-    for dir in std::fs::read_dir(home.config_dir().join("projects")).into_iter().flatten().flatten() {
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            let p = f.path();
-            if p.extension().is_some_and(|x| x == "jsonl") && std::fs::read_to_string(&p).unwrap_or_default().contains(marker) {
-                ids.push(p.file_stem().unwrap().to_string_lossy().into_owned());
-            }
-        }
-    }
-    assert_eq!(ids.len(), 1, "one transcript holding {marker}: {ids:?}");
-    ids.remove(0)
-}
-
-/// Whether `refs/heads/<branch>` exists in the repository at `dir`.
-fn has_branch(repos: &Repos, dir: &Path, branch: &str) -> bool {
-    !repos.git(dir, &["for-each-ref", &format!("refs/heads/{branch}"), "--format=%(refname)"]).is_empty()
-}
 
 fn git_present() -> bool {
     Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
@@ -934,34 +415,6 @@ fn coroh_code_tools(r: &Request) -> Vec<String> {
         .filter_map(|t| t["name"].as_str())
         .filter(|n| n.starts_with("mcp__coroh__code_"))
         .map(str::to_owned)
-        .collect()
-}
-
-/// What the guest's Bash call prints in the copy.
-const WHERE: &str = "pwd -P && git branch --show-current && git rev-parse HEAD";
-
-/// Whether a user's text block of the conversation holds `marker`.
-fn asked(r: &Request, marker: &str) -> bool {
-    r.body["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "user").any(|m| match &m["content"] {
-        Value::String(s) => s.contains(marker),
-        Value::Array(bs) => bs.iter().any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.contains(marker))),
-        _ => false,
-    })
-}
-
-/// Every tool the conversation called, in order. (Claude Code merges
-/// turns and puts tool results ahead of text, so where a prompt sits among
-/// them is lost: a caller counts calls instead.)
-fn tool_uses(r: &Request) -> Vec<String> {
-    r.body["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| m["role"] == "assistant")
-        .filter_map(|m| m["content"].as_array())
-        .flatten()
-        .filter(|b| b["type"] == "tool_use")
-        .filter_map(|b| b["name"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -1178,133 +631,6 @@ fn window(s: &str, at: usize, len: usize) -> &str {
     &s[lo..hi]
 }
 
-// ------------------------------------------------------------------ the guest's worktree
-
-/// The newest `/coroh` command answer in the session transcripts of `home`
-/// that holds `needle` (the engine records it as local command output).
-fn command_answer(home: &ClaudeHome, needle: &str) -> Option<String> {
-    fn walk(v: &Value, needle: &str, out: &mut Option<String>) {
-        match v {
-            Value::String(s) if s.contains(needle) => *out = Some(s.clone()),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, needle, out)),
-            Value::Object(o) => o.values().for_each(|v| walk(v, needle, out)),
-            _ => {}
-        }
-    }
-    let mut found = None;
-    let projects = home.config_dir().join("projects");
-    for dir in std::fs::read_dir(projects).ok()?.flatten() {
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_none_or(|x| x != "jsonl") {
-                continue;
-            }
-            for line in std::fs::read_to_string(f.path()).unwrap_or_default().lines() {
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    walk(&v, needle, &mut found);
-                }
-            }
-        }
-    }
-    found.map(|s| {
-        let s = s.replace("<local-command-stdout>", "").replace("</local-command-stdout>", "");
-        let s = s.strip_prefix("coroh: ").unwrap_or(&s).to_owned();
-        s.replace("&#39;", "'").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-    })
-}
-
-/// The first words of the discard's first step.
-const ASKED: &str = "/coroh worktree discard removes coroh's worktree";
-
-/// The `/coroh` command answers in the transcripts of `home` that hold
-/// `needle`, oldest first (a resumed session writes on in the same file).
-fn command_answers(home: &ClaudeHome, needle: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(home.config_dir().join("projects")) else { return found };
-    for dir in dirs.flatten() {
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_none_or(|x| x != "jsonl") {
-                continue;
-            }
-            for line in std::fs::read_to_string(f.path()).unwrap_or_default().lines() {
-                // Local command output only (the typed command is recorded
-                // too); one per transcript line.
-                if !line.contains("local-command-stdout") || !line.contains(&needle.replace('\'', "&#39;")) && !line.contains(needle) {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    let mut one = None;
-                    walk_strings(&v, &mut |s| {
-                        let s = s.replace("&#39;", "'");
-                        if s.contains("<local-command-stdout>") && s.contains(needle) {
-                            one = Some(s.replace("<local-command-stdout>", "").replace("</local-command-stdout>", ""));
-                        }
-                    });
-                    found.extend(one);
-                }
-            }
-        }
-    }
-    found
-}
-
-fn walk_strings(v: &Value, f: &mut impl FnMut(&str)) {
-    match v {
-        Value::String(s) => f(s),
-        Value::Array(a) => a.iter().for_each(|v| walk_strings(v, f)),
-        Value::Object(o) => o.values().for_each(|v| walk_strings(v, f)),
-        _ => {}
-    }
-}
-
-/// The answer holding `needle` after the first `seen` of them.
-#[track_caller]
-fn wait_new_answer(t: &mut Term, home: &ClaudeHome, needle: &str, seen: usize) -> String {
-    let end = Instant::now() + T;
-    loop {
-        if let Some(a) = command_answers(home, needle).into_iter().nth(seen) {
-            return a;
-        }
-        if Instant::now() >= end {
-            t.fail(&format!("no new command answer holding {needle:?} (after {seen})"));
-        }
-        t.pump(Duration::from_millis(200));
-    }
-}
-
-/// [`command_answer`], waited for (the transcript is written after the screen).
-#[track_caller]
-fn wait_answer(t: &mut Term, home: &ClaudeHome, needle: &str) -> String {
-    let end = Instant::now() + T;
-    loop {
-        if let Some(a) = command_answer(home, needle) {
-            return a;
-        }
-        if Instant::now() >= end {
-            let mut files = Vec::new();
-            for d in std::fs::read_dir(home.config_dir().join("projects")).into_iter().flatten().flatten() {
-                files.extend(std::fs::read_dir(d.path()).into_iter().flatten().flatten().map(|f| f.path()));
-            }
-            t.fail(&format!("no command answer holding {needle:?} in the transcripts {files:?}"));
-        }
-        t.pump(Duration::from_millis(200));
-    }
-}
-
-/// The worktree `coroh workspace add` made for the guest, under the mod's
-/// data folder (`<config>/plugins/data/<plugin>/wt/<name>`).
-#[track_caller]
-fn workspace_copy(home: &ClaudeHome, name: &str) -> PathBuf {
-    let data = home.config_dir().join("plugins/data");
-    let found: Vec<PathBuf> = std::fs::read_dir(&data)
-        .unwrap_or_else(|e| panic!("{}: {e}", data.display()))
-        .flatten()
-        .map(|d| d.path().join("wt").join(name))
-        .filter(|p| p.is_dir())
-        .collect();
-    assert_eq!(found.len(), 1, "one copy named {name} under {}: {found:?}", data.display());
-    found.into_iter().next().unwrap()
-}
-
 // ------------------------------------------------------------------ people
 
 /// One person's coroh: a config dir with an identity, a short runtime dir.
@@ -1404,28 +730,12 @@ impl Daemon {
 // ------------------------------------------------------------------ terminal
 
 fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str]) -> Term {
-    launch_in(bin, home, who, label, args, None)
-}
-
-/// Mark `folder` trusted in the home's Claude config, as the workdir is.
-fn trust_folder(home: &ClaudeHome, folder: &Path) {
-    let file = home.config_dir().join(".claude.json");
-    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    v["projects"][folder.to_string_lossy().as_ref()] = json!({ "hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true });
-    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-}
-
-/// [`launch`], in `cwd` instead of the home's workdir when given.
-fn launch_in(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str], cwd: Option<&Path>) -> Term {
     let plugin = std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugin/coroh")).expect("plugin/coroh");
     let mut cmd = CommandBuilder::new(bin);
     cmd.arg("--plugin-dir");
     cmd.arg(plugin);
     cmd.args(args);
     home.apply(&mut cmd);
-    if let Some(dir) = cwd {
-        cmd.cwd(dir);
-    }
     cmd.env("COROH_BIN", COROH);
     cmd.env("COROH_NO_RELAY", "1");
     for (k, v) in who.env() {

@@ -17,13 +17,15 @@
 //! repository: nothing; an uncommitted level refused there: commits only).
 //! It is worked out at share and again every [`HEAD_POLL`], so a merge
 //! finished brings the uncommitted level back with no one asking. The same
-//! tick reads HEAD and tells the room when it moved (never where to). The
+//! tick reads HEAD and tells the room when it moved (never where to), and
+//! sends the guests that watch for them the paths of commits it moved on by
+//! ([`changes`](super::changes)). The
 //! standing `shared` notice says what an admitted guest gets with the grant
 //! as it is; it is announced again when that widens and corrected in place
 //! when it narrows. Guests' offers ([`offer_host`](super::offer_host)) are
 //! taken exactly while the grant has commits. Whether a given guest is answered at all is
-//! [`CodeHost`]'s (`Relation`); while anyone may take a full copy, a `copy`
-//! notice stands. Each change of the grant, the switches, HEAD or a guest's
+//! [`CodeHost`]'s (`Relation`); while full clones are allowed
+//! ([`set_clones`], one box for the whole room), a `copy` notice stands. Each change of the grant, the switches, HEAD or a guest's
 //! standing becomes a `code` feed event, all of `code` as state has it.
 //! Ending the role deletes the room's snapshot ref
 //! (`refs/coroh/<room>/wip`) and its ledger entry, after the room's
@@ -41,7 +43,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use coroh_proto::crypto::{Verified, verify_entry};
@@ -57,9 +59,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::feed::{Feed, event};
 use super::forward_host;
+use super::changes::{Changes, May, Tips};
 use super::offer_host::{OfferHost, TakeConfig};
 use super::store::{ChatStore, RowStore, activity_event, keep_rows};
-use super::sync_host::{Code, CodeHost, Head};
+use super::watch::{Room, Watching, overlap_event, watches_event};
+use super::sync_host::{Code, CodeHost, Head, Relation};
 use crate::host::{self, FwdShared, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
 use crate::identity;
 
@@ -73,7 +77,7 @@ pub(crate) const ADMITTED: &str =
     "a guest was let in: they can read this conversation since you started sharing";
 /// [`ADMITTED`] while code is shared.
 pub(crate) const ADMITTED_CODE: &str = "a guest was let in: they can read this conversation since you started sharing, and the code you share";
-pub(crate) const COPY: &str = "a guest outside this repository may take a full copy of it";
+pub(crate) const COPY: &str = "anyone in this session can take a full clone of this repository, with its history";
 
 /// How often the grant is worked out again, and HEAD read while the person
 /// wants code shared.
@@ -92,8 +96,8 @@ pub(crate) enum Exposure {
     Admitted { code: bool, ports: Vec<u16> },
     /// The room went from locked to unlocked; stands until it is locked.
     Unlocked,
-    /// A guest outside this repository was allowed a full copy (`POST
-    /// /v1/sync/copy`); stands while any is.
+    /// Full clones are allowed (`POST /v1/sync/clones`); stands exactly
+    /// while they are.
     Copy,
     /// Ports are shared, these now (`POST /v1/forward`); each port added
     /// announces it again, stopping one corrects the standing text, and it
@@ -217,7 +221,7 @@ pub(crate) struct HostCtl {
     /// The repository the share named, or why there is none.
     pub code: Code,
     /// The key the share was made with (`grant_key`): turning code sharing
-    /// back on, or allowing a guest a full copy, needs it; narrowing does
+    /// back on, or allowing full clones, needs it; narrowing does
     /// not. Only the client that shared
     /// holds it (the mod, in memory); it is in no answer, no state, no file
     /// and no log, so the token the info file gives every process of this
@@ -225,6 +229,10 @@ pub(crate) struct HostCtl {
     pub grant_key: Option<Arc<str>>,
     /// Guests' offers back, and taking them (`offer_host`).
     pub offers: Arc<OfferHost>,
+    /// The host's own watches, everyone else's, and the updates that wait.
+    pub watching: Arc<Watching>,
+    /// What this session changed in the repository.
+    pub changes: Arc<Changes>,
 }
 
 impl HostCtl {
@@ -365,6 +373,8 @@ pub(crate) async fn attach(
     }
     let chat = Arc::new(Mutex::new(ChatStore::default()));
     let row_store = Arc::new(Mutex::new(RowStore::default()));
+    let watching = Arc::new(Watching::default());
+    let changes = Arc::new(Changes::of(handle.me));
     let ctl = HostCtl {
         loop_tx: handle.loop_tx.clone(),
         ticket: handle.ticket.clone(),
@@ -383,9 +393,11 @@ pub(crate) async fn attach(
         code: code.clone(),
         grant_key: grant_key.map(Arc::from),
         offers: offers.clone(),
+        watching: watching.clone(),
+        changes: changes.clone(),
     };
     let host_rx = handle.take_host_rx();
-    let pump = tokio::spawn(pump(host_rx, feed, mirror, (chat, row_store), (handle.fwd.clone(), offers, code.clone()), handle.me, on_end));
+    let pump = tokio::spawn(pump(host_rx, (feed, mirror), (chat, row_store), (watching, changes, ctl.loop_tx.clone()), (handle.fwd.clone(), offers, code.clone()), handle.me, on_end));
     let head_poll = code.host().is_some().then(|| tokio::spawn(poll_code(ctl.clone())));
     Ok(HostRole {
         ctl,
@@ -416,14 +428,59 @@ fn note_head(ctl: &HostCtl, head: Head) {
 }
 
 /// Work the grant out again every [`HEAD_POLL`] (which reads HEAD while the
-/// person wants code shared).
+/// person wants code shared), and tell the guests that watch for them of
+/// commits HEAD moved on by.
 async fn poll_code(ctl: HostCtl) {
+    let Some(h) = ctl.code.host().cloned() else { return };
+    // What this session starts from.
+    let first = h.clone();
+    ctl.changes.poll(move || first.current().ok(), Tips::Head, Vec::new()).await;
     loop {
         tokio::time::sleep(HEAD_POLL).await;
-        let _order = ctl.grant_lock.lock().await;
-        if ctl.mirror.lock().unwrap().ended || apply(&ctl).await.is_err() {
-            return;
+        let shared = {
+            let _order = ctl.grant_lock.lock().await;
+            if ctl.mirror.lock().unwrap().ended {
+                return;
+            }
+            match apply(&ctl).await {
+                Err(_) => return,
+                Ok(g) => g.is_ok_and(|g| g.commits),
+            }
+        };
+        tell_commits(&ctl, &h, shared).await;
+    }
+}
+
+/// Send each guest that watches for them, and to which this repository is
+/// not another (`Relation::Same`, or `Copy` while the box is ticked), the
+/// matching paths of commits made since the last look; while commits are not
+/// shared, only forget where HEAD was.
+async fn tell_commits(ctl: &HostCtl, h: &Arc<CodeHost>, shared: bool) {
+    let may = |p: &EndpointId| {
+        let m = ctl.mirror.lock().unwrap();
+        m.members.iter().find(|x| x.peer == *p).is_some_and(|x| h.relation(&x.identity) != Relation::Other)
+    };
+    let asked = ctl.watching.commit_globs().into_iter().filter(|(p, _)| may(p)).collect();
+    let repo = shared.then(|| h.clone());
+    for c in ctl.changes.poll(move || repo?.current().ok(), Tips::Head, asked).await {
+        // The box, or the switch, may have moved meanwhile.
+        if may(&c.to) && ctl.mirror.lock().unwrap().want.code {
+            let msg = RoomInput::HostCommits { to: c.to, count: c.count, paths: c.paths, more: c.more };
+            let _ = ctl.loop_tx.send(LoopIn::Input(msg));
         }
+    }
+}
+
+/// What the guest `who` may learn, by editing a file, of the changes git
+/// knows of here: what it could read of them, so nothing outside the
+/// repository, and each level only while it is shared and wanted.
+fn may_ask(h: &CodeHost, mirror: &Mutex<Mirror>, who: EndpointId) -> May {
+    let m = mirror.lock().unwrap();
+    match m.members.iter().find(|x| x.peer == who) {
+        Some(x) if m.want.code && h.relation(&x.identity) != Relation::Other => {
+            May { committed: m.grant.commits, uncommitted: m.grant.uncommitted && m.want.uncommitted }
+        }
+        _ => May::default(),
     }
 }
 
@@ -506,7 +563,8 @@ pub(crate) async fn share_code(ctl: &HostCtl) -> CodeGrant {
 /// the room loop is gone. Turning something on that can't be shared is
 /// refused with the reason and moves nothing, except an uncommitted level
 /// refused in the repository now: that one is wanted from here on, and goes
-/// on when it can. Turning off always works.
+/// on when it can. Turning off always works, and turning commits off ends
+/// full clones too: turned on again, they start unallowed.
 pub(crate) async fn set_grant(
     ctl: &HostCtl,
     code: Option<bool>,
@@ -521,6 +579,9 @@ pub(crate) async fn set_grant(
         (before, m.grant)
     };
     let out = apply(ctl).await?;
+    if code == Some(false) {
+        put_clones(ctl, false);
+    }
     let on = code == Some(true) || uncommitted == Some(true);
     if let (Err(why), true) = (out, on) {
         ctl.mirror.lock().unwrap().want = before;
@@ -536,51 +597,48 @@ pub(crate) async fn set_grant(
     Ok(Ok(grant))
 }
 
-/// Allow the guest `who` a full copy, or take that back: `Err` with a fixed
-/// code when it can't be (`open_room`, `no_such_guest`, an `Unavailable`
-/// code). Withdrawing always works. The room is told, so guests ask again
-/// what they may have.
-pub(crate) async fn set_copy(ctl: &HostCtl, who: IdentityId, allow: bool) -> Result<std::result::Result<(), GrantRefused>> {
+/// Allow full clones, or stop them: `Err` with a fixed code when they can't
+/// be allowed (`open_room`, `commits_off`, an `Unavailable` code). Stopping
+/// always works. The room is told, so guests ask again what they may have.
+pub(crate) async fn set_clones(ctl: &HostCtl, allow: bool) -> Result<std::result::Result<(), GrantRefused>> {
     let _order = ctl.grant_lock.lock().await;
-    let h = match &ctl.code {
-        Code::Available(h) => h,
-        Code::Unavailable(u) => return Ok(if allow { Err(u.code()) } else { Ok(()) }),
-    };
     if allow {
+        let h = match &ctl.code {
+            Code::Available(h) => h,
+            Code::Unavailable(u) => return Ok(Err(u.code())),
+        };
         if let Some(u) = h.unavailable() {
             return Ok(Err(u.code()));
         }
-        let snap = snapshot(&ctl.loop_tx).await?;
-        if !snap.admits_every_guest {
+        if !snapshot(&ctl.loop_tx).await?.admits_every_guest {
             return Ok(Err("open_room"));
         }
-        if !snap.members.iter().any(|m| m.role == Role::Guest && m.identity == who) {
-            return Ok(Err("no_such_guest"));
+        if !ctl.mirror.lock().unwrap().grant.commits {
+            return Ok(Err("commits_off"));
         }
     }
-    let had = h.any_copy();
-    if h.allow_copy(who, allow) {
-        restate_copy(ctl, had);
-        let _ = ctl.loop_tx.send(LoopIn::Input(RoomInput::HeadMoved));
-    }
+    put_clones(ctl, allow);
     Ok(Ok(()))
 }
 
-/// The guest `who` was removed: what it was to the repository goes too.
-pub(crate) fn forget_guest(ctl: &HostCtl, who: &IdentityId) {
-    if let Some(h) = ctl.code.host() {
-        let had = h.any_copy();
-        h.forget(who);
-        restate_copy(ctl, had);
+/// Set the box, its standing `copy` notice, and tell the room, if that
+/// changes anything. Under [`HostCtl::grant_lock`].
+fn put_clones(ctl: &HostCtl, allow: bool) {
+    if !ctl.code.host().is_some_and(|h| h.set_clones(allow)) {
+        return;
     }
+    if allow {
+        ctl.expose(Exposure::Copy);
+    } else {
+        ctl.unexpose("copy");
+    }
+    let _ = ctl.loop_tx.send(LoopIn::Input(RoomInput::HeadMoved));
 }
 
-/// The `copy` notice stands while anyone may take a copy.
-fn restate_copy(ctl: &HostCtl, had: bool) {
-    match ctl.code.host().is_some_and(|h| h.any_copy()) {
-        true if !had => ctl.expose(Exposure::Copy),
-        true => {}
-        false => ctl.unexpose("copy"),
+/// The guest `who` was removed: that it proved itself goes too.
+pub(crate) fn forget_guest(ctl: &HostCtl, who: &IdentityId) {
+    if let Some(h) = ctl.code.host() {
+        h.forget(who);
     }
 }
 
@@ -623,6 +681,7 @@ impl HostRole {
         if let Some(p) = self.head_poll.take() {
             p.abort();
         }
+        self.ctl.changes.end();
         // A running take stops and sets no ref; taken refs stay.
         self.ctl.offers.end_room();
         if let Some(h) = self.handle.take() {
@@ -722,9 +781,9 @@ fn expose(feed: &Feed, mirror: &Mutex<Mirror>, x: Exposure) {
 
 async fn pump(
     mut host_rx: mpsc::UnboundedReceiver<HostMsg>,
-    feed: Arc<Feed>,
-    mirror: Arc<Mutex<Mirror>>,
+    (feed, mirror): (Arc<Feed>, Arc<Mutex<Mirror>>),
     (chat, rows): (Arc<Mutex<ChatStore>>, Arc<Mutex<RowStore>>),
+    (watching, changes, loop_tx): (Arc<Watching>, Arc<Changes>, mpsc::UnboundedSender<LoopIn>),
     (fwd, offers, code): (Arc<FwdShared>, Arc<OfferHost>, Code),
     me: EndpointId,
     on_end: impl FnOnce(),
@@ -742,6 +801,7 @@ async fn pump(
             HostMsg::Presence(members) => {
                 let v = members.iter().map(member_json).collect::<Vec<_>>();
                 let before = std::mem::replace(&mut mirror.lock().unwrap().members, members.clone());
+                watching.on_presence(Room { me, members: &members });
                 feed.push(event("presence", json!({ "members": v })));
                 // Who the guests are is part of `code` too.
                 if code.host().is_some_and(|h| h.guests_json(&before) != h.guests_json(&members)) {
@@ -794,19 +854,47 @@ async fn pump(
             HostMsg::Offers { open } => offers.on_open(open),
             HostMsg::OfferList(list) => offers.on_list(list).await,
             HostMsg::Rows(new) => {
+                watching.on_rows(Room { me, members: &mirror.lock().unwrap().members }, &new);
                 for v in keep_rows(&rows, new, Some(me)) {
                     feed.push(event("row", json!({ "row": v })));
                 }
             }
             // State reads `sessions` from the room loop.
             HostMsg::Activity { from, activity } => {
+                let room = Room { me, members: &mirror.lock().unwrap().members };
+                watching.on_activity(room, from, &activity, Instant::now());
+                if from != me && let Some(h) = code.host().cloned() {
+                    let (tx, mirror, code) = (loop_tx.clone(), mirror.clone(), h.clone());
+                    let may = move || may_ask(&code, &mirror, from);
+                    changes.on_activity(from, &activity, move || h.current().ok(), may, move |path| async move {
+                        let _ = tx.send(LoopIn::Input(RoomInput::HostOverlap { with: from, path }));
+                    });
+                }
                 feed.push(activity_event(from, &activity));
+            }
+            // Its own list comes back too: that one is kept already.
+            HostMsg::Watches { from, watches } => {
+                let kept = watching.on_watches(Room { me, members: &mirror.lock().unwrap().members }, from, &watches, Instant::now());
+                if kept {
+                    feed.push(watches_event(from, &watches));
+                }
+            }
+            HostMsg::Commits { from, count, paths, more } => {
+                watching.on_commits(Room { me, members: &mirror.lock().unwrap().members }, from, count, &paths, more);
+            }
+            HostMsg::Overlap { editor, other, path } => {
+                let shown = watching.on_overlap(Room { me, members: &mirror.lock().unwrap().members }, editor, other, &path);
+                if shown {
+                    feed.push(overlap_event(editor, other, &path));
+                }
             }
             // Typing isn't fed.
             _ => {}
         }
     }
     offers.end_room();
+    watching.end();
+    changes.end();
     // The room loop ended by itself.
     let first = {
         let mut m = mirror.lock().unwrap();
@@ -827,8 +915,8 @@ fn push_code(feed: &Feed, code: &Code, mirror: &Mutex<Mirror>) {
 
 /// `code` in a host's `/v1/state` and `code` events: whether code can be
 /// shared, the folder, what the person wants, the grant that makes, why the
-/// uncommitted level is refused, HEAD and branch, and what each guest is to
-/// this repository.
+/// uncommitted level is refused, HEAD and branch, whether full clones are
+/// allowed, and what each guest is to this repository.
 pub(crate) fn code_json(code: &Code, m: &Mirror) -> Value {
     match code {
         Code::Available(h) => host_json(h, m),
@@ -850,6 +938,7 @@ fn any_code_json(h: Option<&CodeHost>, unavailable: Option<coroh_git::Unavailabl
         "uncommitted_reason": h.and_then(|h| h.uncommitted_reason()).map(|r| r.code()),
         "head": m.head.head.map(hex::encode),
         "branch": m.head.branch,
+        "clones": h.is_some_and(CodeHost::clones),
         "guests": h.map(|h| h.guests_json(&m.members)).unwrap_or_default(),
     })
 }

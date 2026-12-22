@@ -13,7 +13,8 @@
 //! [`session_block`] builds the one model-facing `<coroh-session>` block,
 //! used by a search answer ([`framed`]), by `GET /v1/rows?framed=1`
 //! ([`framed_rows`]) and by `GET /v1/rows/turn?framed=1` ([`framed_turn`]),
-//! all in one entry format.
+//! all in one entry format. [`updates_block`], [`watches_block`] and
+//! [`topics_block`] are [`super::watch`]'s.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -303,10 +304,11 @@ pub(crate) fn last_row_json(last: Option<RowKey>) -> Value {
 }
 
 /// A row as every route and the `row` feed event give it: `{seq, ts, from,
-/// who, mine, kind, text, truncated}`. `me` is this daemon's own endpoint in
-/// the room (`mine`: the row is from it).
+/// who, mine, kind, text, truncated, to}`, `to` only on a note addressed to a
+/// member. `me` is this daemon's own endpoint in the room (`mine`: the row is
+/// from it).
 pub(crate) fn row_json(r: &Row, me: Option<EndpointId>) -> Value {
-    json!({
+    let mut v = json!({
         "seq": r.seq,
         "ts": r.ts_ms,
         "from": hex::encode(r.from.0),
@@ -315,7 +317,11 @@ pub(crate) fn row_json(r: &Row, me: Option<EndpointId>) -> Value {
         "kind": kind_str(r.kind),
         "text": r.text,
         "truncated": r.truncated,
-    })
+    });
+    if let Some(to) = r.to {
+        v["to"] = json!(hex::encode(to.0));
+    }
+    v
 }
 
 /// Keep new rows from the room, and what each becomes on the feed: a `Reply`
@@ -499,11 +505,27 @@ pub(crate) fn offer_block(kind: &'static str, from: Option<&str>, body: &str) ->
     format!("<coroh-offer kind=\"{kind}\"{from}>\n{}</coroh-offer>", escape_body(body))
 }
 
+/// The model-facing block of what waits for this session's Claude
+/// ([`super::watch`]), escaped as [`session_block`] escapes its block.
+pub(crate) fn updates_block(body: &str) -> String {
+    format!("<coroh-updates>\n{}</coroh-updates>", escape_body(body))
+}
+
+/// The same for what everyone in the room watches.
+pub(crate) fn watches_block(body: &str) -> String {
+    format!("<coroh-watches>\n{}</coroh-watches>", escape_body(body))
+}
+
+/// The same for the topics the other Claudes asked to hear about.
+pub(crate) fn topics_block(body: &str) -> String {
+    format!("<coroh-topics>\n{}</coroh-topics>", escape_body(body))
+}
+
 /// `body` with every coroh tag look-alike escaped
 /// ([`coroh_room::delivery::escape_tags`]), as one text with a sentinel
 /// after it, so even a tag-opening character at its very end can't pair
 /// with the closing tag.
-fn escape_body(body: &str) -> String {
+pub(super) fn escape_body(body: &str) -> String {
     const SENTINEL: &str = "coroh";
     let mut escaped = coroh_room::delivery::escape_tags(&format!("{body}{SENTINEL}"));
     escaped.truncate(escaped.len() - SENTINEL.len());
@@ -579,6 +601,7 @@ mod tests {
             kind,
             text: text.into(),
             truncated: false,
+            to: None,
         }
     }
 
@@ -692,6 +715,9 @@ mod tests {
             json!({ "seq": 7, "ts": 70, "from": from, "who": "gus", "mine": false, "kind": "note", "text": "did it",
                     "truncated": true })
         );
+        // A note says whom it is for; one for everyone has no `to`.
+        note.to = Some(EndpointId([2; 32]));
+        assert_eq!(row_json(&note, None)["to"], "02".repeat(32));
         let mine = |r: &Row| row_json(r, Some(EndpointId([b'g'; 32])))["mine"].clone();
         assert_eq!((mine(&note), mine(&reply(1, "hi"))), (json!(true), json!(false)));
         assert_eq!(row_json(&note, None)["mine"], false);

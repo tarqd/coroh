@@ -1006,4 +1006,4 @@ impl Bucket {
 
 #[cfg(test)]
 #[path = "forward_guest_tests.rs"]
-mod tests;
+pub(crate) mod tests;

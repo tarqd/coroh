@@ -40,16 +40,16 @@
 //!    marker, no canary, no `CLAUDE.md` or `.env` on disk.
 //! 9. A second offer is taken: the guest's row store holds the take's Tool row but no row
 //!    with the take block, the subjects or the guest's name.
-//! 10. The guest offers a third commit; the host types `/coroh code off`:
-//!     that offer shows as dropped on the guest's side, and a call of
+//! 10. The guest offers a third commit; the host presses the commits `Stop`
+//!     Button in its Room view: that offer shows as dropped on the guest's side, and a call of
 //!     `code_offer` after it is refused (the thread keeps the tool list it
 //!     already sent: DESIGN.md §9) with nothing offered. The host types
 //!     `/coroh stop`: both taken refs stay; after `/clear`, a prompt lists
 //!     no offer tool on either side.
 //!
-//! Just before that `/coroh code off`: the host's code switches stand as the
-//! share left them, no `code` event ever said otherwise or named a guest
-//! allowed a full copy, offers were open throughout, and the host's clone
+//! Just before that press: the host's code switches stand as the
+//! share left them, no `code` event ever said otherwise or ticked
+//! `allow full clones`, offers were open throughout, and the host's clone
 //! holds exactly the two taken refs more.
 //!
 //! Every recorded request of both mocks is scanned: the subjects reach the
@@ -450,7 +450,7 @@ fn a_guests_commits_reach_the_host_only_as_a_coroh_ref_through_frames() {
 
     // Both offers were made and taken with no gesture of either person: the
     // switches stand as the share left them, no `code` event ever said
-    // otherwise or named a guest allowed a copy, and offers never closed.
+    // otherwise or allowed full clones, and offers never closed.
     let now = h.get("/v1/state").json();
     assert_eq!((&now["code"]["want"], &now["code"]["grant"]), (&as_shared["want"], &as_shared["grant"]), "{now}");
     let relations: Vec<&Value> = now["code"]["guests"].as_array().unwrap().iter().map(|g| &g["relation"]).collect();
@@ -489,7 +489,12 @@ fn a_guests_commits_reach_the_host_only_as_a_coroh_ref_through_frames() {
     gt.wait_text(&format!("{offered}-2"), T);
     h.wait_state(&mut ht, "the third offer listed", |v| v["offers"]["list"].as_array().is_some_and(|l| l.iter().any(|o| o["id"] == 3)));
     to_composer(&mut ht);
-    type_line(&mut ht, "/coroh code off");
+    click_text(&mut ht, "[ Room ]");
+    let s = ht.wait_until("the commits switch", T, |s| s.contains("[ Stop ]"));
+    snap("host-code-switches", &s);
+    // The commits switch is drawn above the uncommitted one.
+    let at = s.locate("[ Stop ]").unwrap();
+    ht.click((at.0, at.1 + 2));
     h.wait_state(&mut ht, "not taking offers", |v| v["offers"]["accept"] == false);
     let gst = g.wait_state(&mut gt, "the third offer dropped", |v| {
         v["offer"]["host_open"] == false && v["offer"]["list"].as_array().is_some_and(|l| l.iter().any(|m| m["n"] == 3 && m["state"] == "dropped"))

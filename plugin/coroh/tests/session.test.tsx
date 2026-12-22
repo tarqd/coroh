@@ -3,10 +3,10 @@ import { expect, mock, test } from 'claude-code/testing'
 import { ROOM_ROWS } from '../hooks/session'
 
 // Both sides of a room alike (hooks/session.ts, and hooks/capture.ts for a
-// guest): what leaves this machine and from when, the note tool, the two
-// readers' registration, the `tool.check` allow and what this session's Claude is told. Every
+// guest): what leaves this machine and from when, the note tool, the tools'
+// registration, the `tool.check` allow and what this session's Claude is told. Every
 // `both` test runs as the host and as a guest. The readers' answers are in
-// guest.test.tsx; the host's capture door by door is in capture.test.tsx.
+// guest.test.tsx, watches and updates in watch.test.tsx; the host's capture door by door is in capture.test.tsx.
 
 const CMD = {
   origin: { kind: 'composer' },
@@ -27,7 +27,7 @@ const GUEST_ID = 'aa'.repeat(32)
 /** Peer text: allowed in the pane only. */
 const NAMES_OF = { host: 'MARKER-HANA', guest: 'MARKER-GUS' }
 
-const TOOLS = ['note', 'session_search', 'session_read']
+const TOOLS = ['note', 'session_search', 'session_read', 'watch', 'unwatch', 'updates']
 const NOTE = 'mcp__coroh__note'
 const SEARCH = 'mcp__coroh__session_search'
 const READ = 'mcp__coroh__session_read'
@@ -253,7 +253,7 @@ test('a guest shares from being let in, nothing older and nothing read', async (
     ['reply', 'what Claude said'],
     ['end', 'how it ended'],
   ])
-  expect(w.sessions().at(-1)).toEqual({ doing: { verb: 'edit', path: 'src/a.ts' } })
+  expect(w.sessions().at(-1)).toEqual({ doing: { verb: 'edit', path: 'src/a.ts', file: '/work/src/a.ts' } })
   expect(w.reads).toEqual([])
   expect(w.anywhere('MARK-')).toBe(false)
 })
@@ -277,7 +277,7 @@ both('the same allow-list: no other door, origin, subagent or isMeta row', async
 const KEPT = (role: Role, extra: object = {}) => ({
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-10',
+    shape: 'room-11',
     value: {
       ...{ role, state: role === 'host' ? 'hosting' : 'joined', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
       tools: true,
@@ -336,7 +336,7 @@ for (const [what, end] of Object.entries(ENDS)) {
     await typed($, 1, 'MARK-AFTER')
     await turnEnds($, 'MARK-AFTER')
     await $.session.state({ status: 'busy' })
-    for (const [id, input] of [[NOTE, { text: 'MARK-AFTER' }], [SEARCH, { query: 'x' }], [READ, {}]] as const) {
+    for (const [id, input] of [[NOTE, { text: 'MARK-AFTER' }], [SEARCH, { query: 'x' }], [READ, {}], ['mcp__coroh__watch', { ports: true }], ['mcp__coroh__unwatch', { all: true }], ['mcp__coroh__updates', {}]] as const) {
       const r = await call($, id, input)
       expect([r.isError, r.text]).toEqual([true, ENDED])
     }
@@ -449,14 +449,14 @@ both('note: five at once, then one per 20 s', async ($, on, role) => {
 
 // ---- What the model is given ----------------------------------------------------------------
 
-both('tool.check: the three run without asking while in a room; a rule that denies one stands; nothing else is allowed', async ($, on, role) => {
+both('tool.check: the six run without asking while in a room; a rule that denies one stands; nothing else is allowed', async ($, on, role) => {
   const w = world(on, role)
   w.d.core = 'ask'
   const decide = async (tool: string, input: object = { text: 'x' }) => (await $.tool.check({ tool, input } as any)).decision
   await $.session.start(START)
-  for (const t of [NOTE, SEARCH, READ]) expect(await decide(t)).toBe('ask')
+  for (const t of TOOLS.map(n => `mcp__coroh__${n}`)) expect(await decide(t)).toBe('ask')
   await enter($, w)
-  for (const t of [NOTE, SEARCH, READ]) expect(await decide(t)).toBe('allow')
+  for (const t of TOOLS.map(n => `mcp__coroh__${n}`)) expect(await decide(t)).toBe('allow')
   expect(await decide(NOTE, { text: 'DENIED' })).toBe('deny')
   for (const t of ['Bash', 'mcp__coroh__offer_take', 'mcp__coroh__code_offer', 'mcp__coroh__code_fetch', 'mcp__other__note', 'mcp__coroh__note_x']) {
     expect(await decide(t)).toBe('ask')

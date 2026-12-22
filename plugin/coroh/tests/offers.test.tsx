@@ -1,10 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { REASONS } from '../hooks/code'
-import { OFFER_NOT_GUEST } from '../hooks/guestoffer'
 import {
   HOST_OFFER_ROW,
-  NOTHING_OFFERED,
   OFFERS_CLOSED,
   OFFERS_EMPTY,
   OFFERS_OFF,
@@ -13,15 +11,13 @@ import {
   STILL_COPYING,
   TAKE_OTHER,
   TAKE_SENTENCES,
-  TAKE_USAGE,
 } from '../hooks/offers'
 import { SHARING_COPIED } from '../hooks/register'
 import { keptLine } from '../hooks/view'
 
 // Offers from guests, host side (hooks/offers.ts, the Offers section in
 // view.tsx), against a stand-in host daemon: nothing turns them on (the
-// daemon takes them while code is shared), `/coroh take` and its forms, the
-// three tools (registered exactly while offers are taken), their answers (the
+// daemon takes them while code is shared), the three tools (registered exactly while offers are taken), their answers (the
 // daemon's `framed` unchanged, else a fixed sentence), the row that tells the
 // host's Claude, and the pane. Every pane test runs on both surfaces.
 
@@ -44,7 +40,6 @@ const ROOT = '/work/MARKER-FOLDER-O7/repo'
 const SURFACES = ['terminal', 'desktop'] as const
 const NAMES = ['offers_list', 'offer_take', 'offer_drop']
 const IDS = NAMES.map(n => `mcp__coroh__${n}`)
-const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
 /** A guest's subject: peer text, never in an answer but the daemon's framed block. */
 const SUBJECT_MARK = 'MARKER-SUBJECT-S5'
 /** Trailing spaces, CRLF, tag look-alikes, non-ASCII text: the framed blocks pass untouched. */
@@ -143,7 +138,7 @@ function world(on: On, opts: Opts = {}) {
   })
   on('tool.register', (_, e) => {
     // (The session tools are session.test.tsx's.)
-    if (!['note', 'session_search', 'session_read'].includes(e.name)) regs.push(e)
+    if (!['note', 'session_search', 'session_read', 'watch', 'unwatch', 'updates'].includes(e.name)) regs.push(e)
     return { value: { tool: `mcp__coroh__${e.name}` } }
   })
   on('state.get', (_, e) => {
@@ -208,11 +203,6 @@ function world(on: On, opts: Opts = {}) {
           kept_bytes: d.offers.kept_bytes,
           ...(u.searchParams.get('framed') === '1' ? { framed: FRAMED_LIST } : {}),
         })
-      case 'POST /v1/sync/grant':
-        // Offers follow the code grant.
-        d.offers.accept = c.body?.commits === true
-        if (!d.offers.accept) d.offers.list = d.offers.list.filter(o => o.state === 'taken')
-        return reply(200, { ok: true, grant: { commits: d.offers.accept, uncommitted: false } })
       case 'POST /v1/offers/take': {
         if (d.refuse) return reply(d.refuse.status, { error: { code: d.refuse.code, message: 'MARKER-DAEMON-MESSAGE' } })
         const o = offerOf(c.body?.id)
@@ -301,18 +291,6 @@ const offersReads = (w: W) => w.calls.filter(c => c.path.startsWith('/v1/offers'
 const offersEvent = (w: W, n: number) => ({ n, t: 'offers', available: true, reason: null, accept: w.d.offers.accept, list: w.d.offers.list, kept_bytes: 0 })
 const call = ($: Engine, tool: string, input: Record<string, unknown> = {}) => $.tool.call({ tool, ...input } as any) as Promise<any>
 
-const NOT_PERSON = [
-  { kind: 'sdk' },
-  { kind: 'task-notification' },
-  { kind: 'scheduled-trigger' },
-  { kind: 'peer' },
-  { kind: 'channel', server: 'slack' },
-  { kind: 'coordinator' },
-  { kind: 'auto-continuation' },
-  { kind: 'unclassified' },
-  { kind: 'plugin', name: 'other' },
-] as const
-
 /** No answer, no tool error and no appended row holds a guest's name, a subject or the daemon's message. */
 function nothingOfPeers(w: W, extra: string[] = []) {
   for (const t of [...w.answers, ...w.appended(), ...extra]) {
@@ -323,7 +301,7 @@ function nothingOfPeers(w: W, extra: string[] = []) {
 }
 
 const keptRoom = (extra: object = {}) => ({
-  shape: 'room-10',
+  shape: 'room-11',
   value: {
     role: 'host',
     state: 'hosting',
@@ -342,12 +320,11 @@ const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', c
 
 // ---- Nothing to turn on ------------------------------------------------------------------------
 
-test('sharing is enough: the tools and the row with no gesture, no key and no request to turn offers on; take lists at once', async ($, on) => {
+test('sharing is enough: the tools and the row with no gesture, no key and no request to turn offers on', async ($, on) => {
   const w = world(on)
   await shared($, w)
   expect(w.regs.map(r => r.name)).toEqual(NAMES)
   expect(w.room().offerTools).toEqual([...NAMES].sort())
-  expect(await w.run($, 'take')).toBe(NOTHING_OFFERED)
   expect(w.posts('/v1/sync/grant')).toEqual([])
   expect(offersReads(w)).toBe(0)
 })
@@ -360,106 +337,20 @@ test('the host\'s Claude takes an offer when nobody ran or pressed anything but 
   expect(w.calls.filter(c => c.method === 'POST').map(c => c.path).filter(p => /grant|accept|allow|copy/.test(p))).toEqual([])
 })
 
-for (const origin of NOT_PERSON) {
-  test(`/coroh take from ${origin.kind}: every form but the bare list refused and nothing read`, async ($, on) => {
-    const w = world(on, { offers: { list: [offer(3)] } })
-    await shared($, w)
-    for (const args of ['take 3', 'take drop 3', 'take drop all', 'take off']) expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
-    expect(offersReads(w)).toBe(0)
-    // The list only reads.
-    const list = await w.run($, 'take', origin)
-    expect(list).toBe(await w.run($, 'take'))
-    expect(list).not.toBe(FROM_PERSON_ONLY)
-    expect(offersReads(w)).toBe(0)
-  })
-}
-
-for (const args of ['take on', 'take off', 'take 3 4', 'take drop', 'take nonsense']) {
-  test(`/coroh ${args}: the usage, nothing posted`, async ($, on) => {
-    const w = world(on, { offers: { list: [offer(3)] } })
-    await shared($, w)
-    expect(await w.run($, args)).toBe(TAKE_USAGE)
-    expect(offersReads(w)).toBe(0)
-  })
-}
-
-test('/coroh code off closes offers: open ones go, the tools go, take says so; on again brings them back', async ($, on) => {
+test('commits going off closes offers: open ones go, the tools go, a taken one stays; on again brings the tools back', async ($, on) => {
   const w = world(on, { offers: { list: [offer(2, { state: 'taken', ref: REF(2) }), offer(3)] } })
   await shared($, w)
-  await w.run($, 'code off')
+  Object.assign(w.d.offers, { accept: false, list: w.d.offers.list.filter((o: any) => o.state === 'taken') })
   await w.feed([offersEvent(w, 5)])
   expect(w.room().offers.accept).toBe(false)
+  expect(w.room().offers.list.map((o: any) => [o.id, o.state])).toEqual([[2, 'taken']])
   expect(w.room().offerTools).toEqual([])
-  expect(await w.run($, 'take 3')).toBe(TAKE_SENTENCES.not_accepting)
-  // A taken one is still listed.
-  expect(await w.run($, 'take')).toContain(`offer 2 · guest ${ANA.slice(0, 8)} · taken as ${REF(2)}`)
-  w.d.offers.list = []
-  expect(await w.run($, 'take')).toBe(OFFERS_OFF)
   const before = w.calls.length
   expect((await call($, IDS[0]!)).text).toBe(OFFERS_OFF)
   expect(w.calls.length).toBe(before)
-  await w.run($, 'code on')
+  w.d.offers.accept = true
   await w.feed([offersEvent(w, 6)])
   expect(w.room().offerTools).toEqual([...NAMES].sort())
-  expect(await w.run($, 'take')).toBe(NOTHING_OFFERED)
-})
-
-test('/coroh take as a guest, /coroh offer as a host: the fixed refusals', async ($, on) => {
-  const w = world(on)
-  await shared($, w)
-  expect(await w.run($, 'offer')).toBe(OFFER_NOT_GUEST)
-  expect(await w.run($, 'offer send')).toBe(OFFER_NOT_GUEST)
-  expect(w.calls.filter(c => c.path.startsWith('/v1/offer/') || c.path === '/v1/offer')).toEqual([])
-})
-
-// ---- The list, take and drop by command -------------------------------------------------------------
-
-test('/coroh take with offers: one line each, short identity hex, never a name', async ($, on) => {
-  const w = world(on, { offers: { list: [offer(2, { state: 'taken', ref: REF(2) }), offer(3)] } })
-  await shared($, w)
-  expect(await w.run($, 'take')).toBe(
-    // Oldest first, as the pane and the list block.
-    [`offer 2 · guest ${ANA.slice(0, 8)} · taken as ${REF(2)} · tip def5678`, `offer 3 · guest ${ANA.slice(0, 8)} · 2 commits on abc1234 · tip def5678 · open`].join('\n'),
-  )
-  nothingOfPeers(w)
-})
-
-test('/coroh take <n>: copied, with the ref, tip and count; nothing merged', async ($, on) => {
-  const w = world(on, { offers: { list: [offer(3)] } })
-  await shared($, w)
-  expect(await w.run($, 'take 3')).toBe(`copied offer 3 as ${REF(3)} (tip def5678, 2 commits); nothing was merged or checked out`)
-  expect(w.posts('/v1/offers/take')).toEqual([{ id: 3 }])
-  nothingOfPeers(w)
-})
-
-test('/coroh take <n> still copying after 15 s: the pane shows it', async ($, on) => {
-  const w = world(on, { offers: { list: [offer(3)] } })
-  await shared($, w)
-  w.d.take = { finish: 'running' }
-  const out = w.run($, 'take 3')
-  for (let i = 0; i < 4; i++) await w.clock.advance(5000)
-  expect(await out).toBe('offer 3 is being copied; the coroh pane shows it')
-})
-
-for (const [code, status] of [['busy', 409], ['no_such_offer', 404], ['weird_code', 409]] as const) {
-  test(`/coroh take <n> refused (${code}): the mod's sentence, never the daemon's message`, async ($, on) => {
-    const w = world(on, { offers: { list: [offer(3)] } })
-    await shared($, w)
-    w.d.refuse = { status, code }
-    expect(await w.run($, 'take 3')).toBe(code === 'weird_code' ? TAKE_OTHER : TAKE_SENTENCES[code])
-    nothingOfPeers(w)
-  })
-}
-
-test('/coroh take drop <n> | all: dropped, the taken ones\' objects named; person-only', async ($, on) => {
-  const w = world(on, { offers: { list: [offer(2, { state: 'taken', ref: REF(2) }), offer(3), offer(4)] } })
-  await shared($, w)
-  expect(await w.run($, 'take drop 3')).toBe('dropped offer 3')
-  expect(await w.run($, 'take drop 2')).toBe('dropped offer 2; its commits stay in the object store until git gc')
-  expect(await w.run($, 'take drop 9')).toBe(TAKE_SENTENCES.no_such_offer)
-  expect(await w.run($, 'take drop all')).toBe('dropped 1 offer; the commits of taken ones stay in the object store until git gc')
-  expect(await w.run($, 'take drop x')).toBe(TAKE_USAGE)
-  expect(w.posts('/v1/offers/drop')).toEqual([{ id: 3 }, { id: 2 }, { id: 9 }, { all: true }])
 })
 
 // ---- The tools ---------------------------------------------------------------------------------

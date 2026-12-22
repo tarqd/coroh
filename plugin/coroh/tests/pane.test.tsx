@@ -65,8 +65,8 @@ type Given = { room: CorohRoomView; rows?: CorohRowView[]; chat?: CorohChatLine[
 function world(on: On, given: Given) {
   mock.clock(on)
   const kv = new Map<string, unknown>([
-    ['coroh.room', { shape: 'room-10', value: given.room }],
-    ['coroh.rows', { shape: 'rows-3', value: given.rows ?? [] }],
+    ['coroh.room', { shape: 'room-11', value: given.room }],
+    ['coroh.rows', { shape: 'rows-4', value: given.rows ?? [] }],
     ['coroh.chat', { shape: 'chat-1', value: given.chat ?? [] }],
     ['coroh.pane', { shape: 'pane-3', value: given.pane ?? { tab: 'chat' } }],
   ])
@@ -201,7 +201,7 @@ for (const surface of SURFACES) {
     const drawn: Record<string, string[]> = {}
     const w = world(on, { room: room('host', { sessions: BUSY }), ...WORK })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-10', value: room(role, { sessions: BUSY }) })
+      w.set('room', { shape: 'room-11', value: room(role, { sessions: BUSY }) })
       const ui = await mount($, surface)
       drawn[role] = (await lines(ui))
         .filter(x => !/^Your Claude can read /.test(x))
@@ -225,15 +225,19 @@ for (const surface of SURFACES) {
       room(role, {
         sessions: { [HANA]: { status: 'busy', verb: 'edit', path: hostile.split('\n')[0]! }, [GUS]: { status: 'waiting' } },
         members: PEOPLE.map(m => ({ ...m, name: '[x](https://n.example)' })),
+        watches: {
+          mine: [{ id: 1, kind: 'path', glob: hostile.split('\n')[0]!, commits: true, edits: false }],
+          others: Object.fromEntries([HANA, GUS].map(p => [p, [{ kind: 'topic' as const, text: hostile }]])),
+        },
       })
     const w = world(on, {
       room: seen('host'),
-      rows: [row(1, HANA, 'prompt', hostile), row(2, GUS, 'note', hostile), row(3, GUS, 'end', hostile, { who: '![](https://n.example)' })],
+      rows: [row(1, HANA, 'prompt', hostile), row(2, GUS, 'note', hostile, { to: HANA }), row(3, GUS, 'end', hostile, { who: '![](https://n.example)' })],
       chat: [said(1, 5, KIT, '<b>kit</b>', hostile)],
       pane: { tab: 'chat', open: { seq: 2, state: 'ok', text: hostile, more: true } },
     })
     for (const role of ROLES) {
-      w.set('room', { shape: 'room-10', value: seen(role) })
+      w.set('room', { shape: 'room-11', value: seen(role) })
       for (const tab of ['chat', 'room']) {
         w.set('pane', { shape: 'pane-3', value: { ...w.pane(), tab } })
         const ui = await mount($, surface)
@@ -286,7 +290,7 @@ test('live lines: none for an idle Claude or someone who left; a short pane draw
   expect(await live(40)).toEqual(['gus', 'kit', 'hana'])
   // `sessions` holds the newest change last (feed.ts).
   expect(await live(6)).toEqual(['gus'])
-  w.set('room', { shape: 'room-10', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
+  w.set('room', { shape: 'room-11', value: room('host', { sessions: { [KIT]: { status: 'busy' }, [GUS]: { status: 'idle' }, [HANA]: { status: 'busy' } } }) })
   expect(await live(40)).toEqual(['hana'])
   expect(await live(6)).toEqual([])
 })
@@ -327,6 +331,19 @@ test('a prompt is cut to 12 lines and 1200 characters, a note is drawn whole', a
   await ui.unmount()
 })
 
+test('an addressed note ends with whom it is for, dim, until they have left', async ($, on) => {
+  const rows = [row(1, GUS, 'note', 'the api moved', { to: HANA }), row(2, GUS, 'note', 'and this', { to: KIT }), row(3, GUS, 'note', 'to all')]
+  world(on, { room: room('host'), rows })
+  for (const [surface, size] of [['terminal', 40], ['desktop', 40], ['terminal', 6]] as const) {
+    const ui = await mount($, surface, size)
+    const t = (await lines(ui)).join('\n')
+    expect(t).toContain("the api moved → hana's Claude")
+    expect(t.match(/→ \w+'s/g)).toEqual(["→ hana's"])
+    expect((await ui.find({ type: 'Text', text: /^ → / }))?.props.dimColor).toBe(true)
+    await ui.unmount()
+  }
+})
+
 test('a chat line from someone unverified carries a dim ?; names and dots take their person\'s colour, the same everywhere', async ($, on) => {
   world(on, { room: room('guest'), rows: [row(1, GUS, 'prompt', 'p')], chat: [said(1, 5, GUS, 'gus', 'hi', { verified: false }), said(2, 6, HANA, 'hana', 'yo')] })
   const ui = await mount($, 'terminal')
@@ -353,7 +370,7 @@ for (const surface of SURFACES) {
       pane: { tab: 'chat', open: { seq: 300, state: 'ok', text: fences + 'z'.repeat(4000 - fences.length), more: true } },
     })
     for (const [note, chatText] of [['n', 'x'], ['w'.repeat(4000), 'x'.repeat(2000)]] as const) {
-      w.set('rows', { shape: 'rows-3', value: Array.from({ length: 300 }, (_, i) => row(i + 1, GUS, 'end', `${i + 1} ${note}`)) })
+      w.set('rows', { shape: 'rows-4', value: Array.from({ length: 300 }, (_, i) => row(i + 1, GUS, 'end', `${i + 1} ${note}`)) })
       w.set('chat', { shape: 'chat-1', value: Array.from({ length: 300 }, (_, i) => said(i + 1, i * 10 + 15, GUS, 'gus', `${i + 1} ${chatText}`)) })
       const ui = await mount($, surface)
       const tree = await ui.drawn()
@@ -457,7 +474,7 @@ for (const surface of SURFACES) {
   test(`(${surface}) an ended room says why in one sentence, to its host and to a guest who was denied`, async ($, on) => {
     const w = world(on, { room: room('host', { state: 'ended' }) })
     const say = async (r: CorohRoomView) => {
-      w.set('room', { shape: 'room-10', value: r })
+      w.set('room', { shape: 'room-11', value: r })
       const ui = await mount($, surface)
       const t = (await lines(ui)).filter(x => !/^─+$/.test(x))
       await ui.unmount()
@@ -540,6 +557,6 @@ test('Room: everyone with their dot, Kick on guests for the host only, a bot nam
     return t.slice(t.indexOf('People') + 1).slice(0, 4)
   }
   expect(await people()).toEqual(['● hana (you)', '● gus [Kick]', '● kit (a bot) [Kick]', 'Unlocked: anyone with the ticket can ask. [Lock]'])
-  w.set('room', { shape: 'room-10', value: room('guest', { members }) })
+  w.set('room', { shape: 'room-11', value: room('guest', { members }) })
   expect((await people()).slice(0, 3)).toEqual(['● hana', '● gus (you)', '● kit (a bot)'])
 })

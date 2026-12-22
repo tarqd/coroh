@@ -222,17 +222,23 @@ function world(on: On, opts: Opts = {}) {
         }
         const want = { code: c.body?.commits ?? code.want.code, uncommitted: c.body?.uncommitted ?? code.want.uncommitted }
         const grant = { commits: want.code, uncommitted: want.code && want.uncommitted && !code.uncommitted_reason }
-        d.state = withCode({ ...code, want, grant })
+        d.state = withCode({ ...code, want, grant, clones: code.clones && grant.commits })
         return reply(200, { ok: true, grant, uncommitted_reason: code.uncommitted_reason })
       }
-      case 'POST /v1/sync/copy': {
+      case 'POST /v1/sync/clones': {
+        // The box (host_role.rs `set_clones`).
+        const code = d.state.code
         if (c.body?.allow === true && (!d.grantKey || c.body?.grant_key !== d.grantKey)) {
           return reply(403, { error: { code: 'grant_key', message: 'MARKER-DAEMON-MESSAGE' } })
         }
-        const code = d.state.code
-        const guests = code.guests.map((g: any) => (g.identity === c.body?.identity ? { ...g, relation: c.body.allow ? 'copy' : 'other', asked: false } : g))
-        d.state = withCode({ ...code, guests })
-        return reply(200, { ok: true })
+        if (c.body?.allow === true && !code.grant.commits) {
+          return reply(409, { error: { code: 'code_unavailable', reason: 'commits_off', message: 'MARKER-DAEMON-MESSAGE' } })
+        }
+        if (c.body?.allow === true && opts.grantRefuse) {
+          return reply(409, { error: { code: 'code_unavailable', reason: opts.grantRefuse, message: 'MARKER-DAEMON-MESSAGE' } })
+        }
+        d.state = withCode({ ...code, clones: c.body.allow, guests: code.guests.map((g: any) => ({ ...g, asked: false })) })
+        return reply(200, { ok: true, clones: c.body.allow })
       }
       case 'GET /v1/feed':
         if (!fed && opts.events && !u.searchParams.has('wait')) {
@@ -589,13 +595,13 @@ test('/coroh kick while not sharing answers not sharing', async ($, on) => {
   expect(w.statuses).toEqual([])
 })
 
-// ---- Code sharing: the two switches, the full copy, the Code section ---------------------
+// ---- Code sharing: the two switches, the box, the Repositories section ---------------------
 //
 // Guests in the same repository get the host's code from the start. The
 // person's switches narrow that in one step, and undo it in one step of
-// their own with the share's key; a full copy for a guest who is not in the
-// repository takes two. Every text is display only; the folder is drawn in
-// the pane alone, never in a row a model reads.
+// their own with the share's key. One box, `allow full clones`, off at the
+// start, lets the guests who are not in the repository clone it. Every text
+// is display only; names are in the pane alone, never in a row a model reads.
 
 const ROOT = '/work/MARKER-FOLDER-Q4/repo'
 const HEAD = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -605,7 +611,7 @@ const sharedText = (g: { commits: boolean; uncommitted: boolean }) =>
   SHARED +
   (g.commits ? ', copy the commits your checkout is on, and offer you commits' : '') +
   (g.uncommitted ? ', and read your uncommitted changes, including new files that .gitignore does not exclude; they are not checked for secrets' : '')
-const COPY_EXPOSED = 'a guest outside this repository may take a full copy of it'
+const CLONES_EXPOSED = 'MARKER-STANDING-CLONES'
 
 /** A host's state with `code`, and the exposure lines that follow it. */
 function withCode(code: any) {
@@ -614,7 +620,7 @@ function withCode(code: any) {
     code,
     exposure: [
       { code: 'shared', text: sharedText(code.grant), ts: 1 },
-      ...(code.guests.some((g: any) => g.relation === 'copy') ? [{ code: 'copy', text: COPY_EXPOSED, ts: 2 }] : []),
+      ...(code.clones ? [{ code: 'copy', text: CLONES_EXPOSED, ts: 2 }] : []),
     ],
   }
 }
@@ -629,36 +635,34 @@ const CODE_STATE = {
   uncommitted_reason: null as string | null,
   head: HEAD,
   branch: 'main',
+  clones: false,
   guests: [
-    { identity: ANA, relation: 'same', asked: false },
-    { identity: GUEST2, relation: 'other', asked: false },
+    { identity: ANA, relation: 'same', asked: false, cloned: false },
+    { identity: GUEST2, relation: 'other', asked: false, cloned: false },
   ],
 }
 const HOSTING_CODE = withCode(CODE_STATE)
 const NARROWED = withCode({ ...CODE_STATE, want: { code: false, uncommitted: true }, grant: { commits: false, uncommitted: false } })
-const guestsAs = (relation: string, asked = false) => withCode({ ...CODE_STATE, guests: [CODE_STATE.guests[0], { identity: GUEST2, relation, asked }] })
+/** GUEST2 having asked for a clone, or having taken one with the box on. */
+const ASKED = withCode({ ...CODE_STATE, guests: [CODE_STATE.guests[0], { identity: GUEST2, relation: 'other', asked: true, cloned: false }] })
+const CLONED = withCode({ ...CODE_STATE, clones: true, guests: [CODE_STATE.guests[0], { identity: GUEST2, relation: 'copy', asked: false, cloned: true }] })
 
 const CODE_ON =
-  'code sharing is on: guests in this repository can copy the commits your checkout is on and read your uncommitted changes. /coroh code off turns it off.'
+  'code sharing is on: guests in this repository can copy the commits your checkout is on and read your uncommitted changes'
 const CODE_ON_COMMITS =
-  'code sharing is on for commits: guests in this repository can copy the commits your checkout is on; your uncommitted changes are not shared. /coroh code off turns it off.'
+  'code sharing is on for commits: guests in this repository can copy the commits your checkout is on; your uncommitted changes are not shared'
 const CODE_OFF = 'code sharing is off: guests can no longer copy your commits or read your uncommitted changes'
 const UNCOMMITTED_ON = 'guests in this repository can read your uncommitted changes again'
 const UNCOMMITTED_OFF = 'guests can no longer read your uncommitted changes'
 const FROM_PERSON_ONLY = 'only you, typing it, can run that /coroh command; nothing was done'
-const CODE_USAGE =
-  'usage: /coroh code on | off | uncommitted on | uncommitted off | allow <name> (a full copy for a guest who is not in this repository: asks first, then a second run allows it) | deny <name>'
+const USAGE = /^usage: \/coroh share /
 const NO_KEY =
   "that can't be turned on in this room: coroh was reloaded since you shared, and the key that does it is kept only in the memory of the load that shared. " +
   'Turning things off still works. To start over, /coroh stop and /coroh share again.'
-const COPY_ASK =
-  'Run it again to let that guest copy every commit your checkout builds on, with its history, and read your uncommitted changes. They are not in this repository.'
-const copyPressText = (name: string) =>
-  `Press again to let ${name} copy every commit your checkout builds on, with its history, and read your uncommitted changes. They are not in this repository.`
-const COPY_TOO_SOON = 'that was too soon after the first run to count as your answer; run it again to allow the copy. Nothing was allowed.'
-const COPY_ALLOWED = 'that guest may now take a full copy of this repository. /coroh code deny <name>, or Stop in the coroh pane, takes it back.'
-const COPY_DENIED = 'that guest may not take a full copy; one being made is stopped. A copy they already finished stays with them.'
-const COPY_NO_MATCH = 'no single guest has that name: the Code section of the coroh pane lists them'
+const CLONES_ON =
+  'full clones are allowed: anyone in this session can copy this repository with its history. Untick the box to stop it.'
+const CLONES_OFF = 'full clones are no longer allowed; a copy being made was stopped'
+const NEED_COMMITS = 'turn commits on to allow full clones'
 
 /** Every origin that is not the person's own Enter or Remote Control. */
 const NOT_PERSON = [
@@ -684,8 +688,16 @@ async function codeShared($: Engine, w: W) {
   await w.clock.settle()
 }
 
+/** One press of a Room view Button, and the notice it left. */
+async function pressed($: Engine, w: W, key: string): Promise<string> {
+  const ui = await roomTab($, 'terminal')
+  await ui.press({ key })
+  await ui.unmount()
+  return w.room().notice
+}
+
 const grants = (w: W) => w.posts('/v1/sync/grant')
-const copies = (w: W) => w.posts('/v1/sync/copy')
+const boxes = (w: W) => w.posts('/v1/sync/clones')
 /** The person reads the question before the second step (it is refused sooner than a second after the first). */
 const read = (w: W) => w.clock.advance(1000)
 /** No row any model reads holds the folder or a guest's name. */
@@ -715,83 +727,39 @@ for (const surface of SURFACES) {
 
 // ---- The switches -----------------------------------------------------------------------------
 
-for (const origin of [{ kind: 'composer' }, { kind: 'bridge' }] as const) {
-  test(`/coroh code from ${origin.kind}: off, on, uncommitted off and on are one run each; on sends the key`, async ($, on) => {
-    const w = world(on, { shareState: HOSTING_CODE })
-    await codeShared($, w)
-    expect(w.statuses.at(-1)).toBe('sharing · 3 people · 1 asking to join')
-    expect(await w.run($, 'code off', origin)).toBe(CODE_OFF)
-    expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
-    // The standing line follows, with no event of its own.
-    expect(w.room().exposure.map((x: any) => x.text)).toEqual([SHARED])
-    expect(w.statuses.at(-1)).toBe('sharing · 3 people · 1 asking to join')
-    expect(await w.run($, 'code on', origin)).toBe(CODE_ON)
-    expect(w.room().code.grant).toEqual({ commits: true, uncommitted: true })
-    expect(await w.run($, 'code uncommitted off', origin)).toBe(UNCOMMITTED_OFF)
-    expect(w.room().code.grant).toEqual({ commits: true, uncommitted: false })
-    // Code off and on again keeps the other choice.
-    await w.run($, 'code off', origin)
-    expect(await w.run($, 'code on', origin)).toBe(CODE_ON_COMMITS)
-    expect(await w.run($, 'code uncommitted on', origin)).toBe(UNCOMMITTED_ON)
-    expect(grants(w)).toEqual([
-      { commits: false },
-      { commits: true, grant_key: SHARE_KEY },
-      { uncommitted: false },
-      { commits: false },
-      { commits: true, grant_key: SHARE_KEY },
-      { uncommitted: true, grant_key: SHARE_KEY },
-    ])
-    nothingToModel(w)
-  })
-}
-
-test('/coroh code uncommitted on: says why when it stays off', async ($, on) => {
-  const w = world(on, { shareState: withCode({ ...CODE_STATE, grant: { commits: true, uncommitted: false }, uncommitted_reason: 'unmerged' }) })
+test('code off and on again keeps the choice about uncommitted changes', async ($, on) => {
+  const w = world(on, { shareState: HOSTING_CODE })
   await codeShared($, w)
-  expect(await w.run($, 'code uncommitted on')).toBe(
+  expect(await pressed($, w, 'code-uncommitted')).toBe(UNCOMMITTED_OFF)
+  expect(await pressed($, w, 'code-share')).toBe(CODE_OFF)
+  expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
+  // The standing line follows, with no event of its own.
+  expect(w.room().exposure.map((x: any) => x.text)).toEqual([SHARED])
+  expect(await pressed($, w, 'code-share')).toBe(CODE_ON_COMMITS)
+  expect(w.room().code.grant).toEqual({ commits: true, uncommitted: false })
+  expect(await pressed($, w, 'code-uncommitted')).toBe(UNCOMMITTED_ON)
+  expect(w.statuses.at(-1)).toBe('sharing · 3 people · 1 asking to join')
+  nothingToModel(w)
+})
+
+const UNCOMMITTED_WAITS = { want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false }, uncommitted_reason: 'unmerged' }
+
+test('uncommitted changes turned on: says why when they stay off', async ($, on) => {
+  const w = world(on, { shareState: withCode({ ...CODE_STATE, ...UNCOMMITTED_WAITS }) })
+  await codeShared($, w)
+  expect(await pressed($, w, 'code-uncommitted')).toBe(
     "uncommitted changes can't be shared now: the index has unmerged files; they are shared as soon as that changes",
-  )
-  await w.run($, 'code off')
-  expect(await w.run($, 'code uncommitted on')).toBe(
-    'code sharing is off, so nothing is shared now; /coroh code on shares your commits and your uncommitted changes',
   )
 })
 
-for (const origin of NOT_PERSON) {
-  test(`/coroh code from ${origin.kind}: nothing is turned on or allowed, a pending first step is not spent; off and deny work`, async ($, on) => {
-    const w = world(on, { shareState: HOSTING_CODE })
-    await codeShared($, w)
-    for (const args of ['code', 'code on', 'code uncommitted on', `code allow ${GUEST_MARK}`, 'code  off  now', 'code deny', 'code commits']) {
-      expect(await w.run($, args, origin)).toBe(FROM_PERSON_ONLY)
-    }
-    expect(grants(w)).toEqual([])
-    expect(copies(w)).toEqual([])
-    // The person asks; a run from elsewhere is not the second step.
-    expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-    await read(w)
-    expect(await w.run($, `code allow ${GUEST_MARK}`, origin)).toBe(FROM_PERSON_ONLY)
-    expect(copies(w)).toEqual([])
-    expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ALLOWED)
-    // What only narrows runs from anywhere, with no key.
-    expect(await w.run($, `code deny ${GUEST_MARK}`, origin)).toBe(COPY_DENIED)
-    expect(await w.run($, 'code uncommitted off', origin)).toBe(UNCOMMITTED_OFF)
-    expect(await w.run($, 'code off', origin)).toBe(CODE_OFF)
-    expect(copies(w)).toEqual([
-      { identity: GUEST2, allow: true, grant_key: SHARE_KEY },
-      { identity: GUEST2, allow: false },
-    ])
-    expect(grants(w)).toEqual([{ uncommitted: false }, { commits: false }])
-  })
-}
-
-test('/coroh code: any other words are the usage line and change nothing', async ($, on) => {
-  const w = world(on, { shareState: HOSTING_CODE })
+test('uncommitted changes turned on just after commits went off: says that nothing is shared', async ($, on) => {
+  const w = world(on, { shareState: withCode({ ...CODE_STATE, ...UNCOMMITTED_WAITS }) })
   await codeShared($, w)
-  for (const args of ['code', 'code yes', 'code commits', 'code OFF', 'code off now', 'code uncommitted', 'code uncommitted on now', 'code allow', 'code deny']) {
-    expect(await w.run($, args)).toBe(CODE_USAGE)
-  }
-  expect(grants(w)).toEqual([])
-  expect(copies(w)).toEqual([])
+  const ui = await roomTab($, 'terminal')
+  w.d.state = withCode({ ...CODE_STATE, want: { code: false, uncommitted: false }, grant: { commits: false, uncommitted: false } })
+  await ui.press({ key: 'code-uncommitted' })
+  await ui.unmount()
+  expect(w.room().notice).toBe('commits are not shared, so nothing is shared now; turn commits on first')
 })
 
 const REFUSED: [string, string][] = [
@@ -800,93 +768,24 @@ const REFUSED: [string, string][] = [
   ['MARKER-UNKNOWN', "code sharing was not turned on: code sharing can't be turned on here"],
 ]
 for (const [reason, sentence] of REFUSED) {
-  test(`/coroh code on refused (${reason}): the fixed sentence, never the daemon's message`, async ($, on) => {
+  test(`turning code on refused (${reason}): the fixed sentence, never the daemon's message`, async ($, on) => {
     const w = world(on, { shareState: NARROWED, grantRefuse: reason })
     await codeShared($, w)
-    expect(await w.run($, 'code on')).toBe(sentence)
+    expect(await pressed($, w, 'code-share')).toBe(sentence)
     expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
-    for (const a of w.answers) expect(a.includes('MARKER-')).toBe(false)
   })
 }
 
-test('/coroh code while not sharing: not sharing, nothing posted', async ($, on) => {
-  const w = world(on)
-  await $.session.start(START)
-  for (const args of ['code on', 'code off', 'code uncommitted off', 'code allow Ana', 'code deny Ana']) expect(await w.run($, args)).toBe('not sharing')
-  expect(w.calls).toEqual([])
-})
-
-// ---- A full copy ------------------------------------------------------------------------------
-
-test('/coroh code allow: once sends nothing; twice allows that guest; no answer names them; deny is one run', async ($, on) => {
+test('a removed verb in a live room: the usage line, no daemon call, the room as it was', async ($, on) => {
   const w = world(on, { shareState: HOSTING_CODE })
   await codeShared($, w)
-  expect(await w.run($, `code allow ${GUEST_MARK.toLowerCase()}`)).toBe(COPY_ASK)
-  expect(copies(w)).toEqual([])
-  await read(w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ALLOWED)
-  expect(copies(w)).toEqual([{ identity: GUEST2, allow: true, grant_key: SHARE_KEY }])
-  expect(w.room().code.guests[1].relation).toBe('copy')
-  expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared', 'copy'])
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe('that guest may already take a full copy; /coroh code deny <name> takes it back')
-  expect(await w.run($, `code deny ${GUEST_MARK}`)).toBe(COPY_DENIED)
-  expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared'])
-  // One already in the repository needs none; an unknown name matches none.
-  expect(await w.run($, 'code allow Ana')).toBe('that guest is already in this repository: they can copy the commits you share without a full copy being allowed')
-  for (const who of ['MARKER-UNKNOWN-K1', 'Hana', 'MARKER-NAME']) expect(await w.run($, `code allow ${who}`)).toBe(COPY_NO_MATCH)
-  expect(copies(w).length).toBe(2)
-  for (const a of w.answers) expect(a.includes('MARKER-')).toBe(false)
-  nothingToModel(w)
-})
-
-test('/coroh code allow: a second run within a second, for another guest or after another command asks again', async ($, on) => {
-  const bo = { peer: BO, identity: BO, kind: 'person', name: 'Bo', role: 'guest' }
-  const w = world(on, {
-    shareState: { ...withCode({ ...CODE_STATE, guests: [...CODE_STATE.guests, { identity: BO, relation: 'other', asked: false }] }), members: [...HOSTING.members, bo] },
-  })
-  await codeShared($, w)
-  const ask = () => w.run($, `code allow ${GUEST_MARK}`)
-  expect(await ask()).toBe(COPY_ASK)
-  await w.clock.advance(999)
-  expect(await ask()).toBe(COPY_TOO_SOON)
-  await read(w)
-  expect(await w.run($, 'code allow Bo')).toBe(COPY_ASK)
-  await read(w)
-  expect(await ask()).toBe(COPY_ASK)
-  for (const between of ['lock', 'code uncommitted off', 'code nonsense']) {
-    await w.run($, between)
-    await read(w)
-    expect(await ask()).toBe(COPY_ASK)
-    await read(w)
+  const [calls, before] = [w.calls.length, JSON.stringify(w.room())]
+  for (const args of ['code', 'code off', 'code on', 'code uncommitted off', `code allow ${GUEST_MARK}`, 'take', 'take 1', 'take drop all', 'offer', 'worktree']) {
+    for (const origin of [{ kind: 'composer' }, { kind: 'plugin', name: 'other' }] as const) expect(await w.run($, args, origin)).toMatch(USAGE)
   }
-  expect(copies(w)).toEqual([])
-})
-
-test('/coroh code allow: a second run after five minutes asks again', async ($, on) => {
-  const w = world(on, { shareState: HOSTING_CODE })
-  await codeShared($, w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-  await w.clock.advance(5 * 60_000 + 1)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-  expect(copies(w)).toEqual([])
-})
-
-test('/coroh code allow: the first step does not carry to the next room', async ($, on) => {
-  let open!: () => void
-  const gate = new Promise<void>(res => (open = res))
-  const w = world(on, { shareState: HOSTING_CODE, gate, events: [{ n: 1, t: 'ended', reason: 'lease' }] })
-  await codeShared($, w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-  w.d.state = { role: 'host', state: 'ended', cursor: 1 }
-  open()
-  await w.clock.settle()
-  expect(w.room().state).toBe('ended')
-  w.d.state = { role: 'none', state: 'idle', cursor: 0 }
-  expect(await w.run($, 'share')).toBe(SHARING_COPIED)
-  await w.clock.settle()
-  await read(w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-  expect(copies(w)).toEqual([])
+  expect(w.answers.some(a => a.includes(GUEST_MARK))).toBe(false)
+  expect(w.calls.length).toBe(calls)
+  expect(JSON.stringify(w.room())).toBe(before)
 })
 
 // ---- Locking ---------------------------------------------------------------------------------
@@ -894,8 +793,8 @@ test('/coroh code allow: the first step does not carry to the next room', async 
 test('/coroh lock while code is shared says that it goes on for guests already in', async ($, on) => {
   const w = world(on, { shareState: HOSTING_CODE })
   await codeShared($, w)
-  expect(await w.run($, 'lock')).toBe('the room is locked: no one new can ask to join. Guests already in keep reading the code you share: /coroh code off stops that.')
-  await w.run($, 'code off')
+  expect(await w.run($, 'lock')).toBe('the room is locked: no one new can ask to join. Guests already in keep reading the code you share: the coroh pane\'s Room view stops that.')
+  await pressed($, w, 'code-share')
   expect(await w.run($, 'lock')).toBe('the room is locked: no one new can ask to join')
 })
 
@@ -928,7 +827,7 @@ test('share: a relative repository root is not sent', async ($, on) => {
   expect(w.posts('/v1/share')).toEqual([{ grant_key: SHARE_KEY }])
 })
 
-// ---- The pane's Code section ---------------------------------------------------------------
+// ---- The pane's Repositories section ---------------------------------------------------------------
 
 const ACT_FETCH = { n: 3, t: 'notice', text: 'a guest copied 12 commits', activity: 'code_fetch', identity: ANA, commits: 12, uncommitted: false }
 const ACT_READ = { n: 4, t: 'notice', text: 'a guest read your uncommitted changes', activity: 'code_read', identity: 'ab'.repeat(32) }
@@ -942,23 +841,27 @@ const texted = async (ui: { find: (q: { type: 'Text'; text: RegExp }) => Promise
   (await ui.find({ type: 'Text', text: re }))?.text
 
 for (const surface of SURFACES) {
-  test(`pane (${surface}): the Code section: folder, checkout, two switches already on, and the guest outside the repository`, async ($, on) => {
+  test(`pane (${surface}): the Repositories section: one line for the repository, the box off, two switches already on`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
     const ui = await roomTab($, surface)
-    expect(await texted(ui, /^Folder: /)).toBe(`Folder: ${ROOT}`)
-    expect(await texted(ui, /^Checkout: /)).toBe('Checkout: main at abcdef1')
-    expect(await texted(ui, /^Code sharing: /)).toBe('Code sharing: on')
-    expect(await texted(ui, /^Uncommitted changes: /)).toBe('Uncommitted changes: shared')
-    expect(await texted(ui, /not in this repository/)).toBe(`${GUEST_MARK}: not in this repository.`)
-    expect(await buttons(ui, 'code-', 'copy-')).toEqual([
+    const t = await texts(ui)
+    const at = t.indexOf('Repositories')
+    const parts = ['repo', 'main', 'shared with everyone here']
+    // Columns on a terminal; one line where columns do not align.
+    expect(t.slice(at + 1, at + (surface === 'terminal' ? 6 : 4))).toEqual([
+      ...(surface === 'terminal' ? parts : [parts.join(' · ')]),
+      'Commits are shared.',
+      'Uncommitted changes are shared.',
+    ])
+    // The folder is not drawn: its last name is.
+    expect(t.some(x => x.includes('MARKER-FOLDER-Q4'))).toBe(false)
+    expect(await buttons(ui, 'clones:', 'code-', 'copy-')).toEqual([
+      ['clones:0', '[ ] allow full clones'],
       ['code-share', 'Stop'],
       ['code-uncommitted', 'Stop'],
-      [`copy-allow:${GUEST2}`, 'Allow a full copy'],
     ])
-    for (const b of await ui.findAll({ type: 'Button' })) expect(/^(Share|Check again)/.test(b.text)).toBe(false)
-    // The guest in the repository has no row of its own.
-    expect(await ui.find({ type: 'Text', text: /^Ana: / })).toBe(undefined)
+    expect((await ui.find({ type: 'Button', key: 'clones:0' }))?.props.plain).toBe(true)
     await ui.unmount()
     expect(grants(w)).toEqual([])
     nothingToModel(w)
@@ -971,7 +874,7 @@ for (const surface of SURFACES) {
     await ui.press({ key: 'code-uncommitted' })
     expect(w.room().notice).toBe(UNCOMMITTED_OFF)
     ui = await redraw($, ui, surface)
-    expect(await texted(ui, /^Uncommitted changes: /)).toBe('Uncommitted changes: not shared')
+    expect(await texted(ui, /^Uncommitted changes are/)).toBe('Uncommitted changes are not shared.')
     expect(await buttons(ui, 'code-uncommitted')).toEqual([['code-uncommitted', 'Turn on']])
     await ui.press({ key: 'code-uncommitted' })
     expect(w.room().notice).toBe(UNCOMMITTED_ON)
@@ -979,9 +882,10 @@ for (const surface of SURFACES) {
     await ui.press({ key: 'code-share' })
     expect(w.room().notice).toBe(CODE_OFF)
     ui = await redraw($, ui, surface)
-    expect(await texted(ui, /^Code sharing: /)).toBe('Code sharing: off')
-    // Off, there is nothing else to switch or allow.
-    expect(await buttons(ui, 'code-', 'copy-')).toEqual([['code-share', 'Turn on']])
+    expect(await texted(ui, /^Commits are/)).toBe('Commits are not shared.')
+    // Off, there is nothing else to switch or allow: the box's place says why.
+    expect(await buttons(ui, 'clones:', 'code-', 'copy-')).toEqual([['code-share', 'Turn on']])
+    expect(await texted(ui, /^turn commits on/)).toBe(NEED_COMMITS)
     expect(await texted(ui, /^sharing this/)).toBe(SHARED)
     await ui.press({ key: 'code-share' })
     expect(w.room().notice).toBe(CODE_ON)
@@ -998,121 +902,120 @@ for (const surface of SURFACES) {
     const w = world(on, { shareState: withCode(refused), gate, events: [{ n: 1, t: 'code', ...CODE_STATE }] })
     await codeShared($, w)
     let ui = await roomTab($, surface)
-    expect(await texted(ui, /^Uncommitted changes: /)).toBe('Uncommitted changes: not shared')
+    expect(await texted(ui, /^Uncommitted changes are/)).toBe('Uncommitted changes are not shared.')
     const why = await ui.find({ type: 'Text', text: /unmerged/ })
     expect([why?.text, why?.props.dimColor]).toEqual(["uncommitted changes can't be shared now: the index has unmerged files", true])
     w.d.state = HOSTING_CODE
     open()
     await w.clock.settle()
     ui = await redraw($, ui, surface)
-    expect(await texted(ui, /^Uncommitted changes: /)).toBe('Uncommitted changes: shared')
+    expect(await texted(ui, /^Uncommitted changes are/)).toBe('Uncommitted changes are shared.')
     expect(await ui.find({ type: 'Text', text: /unmerged/ })).toBe(undefined)
     await ui.unmount()
     expect(grants(w)).toEqual([])
   })
 
-  test(`pane (${surface}): Allow a full copy: the first press sends nothing and says what it gives; the second allows; Stop is one press`, async ($, on) => {
+  test(`pane (${surface}): the box is one press either way; ticking sends the key`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
     let ui = await roomTab($, surface)
-    const allow = { key: `copy-allow:${GUEST2}` }
-    await ui.press(allow)
-    expect(copies(w)).toEqual([])
-    expect(w.room().notice).toBe(copyPressText(GUEST_MARK))
-    // A double press is no answer; its question stays.
-    await ui.press(allow)
-    expect(copies(w)).toEqual([])
-    expect(w.room().notice).toBe(copyPressText(GUEST_MARK))
-    await read(w)
-    await ui.press(allow)
-    expect(copies(w)).toEqual([{ identity: GUEST2, allow: true, grant_key: SHARE_KEY }])
+    await ui.press({ key: 'clones:0' })
+    expect(boxes(w)).toEqual([{ allow: true, grant_key: SHARE_KEY }])
+    expect(w.room().notice).toBe(CLONES_ON)
     ui = await redraw($, ui, surface)
-    expect(await texted(ui, /may take a full copy$/)).toBe(`${GUEST_MARK}: may take a full copy`)
-    expect(await texted(ui, /^a guest outside/)).toBe(COPY_EXPOSED)
-    await ui.press({ key: `copy-stop:${GUEST2}` })
-    expect(copies(w).at(-1)).toEqual({ identity: GUEST2, allow: false })
+    expect(await buttons(ui, 'clones:')).toEqual([['clones:0', '[x] allow full clones']])
+    expect(await texted(ui, /^MARKER-STANDING/)).toBe(CLONES_EXPOSED)
+    await ui.press({ key: 'clones:0' })
+    expect(boxes(w).at(-1)).toEqual({ allow: false })
+    expect(w.room().notice).toBe(CLONES_OFF)
     ui = await redraw($, ui, surface)
-    expect(await buttons(ui, 'copy-')).toEqual([[`copy-allow:${GUEST2}`, 'Allow a full copy']])
-    expect(await texted(ui, /^a guest outside/)).toBe(undefined)
+    expect(await buttons(ui, 'clones:')).toEqual([['clones:0', '[ ] allow full clones']])
+    expect(await texted(ui, /^MARKER-STANDING/)).toBe(undefined)
     await ui.unmount()
     nothingToModel(w)
   })
 
-  if (surface === 'terminal') {
-    test('pane, short: what a full copy gives is asked whole, however long the name; other notices keep to two rows', async ($, on) => {
-      const w = world(on, { shareState: HOSTING_CODE })
+  test(`pane (${surface}): turning commits off takes the box away and off`, async ($, on) => {
+    const w = world(on, { shareState: CLONED })
+    await codeShared($, w)
+    let ui = await roomTab($, surface)
+    await ui.press({ key: 'code-share' })
+    ui = await redraw($, ui, surface)
+    expect(await buttons(ui, 'clones:')).toEqual([])
+    expect(await texted(ui, /asked to clone|cloned this/)).toBe(undefined)
+    await ui.press({ key: 'code-share' })
+    ui = await redraw($, ui, surface)
+    expect(await buttons(ui, 'clones:')).toEqual([['clones:0', '[ ] allow full clones']])
+    await ui.unmount()
+  })
+
+  for (const [reason, sentence] of [
+    ['commits_off', NEED_COMMITS],
+    ['open_room', 'full clones were not allowed: code sharing needs a room where you admit every guest'],
+  ] as const) {
+    test(`pane (${surface}): a refused box (${reason}) shows the fixed sentence, never the daemon's message`, async ($, on) => {
+      const w = world(on, { shareState: HOSTING_CODE, grantRefuse: reason })
       await codeShared($, w)
-      let ui = await roomTab($, surface)
-      await ui.press({ key: `copy-allow:${GUEST2}` })
+      const ui = await roomTab($, surface)
+      await ui.press({ key: 'clones:0' })
+      expect(w.room().notice).toBe(sentence)
+      expect(w.room().code.clones).toBe(false)
       await ui.unmount()
-      const lines = async () => {
-        ui = await $.ui.mount({
-          plugin: 'coroh',
-          component: 'Pane',
-          requestId: 'coroh',
-          props: { title: 'coroh', isFocused: false, bodyColumns: 76, placement: 'dock', scroll: { offset: 0, bodyRows: 6 } as any, view: {} },
-          surface,
-        } as any)
-        const drawn = await ui.find({ type: 'Text', text: exactlyText(w.room().notice) })
-        await ui.unmount()
-        return [drawn?.props.maxLines, drawn?.text]
-      }
-      expect(copyPressText('g'.repeat(64)).length).toBeGreaterThan(2 * 76)
-      expect(await lines()).toEqual([undefined, copyPressText(GUEST_MARK)])
-      ui = await roomTab($, surface)
-      await ui.press({ key: 'code-uncommitted' })
-      await ui.unmount()
-      expect(await lines()).toEqual([2, UNCOMMITTED_OFF])
     })
   }
 
-  test(`pane (${surface}): a press elsewhere, or five minutes, ends the first press`, async ($, on) => {
-    const w = world(on, { shareState: HOSTING_CODE })
-    await codeShared($, w)
-    const ui = await roomTab($, surface)
-    const allow = { key: `copy-allow:${GUEST2}` }
-    await ui.press(allow)
-    await ui.press({ key: 'lock' })
-    expect(w.room().notice).toBe(undefined)
-    await read(w)
-    await ui.press(allow)
-    await w.clock.advance(5 * 60_000 + 1)
-    await ui.press(allow)
-    expect(copies(w)).toEqual([])
-    await ui.unmount()
-  })
-
-  test(`pane (${surface}): a guest who asked has a box in both views, with Allow and Refuse, and not in the Code section`, async ($, on) => {
-    const asked = { n: 1, t: 'notice', text: 'a guest asked for a full copy of this repository', activity: 'copy_asked', identity: GUEST2 }
-    const w = world(on, { shareState: HOSTING_CODE, events: [asked, { n: 2, t: 'code', ...CODE_STATE, guests: guestsAs('other', true).code.guests }] })
+  test(`pane (${surface}): a guest whose Claude asked: a line under the box and a warning in the header, both gone once it is ticked`, async ($, on) => {
+    const w = world(on, { shareState: HOSTING_CODE, events: [{ n: 1, t: 'notice', text: 'x', activity: 'copy_asked', identity: GUEST2 }, { n: 2, t: 'code', ...ASKED.code }] })
     await codeShared($, w)
     await w.clock.settle()
-    w.d.state = guestsAs('other', true)
-    for (const tab of ['chat', 'room'] as const) {
-      const ui = await onTab($, surface, tab)
-      expect(await texted(ui, /^(?!· ).*asked for a full copy$/)).toBe(`${GUEST_MARK} asked for a full copy`)
-      expect(await buttons(ui, 'copy-')).toEqual([
-        [`copy-allow:${GUEST2}`, 'Allow a full copy'],
-        [`copy-refuse:${GUEST2}`, 'Refuse'],
-      ])
-      expect(await ui.find({ type: 'Text', text: /not in this repository\.$/ })).toBe(undefined)
-      await ui.unmount()
-    }
-    const ui = await chatTab($, surface)
-    await ui.press({ key: `copy-refuse:${GUEST2}` })
-    expect(copies(w)).toEqual([{ identity: GUEST2, allow: false }])
-    expect(w.room().notice).toBe(COPY_DENIED)
+    w.d.state = ASKED
+    const chat = await chatTab($, surface)
+    expect(await texts(chat)).toContain('! see Room')
+    expect(await buttons(chat, 'clones:', 'copy-')).toEqual([])
+    await chat.unmount()
+    let ui = await roomTab($, surface)
+    expect((await texts(ui)).filter(x => x.includes('asked'))).toEqual([`${GUEST_MARK}'s Claude asked to clone this`])
+    await ui.press({ key: 'clones:0' })
+    ui = await redraw($, ui, surface)
+    expect((await texts(ui)).filter(x => x.includes('asked') || x === '! see Room')).toEqual([])
+    await ui.unmount()
+    nothingToModel(w)
+  })
+
+  test(`pane (${surface}): who took a clone is said while the box is on, someone who left too`, async ($, on) => {
+    const w = world(on, { shareState: { ...CLONED, members: HOSTING.members.slice(0, 2) } })
+    await codeShared($, w)
+    const ui = await roomTab($, surface)
+    expect(await texted(ui, /cloned this$/)).toBe("a guest's Claude cloned this")
     await ui.unmount()
   })
 
-  test(`pane (${surface}): an allowed copy whose guest left keeps its Stop`, async ($, on) => {
-    const w = world(on, { shareState: { ...guestsAs('copy'), members: HOSTING.members.slice(0, 2) } })
-    await codeShared($, w)
-    const ui = await roomTab($, surface)
-    expect(await texted(ui, /may take a full copy$/)).toBe('a guest who left: may take a full copy')
-    expect(await buttons(ui, 'copy-')).toEqual([[`copy-stop:${GUEST2}`, 'Stop']])
-    await ui.unmount()
-  })
+  if (surface === 'terminal') {
+    test('pane, short: Repositories comes before People while someone asked, the box on the name\'s row', async ($, on) => {
+      const w = world(on, { shareState: ASKED })
+      await codeShared($, w)
+      await (await roomTab($, surface)).unmount()
+      const short = async () => {
+        const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 76, scroll: { offset: 0, bodyRows: 6 } as any }, surface } as any)
+        const t = await texts(ui)
+        const row: string[] = []
+        walk(await ui.drawn(), x => {
+          if (x.type === 'Box' && (x as any).props?.flexDirection === 'row' && shownText(x).startsWith('repo · ')) walk(x, y => void (y.type === 'Button' && row.push(keyOf(y))))
+        })
+        await ui.unmount()
+        return { t, row }
+      }
+      let { t, row } = await short()
+      expect(t.indexOf('Repositories')).toBeLessThan(t.indexOf('People'))
+      expect(row).toEqual(['clones:0'])
+      expect(t).toContain('repo · main · shared with everyone here')
+      const ui = await roomTab($, surface)
+      await ui.press({ key: 'clones:0' })
+      await ui.unmount()
+      ;({ t, row } = await short())
+      expect(t.indexOf('Repositories')).toBeGreaterThan(t.indexOf('People'))
+    })
+  }
 
   test(`pane (${surface}): a refused turn-on shows the fixed sentence, never the daemon's message`, async ($, on) => {
     const w = world(on, { shareState: NARROWED, grantRefuse: 'open_room' })
@@ -1130,7 +1033,7 @@ for (const surface of SURFACES) {
     expect(await texted(ui, /^Code sharing is not available/)).toBe(
       "Code sharing is not available: the repository is a shallow clone, so its history can't be shared.",
     )
-    expect(await buttons(ui, 'code-', 'copy-')).toEqual([])
+    expect(await buttons(ui, 'clones:', 'code-', 'copy-')).toEqual([])
     await ui.unmount()
   })
 
@@ -1155,7 +1058,7 @@ test('a host feed `code` event that narrows corrects the standing line and updat
   const next = { ...CODE_STATE, grant: { commits: true, uncommitted: false }, uncommitted_reason: 'unmerged', head: NEW, branch: 'topic' }
   let open!: () => void
   const gate = new Promise<void>(res => (open = res))
-  const w = world(on, { shareState: guestsAs('copy'), gate, events: [{ n: 1, t: 'code', ...next }] })
+  const w = world(on, { shareState: CLONED, gate, events: [{ n: 1, t: 'code', ...next }] })
   await codeShared($, w)
   expect(w.room().exposure.map((x: any) => x.code)).toEqual(['shared', 'copy'])
   w.d.state = withCode(next)
@@ -1167,15 +1070,18 @@ test('a host feed `code` event that narrows corrects the standing line and updat
   expect(w.room().exposure).toEqual([{ code: 'shared', text: sharedText(next.grant), ts: 1 }])
 })
 
-test('activity notices beyond five keep the newest five', async ($, on) => {
+test('activity notices beyond five keep the newest five; the pane draws three', async ($, on) => {
   const events = Array.from({ length: 7 }, (_, i) => ({ ...ACT_FETCH, n: i + 1, commits: i + 1 }))
   const w = world(on, { shareState: HOSTING_CODE, events })
   await codeShared($, w)
   await w.clock.settle()
   expect(w.room().code.activity.map((a: any) => a.commits)).toEqual([3, 4, 5, 6, 7])
+  const ui = await roomTab($, 'terminal')
+  expect((await ui.findAll({ type: 'Text', text: /^· / })).map(t => t.text)).toEqual(['· Ana copied 5 commits', '· Ana copied 6 commits', '· Ana copied 7 commits'])
+  await ui.unmount()
 })
 
-// ---- Every end path turns the Code section off ------------------------------------------------
+// ---- Every end path takes the Repositories section away ------------------------------------------------
 
 const END_PATHS: [string, ($: Engine, w: W) => Promise<void>][] = [
   ['/coroh stop', async ($, w) => void (await w.run($, 'stop'))],
@@ -1191,38 +1097,19 @@ const END_PATHS: [string, ($: Engine, w: W) => Promise<void>][] = [
 ]
 
 for (const [what, end] of END_PATHS) {
-  test(`${what}: no Code section, no copy line, no pending step or press outlives the room`, async ($, on) => {
-    const bo = { peer: BO, identity: BO, kind: 'person', name: 'Bo', role: 'guest' }
-    const both = withCode({ ...CODE_STATE, guests: [{ identity: GUEST2, relation: 'other', asked: false }, { identity: BO, relation: 'copy', asked: false }] })
-    const w = world(on, { shareState: { ...both, members: [...HOSTING.members, bo] } })
+  test(`${what}: no Repositories section and no line about clones outlives the room`, async ($, on) => {
+    const w = world(on, { shareState: CLONED })
     await codeShared($, w)
-    expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-    const ui = await roomTab($, 'terminal')
-    await ui.press({ key: `copy-allow:${GUEST2}` })
-    await ui.unmount()
     await end($, w)
     const v = w.room()
     expect(v === null || v.code === undefined).toBe(true)
     for (const x of v?.exposure ?? []) expect(x.code).not.toBe('copy')
     expect(w.statuses.at(-1)).toBe(undefined)
-    expect(await w.run($, 'code on')).toBe('not sharing')
-    // The next room asks again.
-    w.d.state = { role: 'none', state: 'idle', cursor: 0 }
-    expect(await w.run($, 'share')).toBe(SHARING_COPIED)
-    await w.clock.settle()
-    await read(w)
-    expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-    await w.run($, 'code nothing')
-    // And a single press only asks.
-    const next = await roomTab($, 'terminal')
-    await next.press({ key: `copy-allow:${GUEST2}` })
-    await next.unmount()
-    expect(copies(w)).toEqual([])
   })
 }
 
-test('the room ending under the pane: the Code section goes and no switch is left on', async ($, on) => {
-  const w = world(on, { shareState: guestsAs('copy'), events: [{ n: 1, t: 'ended', reason: 'room_closed' }] })
+test('the room ending under the pane: the Repositories section goes and no switch is left on', async ($, on) => {
+  const w = world(on, { shareState: CLONED, events: [{ n: 1, t: 'ended', reason: 'room_closed' }] })
   w.d.state = { role: 'host', state: 'ended', cursor: 1 }
   await $.session.start(START)
   await w.run($, 'share')
@@ -1231,14 +1118,14 @@ test('the room ending under the pane: the Code section goes and no switch is lef
   expect(w.room().code).toBe(undefined)
   expect(w.room().exposure).toEqual([])
   const ui = await roomTab($, 'terminal')
-  expect(await ui.find({ type: 'Text', text: /^Folder: / })).toBe(undefined)
-  expect(await buttons(ui, 'code-', 'copy-')).toEqual([])
+  expect(await ui.find({ type: 'Text', text: /^Repositories$/ })).toBe(undefined)
+  expect(await buttons(ui, 'clones:', 'code-', 'copy-')).toEqual([])
   await ui.unmount()
 })
 
 test('a reload into a live room: code sharing goes off but never on (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-10',
+    shape: 'room-11',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1246,9 +1133,9 @@ test('a reload into a live room: code sharing goes off but never on (the share k
       members: [],
       requests: [],
       session: { status: 'idle' }, sessions: {},
-      exposure: [{ code: 'copy', text: COPY_EXPOSED, ts: 1 }],
+      exposure: [{ code: 'copy', text: CLONES_EXPOSED, ts: 1 }],
       bin: '/opt/coroh',
-      code: { available: true, root: ROOT, want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false }, guests: [], activity: [] },
+      code: { available: true, root: ROOT, want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false }, clones: true, guests: [], activity: [] },
     },
   }
   const w = world(on, { kept: { 'coroh.room': keptRoom, 'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 4, transport: 'stream' } } } })
@@ -1257,39 +1144,37 @@ test('a reload into a live room: code sharing goes off but never on (the share k
   await $.session.start(START)
   await w.clock.settle()
   expect(w.room().state).toBe('hosting')
-  // Nothing is turned on, and no question is asked whose answer could do nothing.
-  for (const args of ['code uncommitted on', 'code on', `code allow ${GUEST_MARK}`]) expect(await w.run($, args)).toBe(NO_KEY)
+  // Nothing is turned on.
   const ui = await roomTab($, 'terminal')
-  for (const key of ['code-uncommitted', `copy-allow:${GUEST2}`]) {
+  for (const key of ['code-uncommitted', 'clones:0']) {
     await ui.press({ key })
     expect(w.room().notice).toBe(NO_KEY)
   }
   await ui.unmount()
   expect(grants(w)).toEqual([])
-  expect(copies(w)).toEqual([])
-  // Off and deny still work, with no key.
-  expect(await w.run($, `code deny ${GUEST_MARK}`)).toBe(COPY_DENIED)
-  expect(await w.run($, 'code off')).toBe(CODE_OFF)
+  expect(boxes(w)).toEqual([])
+  // Off still works, with no key.
+  expect(await pressed($, w, 'code-share')).toBe(CODE_OFF)
   expect(grants(w)).toEqual([{ commits: false }])
   nothingToModel(w)
 })
 
-test('a turn-on or a copy the daemon refuses for its key answers NO_KEY, never the daemon\'s message', async ($, on) => {
-  const w = world(on, { shareState: NARROWED })
-  await codeShared($, w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(COPY_ASK)
-  // The daemon holds another key (as if another load had shared).
-  w.d.grantKey = 'b'.repeat(64)
-  await read(w)
-  expect(await w.run($, `code allow ${GUEST_MARK}`)).toBe(NO_KEY)
-  expect(await w.run($, 'code on')).toBe(NO_KEY)
-  expect(w.room().code.grant).toEqual({ commits: false, uncommitted: false })
-  expect(JSON.stringify(w.room())).not.toContain('MARKER-DAEMON-MESSAGE')
-})
+for (const key of ['clones:0', 'code-uncommitted']) {
+  test(`${key} turned on, refused by the daemon for its key, answers NO_KEY, never the daemon's message`, async ($, on) => {
+    const w = world(on, { shareState: withCode({ ...CODE_STATE, want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false } }) })
+    await codeShared($, w)
+    // The daemon holds another key (as if another load had shared).
+    w.d.grantKey = 'b'.repeat(64)
+    expect(await pressed($, w, key)).toBe(NO_KEY)
+    expect(w.room().code.clones).toBe(false)
+    expect(w.room().code.grant).toEqual({ commits: true, uncommitted: false })
+    expect(JSON.stringify(w.room())).not.toContain('MARKER-DAEMON-MESSAGE')
+  })
+}
 
-test('a reload into an ended room: the kept Code section goes', async ($, on) => {
+test('a reload into an ended room: the kept Repositories section goes', async ($, on) => {
   const keptRoom = {
-    shape: 'room-10',
+    shape: 'room-11',
     value: {
       role: 'host',
       state: 'hosting',
@@ -1297,9 +1182,9 @@ test('a reload into an ended room: the kept Code section goes', async ($, on) =>
       members: [],
       requests: [],
       session: { status: 'idle' }, sessions: {},
-      exposure: [{ code: 'copy', text: COPY_EXPOSED, ts: 1 }],
+      exposure: [{ code: 'copy', text: CLONES_EXPOSED, ts: 1 }],
       bin: '/opt/coroh',
-      code: { available: true, root: ROOT, want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false }, guests: [], activity: [] },
+      code: { available: true, root: ROOT, want: { code: true, uncommitted: false }, grant: { commits: true, uncommitted: false }, clones: true, guests: [], activity: [] },
     },
   }
   const w = world(on, { kept: { 'coroh.room': keptRoom, 'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 4, transport: 'stream' } } } })
@@ -1750,7 +1635,7 @@ test('/coroh forward with 8 ports shared: refused at the first step, nothing rea
 test('/coroh forward: any other /coroh command between the two runs ends the first', async ($, on) => {
   const { w } = portsWorld(on)
   await shared($, w)
-  for (const between of ['lock', 'unlock', 'kick nobody', 'say hi', '', 'code off', 'forward', 'forward off 9999', 'forward off']) {
+  for (const between of ['lock', 'unlock', 'kick nobody', 'say hi', '', 'nonsense', 'forward', 'forward off 9999', 'forward off']) {
     expect(await w.run($, 'forward 3000')).toBe(PORT_CONSENT(3000, '127.0.0.1:3000'))
     await w.run($, between)
     await read(w)
@@ -1804,7 +1689,7 @@ test('/coroh forward while not sharing, and bare or off: not sharing, nothing as
 
 test('a reload into a live room: ports stop but are never added (the share key lived in the earlier load only)', async ($, on) => {
   const keptRoom = {
-    shape: 'room-10',
+    shape: 'room-11',
     value: {
       role: 'host',
       state: 'hosting',
@@ -2021,9 +1906,9 @@ async function regions(ui: any): Promise<string[]> {
 const texts = async (ui: any): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map((t: any) => t.text)
 const keysOf = async (ui: any): Promise<string[]> => [...(await ui.findAll({ type: 'Button' })), ...(await ui.findAll({ type: 'Input' }))].map((b: any) => b.key ?? '')
 const CONSENT_KEYS = [
-  'admit', 'code', 'code-share', 'code-uncommitted', 'copy-allow:', 'copy-stop:', 'copy-refuse:', 'lock', 'kick:', 'reject:', 'fwd:',
-  'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'copy-cd', 'copy-clone-cd', 'say', 'stop', 'leave',
-  'offers-accept', 'offer-take:', 'offer-take-cancel', 'offer-drop:', 'offer-copy:', 'offer-allow', 'offer-withdraw:',
+  'admit', 'code', 'code-share', 'code-uncommitted', 'clones:', 'lock', 'kick:', 'reject:', 'fwd:',
+  'port-stop:', 'port-open:', 'port-close:', 'port-copy-named:', 'port-copy-plain:', 'copy', 'say', 'stop', 'leave',
+  'offers-accept', 'offer-take:', 'offer-take-cancel', 'offer-drop:', 'offer-copy:', 'offer-allow', 'offer-withdraw:', 'offer-withdraw-all',
 ]
 
 test('the view and note keys are no consent key and share no consent key\'s family', () => {
@@ -2078,14 +1963,14 @@ for (const surface of SURFACES) {
     await ui.unmount()
   })
 
-  test(`notice (${surface}): a second press's question stands right over the chat Input, once, in both views; the second press still allows`, async ($, on) => {
+  test(`notice (${surface}): what a press did stands right over the chat Input, once, in both views`, async ($, on) => {
     const w = world(on, { shareState: HOSTING_CODE })
     await codeShared($, w)
     const press = await roomTab($, surface)
-    await press.press({ key: `copy-allow:${GUEST2}` })
+    await press.press({ key: 'clones:0' })
     await press.unmount()
     const question = w.room().notice as string
-    expect(question).toMatch(/^Press again to let /)
+    expect(question).toBe(CLONES_ON)
     for (const tab of ['chat', 'room'] as const) {
       const ui = await onTab($, surface, tab)
       const kids = await regionsDrawn(ui)
@@ -2096,11 +1981,6 @@ for (const surface of SURFACES) {
       expect(el?.props.wrap).toBe(undefined)
       await ui.unmount()
     }
-    await read(w)
-    const ui = await roomTab($, surface)
-    await ui.press({ key: `copy-allow:${GUEST2}` })
-    await ui.unmount()
-    expect(copies(w)).toEqual([{ identity: GUEST2, allow: true, grant_key: SHARE_KEY }])
   })
 
   test(`view (${surface}): the timeline first; Room shows the sections and not the chat; a press calls no route and answers nothing`, async ($, on) => {
@@ -2140,9 +2020,9 @@ for (const surface of SURFACES) {
     await codeShared($, w)
     const ui = await roomTab($, surface)
     const keys = await keysOf(ui)
-    for (const k of ['code-share', 'code-uncommitted', `copy-allow:${GUEST2}`, `kick:${ANA}`, `kick:${GUEST2}`, 'lock', 'copy', 'tab', 'stop', 'say']) expect(keys).toContain(k)
+    for (const k of ['code-share', 'code-uncommitted', 'clones:0', `kick:${ANA}`, `kick:${GUEST2}`, 'lock', 'copy', 'tab', 'stop', 'say']) expect(keys).toContain(k)
     const titles = (await ui.findAll({ type: 'Text' })).filter((x: any) => x.props.bold && !/^●/.test(x.text)).map((x: any) => x.text)
-    expect(titles).toEqual(['People', 'Code', 'Invite', 'Details'])
+    expect(titles).toEqual(['People', 'Repositories', 'Watching', 'Invite', 'Details'])
     await ui.unmount()
   })
 
@@ -2207,13 +2087,13 @@ test('what letting someone in gives', () => {
   expect(admitGives(grant(true, true))).toBe('Whoever you let in sees this conversation since you started sharing, and can read this repository, uncommitted changes included.')
 })
 
-test('a guest asking for a full copy raises one fixed toast, and opens the pane again', async ($, on) => {
-  const code = (n: number, asked: boolean) => ({ n, t: 'code', ...CODE_STATE, guests: guestsAs('other', asked).code.guests })
-  const w = world(on, { shareState: guestsAs('other', false), events: [code(1, false), code(2, true), code(3, true)] })
+test('a guest\'s first refused clone raises one fixed toast, and opens the pane again', async ($, on) => {
+  const code = (n: number, asked: boolean) => ({ n, t: 'code', ...(asked ? ASKED : HOSTING_CODE).code })
+  const w = world(on, { shareState: HOSTING_CODE, events: [code(1, false), code(2, true), code(3, true)] })
   await codeShared($, w)
   await w.clock.settle()
   expect(w.toasts).toEqual([COPY_TOAST])
-  expect(COPY_TOAST).toBe('coroh: a guest asked for a full copy of this repository. Answer in the coroh pane.')
+  expect(COPY_TOAST).toBe("coroh: a guest's Claude asked to clone this repository. The box is in the coroh pane's Room view.")
   // The share's own open, then the one the asking made (no focus asked).
   expect(w.opens).toEqual([
     { id: 'coroh', title: 'coroh', rows: 8 },
@@ -2222,8 +2102,8 @@ test('a guest asking for a full copy raises one fixed toast, and opens the pane 
   for (const s of w.statuses) expect((s ?? '').includes(GUEST_MARK)).toBe(false)
 })
 
-test('no toast for a copy asked for before the room\'s state was read', async ($, on) => {
-  const w = world(on, { shareState: guestsAs('other', true), events: [{ n: 1, t: 'code', ...CODE_STATE, guests: guestsAs('other', true).code.guests }] })
+test('no toast for a clone asked for before the room\'s state was read', async ($, on) => {
+  const w = world(on, { shareState: ASKED, events: [{ n: 1, t: 'code', ...ASKED.code }] })
   await codeShared($, w)
   await w.clock.settle()
   expect(w.toasts).toEqual([])

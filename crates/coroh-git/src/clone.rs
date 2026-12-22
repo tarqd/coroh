@@ -1,42 +1,46 @@
 //! A guest's own copy of the host's committed code, for a guest whose
 //! session has no repository of its own to fetch into.
 //!
-//! The copy is a new repository in a folder coroh owns, derived only from
-//! the data folder and a checked [`RoomId`]: `<data>/clone/coroh-<room8>`
-//! ([`CloneLayout`]). No destination is ever taken from a caller or a peer.
+//! The copy is a new repository in a folder the caller names
+//! ([`CloneLayout::to`]): an absolute path that does not exist yet, or an
+//! empty folder, whose parent exists. It is staged in coroh's data folder.
 //!
-//! Rules (plan "the guest with no folder", sections 1.3 to 1.5):
+//! Rules:
 //!
-//! - From the data folder down, every existing folder is a real folder (not
-//!   a symbolic link) whose canonical path is the derived one, and no folder
-//!   from `<data>/clone` up to the file system root holds an entry named
-//!   `.git`: the copy is made outside every repository ([`look`]).
+//! - The target's parent is resolved once; neither it nor any folder above
+//!   it holds an entry named `.git`, so the copy is made outside every
+//!   repository, and it is on the same device as the staging folder, so one
+//!   rename moves the copy there ([`look`]). Anything at the target but an
+//!   empty folder or this room's own copy is refused and never touched.
+//! - From the data folder down to `<data>/clone`, every existing folder is
+//!   a real folder (not a symbolic link), and none from there up to the
+//!   file system root holds an entry named `.git`.
 //! - One run per room at a time: an exclusive lock on
 //!   `<data>/clone/.coroh-<room8>.lock`, taken without waiting
 //!   ([`CloneError::Busy`]). The copy is made in a staging folder
 //!   `<data>/clone/.making-coroh-<room8>-<16 hex>` and moved into place
-//!   with one rename that never replaces anything (`RENAME_NOREPLACE`).
+//!   with one rename that never replaces anything (`RENAME_NOREPLACE`), or
+//!   replaces only the empty folder that was there (a plain rename, which
+//!   the system refuses for any other).
 //!   Dropping a [`Making`] (a failure, a cancel, the room ending) deletes
 //!   the staging folder; a killed run's staging folder (and a lock file
-//!   it left with no staging folder) is deleted by the next [`begin`] or
-//!   [`sweep_stale`], for every room, under that room's lock. [`begin`]
-//!   waits a moment for a lock another room's sweep holds.
+//!   it left with no staging folder) is deleted by the next [`begin`] of
+//!   any room, under that room's lock. [`begin`] waits a moment for a lock
+//!   another room's sweep holds.
 //! - The repository is created with the repository's own configuration
 //!   only (no user or system configuration, no `GIT_*` variable, no
 //!   template), and its `.git` is coroh's: `config` is fixed text
 //!   (`config_template`), there is no `hooks/` folder, `HEAD` names
 //!   `refs/heads/coroh/<room8>`. So no filter driver, hook or setting of
 //!   the guest's or of anyone else applies, and checkout starts no program.
-//! - The files Claude Code loads by itself ([`is_engine_setting`]) stay in
-//!   git and are not written to disk: their index entries are marked
-//!   skip-worktree and `.git/info/sparse-checkout` holds fixed patterns
-//!   ([`SPARSE_PATTERNS`]). A name that only imitates one of them (any
-//!   difference beyond ASCII case) fails the copy ([`CloneError::OddNames`]).
+//! - Every file the host's commit tracks is written, `.claude/`, `.mcp.json`,
+//!   `CLAUDE.md` and `.env` files included. What the host's repository
+//!   ignores or does not track is not in the pack, so it never comes.
 //! - Symbolic links are written as small plain files holding their target
 //!   (`core.symlinks=false`); gitlinks become empty folders.
-//! - The files, withheld entries and folders are counted from the trees,
-//!   each read once however often it is named, before the index is built
-//!   (a small pack can name a huge tree), and sized before any file is
+//! - The files and folders are counted from the trees, each read once
+//!   however often it is named, before the index is built (a small pack can
+//!   name a huge tree), and sized before any file is
 //!   written ([`CloneLimits`]); a collision of names the file system cannot
 //!   tell apart fails the copy.
 //! - Each file holds exactly its committed bytes: no `.gitattributes`
@@ -45,14 +49,12 @@
 //!   given the index without its `.gitattributes` entries (the only place
 //!   it reads attributes from) and those files are written after it.
 //! - The finished folder describes itself: `.git/coroh-clone` holds one
-//!   JSON line ([`Marker`]). coroh never deletes, updates or re-enters a
-//!   finished copy.
-//!
-//! [`is_engine_setting`]: crate::is_engine_setting
+//!   JSON line ([`Marker`]). coroh never deletes a finished copy; the daemon
+//!   opens it again ([`open_copy`]) only to fetch into it or offer from it.
 
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -62,19 +64,14 @@ use gix::refs::transaction::PreviousValue;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::dirs::{DirFault, Lock, ensure_dir, lock_in, open_dir, real_dir_or_absent};
 use crate::ingest::Quarantined;
-use crate::open::{Repo, Scope, open_checkout, options};
-use crate::summary::{ENGINE_FILES, fold_name, is_engine_setting};
-use crate::workspace::{DirFault, Lock, WsError, ensure_dir, lock_in, open_dir, real_dir_or_absent};
+use crate::open::{Repo, Scope, open_checkout, open_scoped, options};
 use crate::{ObjectId, RoomId, limits, refs};
 
 /// The marker file in a finished copy's `.git`.
 pub const MARKER: &str = "coroh-clone";
 const MARKER_VERSION: u32 = 1;
-
-/// `.git/info/sparse-checkout` of every copy, exactly. No host byte is in
-/// it.
-pub const SPARSE_PATTERNS: &str = "/*\n!.claude/\n!.mcp.json\n!CLAUDE.md\n!CLAUDE.local.md\n!AGENTS.md\n!.env*\n";
 
 const STAGING_PREFIX: &str = ".making-coroh-";
 const REFLOG_MESSAGE: &str = "coroh: clone";
@@ -83,11 +80,10 @@ const REFLOG_MESSAGE: &str = "coroh: clone";
 /// [`limits`]; tests lower them.
 #[derive(Clone, Debug)]
 pub struct CloneLimits {
-    /// Most files (index entries not withheld) written, and most entries
-    /// withheld.
+    /// Most files (index entries) written.
     pub tree_files: usize,
     /// Most folders the checkout makes (each distinct folder path the tree
-    /// names outside a `.claude` folder, gitlinks included).
+    /// names, gitlinks included).
     pub tree_folders: usize,
     /// Most bytes (the sum of those entries' object sizes) written.
     pub tree_bytes: u64,
@@ -98,6 +94,12 @@ pub struct CloneLimits {
     pub disk_floor: u64,
     /// How free disk is measured. Replaceable for tests.
     pub free_disk: fn(&Path) -> io::Result<u64>,
+    /// The device an existing folder is on. Replaceable for tests.
+    pub device: fn(&Path) -> io::Result<u64>,
+}
+
+fn device(folder: &Path) -> io::Result<u64> {
+    Ok(std::fs::metadata(folder)?.dev())
 }
 
 impl Default for CloneLimits {
@@ -109,6 +111,7 @@ impl Default for CloneLimits {
             checkout_wall_clock: limits::CLONE_CHECKOUT_WALL_CLOCK,
             disk_floor: limits::DISK_FLOOR,
             free_disk: crate::ingest::free_disk,
+            device,
         }
     }
 }
@@ -117,16 +120,29 @@ impl Default for CloneLimits {
 #[derive(Debug, thiserror::Error)]
 pub enum CloneError {
     /// The data folder is inside a git repository, or something on the way
-    /// down to the copy is not a plain folder.
+    /// down to the staging folder is not a plain folder.
     #[error("coroh's data folder is inside a git repository or is not a plain folder")]
     Place,
+    /// The target is not an absolute UTF-8 path with a name and no `.` or
+    /// `..` part.
+    #[error("the folder is not an absolute path with no . or .. part")]
+    BadFolder,
+    /// The target's parent is not an existing folder.
+    #[error("the folder's parent does not exist or is not a folder")]
+    NoParent,
+    /// The target's parent, or a folder above it, holds a `.git`.
+    #[error("the folder is inside a git repository")]
+    InRepo,
+    /// The target is on another device than the staging folder.
+    #[error("the folder is on another disk than coroh's data folder")]
+    OtherDisk,
     /// Another run holds this room's lock.
     #[error("another coroh is making this copy")]
     Busy,
-    /// Something that is not a copy made for this room is at the derived
-    /// path, or appeared there before the rename.
-    #[error("something that is not a copy coroh made for this room is already where the copy would go")]
-    Exists,
+    /// Something that is neither an empty folder nor this room's copy is at
+    /// the target, or appeared there before the rename.
+    #[error("the folder exists and is not empty")]
+    NotEmpty,
     /// Less free disk than the floor, or than the floor plus twice the
     /// bytes to write.
     #[error("there is not enough free disk space for the copy")]
@@ -134,9 +150,6 @@ pub enum CloneError {
     /// More files or bytes to write than [`CloneLimits`] allows.
     #[error("the host's files are more than coroh writes out")]
     TreeTooBig,
-    /// A name that imitates a file Claude Code loads by itself.
-    #[error("the host's code has files whose names imitate files Claude Code loads by itself")]
-    OddNames,
     /// Names the file system cannot tell apart.
     #[error("the host's code has file names this file system cannot tell apart")]
     Collision,
@@ -158,10 +171,13 @@ impl CloneError {
         match self {
             CloneError::Place => "clone_place",
             CloneError::Busy => "clone_busy",
-            CloneError::Exists => "exists",
+            CloneError::BadFolder => "bad_folder",
+            CloneError::NoParent => "no_parent",
+            CloneError::InRepo => "in_repo",
+            CloneError::OtherDisk => "other_disk",
+            CloneError::NotEmpty => "not_empty",
             CloneError::LowDisk => "low_disk",
             CloneError::TreeTooBig => "tree_too_big",
-            CloneError::OddNames => "odd_names",
             CloneError::Collision => "collision",
             CloneError::Cancelled => "cancelled",
             CloneError::Timeout => "timeout",
@@ -180,18 +196,9 @@ fn git(e: impl std::error::Error + Send + Sync + 'static) -> CloneError {
     CloneError::Git(crate::Error::git(e))
 }
 
-fn from_ws(e: WsError) -> CloneError {
-    match e {
-        WsError::Busy => CloneError::Busy,
-        WsError::Symlink | WsError::BadDataDir | WsError::Escape => CloneError::Place,
-        WsError::Io(e) => CloneError::Io(e),
-        WsError::Git(e) => CloneError::Git(e),
-        other => CloneError::Io(io::Error::other(other.code())),
-    }
-}
-
 fn from_fault(f: DirFault) -> CloneError {
     match f {
+        DirFault::Busy => CloneError::Busy,
         DirFault::Io(e) => CloneError::Io(e),
         DirFault::Symlink | DirFault::NotADir | DirFault::Escape => CloneError::Place,
     }
@@ -199,33 +206,29 @@ fn from_fault(f: DirFault) -> CloneError {
 
 // ---- paths ------------------------------------------------------------------
 
-/// Every path of one room's copy, derived from the data folder and the room.
+/// Every path of one room's copy: where it is staged, and the target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneLayout {
     room: RoomId,
     /// The data folder: its parent resolved, its own last component not.
     pub data_dir: PathBuf,
-    /// `<data>/clone`.
+    /// `<data>/clone`: the staging folders and locks.
     pub clone_dir: PathBuf,
-    /// The copy, `<data>/clone/coroh-<room8>`.
+    /// The copy: the target's parent resolved, its last component not.
     pub path: PathBuf,
-    /// `coroh-<room8>`.
-    name: String,
+}
+
+/// An absolute UTF-8 path with no `.` or `..` part.
+fn plain_absolute(p: &Path) -> bool {
+    let dots = |b: &[u8]| b.split(|b| *b == b'/').any(|p| p == b"." || p == b"..");
+    p.is_absolute() && p.to_str().is_some() && !dots(p.as_os_str().as_bytes())
 }
 
 /// The clone folder of a data folder: `<data>/clone`, the data folder's
 /// parent resolved. `None` for a data folder that is not an absolute UTF-8
 /// path with no `.` or `..` part, or whose parent does not resolve.
 fn clone_dir_of(data_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    if !data_dir.is_absolute() || data_dir.to_str().is_none() {
-        return None;
-    }
-    let dots = data_dir
-        .as_os_str()
-        .as_bytes()
-        .split(|b| *b == b'/')
-        .any(|p| p == b"." || p == b"..");
-    if dots {
+    if !plain_absolute(data_dir) {
         return None;
     }
     let (parent, last) = (data_dir.parent()?, data_dir.file_name()?);
@@ -236,18 +239,25 @@ fn clone_dir_of(data_dir: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 impl CloneLayout {
-    /// Derive the paths. Creates nothing and needs nothing to exist but the
-    /// data folder's parent; [`CloneError::Place`] otherwise.
-    pub fn derive(data_dir: &Path, room: &RoomId) -> Result<CloneLayout, CloneError> {
+    /// The paths of `room`'s copy at `folder`. Creates nothing.
+    /// [`CloneError::Place`] for a data folder that is not a plain absolute
+    /// path with an existing parent; [`CloneError::BadFolder`] and
+    /// [`CloneError::NoParent`] for `folder`.
+    pub fn to(data_dir: &Path, room: &RoomId, folder: &Path) -> Result<CloneLayout, CloneError> {
+        let (Some(parent), Some(name), true) = (folder.parent(), folder.file_name(), plain_absolute(folder)) else {
+            return Err(CloneError::BadFolder);
+        };
+        let parent = std::fs::canonicalize(parent).map_err(|_| CloneError::NoParent)?;
+        if !parent.is_dir() {
+            return Err(CloneError::NoParent);
+        }
+        let path = parent.join(name);
+        // A folder named `.git` would be the parent's repository.
+        if path.to_str().is_none_or(|_| name.eq_ignore_ascii_case(".git")) {
+            return Err(CloneError::BadFolder);
+        }
         let (data_dir, clone_dir) = clone_dir_of(data_dir).ok_or(CloneError::Place)?;
-        let name = format!("coroh-{}", room.short());
-        Ok(CloneLayout {
-            path: clone_dir.join(&name),
-            room: room.clone(),
-            data_dir,
-            clone_dir,
-            name,
-        })
+        Ok(CloneLayout { path, room: room.clone(), data_dir, clone_dir })
     }
 
     pub fn room(&self) -> &RoomId {
@@ -287,8 +297,6 @@ pub struct Marker {
     pub room: RoomId,
     /// The host's commit the copy was made at.
     pub tip: ObjectId,
-    /// Files left out of the working tree.
-    pub withheld: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -297,6 +305,8 @@ struct MarkerFile {
     v: u32,
     room: String,
     tip: String,
+    /// Files an earlier version left out of the working tree; now always 0.
+    #[serde(default)]
     withheld: u64,
 }
 
@@ -305,7 +315,7 @@ fn marker_line(m: &Marker) -> String {
         v: MARKER_VERSION,
         room: m.room.as_str().to_owned(),
         tip: m.tip.to_string(),
-        withheld: m.withheld,
+        withheld: 0,
     };
     let mut line = serde_json::to_string(&body).expect("BUG: a marker serializes");
     line.push('\n');
@@ -342,97 +352,104 @@ fn read_marker(path: &Path) -> Option<Marker> {
     Some(Marker {
         room: RoomId::parse(&f.room)?,
         tip: ObjectId::from_hex(f.tip.as_bytes()).ok()?,
-        withheld: f.withheld,
     })
 }
 
 // ---- where the copy goes ---------------------------------------------------------
 
-/// What is at a room's derived path.
+/// What is at a room's target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Look {
-    /// Nothing.
-    Free,
+    /// Nothing, or (`empty`) an empty folder.
+    Free { empty: bool },
     /// A copy made for this room.
     Made(Marker),
-    /// Anything else: a file, a link, a folder (empty or not) without a
-    /// readable marker, another room's copy.
-    Foreign,
 }
 
-/// Check the place of `l` and say what is at its path. Creates nothing.
-/// [`CloneError::Place`] when a folder from the data folder down is a
-/// symbolic link or not a folder, or when a folder from `<data>/clone` up to
-/// the root holds an entry named `.git`.
-pub fn look(l: &CloneLayout) -> Result<Look, CloneError> {
+/// Whether `dir` or a folder above it holds an entry named `.git`, or is a
+/// git folder itself, as a bare repository is (`HEAD`, `objects` and `refs`);
+/// an entry of any kind counts, and one that can't be ruled out.
+fn in_repository(dir: &Path) -> bool {
+    let has = |d: &Path, name: &str| {
+        !matches!(std::fs::symlink_metadata(d.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    };
+    dir.ancestors().any(|d| has(d, ".git") || ["HEAD", "objects", "refs"].iter().all(|n| has(d, n)))
+}
+
+/// Check the place of `l` and say what is at its target. Creates nothing.
+/// [`CloneError::Place`] when the data folder or `<data>/clone` is a symbolic
+/// link or not a folder, or is in a repository; [`CloneError::InRepo`] when
+/// the target would be; [`CloneError::NotEmpty`] for a file, a link, a folder
+/// with anything in it or another room's copy there;
+/// [`CloneError::OtherDisk`] when a rename could not reach it.
+pub fn look(l: &CloneLayout, limits: &CloneLimits) -> Result<Look, CloneError> {
     for dir in [&l.data_dir, &l.clone_dir] {
         real_dir_or_absent(dir).map_err(from_fault)?;
     }
-    for dir in l.clone_dir.ancestors() {
-        match std::fs::symlink_metadata(dir.join(".git")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            // A `.git` of any kind, or one that can't be ruled out.
-            _ => return Err(CloneError::Place),
+    if in_repository(&l.clone_dir) {
+        return Err(CloneError::Place);
+    }
+    let parent = l.path.parent().ok_or(CloneError::BadFolder)?;
+    if in_repository(parent) {
+        return Err(CloneError::InRepo);
+    }
+    let empty = match std::fs::symlink_metadata(&l.path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+        Ok(md) if !md.is_dir() => return Err(CloneError::NotEmpty),
+        Ok(_) => {
+            if let Some(m) = read_marker(&l.path).filter(|m| m.room == l.room) {
+                return Ok(Look::Made(m));
+            }
+            if std::fs::read_dir(&l.path)?.next().is_some() {
+                return Err(CloneError::NotEmpty);
+            }
+            true
         }
+    };
+    let staged_on = l.clone_dir.ancestors().find(|d| d.is_dir()).ok_or(CloneError::Place)?;
+    if (limits.device)(parent)? != (limits.device)(staged_on)? {
+        return Err(CloneError::OtherDisk);
     }
-    match std::fs::symlink_metadata(&l.path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Look::Free),
-        Err(e) => Err(e.into()),
-        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(read_marker(&l.path)
-            .filter(|m| m.room == l.room)
-            .map_or(Look::Foreign, Look::Made)),
-        Ok(_) => Ok(Look::Foreign),
-    }
+    Ok(Look::Free { empty })
 }
 
-/// Open this room's finished copy at `l`, to read from (a guest offering
-/// work made in it): `None` when no copy made for this room is there.
-/// Opened with the copy's own configuration only ([`Scope::Isolated`]).
-/// The place is checked as [`look`] checks it.
-pub fn open_copy(l: &CloneLayout) -> Result<Option<(Repo, Marker)>, CloneError> {
-    match look(l)? {
-        Look::Made(m) => {
-            let repo = open_checkout(&l.path, Scope::Isolated).map_err(|u| CloneError::Io(io::Error::other(u.code())))?;
-            Ok(Some((repo, m)))
-        }
-        Look::Free | Look::Foreign => Ok(None),
+/// Open `room`'s finished copy at `path`, to fetch into or offer from:
+/// `None` when no copy made for this room is there. Opened with the copy's
+/// own configuration only (no user or system configuration).
+pub fn open_copy(path: &Path, room: &RoomId) -> Result<Option<Repo>, CloneError> {
+    if read_marker(path).is_none_or(|m| m.room != *room) {
+        return Ok(None);
     }
+    let repo = open_scoped(path, None, Scope::Isolated).map_err(|u| CloneError::Io(io::Error::other(u.code())))?;
+    Ok(Some(repo))
 }
 
 /// What [`begin`] found.
 #[derive(Debug)]
 pub enum Begun {
-    /// Nothing was there: a copy is being made.
+    /// The target was free: a copy is being made.
     Making(Box<Making>),
     /// A copy for this room is already there (made meanwhile, say).
     Existing(Marker),
-    /// Something else is there; nothing was made.
-    Foreign,
 }
 
 /// Start making the copy of `l`: make `<data>` and `<data>/clone` (0700) if
 /// missing, take the room's lock, delete stale staging folders of every
 /// room, check free disk, and create the staging repository.
 pub fn begin(l: &CloneLayout, limits: &CloneLimits) -> Result<Begun, CloneError> {
-    match look(l)? {
-        Look::Free => {}
-        Look::Made(m) => return Ok(Begun::Existing(m)),
-        Look::Foreign => return Ok(Begun::Foreign),
+    if let Look::Made(m) = look(l, limits)? {
+        return Ok(Begun::Existing(m));
     }
-    ensure_dir(&l.data_dir).map_err(from_ws)?;
-    ensure_dir(&l.clone_dir).map_err(from_ws)?;
-    match look(l)? {
-        Look::Free => {}
-        Look::Made(m) => return Ok(Begun::Existing(m)),
-        Look::Foreign => return Ok(Begun::Foreign),
-    }
+    ensure_dir(&l.data_dir).map_err(from_fault)?;
+    ensure_dir(&l.clone_dir).map_err(from_fault)?;
     let lock = lock_briefly(&l.clone_dir, &l.lock_file())?;
-    sweep_dir(&l.clone_dir, Some(l.room.short()))?;
-    match look(l)? {
-        Look::Free => {}
+    sweep_dir(&l.clone_dir, l.room.short())?;
+    // Again: the folders were made and the lock waited for.
+    let empty = match look(l, limits)? {
+        Look::Free { empty } => empty,
         Look::Made(m) => return Ok(Begun::Existing(m)),
-        Look::Foreign => return Ok(Begun::Foreign),
-    }
+    };
     // Unmeasurable counts as full.
     if (limits.free_disk)(&l.clone_dir).unwrap_or(0) < limits.disk_floor {
         return Err(CloneError::LowDisk);
@@ -441,6 +458,7 @@ pub fn begin(l: &CloneLayout, limits: &CloneLimits) -> Result<Begun, CloneError>
     let mut making = Making {
         layout: l.clone(),
         limits: limits.clone(),
+        empty,
         staging_name,
         staging,
         repo: None,
@@ -456,11 +474,11 @@ pub fn begin(l: &CloneLayout, limits: &CloneLimits) -> Result<Begun, CloneError>
 fn lock_briefly(clone_dir: &Path, file: &str) -> Result<Lock, CloneError> {
     for _ in 0..10 {
         match lock_in(clone_dir, file) {
-            Err(WsError::Busy) => std::thread::sleep(Duration::from_millis(20)),
-            r => return r.map_err(from_ws),
+            Err(DirFault::Busy) => std::thread::sleep(Duration::from_millis(20)),
+            r => return r.map_err(from_fault),
         }
     }
-    lock_in(clone_dir, file).map_err(from_ws)
+    lock_in(clone_dir, file).map_err(from_fault)
 }
 
 fn make_staging(l: &CloneLayout) -> Result<(String, PathBuf), CloneError> {
@@ -491,7 +509,6 @@ pub(crate) fn config_template(caps: &gix::fs::Capabilities) -> String {
     if cfg!(target_os = "macos") {
         s.push_str(&format!("\tprecomposeunicode = {}\n", caps.precompose_unicode));
     }
-    s.push_str("\tsparseCheckout = true\n\tsparseCheckoutCone = false\n");
     s
 }
 
@@ -513,7 +530,7 @@ fn init(staging: &Path, room: &RoomId) -> Result<Repo, CloneError> {
     let dot_git = staging.join(".git");
     std::fs::remove_dir_all(dot_git.join("hooks"))?;
     std::fs::write(dot_git.join("config"), config_template(&caps))?;
-    let head = refs::guest_branch(room, 1);
+    let head = refs::guest_branch(room);
     std::fs::write(dot_git.join("HEAD"), format!("ref: {}\n", head.as_bstr()))?;
     open_checkout(staging, Scope::Isolated).map_err(|u| io::Error::other(u.code()).into())
 }
@@ -525,6 +542,8 @@ fn init(staging: &Path, room: &RoomId) -> Result<Repo, CloneError> {
 pub struct Making {
     layout: CloneLayout,
     limits: CloneLimits,
+    /// The target was an empty folder, which the rename replaces.
+    empty: bool,
     staging_name: String,
     staging: PathBuf,
     repo: Option<Repo>,
@@ -555,8 +574,8 @@ pub struct Made {
     pub tip: ObjectId,
     /// Objects in the pack it was made from.
     pub objects: u32,
-    /// Files left out of the working tree.
-    pub withheld: u64,
+    /// Files written to the working tree.
+    pub files: u64,
 }
 
 /// Points a test can stop at.
@@ -587,33 +606,6 @@ fn hook(stage: Stage, l: &CloneLayout, staging: &Path) {
     });
 }
 
-/// Whether every part of `path` that makes it an engine setting is the
-/// plain name in some ASCII case (`.claude`, `CLAUDE.md`, a last part
-/// starting `.env`). Anything else (dots or spaces at the end, ignored code
-/// points, non-ASCII case folds) is a disguise the fixed sparse patterns
-/// could not keep out of a later `git checkout`.
-fn plain_engine_name(path: &BStr) -> bool {
-    let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
-    let last = parts.len().saturating_sub(1);
-    for (i, raw) in parts.iter().enumerate() {
-        let folded = fold_name(raw);
-        if folded == ".claude" && !raw.eq_ignore_ascii_case(b".claude") {
-            return false;
-        }
-        if i != last {
-            continue;
-        }
-        if ENGINE_FILES.contains(&folded.as_str()) && !ENGINE_FILES.iter().any(|n| raw.eq_ignore_ascii_case(n.as_bytes()))
-        {
-            return false;
-        }
-        if folded.starts_with(".env") && !(raw.len() >= 4 && raw[..4].eq_ignore_ascii_case(b".env")) {
-            return false;
-        }
-    }
-    true
-}
-
 impl Making {
     /// The staging repository, to receive the pack into
     /// ([`Repo::ingest`]).
@@ -626,11 +618,10 @@ impl Making {
         &self.staging
     }
 
-    /// Finish the copy from a checked pack: the refs, the index with the
-    /// engine settings withheld, the checkout, the marker, and the one
-    /// rename into place. Any failure (and `interrupt`, checked before the
+    /// Finish the copy from a checked pack: the refs, the index, the
+    /// checkout, the marker, and the one rename into place. Any failure (and `interrupt`, checked before the
     /// checkout, during it and before the rename) deletes the staging
-    /// folder and leaves nothing at the derived path.
+    /// folder and leaves the target as it was.
     pub fn finish(self, fetched: Quarantined, interrupt: &AtomicBool) -> Result<Made, CloneError> {
         Box::new(self).try_finish(fetched, interrupt).map_err(|(e, m)| {
             drop(m);
@@ -664,33 +655,20 @@ impl Making {
         // With no snapshot this writes no ledger entry.
         repo.set_fetched_refs(&room, &lock_path, fetched)?;
         let local = repo.local();
-        local.reference(refs::guest_branch(&room, 1), tip, PreviousValue::MustNotExist, REFLOG_MESSAGE)?;
+        local.reference(refs::guest_branch(&room), tip, PreviousValue::MustNotExist, REFLOG_MESSAGE)?;
         let tree = local.find_commit(tip).map_err(git)?.tree_id().map_err(git)?.detach();
         // Counted from the trees, each read once, before the index (which
         // holds every path) is built: a small pack can name a huge tree.
         count_tree(&local, tree, &self.limits, interrupt)?;
-        let mut index = local.index_from_tree(&tree)?;
+        let index = local.index_from_tree(&tree)?;
 
-        // What is withheld, and the size of the rest, before any file is
-        // written.
-        let mut withheld = 0u64;
-        let mut files = 0usize;
+        // The size of every file, before any is written.
+        let files = index.entries().len();
         let mut bytes = 0u64;
         let mut gitlinks = Vec::new();
-        let mode_commit = gix::index::entry::Mode::COMMIT;
-        let skip = gix::index::entry::Flags::SKIP_WORKTREE | gix::index::entry::Flags::EXTENDED;
-        for (entry, path) in index.entries_mut_with_paths() {
-            if is_engine_setting(path) {
-                if !plain_engine_name(path) {
-                    return Err(CloneError::OddNames);
-                }
-                entry.flags.insert(skip);
-                withheld += 1;
-                continue;
-            }
-            files += 1;
-            if entry.mode == mode_commit {
-                gitlinks.push(path.to_owned());
+        for entry in index.entries() {
+            if entry.mode == gix::index::entry::Mode::COMMIT {
+                gitlinks.push(entry.path(&index).to_owned());
                 continue;
             }
             let size = local.find_header(entry.id).map_err(git)?.size();
@@ -707,13 +685,6 @@ impl Making {
             return Err(CloneError::Cancelled);
         }
         let dot_git = self.staging.join(".git");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc_nofollow())
-            .open(dot_git.join("info").join("sparse-checkout"))?
-            .write_all(SPARSE_PATTERNS.as_bytes())?;
-
         #[cfg(test)]
         hook(Stage::BeforeCheckout, &self.layout, &self.staging);
 
@@ -807,14 +778,10 @@ impl Making {
             return Err(io::Error::other("the checkout did not write every file").into());
         }
         for (path, id, mode, flags) in attribute_files {
-            let stat = if flags.contains(gix::index::entry::Flags::SKIP_WORKTREE) {
-                gix::index::entry::Stat::default()
-            } else {
-                let blob = local.find_blob(id).map_err(git)?;
-                let written = write_new_file(&self.staging, path.as_ref(), &blob.data)?;
-                let md = gix::index::fs::Metadata::from_path_no_follow(&written)?;
-                gix::index::entry::Stat::from_fs(&md).map_err(io::Error::other)?
-            };
+            let blob = local.find_blob(id).map_err(git)?;
+            let written = write_new_file(&self.staging, path.as_ref(), &blob.data)?;
+            let md = gix::index::fs::Metadata::from_path_no_follow(&written)?;
+            let stat = gix::index::entry::Stat::from_fs(&md).map_err(io::Error::other)?;
             checkout_index.dangerously_push_entry(stat, id, flags, mode, path.as_ref());
         }
         checkout_index.sort_entries();
@@ -824,11 +791,7 @@ impl Making {
         }
         checkout_index.write(Default::default()).map_err(git)?;
 
-        let marker = Marker {
-            room: room.clone(),
-            tip,
-            withheld,
-        };
+        let marker = Marker { room: room.clone(), tip };
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -853,32 +816,45 @@ impl Making {
             path: self.layout.path.clone(),
             tip,
             objects,
-            withheld,
+            files: (files - gitlinks.len()) as u64,
         })
     }
 
-    /// One rename of the staging folder to the derived name, both relative
-    /// to `<data>/clone` opened without following a link, never replacing
-    /// anything there. Where the file system refuses the no-replace flag,
-    /// the name is checked to be absent (under the room's lock) and a plain
-    /// rename is used.
+    /// One rename of the staging folder to the target, each named in its
+    /// parent folder opened without following a link. A target that was
+    /// absent is never replaced: where the file system refuses the
+    /// no-replace flag, the name is checked to be absent and a plain rename
+    /// is used. One that was an empty folder is replaced by a plain rename,
+    /// which the system refuses if it is anything else by now.
     fn rename_into_place(&self) -> Result<(), CloneError> {
         use rustix::io::Errno;
-        let dir = open_dir(&self.layout.clone_dir).map_err(from_ws)?;
-        let (from, to) = (self.staging_name.as_str(), self.layout.name.as_str());
-        match rustix::fs::renameat_with(&dir, from, &dir, to, RenameFlags::NOREPLACE) {
-            Ok(()) => Ok(()),
-            Err(Errno::EXIST | Errno::NOTEMPTY) => Err(CloneError::Exists),
-            Err(e) if [Errno::INVAL, Errno::NOTSUP, Errno::NOSYS].contains(&e) => {
-                match rustix::fs::statat(&dir, to, AtFlags::SYMLINK_NOFOLLOW) {
-                    Err(Errno::NOENT) => {}
-                    Ok(_) => return Err(CloneError::Exists),
-                    Err(e) => return Err(io::Error::from(e).into()),
+        let (Some(parent), Some(to)) = (self.layout.path.parent(), self.layout.path.file_name()) else {
+            return Err(CloneError::BadFolder);
+        };
+        let from_dir = open_dir(&self.layout.clone_dir).map_err(from_fault)?;
+        let to_dir = open_dir(parent).map_err(|e| match e {
+            DirFault::Io(e) => CloneError::Io(e),
+            _ => CloneError::NoParent,
+        })?;
+        let from = self.staging_name.as_str();
+        let refused = |e: Errno| match e {
+            Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR => CloneError::NotEmpty,
+            Errno::XDEV => CloneError::OtherDisk,
+            e => io::Error::from(e).into(),
+        };
+        if !self.empty {
+            match rustix::fs::renameat_with(&from_dir, from, &to_dir, to, RenameFlags::NOREPLACE) {
+                Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => {
+                    match rustix::fs::statat(&to_dir, to, AtFlags::SYMLINK_NOFOLLOW) {
+                        Err(Errno::NOENT) => {}
+                        Ok(_) => return Err(CloneError::NotEmpty),
+                        Err(e) => return Err(refused(e)),
+                    }
                 }
-                rustix::fs::renameat(&dir, from, &dir, to).map_err(|e| io::Error::from(e).into())
+                r => return r.map_err(refused),
             }
-            Err(e) => Err(io::Error::from(e).into()),
         }
+        rustix::fs::renameat(&from_dir, from, &to_dir, to).map_err(refused)
     }
 }
 
@@ -937,39 +913,35 @@ fn write_new_file(staging: &Path, path: &BStr, data: &[u8]) -> Result<PathBuf, C
 struct Count {
     /// Files written (gitlinks included).
     files: u64,
-    /// Files withheld.
-    withheld: u64,
-    /// Folders made: an upper bound, as a folder holding only withheld
-    /// files is counted though not made.
+    /// Folders made.
     folders: u64,
 }
 
 impl Count {
     fn add(&mut self, o: &Count) {
         self.files = self.files.saturating_add(o.files);
-        self.withheld = self.withheld.saturating_add(o.withheld);
         self.folders = self.folders.saturating_add(o.folders);
     }
 
     fn over(&self, l: &CloneLimits) -> bool {
-        self.files > l.tree_files as u64 || self.withheld > l.tree_files as u64 || self.folders > l.tree_folders as u64
+        self.files > l.tree_files as u64 || self.folders > l.tree_folders as u64
     }
 }
 
 /// Count what the tree `root` expands to, without building it: each tree
-/// is read once per side of a `.claude` folder however many times it is
-/// named, and its count reused. [`CloneError::TreeTooBig`] as soon as a
-/// part of it is over `limits` (a tree's count is never more than its
-/// parent's); the interrupt is checked at each tree. The ingest walk has
-/// bounded the trees' number, size and depth.
+/// is read once however many times it is named, and its count reused.
+/// [`CloneError::TreeTooBig`] as soon as a part of it is over `limits` (a
+/// tree's count is never more than its parent's); the interrupt is checked
+/// at each tree. The ingest walk has bounded the trees' number, size and
+/// depth.
 fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt: &AtomicBool) -> Result<(), CloneError> {
     struct Frame {
-        key: (ObjectId, bool),
-        subtrees: Vec<(ObjectId, bool)>,
+        id: ObjectId,
+        subtrees: Vec<ObjectId>,
         next: usize,
         count: Count,
     }
-    let open = |id: ObjectId, inside: bool| -> Result<Frame, CloneError> {
+    let open = |id: ObjectId| -> Result<Frame, CloneError> {
         if interrupt.load(Ordering::Relaxed) {
             return Err(CloneError::Cancelled);
         }
@@ -977,23 +949,12 @@ fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt
         if obj.kind != gix::object::Kind::Tree {
             return Err(io::Error::other("a tree is not a tree").into());
         }
-        let mut f = Frame {
-            key: (id, inside),
-            subtrees: Vec::new(),
-            next: 0,
-            count: Count::default(),
-        };
+        let mut f = Frame { id, subtrees: Vec::new(), next: 0, count: Count::default() };
         for entry in gix::objs::TreeRefIter::from_bytes(&obj.data, repo.object_hash()) {
             let entry = entry.map_err(git)?;
-            let name = fold_name(entry.filename);
-            let claude = inside || name == ".claude";
             if entry.mode.is_tree() {
-                if !claude {
-                    f.count.folders += 1;
-                }
-                f.subtrees.push((entry.oid.to_owned(), claude));
-            } else if claude || ENGINE_FILES.contains(&name.as_str()) || name.starts_with(".env") {
-                f.count.withheld += 1;
+                f.count.folders += 1;
+                f.subtrees.push(entry.oid.to_owned());
             } else {
                 f.count.files += 1;
                 if entry.mode.is_commit() {
@@ -1006,19 +967,19 @@ fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt
         }
         Ok(f)
     };
-    let mut done: std::collections::HashMap<(ObjectId, bool), Count> = std::collections::HashMap::new();
-    let mut stack = vec![open(root, false)?];
+    let mut done: std::collections::HashMap<ObjectId, Count> = std::collections::HashMap::new();
+    let mut stack = vec![open(root)?];
     while let Some(top) = stack.last_mut() {
-        if let Some(&key) = top.subtrees.get(top.next) {
+        if let Some(&id) = top.subtrees.get(top.next) {
             top.next += 1;
-            if let Some(c) = done.get(&key) {
+            if let Some(c) = done.get(&id) {
                 top.count.add(c);
                 if top.count.over(l) {
                     return Err(CloneError::TreeTooBig);
                 }
                 continue;
             }
-            let frame = open(key.0, key.1)?;
+            let frame = open(id)?;
             stack.push(frame);
             continue;
         }
@@ -1029,7 +990,7 @@ fn count_tree(repo: &gix::Repository, root: ObjectId, l: &CloneLimits, interrupt
                 return Err(CloneError::TreeTooBig);
             }
         }
-        done.insert(f.key, f.count);
+        done.insert(f.id, f.count);
     }
     Ok(())
 }
@@ -1061,22 +1022,13 @@ fn empty_folder(staging: &Path, path: &BStr) -> Result<(), CloneError> {
 
 // ---- stale staging folders ----------------------------------------------------------
 
-/// Delete the staging folders killed runs left in `<data>/clone`, for every
+/// Delete the staging folders killed runs left in `clone_dir`, for every
 /// room: each entry named exactly `.making-coroh-<8 hex>-<16 hex>` that is
 /// a real folder, when that room's lock can be taken without waiting
-/// (never following a link). Answers how many were deleted.
-pub fn sweep_stale(data_dir: &Path) -> Result<usize, CloneError> {
-    let (data, clone_dir) = clone_dir_of(data_dir).ok_or(CloneError::Place)?;
-    real_dir_or_absent(&data).map_err(from_fault)?;
-    if !real_dir_or_absent(&clone_dir).map_err(from_fault)? {
-        return Ok(0);
-    }
-    sweep_dir(&clone_dir, None)
-}
-
-/// [`sweep_stale`] in `clone_dir`; `held` is a room8 whose lock the caller
-/// holds already (its folders are deleted without taking it again).
-fn sweep_dir(clone_dir: &Path, held: Option<&str>) -> Result<usize, CloneError> {
+/// (never following a link). `held` is the room8 whose lock the caller
+/// holds already: its folders are deleted without taking it again. Answers
+/// how many were deleted.
+pub(crate) fn sweep_dir(clone_dir: &Path, held: &str) -> Result<usize, CloneError> {
     let mut n = 0;
     for entry in std::fs::read_dir(clone_dir)?.flatten() {
         let name = entry.file_name();
@@ -1085,7 +1037,7 @@ fn sweep_dir(clone_dir: &Path, held: Option<&str>) -> Result<usize, CloneError> 
             // A lock file a killed run left (between taking the lock and
             // making its staging folder): taken and let go, which removes
             // it. A link of that name is left; its open fails.
-            if held != Some(room8)
+            if held != room8
                 && let Ok(lock) = lock_in(clone_dir, name)
             {
                 drop(lock);
@@ -1102,7 +1054,7 @@ fn sweep_dir(clone_dir: &Path, held: Option<&str>) -> Result<usize, CloneError> 
         if !md.is_dir() || md.file_type().is_symlink() {
             continue;
         }
-        if held == Some(room8) {
+        if held == room8 {
             if std::fs::remove_dir_all(&path).is_ok() {
                 n += 1;
             }
@@ -1115,8 +1067,8 @@ fn sweep_dir(clone_dir: &Path, held: Option<&str>) -> Result<usize, CloneError> 
                 }
                 drop(lock);
             }
-            Err(WsError::Busy) => {}
-            Err(e) => return Err(from_ws(e)),
+            Err(DirFault::Busy) => {}
+            Err(e) => return Err(from_fault(e)),
         }
     }
     Ok(n)

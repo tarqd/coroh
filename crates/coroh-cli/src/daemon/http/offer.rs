@@ -9,7 +9,7 @@ use std::time::Duration;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-use super::sync::{data_dir_ok, framed_flag};
+use super::sync::{folder_ok, framed_flag};
 use super::{Reply, Resp, bad_request, error, guest_ctl, host_ctl, json_resp, ok_json, query_pairs};
 use crate::daemon::Daemon;
 use crate::daemon::offer_guest::{self, OfferFail};
@@ -141,17 +141,15 @@ pub(super) async fn offers_drop(d: &Daemon, body: Value) -> Reply {
 
 // ----------------------------------------------------------------- guest
 
-/// The commit and folders of an offer: `work_tree` is the
-/// folder the session works in (it picks the checkout a missing commit is
-/// read from), `data_dir` coroh's data folder (for this room's copy).
+/// The commit of an offer, and `work_tree`, the folder the session works in
+/// (it picks the checkout a missing commit is read from).
 struct Pick {
     commit: Option<coroh_proto::Oid>,
     work_tree: Option<String>,
-    data_dir: Option<String>,
 }
 
 fn pick(body: &Value) -> std::result::Result<Pick, Resp> {
-    let bad = || bad_request("bad_request", "commit: 40 lowercase hex; work_tree, data_dir: absolute paths");
+    let bad = || bad_request("bad_request", "commit: 40 lowercase hex; work_tree: an absolute path");
     let commit = match body.get("commit") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
@@ -161,21 +159,21 @@ fn pick(body: &Value) -> std::result::Result<Pick, Resp> {
         }
         Some(_) => return Err(bad()),
     };
-    let path = |k: &str| match body.get(k) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(p)) if data_dir_ok(p) => Ok(Some(p.clone())),
-        Some(_) => Err(bad()),
+    let work_tree = match body.get("work_tree") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if folder_ok(p) => Some(p.clone()),
+        Some(_) => return Err(bad()),
     };
-    Ok(Pick { commit, work_tree: path("work_tree")?, data_dir: path("data_dir")? })
+    Ok(Pick { commit, work_tree })
 }
 
-/// `POST /v1/offer {commit?, work_tree?, data_dir?}` (guest): offer it,
+/// `POST /v1/offer {commit?, work_tree?}` (guest): offer it,
 /// after fetching the host's commits if none were yet.
 pub(super) async fn offer_make(d: &Daemon, body: Value) -> Reply {
     let ctl = guest_ctl(d).await?;
     let p = pick(&body)?;
     let _attached = d.activity.waiting();
-    let (n, plan, new) = offer_guest::offer(&ctl, &d.feed, p.commit, (p.work_tree, p.data_dir)).await.map_err(offer_failure)?;
+    let (n, plan, new) = offer_guest::offer(&ctl, &d.feed, p.commit, p.work_tree).await.map_err(offer_failure)?;
     let mut mine = plan.json();
     mine["n"] = json!(n);
     let list = ctl.offers.json();

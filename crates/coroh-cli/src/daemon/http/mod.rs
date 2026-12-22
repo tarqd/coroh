@@ -3,7 +3,7 @@
 //! use. Routes and shapes are in the module doc of [`super`].
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
@@ -11,6 +11,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use coroh_git::Checkout;
 use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_block, clean_chat, clean_line, is_command};
 use coroh_proto::{
@@ -34,6 +35,7 @@ use tokio::sync::mpsc;
 mod forward;
 mod offer;
 mod sync;
+mod watch;
 
 use super::feed::{self, POLL_MAX_WAIT_S, event};
 use super::fetch_guest;
@@ -46,6 +48,7 @@ use super::store::{
     RowStore, SEARCH_MAX, TURN_REPLY_CHARS, activity_json, cut_chars, framed, framed_rows, framed_turn,
     last_row_json, row_json, sessions_json, status_json,
 };
+use super::watch::Room;
 use super::{Daemon, Exit, OpenGuard, RoleState, paths};
 use crate::guest::GuestCmd;
 use crate::host::LoopIn;
@@ -149,12 +152,16 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/forward/preview") => forward::forward_preview(d, &query).await,
         (Method::GET, "/v1/offers") => offer::offers_list(d, &query).await,
         (Method::GET, "/v1/offers/take") => offer::offers_take_job(d, &query).await,
+        (Method::GET, "/v1/watches") => watch::watches(d, &query).await,
+        (Method::GET, "/v1/updates") => watch::updates(d, &query).await,
         (Method::POST, p) => {
             let limit = if p == "/v1/rows" { ROWS_MAX_BODY } else { MAX_BODY };
             let body = read_json(req, limit).await?;
             match p {
                 "/v1/rows" => rows(d, body).await,
                 "/v1/session" => session(d, body).await,
+                "/v1/watches" => watch::change(d, body).await,
+                "/v1/updates/ack" => watch::ack(d, body).await,
                 "/v1/share" => share(d, body).await,
                 "/v1/join" => join(d, body).await,
                 "/v1/code" => code(d, body).await,
@@ -165,7 +172,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/lock" => lock(d, body).await,
                 "/v1/stop" => Ok(stop(d, body)),
                 "/v1/sync/grant" => sync::sync_grant(d, body).await,
-                "/v1/sync/copy" => sync::sync_copy(d, body).await,
+                "/v1/sync/clones" => sync::sync_clones(d, body).await,
                 "/v1/sync/fetch" => sync::sync_fetch(d, body).await,
                 "/v1/sync/cancel" => sync::sync_cancel(d).await,
                 "/v1/sync/clone" => sync::sync_clone(d, body).await,
@@ -261,6 +268,7 @@ async fn state(d: &Daemon) -> Resp {
         "code": host_role::code_json(&ctl.code, &m),
         "ports": ports,
         "offers": offers,
+        "watches": ctl.watching.json(Room { me: ctl.me, members: &m.members }),
     }))
 }
 
@@ -268,6 +276,7 @@ async fn state(d: &Daemon) -> Resp {
 fn code_reason_text(reason: &str) -> &'static str {
     match reason {
         "open_room" => "code sharing needs a room where you admit every guest",
+        "commits_off" => "full clones need commits shared; turn code sharing on first",
         "no_repo" => "this session's folder is not the top of a git repository",
         "bare" => "the repository has no working tree",
         "sha256" => "the repository uses SHA-256 object ids, which coroh can't share yet",
@@ -1008,6 +1017,7 @@ async fn reject_or_kick(d: &Daemon, body: Value, kick: bool) -> Reply {
     act(&ctl, a).await?.map_err(action_error)?;
     if let Some(who) = kicked {
         host_role::forget_guest(&ctl, &who);
+        ctl.watching.forget(who);
     }
     Ok(ok_true())
 }
@@ -1089,9 +1099,10 @@ async fn rows(d: &Daemon, body: Value) -> Reply {
 
 /// A guest's rows, in frames of at most [`GUEST_ROWS_BYTES`] of text (the
 /// host takes no larger one, and one over the guest's rate is dropped alone).
-/// The room answers a frame with the rows it took and nothing else, so
-/// `accepted` is how many were sent; a row the room would refuse for its text
-/// (which would drop the whole frame) is refused here instead.
+/// The room answers for each frame (`HostMsg::RowsAck`): `accepted` and
+/// `duplicates` are the sums, and `seq` is the newest row held here after. A
+/// row the room would refuse for its text (which would drop the whole frame)
+/// is refused here instead.
 async fn send_rows(ctl: &GuestCtl, rows: Vec<(usize, NewRow)>, mut refused: Vec<(usize, &'static str)>) -> Reply {
     let mut drafts = Vec::new();
     for (i, NewRow { draft, .. }) in rows {
@@ -1101,16 +1112,12 @@ async fn send_rows(ctl: &GuestCtl, rows: Vec<(usize, NewRow)>, mut refused: Vec<
         }
     }
     refused.sort_by_key(|(i, _)| *i);
-    let sent = drafts.len();
-    for frame in row_frames(drafts) {
-        // Before it goes: the echo may be quick.
-        ctl.note_sent(&frame);
-        if !ctl.send(GuestCmd::Rows(frame)).await {
-            return Err(wrong_state("the connection has ended"));
-        }
-    }
+    let Some((taken, duplicates)) = ctl.send_rows(row_frames(drafts)).await else {
+        return Err(wrong_state("the connection has ended"));
+    };
+    let (_, seq) = ctl.rows.lock().unwrap().bounds();
     let last_row = ctl.mirror.lock().unwrap().last_row;
-    Ok(ok_json(rows_answer(sent, 0, &refused, 0, last_row)))
+    Ok(ok_json(rows_answer(taken, duplicates, &refused, seq, last_row)))
 }
 
 /// `drafts` in order, split before the row that would take a frame's text
@@ -1151,7 +1158,16 @@ fn rows_answer(
 /// `POST /v1/session`: set what this session's Claude is doing.
 async fn session(d: &Daemon, body: Value) -> Reply {
     let role = sharing(d).await?;
-    let (status, doing) = parse_session(&body).map_err(|why| bad_request("bad_request", why))?;
+    let (status, mut doing) = parse_session(&body).map_err(|why| bad_request("bad_request", why))?;
+    if let Some(Some(now)) = doing.as_mut().filter(|d| d.as_ref().is_some_and(|d| d.verb.has_path()))
+        && let Some(file) = body["doing"]["file"].as_str()
+        && let Some(path) = repo_path(&role, PathBuf::from(file)).await
+    {
+        now.path = guest_role::short(&path, DOING_PATH_MAX);
+        if matches!(now.verb, Verb::Edit | Verb::Write) {
+            role.changes().touch(&now.path);
+        }
+    }
     let now = match role {
         Sharing::Host(ctl) => {
             host_role::set_session(&ctl, status, doing).await.map_err(|_| wrong_state("the room has ended"))?
@@ -1159,6 +1175,55 @@ async fn session(d: &Daemon, body: Value) -> Reply {
         Sharing::Guest(ctl) => ctl.set_session(status, doing),
     };
     Ok(ok_json(json!({ "ok": true, "session": activity_json(Some(&now)) })))
+}
+
+/// `file` (this machine's absolute path) as the room should see it: relative
+/// to the checkout of the shared repository it is in, a linked worktree's
+/// own top when it is in one, so the same file has the same path for
+/// everyone. `None` outside it, or while there is no repository.
+async fn repo_path(role: &Sharing, file: PathBuf) -> Option<String> {
+    let host = match role {
+        Sharing::Host(ctl) => Some(ctl.code.host()?.clone()),
+        Sharing::Guest(_) => None,
+    };
+    let guest = match role {
+        Sharing::Host(_) => None,
+        Sharing::Guest(ctl) => Some(fetch_guest::room_repo(ctl)?),
+    };
+    tokio::task::spawn_blocking(move || {
+        let repo = match host {
+            Some(h) => h.current().ok()?,
+            None => guest?,
+        };
+        in_checkout(&repo, &file)
+    })
+    .await
+    .ok()?
+}
+
+/// The path of `file` from the top of the checkout of `repo` it is in. The
+/// file, and folders above it, may not exist yet.
+fn in_checkout(repo: &coroh_git::Repo, file: &Path) -> Option<String> {
+    if !file.is_absolute() {
+        return None;
+    }
+    // The nearest folder there is, with its links resolved, and the rest.
+    let (above, folder) = file.ancestors().skip(1).find_map(|a| Some((a, a.canonicalize().ok()?)))?;
+    let rest = file.strip_prefix(above).ok()?;
+    if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let file = folder.join(rest);
+    let other;
+    let top = match repo.checkout_of(&folder).ok()? {
+        Checkout::This => repo.work_tree(),
+        Checkout::Other(r) => {
+            other = r;
+            other.work_tree()
+        }
+        Checkout::Elsewhere => return None,
+    };
+    file.strip_prefix(top).ok()?.to_str().filter(|p| !p.is_empty()).map(str::to_string)
 }
 
 /// `{status?, doing?}`; a field left out (`None`) is unchanged, `doing:
@@ -1373,8 +1438,13 @@ fn parse_row(v: &Value, now: u64) -> std::result::Result<NewRow, RowParse> {
         RowKind::Prompt | RowKind::Reply => cut_bytes(clean_block(text), ROW_TEXT_MAX),
         RowKind::Note | RowKind::End => cut_note(&clean_block(text)),
     };
+    let to = match o.get("to") {
+        None | Some(Value::Null) => None,
+        Some(_) if kind != RowKind::Note => return Err("to: only a note is addressed".into()),
+        Some(p) => Some(p.as_str().and_then(peer_id).ok_or("to: a member's 64 hex digits are required")?),
+    };
     let id = id.ok_or(RowParse::BadId)?;
-    Ok(NewRow { ts_ms, draft: RowDraft { id, idx, kind, text, truncated: truncated || cut } })
+    Ok(NewRow { ts_ms, draft: RowDraft { id, idx, kind, text, truncated: truncated || cut, to } })
 }
 
 /// A note's (or turn end's) cleaned text without the blank space around it,
@@ -1427,6 +1497,8 @@ fn refusal_code(r: RowError) -> &'static str {
         RowError::TooLong | RowError::BadBatch => "too_long",
         // The room writes the author's name itself.
         RowError::NotClean | RowError::BadAuthor => "not_clean",
+        // Never from `POST /v1/rows`: only a note is given one.
+        RowError::BadTo => "bad_to",
         RowError::Empty => "empty",
         RowError::Rate => "rate",
     }
@@ -1472,12 +1544,11 @@ fn wrong_offer(code: &str, message: &str) -> Resp {
 }
 
 fn parse_peer(s: &str) -> std::result::Result<EndpointId, Resp> {
-    let bytes = hex::decode(s.trim())
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-    bytes
-        .map(EndpointId)
-        .ok_or_else(|| bad_request("bad_peer", "peer: 64 hex characters (an endpoint id)"))
+    peer_id(s.trim()).ok_or_else(|| bad_request("bad_peer", "peer: 64 hex characters (an endpoint id)"))
+}
+
+fn peer_id(s: &str) -> Option<EndpointId> {
+    hex::decode(s).ok().and_then(|b| b.try_into().ok()).map(EndpointId)
 }
 
 fn str_field<'a>(body: &'a Value, k: &str) -> std::result::Result<&'a str, Resp> {
@@ -1799,6 +1870,27 @@ mod tests {
             json!("row"),
         ] {
             assert!(matches!(parse_row(&bad, 0), Err(RowParse::Malformed(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_note_is_addressed() {
+        let row = |kind: &str, to: Value| {
+            let id = "123e4567-e89b-12d3-a456-426614174000";
+            parse_row(&json!({ "id": id, "idx": 0, "kind": kind, "text": "x", "to": to }), 0).map(|r| r.draft.to)
+        };
+        let peer = "ab".repeat(32);
+        assert_eq!(row("note", json!(peer)), Ok(Some(EndpointId([0xab; 32]))));
+        assert_eq!(row("note", json!(null)), Ok(None));
+        for (kind, to) in [
+            ("note", json!("ab")),
+            ("note", json!(7)),
+            ("note", json!("zz".repeat(32))),
+            ("prompt", json!(peer)),
+            ("reply", json!(peer)),
+            ("end", json!(peer)),
+        ] {
+            assert!(matches!(row(kind, to.clone()), Err(RowParse::Malformed(_))), "{kind} {to}");
         }
     }
 

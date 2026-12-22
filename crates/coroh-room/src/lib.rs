@@ -33,7 +33,9 @@
 //!   3. `Broadcast(Presence)`: the joiner's (only) copy of Presence
 //!   4. `SendTo(joiner, RoomState { locked })`
 //!   5. `CoClaude` rooms only: `SendTo(joiner, Activity)` for each member
-//!      whose activity is not the default, then `SendTo(joiner, Code)` while code sharing is on (see "Code
+//!      whose activity is not the default, then `SendTo(joiner, Watches)`
+//!      for each member who watches anything (see "Watches"), then
+//!      `SendTo(joiner, Code)` while code sharing is on (see "Code
 //!      sharing"), then `SendTo(joiner, Ports)` while a port is shared
 //!      (see "Ports"), then `SendTo(joiner, Offers { open: true })` while
 //!      the host takes offers (see "Offers"), then `SendTo(joiner,
@@ -71,8 +73,9 @@
 //!   skipped and reported by its index with the [`RowError`]; so is a note
 //!   over its author's rate ([`NOTE_BURST`], one more every
 //!   [`NOTE_REFILL_MS`]; [`RowError::Rate`]). An `End` row's text is drawn
-//!   like a note's, so over a rate of its own ([`END_TEXT_BURST`],
-//!   [`END_TEXT_REFILL_MS`]) it is taken with no text. The rest get the next row
+//!   like a note's, so a guest's (guests only: the host's own is never
+//!   limited) over a rate of its own ([`END_TEXT_BURST`],
+//!   [`END_TEXT_REFILL_MS`]) is taken with no text. The rest get the next row
 //!   seqs (from 1, apart from chat seqs). No host Notice either way: the
 //!   [`RowsOutcome`] is the report.
 //! - Exactly one `Broadcast(HostMsg::Rows)` holding the accepted rows in
@@ -86,8 +89,13 @@
 //!   refilled at [`GUEST_ROW_BYTES_PER_SEC`]/s. The guest is told of the
 //!   second case ([`ROWS_TOO_FAST`], at most once per
 //!   [`ROWS_NOTICE_INTERVAL_MS`]); a note over its rate is refused alone,
-//!   silently. So an admitted guest can push older rows out of the log, at
+//!   silently. Either way the guest gets one `HostMsg::RowsAck` for the
+//!   frame, last: how many rows were taken and how many were held already
+//!   (`0, 0` for a frame dropped whole). So an admitted guest can push older rows out of the log, at
 //!   that pace, until the host kicks it.
+//! - A note may name the member it is addressed to ([`Row::to`]): kept when
+//!   that is a member now and not the author, otherwise cleared (the note is
+//!   still taken). Everyone gets the note either way.
 //! - The row log keeps at most [`ROW_LOG_CAP`] rows and [`ROW_LOG_BYTES`] of
 //!   text, oldest dropped. [`Room::last_row`] and [`Room::row_seq`] survive
 //!   eviction, so the integration can say where capture stopped. `last_row`
@@ -109,6 +117,41 @@
 //!   empty log sends one empty chunk with `done: true`.
 //! - Bots can't join a `CoClaude` room: a Hello whose kind (after a known
 //!   peer's override) is `Kind::Bot` is denied.
+//!
+//! ## Watches (`RoomKind::CoClaude`, protocol v13)
+//! What each member's Claude asks to hear about ([`Watch`]). The room keeps
+//! and relays the lists, and matches only commits against them (see
+//! "Commits and overlaps").
+//! - A guest's `Watch` frame, or [`RoomInput::HostWatches`], replaces that
+//!   member's whole list. A list that changed is broadcast as
+//!   `HostMsg::Watches`; the same list again does nothing.
+//! - One that [`coroh_proto::check_watches`] refuses, or any in a `Chat`
+//!   room, changes nothing and is not answered. A guest's changes are
+//!   limited to [`WATCH_SET_BURST`], one more every [`WATCH_SET_REFILL_MS`];
+//!   the rest are dropped with no answer (the next one taken is the whole
+//!   list again). The host's own have no rate.
+//! - A member that leaves loses its list, with no frame: receivers drop it
+//!   by `Presence`.
+//!
+//! ## Commits and overlaps (`RoomKind::CoClaude`, protocol v13)
+//! Two things only the member that has them can say. A frame that fails a
+//! check here is dropped with no effect and no answer; a guest's cost its
+//! identity one of [`TELL_BURST`], one more every [`TELL_REFILL_MS`], both
+//! kinds together. The host's own `HostCommits` have no rate.
+//! - `GuestMsg::Commits`, or [`RoomInput::HostCommits`], is for one other
+//!   member, `to`. It goes on as `HostMsg::Commits`, to `to` alone, only when
+//!   [`coroh_proto::check_commits`] passes and every path in it matches a
+//!   `commits` pattern of the list the room holds for `to`: nobody is sent a
+//!   path of a commit they did not ask about.
+//! - `GuestMsg::Overlap`, or [`RoomInput::HostOverlap`], says the sender has
+//!   changes in the file another member, `with`, is editing. It is broadcast
+//!   as `HostMsg::Overlap` only while that member's [`Activity`] is an edit
+//!   or a write of exactly that path, or was within [`EDITED_MS`] (finding
+//!   the changes can take longer than the edit), so the path is one everybody
+//!   was shown already. The same pair and path the same way round is not said
+//!   again for [`OVERLAP_QUIET_MS`] (the last [`OVERLAPS_HELD`] are
+//!   remembered). The editor picks what it announces, so the host's own are
+//!   limited too: the same allowance for each editor's identity.
 //!
 //! ## Code sharing (`RoomKind::CoClaude`, protocol v9)
 //! The room holds the host's [`CodeGrant`] (two levels, `commits` and
@@ -307,9 +350,10 @@ use coroh_proto::{
         OFFER_RATE_BURST, OFFER_RATE_EVERY_MS, OFFER_TAKES_MAX, OFFERS_PER_GUEST, OFFERS_PER_ROOM, OFFERS_TAKEN_MAX,
         OfferEntry, OfferPhase, OfferRefusal, OfferState, check_offer,
     },
-    Activity, ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
-    Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
-    Row, RowDraft, RowError, RowKind, Seq, SessionStatus, Signed, TimestampMs, Typing, check_drafts, crypto::SigningKey,
+    Activity, ChatEntry, ChatKind, CodeGrant, Doing, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof,
+    JoinRequest, Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
+    Row, RowDraft, RowError, RowKind, Seq, SessionStatus, Signed, TimestampMs, Typing, Verb, Watch, check_commits,
+    check_drafts, check_path, check_watches, crypto::SigningKey, glob_matches,
     text::clean_chat,
 };
 
@@ -353,8 +397,9 @@ pub const ROW_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
 pub const NOTE_BURST: u64 = 5;
 /// After [`NOTE_BURST`], one more note every this long.
 pub const NOTE_REFILL_MS: u64 = 20_000;
-/// `End` rows with text one author may post at once (short turns come close
-/// together, so more than notes)...
+/// `End` rows with text one guest may post at once (guests only: the host's
+/// own are never limited; short turns come close together, so more than
+/// notes)...
 pub const END_TEXT_BURST: u64 = 10;
 /// ...and one more every this long.
 pub const END_TEXT_REFILL_MS: u64 = 10_000;
@@ -371,6 +416,22 @@ pub const GUEST_ROW_BYTES_PER_SEC: u64 = 16 * 1024;
 pub const ACTIVITY_BURST: u64 = 20;
 /// ...and per second after that.
 pub const ACTIVITY_PER_SEC: u64 = 4;
+/// Changes to its watch list one guest may make at once...
+pub const WATCH_SET_BURST: u64 = 12;
+/// ...and one more every this long.
+pub const WATCH_SET_REFILL_MS: u64 = 5_000;
+/// `Commits` and `Overlap` frames one guest may send at once...
+pub const TELL_BURST: u64 = 6;
+/// ...and one more every this long.
+pub const TELL_REFILL_MS: u64 = 10_000;
+/// How long after a member went on from an edit an overlap with it is said.
+pub const EDITED_MS: u64 = 30_000;
+/// Edits each member went on from that are remembered; the oldest go first.
+const EDITED_HELD: usize = 8;
+/// The same overlap is not said again sooner.
+pub const OVERLAP_QUIET_MS: u64 = 600_000;
+/// Overlaps remembered for [`OVERLAP_QUIET_MS`]; the oldest go first.
+pub const OVERLAPS_HELD: usize = 64;
 /// What a guest is told when its rows don't fit its rate.
 pub const ROWS_TOO_FAST: &str =
     "your session is arriving faster than the room takes it: some of it was not shared";
@@ -474,6 +535,12 @@ pub enum RoomInput {
     HostRows(Vec<NewRow>),
     /// `CoClaude` rooms: what the host's Claude is doing now.
     HostSession(Activity),
+    /// `CoClaude` rooms: the host's Claude's whole watch list.
+    HostWatches(Vec<Watch>),
+    /// `CoClaude` rooms: the host's new commits touch paths `to` watches.
+    HostCommits { to: EndpointId, count: u32, paths: Vec<String>, more: bool },
+    /// `CoClaude` rooms: the host has changes in the file `with` is editing.
+    HostOverlap { with: EndpointId, path: String },
     /// The host repository's HEAD or its branch moved, as the integration
     /// saw it. Counted in any room; announced only while `commits` is
     /// shared.
@@ -767,6 +834,18 @@ pub struct Room {
     end_rate: HashMap<IdentityId, (u64, TimestampMs)>,
     /// What each member's Claude is doing (no entry: the default).
     sessions: HashMap<EndpointId, Activity>,
+    /// What each member watches (no entry: nothing).
+    watches: HashMap<EndpointId, Vec<Watch>>,
+    /// Watch list changes per guest: see [`spend`].
+    watch_rate: HashMap<IdentityId, (u64, TimestampMs)>,
+    /// `Commits` and `Overlap` frames per guest: see [`spend`].
+    tell_rate: HashMap<IdentityId, (u64, TimestampMs)>,
+    /// The host's own overlaps per editor: see [`spend`].
+    host_overlap_rate: HashMap<IdentityId, (u64, TimestampMs)>,
+    /// The paths each member edited before what it does now, and until when.
+    edited: HashMap<EndpointId, VecDeque<(String, TimestampMs)>>,
+    /// The overlaps said last (editor, other, path), and when.
+    overlaps: VecDeque<((EndpointId, EndpointId, String), TimestampMs)>,
     /// What the host shares of its code.
     grant: CodeGrant,
     /// How often the host's HEAD or branch moved.
@@ -818,6 +897,12 @@ impl Room {
             note_rate: HashMap::new(),
             end_rate: HashMap::new(),
             sessions: HashMap::new(),
+            watches: HashMap::new(),
+            watch_rate: HashMap::new(),
+            tell_rate: HashMap::new(),
+            host_overlap_rate: HashMap::new(),
+            edited: HashMap::new(),
+            overlaps: VecDeque::new(),
             grant: CodeGrant::NONE,
             head_rev: 0,
             ports: BTreeSet::new(),
@@ -851,7 +936,12 @@ impl Room {
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
             RoomInput::HostRows(rows) => fx.extend(self.host_rows(rows, now_ms).1),
-            RoomInput::HostSession(activity) => self.on_host_session(activity, &mut fx),
+            RoomInput::HostSession(activity) => self.on_host_session(activity, now_ms, &mut fx),
+            RoomInput::HostWatches(list) => self.set_watches(self.cfg.host, list, None, &mut fx),
+            RoomInput::HostCommits { to, count, paths, more } => {
+                self.on_commits(self.cfg.host, to, (count, paths, more), now_ms, &mut fx)
+            }
+            RoomInput::HostOverlap { with, path } => self.on_overlap(self.cfg.host, with, path, now_ms, &mut fx),
             RoomInput::HeadMoved => {
                 self.head_rev = self.head_rev.wrapping_add(1);
                 if self.grant.commits {
@@ -912,7 +1002,7 @@ impl Room {
         let (mut accepted, mut duplicates, mut refused) = (Vec::new(), 0, Vec::new());
         let author = (self.cfg.host_key.identity(), self.cfg.host, self.cfg.host_name.clone());
         for (i, new) in rows.into_iter().enumerate() {
-            match self.add_row(&author, new, now_ms) {
+            match self.add_row(&author, new, false, now_ms) {
                 Ok(Some(row)) => accepted.push(row),
                 Ok(None) => duplicates += 1,
                 Err(why) => refused.push((i, why)),
@@ -987,6 +1077,11 @@ impl Room {
     /// [`Room::session`] of every joined member, host first.
     pub fn sessions(&self) -> Vec<(EndpointId, Activity)> {
         self.members().iter().map(|m| (m.peer, self.session(m.peer))).collect()
+    }
+
+    /// What each member watches, host first; members who watch nothing left out.
+    pub fn watches(&self) -> Vec<(EndpointId, Vec<Watch>)> {
+        self.members().iter().filter_map(|m| Some((m.peer, self.watches.get(&m.peer)?.clone()))).collect()
     }
 
     /// What the host shares of its code now.
@@ -1113,9 +1208,16 @@ impl Room {
                 if let Some(identity) = self.guest(peer).map(|g| g.identity)
                     && self.rate(identity, now_ms).activity.take(1, now_ms)
                 {
-                    self.set_activity(peer, activity, fx);
+                    self.set_activity(peer, activity, now_ms, fx);
                 }
             }
+            GuestMsg::Watch(list) => {
+                if let Some(identity) = self.guest(peer).map(|g| g.identity) {
+                    self.set_watches(peer, list, Some((identity, now_ms)), fx);
+                }
+            }
+            GuestMsg::Commits { to, count, paths, more } => self.on_commits(peer, to, (count, paths, more), now_ms, fx),
+            GuestMsg::Overlap { with, path } => self.on_overlap(peer, with, path, now_ms, fx),
         }
     }
 
@@ -1317,6 +1419,9 @@ impl Room {
                     fx.push(Effect::SendTo(to, HostMsg::Activity { from, activity }));
                 }
             }
+            for (from, watches) in self.watches() {
+                fx.push(Effect::SendTo(to, HostMsg::Watches { from, watches }));
+            }
             if !self.grant.is_empty() {
                 fx.push(Effect::SendTo(to, self.code_msg()));
             }
@@ -1362,21 +1467,24 @@ impl Room {
     }
 
     /// One row of a batch by `author`: `Ok(Some(row))` accepted, `Ok(None)`
-    /// a duplicate, `Err` refused.
+    /// a duplicate, `Err` refused. `limited` (a guest's): an `End` text over
+    /// its rate goes.
     fn add_row(
         &mut self,
         (identity, from, from_name): &(IdentityId, EndpointId, String),
         NewRow { ts_ms, draft }: NewRow,
+        limited: bool,
         now_ms: TimestampMs,
     ) -> Result<Option<Row>, RowError> {
-        let RowDraft { id, idx, kind, mut text, truncated } = draft;
+        let RowDraft { id, idx, kind, mut text, truncated, to } = draft;
         let key = (id, idx);
         if self.row_keys.contains(&(*identity, key)) {
             return Ok(None);
         }
         // Its text is drawn like a note's. Over the rate it goes, and the
         // turn still ends (text that would be refused anyway costs nothing).
-        if kind == RowKind::End
+        if limited
+            && kind == RowKind::End
             && !text.is_empty()
             && kind.check(&text).is_ok()
             && !spend(&mut self.end_rate, *identity, (END_TEXT_BURST, END_TEXT_REFILL_MS), now_ms)
@@ -1384,7 +1492,9 @@ impl Room {
             text = String::new();
         }
         let from_name = from_name.clone();
-        let row = Row { seq: self.row_seq + 1, ts_ms, from: *from, from_name, id, idx, kind, text, truncated };
+        // Addressed to nobody here (they left, or never were): a note like any other.
+        let to = to.filter(|p| p != from && (*p == self.cfg.host || self.is_joined(p)));
+        let row = Row { seq: self.row_seq + 1, ts_ms, from: *from, from_name, id, idx, kind, text, truncated, to };
         row.check()?;
         match kind {
             RowKind::Prompt | RowKind::Reply => {
@@ -1409,50 +1519,174 @@ impl Room {
         Ok(Some(row))
     }
 
-    /// A guest's `Rows` frame (see "Transcript rows").
+    /// A guest's `Rows` frame (see "Transcript rows"), then its `RowsAck`.
     fn on_guest_rows(&mut self, peer: EndpointId, drafts: Vec<RowDraft>, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         let Some(g) = self.guest(peer) else { return };
         let author = (g.identity, g.peer, g.name.clone());
+        let (taken, duplicates) = self.take_guest_rows(author, drafts, now_ms, fx);
+        fx.push(Effect::SendTo(Target::Peer(peer), HostMsg::RowsAck { taken, duplicates }));
+    }
+
+    /// How many of the rows were taken, and how many held already.
+    fn take_guest_rows(
+        &mut self,
+        author: (IdentityId, EndpointId, String),
+        drafts: Vec<RowDraft>,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) -> (u16, u16) {
         if check_drafts(&drafts).is_err() {
-            return;
+            return (0, 0);
         }
         let (n, bytes) = (drafts.len() as u64, drafts.iter().map(|d| d.text.len() as u64).sum());
         let rate = self.rate(author.0, now_ms);
         if !(rate.rows.has(n, now_ms) && rate.row_bytes.has(bytes, now_ms)) {
             if rate.rows.notify(ROWS_NOTICE_INTERVAL_MS, now_ms) {
-                Self::notice(fx, Target::Peer(peer), ROWS_TOO_FAST);
+                Self::notice(fx, Target::Peer(author.1), ROWS_TOO_FAST);
             }
-            return;
+            return (0, 0);
         }
         rate.rows.take(n, now_ms);
         rate.row_bytes.take(bytes, now_ms);
-        let accepted: Vec<Row> = drafts
-            .into_iter()
-            .filter_map(|draft| self.add_row(&author, NewRow { ts_ms: now_ms, draft }, now_ms).ok().flatten())
-            .collect();
+        let (mut accepted, mut duplicates) = (Vec::new(), 0);
+        for draft in drafts {
+            match self.add_row(&author, NewRow { ts_ms: now_ms, draft }, true, now_ms) {
+                Ok(Some(row)) => accepted.push(row),
+                Ok(None) => duplicates += 1,
+                Err(_) => {}
+            }
+        }
+        // At most `ROW_BATCH_MAX`, by `check_drafts`.
+        let taken = accepted.len() as u16;
         if !accepted.is_empty() {
             fx.push(Effect::Broadcast(HostMsg::Rows(accepted)));
         }
+        (taken, duplicates)
     }
 
-    fn on_host_session(&mut self, activity: Activity, fx: &mut Vec<Effect>) {
+    fn on_host_session(&mut self, activity: Activity, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         if self.cfg.kind != RoomKind::CoClaude {
             return Self::notice(fx, Target::Host, NOT_COCLAUDE);
         }
-        self.set_activity(self.cfg.host, activity, fx);
+        self.set_activity(self.cfg.host, activity, now_ms, fx);
     }
 
     /// Set and broadcast what the Claude of `from` is doing, if that is in
     /// bounds and a change.
-    fn set_activity(&mut self, from: EndpointId, mut activity: Activity, fx: &mut Vec<Effect>) {
+    fn set_activity(&mut self, from: EndpointId, mut activity: Activity, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
         if activity.status == SessionStatus::Idle {
             activity.doing = None;
         }
         if activity.check().is_err() || activity == self.session(from) {
             return;
         }
-        self.sessions.insert(from, activity.clone());
+        let was = self.sessions.insert(from, activity.clone());
+        if let Some(d) = was.and_then(|a| a.doing).filter(is_edit) {
+            let edited = self.edited.entry(from).or_default();
+            if edited.len() == EDITED_HELD {
+                edited.pop_front();
+            }
+            edited.push_back((d.path, now_ms));
+        }
         fx.push(Effect::Broadcast(HostMsg::Activity { from, activity }));
+    }
+
+    /// Set and broadcast what `from` watches, if that is in bounds and a
+    /// change. `limit`: a guest's identity and the time, for its rate.
+    fn set_watches(
+        &mut self,
+        from: EndpointId,
+        list: Vec<Watch>,
+        limit: Option<(IdentityId, TimestampMs)>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let held = self.watches.get(&from).map_or(&[][..], Vec::as_slice);
+        if self.cfg.kind != RoomKind::CoClaude || check_watches(&list).is_err() || list == held {
+            return;
+        }
+        if let Some((identity, now_ms)) = limit
+            && !spend(&mut self.watch_rate, identity, (WATCH_SET_BURST, WATCH_SET_REFILL_MS), now_ms)
+        {
+            return;
+        }
+        if list.is_empty() {
+            self.watches.remove(&from);
+        } else {
+            self.watches.insert(from, list.clone());
+        }
+        fx.push(Effect::Broadcast(HostMsg::Watches { from, watches: list }));
+    }
+
+    /// Whether `from` may tell something about, or to, the member `other`.
+    fn two_members(&self, from: EndpointId, other: EndpointId) -> bool {
+        let here = |p: EndpointId| p == self.cfg.host || self.is_joined(&p);
+        self.cfg.kind == RoomKind::CoClaude && from != other && here(from) && here(other)
+    }
+
+    /// Charge `from` one frame of [`TELL_BURST`]; the host's own cost nothing.
+    fn may_tell(&mut self, from: EndpointId, now_ms: TimestampMs) -> bool {
+        match self.guest(from).map(|g| g.identity) {
+            Some(identity) => spend(&mut self.tell_rate, identity, (TELL_BURST, TELL_REFILL_MS), now_ms),
+            None => from == self.cfg.host,
+        }
+    }
+
+    /// Commits of `from`, for `to` alone (see "Commits and overlaps").
+    fn on_commits(
+        &mut self,
+        from: EndpointId,
+        to: EndpointId,
+        (count, paths, more): (u32, Vec<String>, bool),
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) {
+        // The rate before the patterns: matching is the costly part.
+        if !self.two_members(from, to) || !check_commits(count, &paths) || !self.may_tell(from, now_ms) {
+            return;
+        }
+        let list = self.watches.get(&to).map_or(&[][..], Vec::as_slice);
+        let asked = |p: &String| {
+            list.iter().any(|w| matches!(w, Watch::Path { glob, commits: true, .. } if glob_matches(glob, p)))
+        };
+        if paths.iter().all(asked) {
+            let target = if to == self.cfg.host { Target::Host } else { Target::Peer(to) };
+            fx.push(Effect::SendTo(target, HostMsg::Commits { from, count, paths, more }));
+        }
+    }
+
+    /// `other` has changes in `path`, which `editor` is editing (see
+    /// "Commits and overlaps").
+    fn on_overlap(
+        &mut self,
+        other: EndpointId,
+        editor: EndpointId,
+        path: String,
+        now_ms: TimestampMs,
+        fx: &mut Vec<Effect>,
+    ) {
+        let editing = self.sessions.get(&editor).and_then(|a| a.doing.as_ref());
+        let is_it = editing.is_some_and(|d| is_edit(d) && d.path == path)
+            || self.edited.get(&editor).is_some_and(|e| {
+                e.iter().any(|(p, until)| *p == path && now_ms.saturating_sub(*until) < EDITED_MS)
+            });
+        if !self.two_members(other, editor) || !check_path(&path) || !is_it {
+            return;
+        }
+        let said = (editor, other, path.clone());
+        self.overlaps.retain(|(_, at)| now_ms.saturating_sub(*at) < OVERLAP_QUIET_MS);
+        if self.overlaps.iter().any(|(o, _)| *o == said) || !self.may_tell(other, now_ms) {
+            return;
+        }
+        if let (true, Some(identity)) = (other == self.cfg.host, self.guest(editor).map(|g| g.identity))
+            && !spend(&mut self.host_overlap_rate, identity, (TELL_BURST, TELL_REFILL_MS), now_ms)
+        {
+            return;
+        }
+        if self.overlaps.len() == OVERLAPS_HELD {
+            self.overlaps.pop_front();
+        }
+        self.overlaps.push_back((said, now_ms));
+        fx.push(Effect::Broadcast(HostMsg::Overlap { editor, other, path }));
     }
 
     // ---- code sharing ---------------------------------------------------
@@ -1987,6 +2221,8 @@ impl Room {
         let name = self.guests.remove(pos).name;
         self.typing.remove(&peer);
         self.sessions.remove(&peer);
+        self.edited.remove(&peer);
+        self.watches.remove(&peer);
         // Its open offers go with it (nobody is there to send them);
         // taken ones stay.
         self.offer_last_n.remove(&peer);
@@ -2277,6 +2513,11 @@ impl Room {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+/// Whether it changes the file it names.
+fn is_edit(d: &Doing) -> bool {
+    matches!(d.verb, Verb::Edit | Verb::Write)
+}
 
 /// Take one of `identity`'s tokens, if there is one: `burst` at once, then
 /// one more every `every_ms`. `rates` holds each identity's tokens in

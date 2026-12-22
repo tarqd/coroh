@@ -754,6 +754,7 @@ mod tests {
             kind: RowKind::Reply,
             text: text.into(),
             truncated: false,
+            to: None,
         }
     }
 

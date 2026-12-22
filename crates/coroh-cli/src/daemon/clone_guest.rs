@@ -1,48 +1,49 @@
-//! A guest's own copy of the host's committed code, for a guest whose
-//! session has no repository to fetch into (plan "the guest with no
-//! folder", NF-2). The repository rules (where the copy goes, its fixed
-//! `.git`, what is left out of the checkout, the staging folder and the
-//! one rename) are coroh-git's [`coroh_git::clone`]; this is the daemon's
-//! side: the route's checks and the job.
+//! A guest's clone of the host's repository, for a guest whose session has
+//! no checkout of it. The repository rules (where it may go, its fixed
+//! `.git`, the staging folder and the one rename) are coroh-git's
+//! [`coroh_git::clone`]; this is the daemon's side: the route's checks and
+//! the job.
 //!
-//! - **Who may start one.** `POST /v1/sync/clone` widens what this machine
-//!   holds of the host's, so it needs the join's key (constant time; a join
-//!   made without one never may) and a join the host let in by its person's
-//!   press ([`GuestCtl::can_widen`]); the route checks both, the state and
-//!   the body's shape, then [`start`] checks the rest in a fixed order
-//!   (the grant, a running copy, a running fetch, a folder known to share
-//!   the host's history, the place, what is at the path, the room's
-//!   budget). Nothing is created before the last check passes, and the
-//!   first step (`dry`) never creates anything. The path is derived from
-//!   the data folder and the room only.
+//! - **Who may start one, and where.** `POST /v1/sync/clone` widens what
+//!   this machine holds of the host's, so it needs the join's key (constant
+//!   time; a join made without one never may) and a join the host let in by
+//!   its person's press ([`GuestCtl::can_widen`]); the route checks both, the
+//!   state and the body's shape, then [`start`] checks the rest in a fixed
+//!   order (the grant, a running clone, a running fetch, a folder known to
+//!   share the host's history, the place, what is at the folder, the room's
+//!   budget). Nothing is created before the last check passes. The folder is
+//!   the one the caller names: this guest's own Claude, whose person the
+//!   engine asks about the call.
 //! - **The job is its own type in its own slot** ([`Fetcher::clone`]), so
-//!   no reader of a fetch job can be handed a copy. One copy or one fetch at
-//!   a time (the host takes one SYNC stream per guest): while a copy runs,
-//!   `fetch_running` is set (the code reads answer their fixed sentence)
-//!   and a fetch start answers `clone_running`. The job holds the SYNC lock
-//!   like a fetch.
+//!   no reader of a fetch job can be handed a clone. One clone or one fetch
+//!   at a time (the host takes one SYNC stream per guest): while a clone
+//!   runs, `fetch_running` is set (the code reads answer their fixed
+//!   sentence), a fetch start answers `clone_running`, and so does a clone
+//!   into another folder (the same folder answers the running job). The job
+//!   holds the SYNC lock like a fetch.
 //! - **Steps.** `checking` (a guest whose own repository opened asks what
 //!   it is to the host's once more: a folder that shares the host's history
-//!   fetches instead, `same_repo`), `preparing` (the staging repository, under the room's
-//!   lock), `waiting` (one `Fetch` with no haves and never the uncommitted
-//!   snapshot: a header naming one is `bad_answer`), `asking_host` (only when
-//!   the host answers `not_same`: that `Fetch` told its person this guest
-//!   asks for a copy, and it is sent again every [`FetchConfig::ask_every`]
-//!   until they allow it, they say no (`copy_denied`), a cancel, or [`FetchConfig::ask_wait`], which
-//!   fails as `not_same`; entering and leaving it is a `clone` feed event),
-//!   `receiving` (the
-//!   fetch's own receive, byte cap the smaller of the pack cap and what the
-//!   room may still keep), `storing` (refused once the room ended or on a
-//!   cancel, then the checkout and the one rename into place). An accepted
-//!   pack counts against the room's budget, shared with fetches.
+//!   fetches instead, `same_repo`), `preparing` (the staging repository, under
+//!   the room's lock), `waiting` (one `Fetch` with no haves and never the
+//!   uncommitted snapshot: a header naming one is `bad_answer`; `not_allowed`
+//!   at once when the host does not allow full clones, whose person that
+//!   `Fetch` told), `receiving` (the fetch's own receive, byte cap the smaller
+//!   of the pack cap and what the room may still keep), `storing` (refused
+//!   once the room ended or on a cancel, then the checkout and the one rename
+//!   into place). An accepted pack counts against the room's budget, shared
+//!   with fetches.
+//! - **A finished clone, or one of this room's found at the folder, is this
+//!   join's code repository** ([`Fetcher::copy`]): while the session's own
+//!   folder is not the host's repository, fetches go into it and offers come
+//!   from it ([`super::fetch_guest::code_repo`]).
 //! - **Nothing is left behind** by a failure, a cancel, a revoke, the room
 //!   ending or the daemon stopping: the staging folder is deleted (off the
 //!   async threads) before the job records its outcome, and the role's end
-//!   waits for that. A finished copy is never deleted or changed.
-//! - **What anyone sees** of a copy (the route's answers, the job, state's
-//!   `code.clone`, the `clone` feed event) is the guest's own path, counts,
-//!   hex ids and fixed codes and sentences ([`CloneFailure`]): no host
-//!   text, no branch, no summary, and no frame, ever.
+//!   waits for that. A finished clone is never deleted.
+//! - **What anyone sees** of a clone (the route's answers, the job, state's
+//!   `code.clone` and `code.copy`, the `clone` feed event) is the guest's own
+//!   path, counts, hex ids and fixed codes and sentences ([`CloneFailure`]):
+//!   no host text, no branch, no summary, and no frame, ever.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,18 +51,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coroh_git::clone::{self, Begun, CloneError, CloneLayout, Look, Making};
-use coroh_git::ObjectId;
+use coroh_git::{ObjectId, RoomId};
 use coroh_proto::SyncReq;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::feed::{Feed, event};
 use super::fetch_guest::{
-    FetchFailure, Fetcher, REVOKED_SETTLE, Relation, Xfer, after_job, oid, open_fetch, or_cancel, receive, relate,
-    relate_soon, repo_of, room_id, stopped,
+    Copy, FetchFailure, Fetcher, REVOKED_SETTLE, Relation, Xfer, after_job, oid, open_fetch, or_cancel, own_repo, receive,
+    relate, relate_soon, room_id, stopped,
 };
-#[cfg(doc)]
-use super::fetch_guest::FetchConfig;
 use super::guest_role::{GuestCtl, GuestState};
 
 /// Why a copy was not made: a fixed code and sentence each, none carrying
@@ -75,17 +74,20 @@ pub(crate) enum CloneFailure {
     NotGranted,
     FetchRunning,
     SameRepo,
-    NotSame,
-    CopyDenied,
+    CloneRunning,
+    NotAllowed,
+    BadFolder,
+    NoParent,
+    InRepo,
+    OtherDisk,
+    NotEmpty,
     ClonePlace,
-    Exists,
     CloneBusy,
     RoomLimit,
     Busy,
     Unavailable,
     TooBig,
     TreeTooBig,
-    OddNames,
     Collision,
     Revoked,
     Timeout,
@@ -99,10 +101,10 @@ pub(crate) enum CloneFailure {
 }
 
 impl CloneFailure {
-    /// Every failure, in the order the plan lists them (the mod's
+    /// Every failure (the mod's
     /// `CLONE_SENTENCES` holds the same codes).
     #[cfg(test)]
-    pub const ALL: [CloneFailure; 28] = [
+    pub const ALL: [CloneFailure; 31] = [
         CloneFailure::JoinKey,
         CloneFailure::Rejoin,
         CloneFailure::BadRequest,
@@ -110,17 +112,20 @@ impl CloneFailure {
         CloneFailure::NotGranted,
         CloneFailure::FetchRunning,
         CloneFailure::SameRepo,
-        CloneFailure::NotSame,
-        CloneFailure::CopyDenied,
+        CloneFailure::CloneRunning,
+        CloneFailure::NotAllowed,
+        CloneFailure::BadFolder,
+        CloneFailure::NoParent,
+        CloneFailure::InRepo,
+        CloneFailure::OtherDisk,
+        CloneFailure::NotEmpty,
         CloneFailure::ClonePlace,
-        CloneFailure::Exists,
         CloneFailure::CloneBusy,
         CloneFailure::RoomLimit,
         CloneFailure::Busy,
         CloneFailure::Unavailable,
         CloneFailure::TooBig,
         CloneFailure::TreeTooBig,
-        CloneFailure::OddNames,
         CloneFailure::Collision,
         CloneFailure::Revoked,
         CloneFailure::Timeout,
@@ -142,17 +147,20 @@ impl CloneFailure {
             CloneFailure::NotGranted => "not_granted",
             CloneFailure::FetchRunning => "fetch_running",
             CloneFailure::SameRepo => "same_repo",
-            CloneFailure::NotSame => "not_same",
-            CloneFailure::CopyDenied => "copy_denied",
+            CloneFailure::CloneRunning => "clone_running",
+            CloneFailure::NotAllowed => "not_allowed",
+            CloneFailure::BadFolder => "bad_folder",
+            CloneFailure::NoParent => "no_parent",
+            CloneFailure::InRepo => "in_repo",
+            CloneFailure::OtherDisk => "other_disk",
+            CloneFailure::NotEmpty => "not_empty",
             CloneFailure::ClonePlace => "clone_place",
-            CloneFailure::Exists => "exists",
             CloneFailure::CloneBusy => "clone_busy",
             CloneFailure::RoomLimit => "room_limit",
             CloneFailure::Busy => "busy",
             CloneFailure::Unavailable => "unavailable",
             CloneFailure::TooBig => "too_big",
             CloneFailure::TreeTooBig => "tree_too_big",
-            CloneFailure::OddNames => "odd_names",
             CloneFailure::Collision => "collision",
             CloneFailure::Revoked => "revoked",
             CloneFailure::Timeout => "timeout",
@@ -174,22 +182,22 @@ impl CloneFailure {
                 "making a copy needs the key the join was made with; only the session that joined holds it; nothing was made"
             }
             CloneFailure::Rejoin => "the host let this join in without asking its person; nothing was made",
-            CloneFailure::BadRequest => {
-                "data_dir: an absolute path with no . or .. part; dry: true or false; nothing was made"
-            }
+            CloneFailure::BadRequest => "data_dir: an absolute path with no . or .. part; nothing was made",
             CloneFailure::WrongState => "not in a room, or not let in yet; nothing was made",
             CloneFailure::NotGranted => "the host is not sharing its commits; nothing was made",
             CloneFailure::FetchRunning => "a fetch from the host is running; nothing was made",
             CloneFailure::SameRepo => {
                 "this session's folder already shares history with the host's, so its commits can be fetched into it; nothing was made"
             }
-            CloneFailure::NotSame => "the host has not allowed a full copy; nothing was made",
-            CloneFailure::CopyDenied => "the host said no to a full copy; nothing was made",
+            CloneFailure::CloneRunning => "a copy into another folder is still being made; nothing was made",
+            CloneFailure::NotAllowed => "the host has not allowed full clones; nothing was made",
+            CloneFailure::BadFolder => "folder: an absolute path with no . or .. part; nothing was made",
+            CloneFailure::NoParent => "the folder's parent does not exist or is not a folder; nothing was made",
+            CloneFailure::InRepo => "the folder is inside a git repository; nothing was made",
+            CloneFailure::OtherDisk => "the folder is on another disk than coroh's data folder; nothing was made",
+            CloneFailure::NotEmpty => "the folder exists and is not empty; nothing was made",
             CloneFailure::ClonePlace => {
                 "coroh's data folder is inside a git repository or is not a plain folder; nothing was made"
-            }
-            CloneFailure::Exists => {
-                "something that is not a copy coroh made for this room is already where the copy would go; coroh did not touch it"
             }
             CloneFailure::CloneBusy => "another coroh is making this copy; nothing was made",
             CloneFailure::RoomLimit => {
@@ -200,9 +208,6 @@ impl CloneFailure {
             CloneFailure::TooBig => "the host's history is over coroh's pack bounds (512 MiB); nothing was made",
             CloneFailure::TreeTooBig => {
                 "the host's files are more than coroh writes out (2 GiB, 200,000 files or 200,000 folders); nothing was made"
-            }
-            CloneFailure::OddNames => {
-                "the host's code has files whose names imitate files Claude Code loads by itself; nothing was made"
             }
             CloneFailure::Collision => "the host's code has file names this file system cannot tell apart; nothing was made",
             CloneFailure::Revoked => "the host stopped the copy; nothing was made",
@@ -221,7 +226,7 @@ impl CloneFailure {
     pub fn status(self) -> u16 {
         match self {
             CloneFailure::JoinKey | CloneFailure::Rejoin => 403,
-            CloneFailure::BadRequest => 400,
+            CloneFailure::BadRequest | CloneFailure::BadFolder => 400,
             CloneFailure::Busy => 503,
             CloneFailure::Timeout | CloneFailure::Connection | CloneFailure::BadAnswer | CloneFailure::BadPack => 502,
             CloneFailure::Local => 500,
@@ -235,8 +240,7 @@ impl From<FetchFailure> for CloneFailure {
         match f {
             FetchFailure::NotJoined => CloneFailure::WrongState,
             FetchFailure::NotGranted => CloneFailure::NotGranted,
-            FetchFailure::NotSame => CloneFailure::NotSame,
-            FetchFailure::CopyDenied => CloneFailure::CopyDenied,
+            FetchFailure::NotSame => CloneFailure::NotAllowed,
             FetchFailure::Busy => CloneFailure::Busy,
             FetchFailure::Unavailable => CloneFailure::Unavailable,
             FetchFailure::TooBig => CloneFailure::TooBig,
@@ -266,10 +270,13 @@ impl From<CloneError> for CloneFailure {
         match e {
             CloneError::Place => CloneFailure::ClonePlace,
             CloneError::Busy => CloneFailure::CloneBusy,
-            CloneError::Exists => CloneFailure::Exists,
+            CloneError::BadFolder => CloneFailure::BadFolder,
+            CloneError::NoParent => CloneFailure::NoParent,
+            CloneError::InRepo => CloneFailure::InRepo,
+            CloneError::OtherDisk => CloneFailure::OtherDisk,
+            CloneError::NotEmpty => CloneFailure::NotEmpty,
             CloneError::LowDisk => CloneFailure::LowDisk,
             CloneError::TreeTooBig => CloneFailure::TreeTooBig,
-            CloneError::OddNames => CloneFailure::OddNames,
             CloneError::Collision => CloneFailure::Collision,
             CloneError::Cancelled => CloneFailure::Cancelled,
             CloneError::Timeout => CloneFailure::Timeout,
@@ -292,9 +299,10 @@ impl From<CloneError> for CloneFailure {
 struct Done {
     path: PathBuf,
     tip: ObjectId,
-    /// Objects in the pack it was made from (`None`: another run made it).
+    /// Objects in the pack it was made from, and files written (`None`:
+    /// another run made it).
     objects: Option<u32>,
-    withheld: u64,
+    files: Option<u64>,
 }
 
 struct CloneState {
@@ -308,7 +316,7 @@ pub(crate) struct CloneJob {
     /// The transfer: cancel, interrupt, bytes received (shared code with a
     /// fetch).
     pub(super) xfer: Arc<Xfer>,
-    /// The derived path.
+    /// Where the clone goes.
     path: PathBuf,
     done_tx: watch::Sender<bool>,
     state: Mutex<CloneState>,
@@ -333,14 +341,6 @@ impl CloneJob {
         self.state.lock().unwrap().outcome.is_none()
     }
 
-    /// The code of a failed job.
-    fn failed(&self) -> Option<&'static str> {
-        match &self.state.lock().unwrap().outcome {
-            Some(Err(f)) => Some(f.code()),
-            _ => None,
-        }
-    }
-
     /// Until the job has finished, or `d` passed.
     pub async fn wait(&self, d: Duration) {
         let mut rx = self.done_tx.subscribe();
@@ -348,7 +348,7 @@ impl CloneJob {
     }
 
     /// `code.clone` in `/v1/state` and `GET /v1/sync/clone`: `{id, state,
-    /// phase, received, path, tip?, objects?, withheld?, error?}`.
+    /// phase, received, path, tip?, objects?, files?, error?}`.
     pub fn json(&self) -> Value {
         let st = self.state.lock().unwrap();
         let mut v = json!({
@@ -363,7 +363,7 @@ impl CloneJob {
                 v["path"] = json!(d.path);
                 v["tip"] = json!(d.tip.to_string());
                 v["objects"] = json!(d.objects);
-                v["withheld"] = json!(d.withheld);
+                v["files"] = json!(d.files);
             }
             Some(Err(f)) => v["error"] = json!({ "code": f.code(), "message": f.message() }),
             None => {}
@@ -374,39 +374,37 @@ impl CloneJob {
 
 /// What a start found.
 pub(crate) enum Started {
-    /// A copy is running (the first step: `{running: true, path}`; the
-    /// second: 202 with `new: false`).
+    /// A clone into this folder is running already.
     Running(Arc<CloneJob>),
-    /// A copy this room made is at the path: never made again.
-    Exists { path: PathBuf, tip: ObjectId, withheld: u64 },
-    /// The first step: nothing is there, nothing was made.
-    Free { path: PathBuf, last_error: Option<&'static str> },
-    /// A new copy started.
+    /// A clone this room made is at the folder: never made again.
+    Exists { path: PathBuf, tip: ObjectId },
+    /// A new clone started.
     New(Arc<CloneJob>),
 }
 
 /// The checks after the route's (key, state, press, body), in order, and
-/// the job's start unless `dry`. Holds the fetch slot, then the copy slot,
-/// from the first look at either until its own is filled.
-pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, dry: bool) -> Result<Started, CloneFailure> {
-    // The place and what is at the path are read first, off the async
+/// the job's start. Holds the fetch slot, then the clone slot, from the
+/// first look at either until its own is filled.
+pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, folder: &Path) -> Result<Started, CloneFailure> {
+    let f = ctl.fetch.clone();
+    // The place and what is at the folder are read first, off the async
     // threads (it is file-system work up to the root) and with no slot
     // locked; the answer is used at its turn below. `begin` reads both
     // again under the room's lock before anything is made.
-    let looked = match room_id(ctl) {
-        None => Err(CloneFailure::Local),
-        Some(room) => {
-            let d = data_dir.to_path_buf();
-            tokio::task::spawn_blocking(move || -> Result<(CloneLayout, Look), CloneFailure> {
-                let layout = CloneLayout::derive(&d, &room)?;
-                let look = clone::look(&layout)?;
-                Ok((layout, look))
-            })
-            .await
-            .unwrap_or(Err(CloneFailure::Local))
-        }
-    };
-    let f = ctl.fetch.clone();
+    let room = room_id(ctl).ok_or(CloneFailure::Local)?;
+    let (d, to, r, limits) = (data_dir.to_path_buf(), folder.to_path_buf(), room.clone(), f.cfg.clone.clone());
+    let (layout, looked) = tokio::task::spawn_blocking(move || {
+        let layout = CloneLayout::to(&d, &r, &to)?;
+        let looked = clone::look(&layout, &limits).map(|l| match l {
+            Look::Free { .. } => None,
+            Look::Made(m) => Some((m.tip, open(&layout.path, &r, m.tip))),
+        });
+        Ok::<_, CloneError>((layout, looked))
+    })
+    .await
+    .map_err(|_| CloneFailure::Local)?
+    .map_or_else(|e| (None, Err(e)), |(l, looked)| (Some(l), looked));
+
     let fetch = f.job.lock().unwrap();
     let mut slot = f.clone.lock().unwrap();
     let same = {
@@ -420,34 +418,34 @@ pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, dry: bool) -> Result<
         m.same_repo
     };
     if let Some(j) = slot.as_ref().filter(|j| j.running()) {
-        return Ok(Started::Running(j.clone()));
+        return match &layout {
+            Some(l) if l.path == j.path => Ok(Started::Running(j.clone())),
+            _ => Err(CloneFailure::CloneRunning),
+        };
     }
     if fetch.as_ref().is_some_and(|j| j.running()) {
         return Err(CloneFailure::FetchRunning);
     }
-    // A shallow or partial folder can't be fetched into: it may copy.
-    if same == Some(Relation::Same) && repo_of(ctl).is_ok() {
+    // A shallow or partial folder can't be fetched into: it may clone.
+    if same == Some(Relation::Same) && own_repo(ctl).is_ok() {
         return Err(CloneFailure::SameRepo);
     }
-    let (layout, look) = looked?;
-    match look {
-        Look::Free => {}
-        Look::Made(m) => {
-            // An earlier session's copy: its tip is something to name.
-            let known = f.copy_tip.lock().unwrap().replace(oid(m.tip));
-            if known.is_none() && same != Some(Relation::Copy) {
-                relate_soon(ctl);
-            }
-            return Ok(Started::Exists { path: layout.path, tip: m.tip, withheld: m.withheld });
+    let found = looked?;
+    let layout = layout.expect("BUG: a place looked at has a layout");
+    if let Some((tip, copy)) = found {
+        // An earlier run's: its tip is something to name.
+        let known = match copy {
+            Some(c) => !f.found_copy(c, &ctl.mirror),
+            None => true,
+        };
+        f.feed.push(event("clone", done_event(&layout.path, tip, None)));
+        if !known && same != Some(Relation::Copy) {
+            relate_soon(ctl);
         }
-        Look::Foreign => return Err(CloneFailure::Exists),
+        return Ok(Started::Exists { path: layout.path, tip });
     }
     if f.room_left() == 0 {
         return Err(CloneFailure::RoomLimit);
-    }
-    if dry {
-        let last_error = slot.as_ref().and_then(|j| j.failed());
-        return Ok(Started::Free { path: layout.path, last_error });
     }
     let job = Arc::new(CloneJob::new(f.next_id.fetch_add(1, Ordering::Relaxed), layout.path.clone()));
     *slot = Some(job.clone());
@@ -457,6 +455,29 @@ pub(crate) async fn start(ctl: &GuestCtl, data_dir: &Path, dry: bool) -> Result<
     f.feed.push(event("clone", json!({ "id": job.id, "state": "running" })));
     tokio::spawn(run(ctl.clone(), job.clone(), layout));
     Ok(Started::New(job))
+}
+
+/// `room`'s clone at `path`, opened to fetch into and offer from
+/// (blocking). `None` (logged) when it does not open: the clone stays, and
+/// a later call for the same folder tries again.
+fn open(path: &Path, room: &RoomId, tip: ObjectId) -> Option<Copy> {
+    match clone::open_copy(path, room) {
+        Ok(Some(repo)) => {
+            let refs = repo.fetched_refs(room).unwrap_or_default();
+            let fetched = (oid(refs.host.unwrap_or(tip)), refs.host_wip.map(oid));
+            Some(Copy { path: path.to_path_buf(), tip: oid(tip), fetched, repo: Arc::new(repo) })
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(code = e.code(), "opening the clone just made or found");
+            None
+        }
+    }
+}
+
+/// The `clone` event of a clone that is there.
+fn done_event(path: &Path, tip: ObjectId, files: Option<u64>) -> Value {
+    json!({ "state": "done", "path": path, "tip": tip.to_string(), "files": files })
 }
 
 /// Cancel the running copy; `false` if none was running.
@@ -513,7 +534,7 @@ async fn steps(
     // A folder that shares the host's history fetches instead. Only a
     // repository that opened asks (no `Info` otherwise).
     job.phase("checking");
-    if repo_of(ctl).is_ok() && or_cancel(&xfer, relate(ctl, t)).await? == Relation::Same {
+    if own_repo(ctl).is_ok() && or_cancel(&xfer, relate(ctl, t)).await? == Relation::Same {
         return Err(CloneFailure::SameRepo);
     }
 
@@ -526,9 +547,13 @@ async fn steps(
         Begun::Making(m) => *making = Some(m),
         // Another run made it meanwhile.
         Begun::Existing(m) => {
-            return Ok(Done { path: layout.path.clone(), tip: m.tip, objects: None, withheld: m.withheld });
+            let (l, tip) = (layout.clone(), m.tip);
+            let copy = tokio::task::spawn_blocking(move || open(&l.path, l.room(), tip)).await.ok().flatten();
+            if let Some(c) = copy {
+                f.found_copy(c, &ctl.mirror);
+            }
+            return Ok(Done { path: layout.path.clone(), tip, objects: None, files: None });
         }
-        Begun::Foreign => return Err(CloneFailure::Exists),
     }
     if xfer.interrupted() {
         return Err(CloneFailure::Cancelled);
@@ -537,26 +562,7 @@ async fn steps(
     // The host's HEAD with its whole history, never the snapshot.
     job.phase("waiting");
     let req = SyncReq::Fetch { haves: vec![], uncommitted: false };
-    let (call, tip, wip, objects) = or_cancel(&xfer, async {
-        let mut asking = false;
-        let until = tokio::time::Instant::now() + f.cfg.ask_wait;
-        loop {
-            let got = open_fetch(ctl, &f.cfg, t, &req, false).await;
-            if !matches!(got, Err(FetchFailure::NotSame)) || tokio::time::Instant::now() >= until {
-                if asking && got.is_ok() {
-                    say_phase(&f, job, "waiting");
-                }
-                return got;
-            }
-            // Not in the host's repository: its person was asked.
-            if !asking {
-                asking = true;
-                say_phase(&f, job, "asking_host");
-            }
-            tokio::time::sleep(f.cfg.ask_every).await;
-        }
-    })
-    .await?;
+    let (call, tip, wip, objects) = or_cancel(&xfer, open_fetch(ctl, &f.cfg, t, &req, false)).await?;
     if wip.is_some() {
         // `open_fetch` refuses a snapshot not asked for; never reached.
         drop(call);
@@ -572,6 +578,7 @@ async fn steps(
     job.phase("storing");
     let f2 = f.clone();
     let x2 = xfer.clone();
+    let (room, mirror) = (layout.room().clone(), ctl.mirror.clone());
     let made = tokio::task::spawn_blocking(move || {
         let refs = f2.refs.lock().unwrap_or_else(|e| e.into_inner());
         let refused = if refs.ended {
@@ -591,7 +598,9 @@ async fn steps(
         }
         let made = m.try_finish(q, &x2.interrupt);
         if let Ok(m) = &made {
-            *f2.copy_tip.lock().unwrap() = Some(oid(m.tip));
+            if let Some(c) = open(&m.path, &room, m.tip) {
+                f2.found_copy(c, &mirror);
+            }
             f2.kept.fetch_add(x2.received(), Ordering::SeqCst);
         }
         drop(refs);
@@ -603,13 +612,7 @@ async fn steps(
     })
     .await
     .map_err(|_| CloneFailure::Local)??;
-    Ok(Done { path: made.path, tip: made.tip, objects: Some(made.objects), withheld: made.withheld })
-}
-
-/// Set the job's phase and say so on the feed.
-fn say_phase(f: &Fetcher, job: &CloneJob, phase: &'static str) {
-    job.phase(phase);
-    f.feed.push(event("clone", json!({ "id": job.id, "state": "running", "phase": phase })));
+    Ok(Done { path: made.path, tip: made.tip, objects: Some(made.objects), files: Some(made.files) })
 }
 
 /// Run a copy's work and record how it ended: the outcome, the flag reads
@@ -647,15 +650,14 @@ impl Drop for Unfinished<'_> {
 
 /// Record a job's outcome (once: a job that already has one is left alone).
 fn finish(job: &CloneJob, running: &AtomicBool, feed: &Feed, outcome: Result<Done, CloneFailure>) {
-    let mut ev = json!({ "id": job.id });
-    match &outcome {
-        Ok(_) => ev["state"] = json!("done"),
+    let mut ev = match &outcome {
+        Ok(d) => done_event(&d.path, d.tip, d.files),
         Err(e) => {
-            ev["state"] = json!("failed");
-            ev["code"] = json!(e.code());
             tracing::info!(code = e.code(), "the copy of the host's code failed");
+            json!({ "state": "failed", "code": e.code() })
         }
-    }
+    };
+    ev["id"] = json!(job.id);
     {
         let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.outcome.is_some() {
@@ -679,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_whose_work_panics_still_finishes_as_local() {
-        let job = Arc::new(CloneJob::new(3, PathBuf::from("/data/clone/coroh-01234567")));
+        let job = Arc::new(CloneJob::new(3, PathBuf::from("/work/copy")));
         let running = Arc::new(AtomicBool::new(true));
         let feed = Arc::new(Feed::new(super::super::feed::Limits::default()));
         let t = tokio::spawn(drive(job.clone(), running.clone(), feed.clone(), async {
@@ -692,7 +694,7 @@ mod tests {
         let v = job.json();
         assert_eq!((v["state"].as_str(), v["error"]["code"].as_str()), (Some("failed"), Some("local")), "{v}");
         assert_eq!(v["phase"], "finished");
-        assert_eq!(v["path"], "/data/clone/coroh-01234567");
+        assert_eq!(v["path"], "/work/copy");
         tokio::time::timeout(Duration::from_secs(1), job.wait(Duration::from_secs(5))).await.expect("waiters are woken");
         let (events, _) = feed.poll(Some(0), Duration::ZERO).await;
         let events: Value = serde_json::from_str(&events).unwrap();
@@ -720,23 +722,11 @@ mod tests {
             assert!(f.code().bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{}", f.code());
             let m = f.message();
             assert!(m.is_ascii() && !m.contains('<') && !m.contains('\n'), "{m}");
-            if f != CloneFailure::Busy && f != CloneFailure::Exists {
+            if f != CloneFailure::Busy {
                 assert!(m.ends_with("nothing was made"), "{}: {m}", f.code());
             }
         }
-        assert_eq!(seen.len(), 28);
-        // The codes of the mod's CLONE_SENTENCES (plan 1.6), but for
-        // bad_request, which the mod never shows.
-        let mod_codes = [
-            "join_key", "rejoin", "wrong_state", "not_granted", "fetch_running", "same_repo", "not_same", "copy_denied", "clone_place", "exists",
-            "clone_busy", "room_limit", "busy", "unavailable", "too_big", "tree_too_big", "odd_names", "collision",
-            "revoked", "timeout", "connection", "bad_answer", "bad_pack", "low_disk", "cancelled", "ended", "local",
-        ];
-        let mut ours: Vec<&str> = CloneFailure::ALL.iter().map(|f| f.code()).filter(|c| *c != "bad_request").collect();
-        ours.sort();
-        let mut want = mod_codes.to_vec();
-        want.sort();
-        assert_eq!(ours, want);
+        assert_eq!(seen.len(), CloneFailure::ALL.len());
     }
 
     /// The mod's `CLONE_SENTENCES` (plugin/coroh/hooks/clone.ts) has a
@@ -764,16 +754,16 @@ mod tests {
 
     #[test]
     fn a_done_job_shows_only_the_guests_own_values() {
-        let job = CloneJob::new(9, PathBuf::from("/d/clone/coroh-01234567"));
+        let job = CloneJob::new(9, PathBuf::from("/work/copy"));
         let tip = ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
         let running = AtomicBool::new(true);
         let feed = Feed::new(super::super::feed::Limits::default());
-        let done = Done { path: PathBuf::from("/d/clone/coroh-01234567"), tip, objects: Some(12), withheld: 3 };
+        let done = Done { path: PathBuf::from("/work/copy"), tip, objects: Some(12), files: Some(3) };
         finish(&job, &running, &feed, Ok(done));
         let v = job.json();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["id", "objects", "path", "phase", "received", "state", "tip", "withheld"], "{v}");
+        assert_eq!(keys, ["files", "id", "objects", "path", "phase", "received", "state", "tip"], "{v}");
         assert_eq!(v["tip"], "0123456789abcdef0123456789abcdef01234567");
     }
 }

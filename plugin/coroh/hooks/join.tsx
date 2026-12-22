@@ -24,7 +24,7 @@ import { chime } from './chime'
 import { call, errorCode } from './daemon'
 import { copyInvite } from './host'
 import { admitLine } from './ports'
-import { PANE, PANE_OPEN, S, cancelPending, getRoom, setRoom } from './shared'
+import { PANE, PANE_OPEN, S, getRoom, setRoom } from './shared'
 import type { $T } from './shared'
 import { dot, isShort } from './view'
 import type { CorohRequest, CorohRoomView } from '../types'
@@ -119,7 +119,6 @@ async function joinNote($: $T, note: string | undefined): Promise<void> {
 async function admit($: $T, code: string): Promise<void> {
   // Enter in the empty field.
   if (!code.trim()) return
-  await cancelPending($)
   const conn = S.mode === 'host' ? S.conn : undefined
   if (!conn) return
   // Before the POST: the feed may take the one let in off the list before the answer is here.
@@ -145,7 +144,6 @@ async function admit($: $T, code: string): Promise<void> {
 
 /** `Reject`, in the dialog and the band: POST /v1/reject with that request's peer. */
 async function reject($: $T, peer: string): Promise<void> {
-  await cancelPending($)
   const conn = S.mode === 'host' ? S.conn : undefined
   if (!conn) return
   let note: string | undefined
