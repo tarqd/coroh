@@ -5,7 +5,7 @@
 use std::convert::Infallible;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -14,13 +14,12 @@ use anyhow::{Context, Result, anyhow};
 use coroh_net::CorohTicket;
 use coroh_proto::text::{clean_block, clean_chat, clean_line, is_command};
 use coroh_proto::{
-    EndpointId, Kind, PROTO_VERSION, ROW_BATCH_MAX, ROW_TEXT_MAX, RowError, RowKind, SessionInfo,
-    SessionStatus, TOOL_NAME_MAX, TOOL_SUMMARY_MAX,
+    DOING_PATH_MAX, Doing, EndpointId, GUEST_ROWS_BYTES, Kind, NOTE_MAX_CHARS, NOTE_MAX_LINES, PROTO_VERSION,
+    ROW_BATCH_MAX, ROW_TEXT_MAX, Row, RowDraft, RowError, RowKind, SessionStatus, Verb,
 };
 use coroh_room::delivery::SocketMessage;
 use coroh_room::{
-    HostAction, HostActionError, MAX_LINE_CHARS, MAX_LINES, RoomInput, RowDraft,
-    RowsError,
+    HostAction, HostActionError, MAX_LINE_CHARS, MAX_LINES, NewRow, RoomInput, RowKey, RowsError,
 };
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
@@ -44,7 +43,8 @@ use super::host_role::{self, Exposure, HostCtl};
 use super::sync_host::{self, Code};
 use super::store::{
     CHAT_PAGE_MAX, QUERY_MAX_CHARS, ROW_PAGE_BYTES, ROW_PAGE_DEFAULT, ROW_PAGE_MAX, SEARCH_DEFAULT,
-    SEARCH_MAX, frame_text, framed, framed_rows, row_json, uuid_text,
+    RowStore, SEARCH_MAX, TURN_REPLY_CHARS, activity_json, cut_chars, framed, framed_rows, framed_turn,
+    last_row_json, row_json, sessions_json, status_json,
 };
 use super::{Daemon, Exit, OpenGuard, RoleState, paths};
 use crate::guest::GuestCmd;
@@ -141,6 +141,7 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
         (Method::GET, "/v1/chat/framed") => chat_framed(d, &query).await,
         (Method::GET, "/v1/rows") => get_rows(d, &query).await,
         (Method::GET, "/v1/rows/search") => search(d, &query).await,
+        (Method::GET, "/v1/rows/turn") => turn(d, &query).await,
         (Method::GET, "/v1/sync/files") => sync::sync_files(d, &query).await,
         (Method::GET, "/v1/sync/diff") => sync::sync_diff(d, &query).await,
         (Method::GET, "/v1/sync/job") => sync::sync_job(d, &query).await,
@@ -155,7 +156,6 @@ async fn route(d: &Arc<Daemon>, req: Request<Incoming>) -> Reply {
                 "/v1/rows" => rows(d, body).await,
                 "/v1/session" => session(d, body).await,
                 "/v1/share" => share(d, body).await,
-                "/v1/frame" => frame(d, body).await,
                 "/v1/join" => join(d, body).await,
                 "/v1/code" => code(d, body).await,
                 "/v1/say" => say(d, body).await,
@@ -253,7 +253,8 @@ async fn state(d: &Daemon) -> Resp {
         "cursor": cursor,
         "chat_seq": m.chat_seq,
         "exposure": m.exposure_json(),
-        "session": session_json(m.session),
+        "session": status_json(m.sessions.first().map(|(_, a)| a)),
+        "sessions": sessions_json(m.sessions.iter().map(|(p, a)| (*p, Some(a)))),
         "row_seq": m.row_seq,
         "last_row": last_row_json(m.last_row),
         "anchor": ctl.anchor,
@@ -385,21 +386,6 @@ pub(crate) fn forward_frame(seq: u64, from: EndpointId, who: &str, text: &str) -
     };
     let m = SocketMessage { id: seq, from, from_name: who.to_string(), kind: Kind::Person, text };
     (m.framed(), cut)
-}
-
-/// `POST /v1/frame` (guest): `{text}` as the `<coroh-session>` block, built
-/// by the same function as a search answer's `framed`.
-async fn frame(d: &Daemon, body: Value) -> Reply {
-    let ctl = guest_ctl(d).await?;
-    let text = str_field(&body, "text")?;
-    let host = {
-        let m = ctl.mirror.lock().unwrap();
-        if m.host_identity.is_none() {
-            return Err(wrong_state("not let in yet: the host is not proven"));
-        }
-        m.host_name.clone().unwrap_or_default()
-    };
-    Ok(ok_json(json!({ "framed": frame_text(&host, text) })))
 }
 
 /// A share `anchor`: absent (or `null`), or 1 to [`ANCHOR_MAX`] printable
@@ -773,71 +759,118 @@ async fn code(d: &Daemon, body: Value) -> Reply {
     Ok(ok_true())
 }
 
-/// `GET /v1/rows?after=<seq>&limit=<n>` (guest): rows after `after`; or
-/// `?tail=<n>`: the newest `n` (`limit` ignored, `after` refused). With
-/// `framed=1`, also `framed`: those rows as the model-facing block
-/// ([`framed_rows`]).
+/// What the row routes read, for either role (also once it has ended).
+struct RowReads {
+    rows: Arc<Mutex<RowStore>>,
+    /// This daemon's own endpoint in the room, once it has one.
+    me: Option<EndpointId>,
+    /// The room host's name, for the block.
+    host: String,
+}
+
+impl RowReads {
+    async fn of(d: &Daemon) -> std::result::Result<RowReads, Resp> {
+        match &*d.role.lock().await {
+            RoleState::Host(h) => {
+                let m = h.ctl.mirror.lock().unwrap();
+                let host = m.members.iter().find(|x| x.role == coroh_proto::Role::Host);
+                let host = host.map(|x| x.name.clone()).unwrap_or_default();
+                Ok(RowReads { rows: h.ctl.rows.clone(), me: Some(h.ctl.me), host })
+            }
+            RoleState::Guest(g) => {
+                let m = g.ctl.mirror.lock().unwrap();
+                Ok(RowReads { rows: g.ctl.rows.clone(), me: m.me, host: m.host_name.clone().unwrap_or_default() })
+            }
+            RoleState::Starting => Err(wrong_state("the room is still starting")),
+            RoleState::None => Err(wrong_state("no room yet: POST /v1/share or /v1/join first")),
+        }
+    }
+
+    /// Whether a reader takes `r`: with `others`, only rows that are not
+    /// this daemon's own.
+    fn wants(&self, r: &Row, others: bool) -> bool {
+        !(others && self.me == Some(r.from))
+    }
+}
+
+/// A query switch: `1` or `0`.
+fn flag(k: &str, v: &str) -> std::result::Result<bool, Resp> {
+    match v {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(bad_request("bad_query", &format!("{k}: 1 or 0"))),
+    }
+}
+
+/// `GET /v1/rows?after=<seq>&limit=<n>`: rows after `after`; or
+/// `?tail=<n>`: the newest `n` (`limit` ignored, `after` refused).
+/// `to=<seq>` leaves out the rows after that one, `others=1` this daemon's
+/// own, `view=pane` the `Reply`
+/// rows. With `framed=1`, also `framed`: those rows as the model-facing
+/// block ([`framed_rows`]).
 async fn get_rows(d: &Daemon, query: &str) -> Reply {
     let mut after = None;
     let mut tail = None;
+    let mut to = u64::MAX;
     let mut limit = ROW_PAGE_DEFAULT;
-    let mut want_framed = false;
+    let (mut want_framed, mut others, mut pane) = (false, false, false);
     for (k, v) in query_pairs(query)? {
         match k.as_str() {
             "after" => after = Some(whole(&k, &v)?),
+            "to" => to = whole(&k, &v)?,
             "tail" => tail = Some(whole(&k, &v)?.clamp(1, ROW_PAGE_MAX as u64) as usize),
             "limit" => limit = whole(&k, &v)?.clamp(1, ROW_PAGE_MAX as u64) as usize,
-            "framed" => {
-                want_framed = match v.as_str() {
-                    "1" => true,
-                    "0" => false,
-                    _ => return Err(bad_request("bad_query", "framed: 1 or 0")),
-                }
-            }
+            "framed" => want_framed = flag(&k, &v)?,
+            "others" => others = flag(&k, &v)?,
+            "view" if v == "pane" => pane = true,
+            "view" => return Err(bad_request("bad_query", "view: pane")),
             _ => {}
         }
     }
     if tail.is_some() && after.is_some() {
         return Err(bad_request("bad_query", "tail and after don't go together"));
     }
-    let ctl = guest_ctl(d).await?;
-    let host = ctl.mirror.lock().unwrap().host_name.clone().unwrap_or_default();
-    let store = ctl.rows.lock().unwrap();
+    let from = RowReads::of(d).await?;
+    let want = |r: &Row| r.seq <= to && from.wants(r, others) && !(pane && r.kind == RowKind::Reply);
+    let store = from.rows.lock().unwrap();
     let (first, last) = store.bounds();
     let picked = match tail {
-        Some(n) => store.tail(n, ROW_PAGE_BYTES),
-        None => store.after(after.unwrap_or(0), limit, ROW_PAGE_BYTES),
+        Some(n) => store.tail(n, ROW_PAGE_BYTES, want),
+        None => store.after(after.unwrap_or(0), limit, ROW_PAGE_BYTES, want),
     };
-    let mut out = json!({ "rows": picked.iter().copied().map(row_json).collect::<Vec<Value>>(), "first": first, "last": last });
+    let rows: Vec<Value> = picked.iter().map(|r| row_json(r, from.me)).collect();
+    let mut out = json!({ "rows": rows, "first": first, "last": last });
     if want_framed {
-        out["framed"] = json!(framed_rows(&host, &picked));
+        out["framed"] = json!(framed_rows(&from.host, &picked));
     }
     Ok(ok_json(out))
 }
 
-/// `GET /v1/rows/search?q=<text>&limit=<n>` (guest): rows whose text or
-/// tool name holds `q`, newest first, as excerpts, plus `framed`.
+/// `GET /v1/rows/search?q=<text>&limit=<n>`: prompts, replies and notes
+/// whose text holds `q`, newest first, as excerpts, plus `framed`;
+/// `others=1` leaves out this daemon's own.
 async fn search(d: &Daemon, query: &str) -> Reply {
     let mut q = None;
     let mut limit = SEARCH_DEFAULT;
+    let mut others = false;
     for (k, v) in query_pairs(query)? {
         match k.as_str() {
             "q" => q = Some(v),
             "limit" => limit = whole(&k, &v)?.clamp(1, SEARCH_MAX as u64) as usize,
+            "others" => others = flag(&k, &v)?,
             _ => {}
         }
     }
     let q = q
         .filter(|q| (1..=QUERY_MAX_CHARS).contains(&q.chars().count()))
         .ok_or_else(|| bad_request("bad_query", &format!("q: 1 to {QUERY_MAX_CHARS} characters")))?;
-    let ctl = guest_ctl(d).await?;
-    let host = ctl.mirror.lock().unwrap().host_name.clone().unwrap_or_default();
-    let store = ctl.rows.lock().unwrap();
-    let (hits, total) = store.search(&q, limit);
+    let from = RowReads::of(d).await?;
+    let store = from.rows.lock().unwrap();
+    let (hits, total) = store.search(&q, limit, |r| from.wants(r, others));
     let rows: Vec<Value> = hits
         .iter()
         .map(|h| {
-            let mut v = row_json(h.row);
+            let mut v = row_json(h.row, from.me);
             v["text"] = json!(h.text);
             v["excerpt"] = json!(h.excerpt());
             v
@@ -846,8 +879,52 @@ async fn search(d: &Daemon, query: &str) -> Reply {
     Ok(ok_json(json!({
         "rows": rows,
         "total": total,
-        "framed": framed(&host, &hits),
+        "framed": framed(&from.host, &hits),
     })))
+}
+
+/// `GET /v1/rows/turn?seq=<n>`: the turn that row belongs to
+/// ([`RowStore::turn`]) and its last reply; with `framed=1` also its rows
+/// as the model-facing block. With `others=1` a turn of this daemon's own is
+/// not found.
+async fn turn(d: &Daemon, query: &str) -> Reply {
+    let mut seq = None;
+    let (mut want_framed, mut others) = (false, false);
+    for (k, v) in query_pairs(query)? {
+        match k.as_str() {
+            "seq" => seq = Some(whole(&k, &v)?),
+            "framed" => want_framed = flag(&k, &v)?,
+            "others" => others = flag(&k, &v)?,
+            _ => {}
+        }
+    }
+    let seq = seq.ok_or_else(|| bad_request("bad_query", "seq: a row seq is required"))?;
+    let from = RowReads::of(d).await?;
+    let store = from.rows.lock().unwrap();
+    let t = store
+        .turn(seq)
+        .filter(|t| from.wants(t.rows[0], others))
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no_such_row", "no row with that seq is held"))?;
+    let (first, last) = (t.rows[0], t.rows[t.rows.len() - 1]);
+    let reply = t.rows.iter().rev().find(|r| r.kind == RowKind::Reply).map(|r| {
+        let (text, cut) = cut_chars(&r.text, TURN_REPLY_CHARS);
+        json!({ "seq": r.seq, "text": text, "cut": cut || r.truncated })
+    });
+    let mut out = json!({
+        "turn": {
+            "from": hex::encode(last.from.0),
+            "who": last.from_name,
+            "mine": from.me == Some(last.from),
+            "ended": t.ended,
+            "first": first.seq,
+            "last": last.seq,
+        },
+        "reply": reply,
+    });
+    if want_framed {
+        out["framed"] = json!(framed_turn(&from.host, &t.rows));
+    }
+    Ok(ok_json(out))
 }
 
 /// The text of a chat line `POST /v1/say` may send, cleaned; `Err` says why
@@ -950,9 +1027,10 @@ async fn lock(d: &Daemon, body: Value) -> Reply {
 }
 
 /// `POST /v1/rows`: parse every row first (a malformed request applies
-/// nothing), clean and cut them, then hand the room one batch.
+/// nothing), clean and cut them, then hand the room one batch: the host's
+/// own, or a guest's over its connection ([`send_rows`]).
 async fn rows(d: &Daemon, body: Value) -> Reply {
-    let ctl = host_ctl(d).await?;
+    let role = sharing(d).await?;
     let Some(list) = body.get("rows").and_then(Value::as_array) else {
         return Err(bad_request("bad_request", "rows: an array is required"));
     };
@@ -966,14 +1044,14 @@ async fn rows(d: &Daemon, body: Value) -> Reply {
     // Every row is parsed before anything is applied: a malformed one
     // refuses the request; a bad id refuses that row alone.
     let mut refused: Vec<(usize, &'static str)> = Vec::new();
-    // The request index of each draft handed to the room.
+    // The request index of each row handed to the room.
     let mut index = Vec::new();
-    let mut drafts = Vec::new();
+    let mut parsed = Vec::new();
     for (i, v) in list.iter().enumerate() {
         match parse_row(v, now) {
-            Ok(d) => {
+            Ok(row) => {
                 index.push(i);
-                drafts.push(d);
+                parsed.push(row);
             }
             Err(RowParse::BadId) => refused.push((i, "bad_id")),
             Err(RowParse::Malformed(why)) => {
@@ -981,13 +1059,17 @@ async fn rows(d: &Daemon, body: Value) -> Reply {
             }
         }
     }
-    if drafts.is_empty() {
+    let ctl = match role {
+        Sharing::Host(ctl) => ctl,
+        Sharing::Guest(ctl) => return send_rows(&ctl, index.into_iter().zip(parsed).collect(), refused).await,
+    };
+    if parsed.is_empty() {
         // Nothing for the room: answer with where it stands.
         host_role::refresh(&ctl).await;
         let m = ctl.mirror.lock().unwrap();
         return Ok(ok_json(rows_answer(0, 0, &refused, m.row_seq, m.last_row)));
     }
-    let out = host_role::rows(&ctl, drafts)
+    let out = host_role::rows(&ctl, parsed)
         .await
         .map_err(|_| wrong_state("the room has ended"))?;
     match out {
@@ -1005,13 +1087,57 @@ async fn rows(d: &Daemon, body: Value) -> Reply {
     }
 }
 
+/// A guest's rows, in frames of at most [`GUEST_ROWS_BYTES`] of text (the
+/// host takes no larger one, and one over the guest's rate is dropped alone).
+/// The room answers a frame with the rows it took and nothing else, so
+/// `accepted` is how many were sent; a row the room would refuse for its text
+/// (which would drop the whole frame) is refused here instead.
+async fn send_rows(ctl: &GuestCtl, rows: Vec<(usize, NewRow)>, mut refused: Vec<(usize, &'static str)>) -> Reply {
+    let mut drafts = Vec::new();
+    for (i, NewRow { draft, .. }) in rows {
+        match draft.kind.check(&draft.text) {
+            Ok(()) => drafts.push(draft),
+            Err(why) => refused.push((i, refusal_code(why))),
+        }
+    }
+    refused.sort_by_key(|(i, _)| *i);
+    let sent = drafts.len();
+    for frame in row_frames(drafts) {
+        // Before it goes: the echo may be quick.
+        ctl.note_sent(&frame);
+        if !ctl.send(GuestCmd::Rows(frame)).await {
+            return Err(wrong_state("the connection has ended"));
+        }
+    }
+    let last_row = ctl.mirror.lock().unwrap().last_row;
+    Ok(ok_json(rows_answer(sent, 0, &refused, 0, last_row)))
+}
+
+/// `drafts` in order, split before the row that would take a frame's text
+/// past [`GUEST_ROWS_BYTES`].
+fn row_frames(drafts: Vec<RowDraft>) -> Vec<Vec<RowDraft>> {
+    let mut out: Vec<Vec<RowDraft>> = Vec::new();
+    let mut bytes = 0;
+    for d in drafts {
+        bytes += d.text.len();
+        match out.last_mut() {
+            Some(frame) if bytes <= GUEST_ROWS_BYTES => frame.push(d),
+            _ => {
+                bytes = d.text.len();
+                out.push(vec![d]);
+            }
+        }
+    }
+    out
+}
+
 /// The answer of `POST /v1/rows`; `refused` holds request indexes.
 fn rows_answer(
     accepted: usize,
     duplicates: usize,
     refused: &[(usize, &str)],
     seq: u64,
-    last_row: Option<([u8; 16], u16)>,
+    last_row: Option<RowKey>,
 ) -> Value {
     json!({
         "accepted": accepted,
@@ -1022,19 +1148,52 @@ fn rows_answer(
     })
 }
 
-/// `POST /v1/session`: set the room's session status.
+/// `POST /v1/session`: set what this session's Claude is doing.
 async fn session(d: &Daemon, body: Value) -> Reply {
-    let ctl = host_ctl(d).await?;
-    let status = match body.get("status").and_then(Value::as_str) {
-        Some("idle") => SessionStatus::Idle,
-        Some("busy") => SessionStatus::Busy,
-        Some("waiting") => SessionStatus::Waiting,
-        _ => return Err(bad_request("bad_request", "status: idle, busy or waiting")),
+    let role = sharing(d).await?;
+    let (status, doing) = parse_session(&body).map_err(|why| bad_request("bad_request", why))?;
+    let now = match role {
+        Sharing::Host(ctl) => {
+            host_role::set_session(&ctl, status, doing).await.map_err(|_| wrong_state("the room has ended"))?
+        }
+        Sharing::Guest(ctl) => ctl.set_session(status, doing),
     };
-    let info = host_role::set_session(&ctl, status)
-        .await
-        .map_err(|_| wrong_state("the room has ended"))?;
-    Ok(ok_json(json!({ "ok": true, "session": session_json(info) })))
+    Ok(ok_json(json!({ "ok": true, "session": activity_json(Some(&now)) })))
+}
+
+/// `{status?, doing?}`; a field left out (`None`) is unchanged, `doing:
+/// null` names no tool. The path is cleaned and cut, and dropped for a verb
+/// that has none.
+#[allow(clippy::type_complexity)]
+fn parse_session(body: &Value) -> std::result::Result<(Option<SessionStatus>, Option<Option<Doing>>), &'static str> {
+    let status = match body.get("status").map(Value::as_str) {
+        None => None,
+        Some(Some("idle")) => Some(SessionStatus::Idle),
+        Some(Some("busy")) => Some(SessionStatus::Busy),
+        Some(Some("waiting")) => Some(SessionStatus::Waiting),
+        Some(_) => return Err("status: idle, busy or waiting"),
+    };
+    let doing = match body.get("doing") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let verb = v.get("verb").and_then(Value::as_str);
+            let verb = Verb::ALL
+                .into_iter()
+                .find(|x| Some(x.as_str()) == verb)
+                .ok_or("doing: null, or an object with a known verb")?;
+            let path = match v.get("path") {
+                None | Some(Value::Null) => "",
+                Some(p) => p.as_str().ok_or("doing.path: a string")?,
+            };
+            let path = if verb.has_path() { guest_role::short(path, DOING_PATH_MAX) } else { String::new() };
+            Some(Some(Doing { verb, path }))
+        }
+    };
+    if status.is_none() && doing.is_none() {
+        return Err("status or doing is required");
+    }
+    Ok((status, doing))
 }
 
 fn stop(d: &Daemon, body: Value) -> Resp {
@@ -1077,6 +1236,27 @@ async fn guest_ctl(d: &Daemon) -> std::result::Result<GuestCtl, Resp> {
         RoleState::Starting => Err(wrong_state("a share is starting a room here")),
         RoleState::None => Err(wrong_state("not in a room yet: POST /v1/join first")),
     }
+}
+
+/// The role whose own session goes to the room: a host of an open room, or
+/// a guest that is in one that shares sessions.
+enum Sharing {
+    Host(HostCtl),
+    Guest(GuestCtl),
+}
+
+async fn sharing(d: &Daemon) -> std::result::Result<Sharing, Resp> {
+    if let RoleState::Guest(g) = &*d.role.lock().await {
+        let m = g.ctl.mirror.lock().unwrap();
+        if m.state != GuestState::Joined {
+            return Err(wrong_state("not in the room: nothing is shared until you are let in"));
+        }
+        if m.kind != Some(coroh_proto::RoomKind::CoClaude) {
+            return Err(wrong_state("this room doesn't share a Claude session"));
+        }
+        return Ok(Sharing::Guest(g.ctl.clone()));
+    }
+    host_ctl(d).await.map(Sharing::Host)
 }
 
 fn host_only() -> Resp {
@@ -1154,10 +1334,10 @@ impl From<&'static str> for RowParse {
     }
 }
 
-/// One JSON row of `POST /v1/rows` as a cleaned, cut draft. A row that is
+/// One JSON row of `POST /v1/rows`, cleaned and cut. A row that is
 /// malformed in any other way is [`RowParse::Malformed`] even when its id is
 /// bad too.
-fn parse_row(v: &Value, now: u64) -> std::result::Result<RowDraft, RowParse> {
+fn parse_row(v: &Value, now: u64) -> std::result::Result<NewRow, RowParse> {
     let o = v.as_object().ok_or("a JSON object is required")?;
     let id = o
         .get("id")
@@ -1185,50 +1365,26 @@ fn parse_row(v: &Value, now: u64) -> std::result::Result<RowDraft, RowParse> {
     let kind = match o.get("kind").and_then(Value::as_str) {
         Some("prompt") => RowKind::Prompt,
         Some("reply") => RowKind::Reply,
-        Some("tool") => RowKind::Tool {
-            name: o
-                .get("name")
-                .and_then(Value::as_str)
-                .map(cut_name)
-                .ok_or("name: a string is required for tool rows")?,
-        },
-        _ => return Err("kind: prompt, reply or tool".into()),
+        Some("note") => RowKind::Note,
+        Some("end") => RowKind::End,
+        _ => return Err("kind: prompt, reply, note or end".into()),
     };
-    let (text, cut) = match &kind {
+    let (text, cut) = match kind {
         RowKind::Prompt | RowKind::Reply => cut_bytes(clean_block(text), ROW_TEXT_MAX),
-        RowKind::Tool { .. } => {
-            let line = clean_line(text);
-            match line.char_indices().nth(TOOL_SUMMARY_MAX) {
-                // Cut, then clean again: a cut can leave a trailing space.
-                Some((at, _)) => (clean_line(&line[..at]), true),
-                None => (line, false),
-            }
-        }
+        RowKind::Note | RowKind::End => cut_note(&clean_block(text)),
     };
     let id = id.ok_or(RowParse::BadId)?;
-    Ok(RowDraft {
-        ts_ms,
-        id,
-        idx,
-        kind,
-        text,
-        truncated: truncated || cut,
-    })
+    Ok(NewRow { ts_ms, draft: RowDraft { id, idx, kind, text, truncated: truncated || cut } })
 }
 
-/// A tool name cleaned to one line and, when longer than [`TOOL_NAME_MAX`]
-/// characters, cut to fit with a trailing `…` (so the row still passes
-/// `Row::check` and reaches guests, and the cut shows).
-fn cut_name(raw: &str) -> String {
-    let name = clean_line(raw);
-    if name.chars().nth(TOOL_NAME_MAX).is_none() {
-        return name;
-    }
-    let at = name.char_indices().nth(TOOL_NAME_MAX - 1).map_or(name.len(), |(i, _)| i);
-    // Clean again: a cut can leave a trailing space.
-    let mut cut = clean_line(&name[..at]);
-    cut.push('…');
-    cut
+/// A note's (or turn end's) cleaned text without the blank space around it,
+/// cut to [`NOTE_MAX_LINES`] lines and [`NOTE_MAX_CHARS`] characters, and
+/// whether it was cut.
+fn cut_note(text: &str) -> (String, bool) {
+    let text = text.trim();
+    let lines = text.match_indices('\n').nth(NOTE_MAX_LINES - 1).map_or(text, |(at, _)| &text[..at]);
+    let (kept, _) = cut_chars(lines, NOTE_MAX_CHARS);
+    (kept.trim_end().to_string(), kept.len() < text.len())
 }
 
 /// `text` cut to at most `max` bytes on a character boundary, and whether
@@ -1266,27 +1422,13 @@ fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn last_row_json(last: Option<([u8; 16], u16)>) -> Value {
-    match last {
-        Some((id, idx)) => json!({ "id": uuid_text(&id), "idx": idx }),
-        None => Value::Null,
-    }
-}
-
-pub(crate) fn session_json(s: SessionInfo) -> Value {
-    let status = match s.status {
-        SessionStatus::Idle => "idle",
-        SessionStatus::Busy => "busy",
-        SessionStatus::Waiting => "waiting",
-    };
-    json!({ "status": status })
-}
-
 fn refusal_code(r: RowError) -> &'static str {
     match r {
-        RowError::BadName => "bad_name",
         RowError::TooLong | RowError::BadBatch => "too_long",
-        RowError::NotClean => "not_clean",
+        // The room writes the author's name itself.
+        RowError::NotClean | RowError::BadAuthor => "not_clean",
+        RowError::Empty => "empty",
+        RowError::Rate => "rate",
     }
 }
 
@@ -1604,7 +1746,7 @@ mod tests {
         ];
         assert_eq!(parse_uuid("123e4567-e89b-12d3-a456-426614174000"), Some(want));
         assert_eq!(parse_uuid("123E4567E89B12D3A456426614174000"), Some(want));
-        assert_eq!(uuid_text(&want), "123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(last_row_json(Some((want, 3))), json!({ "id": "123e4567-e89b-12d3-a456-426614174000", "idx": 3 }));
         for bad in [
             "",
             "123e4567-e89b-12d3-a456-42661417400",
@@ -1620,52 +1762,70 @@ mod tests {
     #[test]
     fn rows_are_parsed_cleaned_and_cut() {
         let id = "123e4567-e89b-12d3-a456-426614174000";
-        let d = parse_row(&json!({ "id": id, "idx": 2, "kind": "reply", "text": "a\tb\u{1b}[2J" }), 7).unwrap();
-        assert_eq!((d.text.as_str(), d.truncated, d.ts_ms, d.idx), ("a    b[2J", false, 7, 2));
+        let parse = |v: Value, now| parse_row(&v, now).unwrap();
+        let r = parse(json!({ "id": id, "idx": 2, "kind": "reply", "text": "a\tb\u{1b}[2J" }), 7);
+        assert_eq!((r.draft.text.as_str(), r.draft.truncated, r.ts_ms, r.draft.idx), ("a    b[2J", false, 7, 2));
         let long = "é".repeat(ROW_TEXT_MAX);
-        let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "prompt", "text": long }), 0).unwrap();
+        let d = parse(json!({ "id": id, "idx": 0, "kind": "prompt", "text": long }), 0).draft;
         assert!(d.truncated && d.text.len() <= ROW_TEXT_MAX && d.text.len() > ROW_TEXT_MAX - 2);
-        let summary = format!("{} {}", "x".repeat(TOOL_SUMMARY_MAX - 1), "y".repeat(10));
-        let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "tool", "name": " Ba\nsh ", "text": summary }), 0).unwrap();
-        assert_eq!(d.kind, RowKind::Tool { name: "Ba sh".into() });
-        assert_eq!(d.text, "x".repeat(TOOL_SUMMARY_MAX - 1), "cut, and the trailing space gone");
-        assert!(d.truncated);
-        let d = parse_row(
-            &json!({ "id": id, "idx": 0, "kind": "tool", "name": "Bash", "text": "x", "truncated": true, "ts_ms": 5 }),
-            0,
-        )
-        .unwrap();
-        assert_eq!(d.kind, RowKind::Tool { name: "Bash".into() });
-        assert!(d.truncated);
-        // Long MCP names fit as they are; longer ones are cut with a `…`,
-        // never refused, and the row's own `truncated` is about its text.
-        let mcp = "mcp__23b5b76e-6c76-4c6e-9da5-d05770c779d1__coinbase_earn_staking_unstake_preview";
-        assert_eq!(mcp.len(), 80);
-        let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "tool", "name": mcp, "text": "x" }), 0).unwrap();
-        assert_eq!(d.kind, RowKind::Tool { name: mcp.into() });
-        assert!(!d.truncated);
-        for (raw, want) in [
-            ("é".repeat(TOOL_NAME_MAX), "é".repeat(TOOL_NAME_MAX)),
-            ("é".repeat(TOOL_NAME_MAX + 1), format!("{}…", "é".repeat(TOOL_NAME_MAX - 1))),
-            (format!("{} {}", "a".repeat(TOOL_NAME_MAX - 2), "b".repeat(9)), format!("{}…", "a".repeat(TOOL_NAME_MAX - 2))),
-        ] {
-            let d = parse_row(&json!({ "id": id, "idx": 0, "kind": "tool", "name": raw, "text": "x" }), 0).unwrap();
-            let RowKind::Tool { name } = &d.kind else { panic!("{:?}", d.kind) };
-            assert_eq!(name, &want);
-            assert!(name.chars().count() <= TOOL_NAME_MAX);
+        let r = parse(json!({ "id": id, "idx": 0, "kind": "reply", "text": "x", "truncated": true, "ts_ms": 5 }), 0);
+        assert!(r.draft.truncated && r.ts_ms == 5);
+        // Notes and turn ends: trimmed, at most so many lines and characters.
+        let lines = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+        for (kind, want) in [("note", RowKind::Note), ("end", RowKind::End)] {
+            for (text, kept, cut) in [
+                ("\n  did it\u{1b}\n\n".to_string(), "did it".to_string(), false),
+                (lines(NOTE_MAX_LINES), lines(NOTE_MAX_LINES), false),
+                (lines(NOTE_MAX_LINES + 1), lines(NOTE_MAX_LINES), true),
+                ("é".repeat(NOTE_MAX_CHARS), "é".repeat(NOTE_MAX_CHARS), false),
+                ("é".repeat(NOTE_MAX_CHARS + 1), "é".repeat(NOTE_MAX_CHARS), true),
+                (format!("{} tail", "x".repeat(NOTE_MAX_CHARS - 1)), "x".repeat(NOTE_MAX_CHARS - 1), true),
+            ] {
+                let d = parse(json!({ "id": id, "idx": 0, "kind": kind, "text": text }), 0).draft;
+                assert_eq!((d.kind, d.text.as_str(), d.truncated), (want, kept.as_str(), cut), "{text:?}");
+                assert_eq!(d.kind.check(&d.text), Ok(()));
+            }
         }
+        // An empty note is the room's to refuse; an empty end is fine.
+        assert_eq!(parse(json!({ "id": id, "idx": 0, "kind": "end", "text": "" }), 0).draft.text, "");
         for bad in [
             json!({ "idx": 0, "kind": "reply", "text": "x" }),
             json!({ "id": id, "idx": 65536, "kind": "reply", "text": "x" }),
             json!({ "id": id, "idx": 0, "kind": "thinking", "text": "x" }),
-            json!({ "id": id, "idx": 0, "kind": "tool", "text": "x" }),
-            json!({ "id": id, "idx": 0, "kind": "tool_result", "name": "Bash", "text": "x" }),
+            json!({ "id": id, "idx": 0, "kind": "tool", "name": "Bash", "text": "x" }),
             json!({ "id": id, "idx": 0, "kind": "reply" }),
             json!({ "id": id, "idx": 0, "kind": "reply", "text": "x", "truncated": "yes" }),
             json!({ "id": id, "idx": 0, "kind": "reply", "text": "x", "ts_ms": -1 }),
             json!("row"),
         ] {
             assert!(matches!(parse_row(&bad, 0), Err(RowParse::Malformed(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn session_bodies_parse() {
+        let ok = |v: Value| parse_session(&v).unwrap();
+        let doing = |verb, path: &str| Some(Some(Doing { verb, path: path.into() }));
+        assert_eq!(ok(json!({ "status": "waiting" })), (Some(SessionStatus::Waiting), None));
+        assert_eq!(ok(json!({ "doing": null })), (None, Some(None)));
+        assert_eq!(ok(json!({ "doing": { "verb": "edit", "path": " src/\na.rs" } })), (None, doing(Verb::Edit, "src/ a.rs")));
+        let long = "é".repeat(DOING_PATH_MAX + 1);
+        assert_eq!(ok(json!({ "doing": { "verb": "read", "path": long } })), (None, doing(Verb::Read, &long[..2 * DOING_PATH_MAX])));
+        // A verb without a path drops one.
+        assert_eq!(ok(json!({ "doing": { "verb": "run", "path": "rm -rf" } })), (None, doing(Verb::Run, "")));
+        for verb in Verb::ALL {
+            assert_eq!(ok(json!({ "status": "busy", "doing": { "verb": verb.as_str() } })), (Some(SessionStatus::Busy), doing(verb, "")));
+        }
+        for bad in [
+            json!({}),
+            json!({ "status": null }),
+            json!({ "status": "asleep" }),
+            json!({ "doing": "edit" }),
+            json!({ "doing": {} }),
+            json!({ "doing": { "verb": "Bash" } }),
+            json!({ "doing": { "verb": "edit", "path": 7 } }),
+        ] {
+            assert!(parse_session(&bad).is_err(), "{bad}");
         }
     }
 

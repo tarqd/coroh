@@ -1,303 +1,254 @@
-// The pane's transcript (view.tsx draws it inside its one scroll Box): the
-// host's rows a guest holds and the chat, merged by time and drawn oldest
-// first on every surface, the newest at the bottom, as the engine's own
-// transcript is.
+// The pane's timeline (view.tsx draws it inside its one scroll Box): what
+// everyone typed, what their Claudes noted, and the chat, merged by time and
+// drawn oldest first, the newest at the bottom, as the engine's own
+// transcript is. The same for the host and for every guest.
 //
-// Each row is drawn under a speaker line: the host's prompt under
-// `› <host>`, a reply under `● Claude`. A tool call is one dim line (its
-// name and the first line of its text, at most TOOL_LINE_CHARS). What a tool
-// answered is never sent, so nothing of it is drawn. A row's text is first
-// cut by `clip` (40 lines, 4000 characters) whatever is drawn.
+// Drawn: a prompt under `› NAME`, a note under `● NAME's Claude`, and a
+// turn's end that has text (how its reply opens) as a note too; an end that
+// says nothing is not drawn. The last note of an ended turn, and an end with
+// text, open that turn's final reply (notes.ts).
 //
-// Only a reply is read as markdown (rich.ts), and only into Box, Text and
-// Code: no Markdown, Link or image element is ever given peer text, so no
-// link in it can be opened and nothing it names is fetched. Code gets its
-// source and an allow-listed language, never a path. Prompts, chat lines,
-// and tool lines are drawn as written. Nothing in a reply is
-// coloured (inline code is mono and dim), so the speaker lines, bold and in
-// a fixed colour, are never what a reply can draw.
+// Everything a person or their Claude wrote is drawn as written, in Text
+// only: no Markdown, Link, Code or image element is ever given peer text, so
+// no link in it can be opened and nothing it names is fetched. A reply's
+// fenced blocks are mono and dim (`replySegments`), and nothing else in it
+// is read. Names take their person's colour (shared.ts `peerColor`).
 //
-// The engine refuses a Pane of more than 20,000 elements and strings, and
-// every styled span is one more Text, so the peer decides how many there
-// are: each reply draws at most REPLY_NODES (the blocks past it are one
-// plain Text), and the timeline at most TIMELINE_NODES, the newest items
-// kept first. The engine also draws only a Pane's first 100,000 characters
-// of text, which (oldest first) would drop the newest rows, so the timeline
-// also stops at TIMELINE_CHARS. The older items are counted on one dim line
-// (`olderLine`) at the top, not drawn. Both are counted before drawing
-// (`blockCost`, `drawRow`), each at least what the element makes.
+// The engine refuses a Pane of more than 20,000 elements and draws only its
+// first 100,000 characters, which (oldest first) would drop the newest. So
+// the newest items that fit TIMELINE_ITEMS and TIMELINE_CHARS are drawn and
+// `EARLIER` stands at the top for the rest.
 
 import type { RenderChildren, RenderInput } from 'claude-code'
 
-import { parseBlocks, plain } from './rich'
-import type { Block, Span } from './rich'
-import { ROW_DRAW_CHARS } from './shared'
+import { clip } from './notes'
+import { peerColor } from './shared'
 import type { $T } from './shared'
-import type { CorohChatLine, CorohRowView } from '../types'
+import type { CorohChatLine, CorohOpenNote, CorohRowView } from '../types'
 
-/** Most lines of a row's text the pane draws. */
-export const ROW_DRAW_LINES = 40
-export const MORE = '… (more: ask your Claude to search the session)'
-/** Most characters of a tool call's line. */
-export const TOOL_LINE_CHARS = 120
-/** After a row the host's side cut before sending it. */
-export const CUT = ' (cut before it was sent)'
-/** Most elements and strings one reply's blocks make; the blocks past it are drawn as one plain Text. */
-export const REPLY_NODES = 150
-/** Most elements and strings the whole timeline makes (the engine refuses a Pane of more than 20,000). */
-export const TIMELINE_NODES = 12_000
-/** Most characters of text the timeline draws (the engine draws a Pane's first 100,000 only, so the newest, at the end, would be lost). */
-export const TIMELINE_CHARS = 80_000
-/** The line in place of the items the timeline has no room for. */
-export function olderLine(n: number): string {
-  return `${n} older ${n === 1 ? 'item is' : 'items are'} not drawn here`
-}
-/** The speaker lines' fixed colours: nothing a reply draws is coloured. */
-export const HOST_COLOR = 'suggestion'
-export const CLAUDE_COLOR = 'claude'
+/** Most items the timeline draws, and most characters of their text. */
+export const TIMELINE_ITEMS = 200
+export const TIMELINE_CHARS = 60_000
+/** Most lines and characters of a prompt. */
+export const PROMPT_LINES = 12
+export const PROMPT_CHARS = 1200
+/** Most pieces of an open reply; past it the whole is one plain Text. */
+export const REPLY_SEGMENTS = 24
+/** Lines of an open reply in a short pane. */
+const SHORT_REPLY_LINES = 6
+/** Characters of an item in a short pane, where it has one row. */
+const SHORT_CHARS = 400
+/** The widest a chat line's name column gets. */
+const NAME_COLUMN = 16
 
-/** A row's text as drawn: at most ROW_DRAW_LINES lines and ROW_DRAW_CHARS characters. */
-export function clip(text: string): { text: string; more: boolean } {
-  let out = text
-  let more = false
-  const cps = Array.from(out)
-  if (cps.length > ROW_DRAW_CHARS) {
-    out = cps.slice(0, ROW_DRAW_CHARS).join('')
-    more = true
-  }
-  const lines = out.split('\n')
-  if (lines.length > ROW_DRAW_LINES) {
-    out = lines.slice(0, ROW_DRAW_LINES).join('\n')
-    more = true
-  }
-  return { text: out, more }
+export const EARLIER = 'earlier messages not shown'
+export const SHOW_REPLY = 'Show reply'
+export const HIDE_REPLY = 'Hide reply'
+export const REPLY_LOADING = 'Reading the reply…'
+export const REPLY_NONE = 'That turn has no reply text.'
+export const REPLY_FAILED = 'The reply could not be read just now.'
+/** Under a reply that was cut: the session tools read the rest, except of one's own (it is in one's own transcript). */
+export function replyGoesOn(seq: number, mine: boolean): string {
+  return mine ? '… the reply goes on in this session' : `… the reply goes on: ask your Claude to read note ${seq}`
 }
 
 export type TimelineOpts = {
-  /** The host's name, for the prompt rows' speaker line. */
-  host?: string
-  /** A chat line's `to Claude` (the host's pane while hosting): its press. */
-  forward?: (seq: number) => unknown
-  /** This person's own peer id: their lines get no `to Claude`. */
+  /** This person's own peer id. */
   me?: string
+  /** One row an item (view.tsx `isShort`). */
+  short?: boolean
+  /** The first line, dim (what one's own Claude can read). */
+  first?: string
+  /** A chat line's `→ Claude` (the host's pane while hosting): its press. */
+  forward?: (seq: number) => unknown
+  /** A note's `Show reply`, while the room is open: its press. */
+  toggle?: (seq: number) => unknown
+  /** The note that is open. */
+  open?: CorohOpenNote
 }
 
-export type Item = { ts: number; order: number; row?: CorohRowView; line?: CorohChatLine }
+type Item = { ts: number; order: number } & ({ row: CorohRowView } | { line: CorohChatLine })
 
-/** Rows and chat merged by time (a row before a chat line of the same ms). */
+/** Rows and chat merged by time (a row before a chat line of the same ms), without the turn ends that say nothing. */
 export function timelineItems(rows: readonly CorohRowView[], lines: readonly CorohChatLine[]): Item[] {
-  return [...rows.map((row, i) => ({ ts: row.ts, order: i, row })), ...lines.map((line, i) => ({ ts: line.ts, order: rows.length + i, line }))].sort(
+  const said = rows.filter(r => r.kind !== 'end' || r.text)
+  return [...said.map((row, i) => ({ ts: row.ts, order: i, row })), ...lines.map((line, i) => ({ ts: line.ts, order: said.length + i, line }))].sort(
     (a, b) => a.ts - b.ts || a.order - b.order,
   )
 }
 
-/** The first line of `text`, at most `max` code points, `…` when cut. */
-export function firstLine(text: string, max = TOOL_LINE_CHARS): string {
-  const cps = Array.from(text.split('\n')[0] ?? '')
-  return cps.length > max ? `${cps.slice(0, max).join('')}…` : cps.join('')
+/** The rows (by seq) whose turn's final reply can be opened: each author's last note of an ended turn, and every end that has text. */
+export function noteItems(rows: readonly CorohRowView[]): Set<number> {
+  const out = new Set<number>()
+  const last = new Map<string, number>()
+  for (const r of rows) {
+    if (r.kind === 'note') last.set(r.from, r.seq)
+    if (r.kind !== 'end') continue
+    const note = last.get(r.from)
+    if (note !== undefined) out.add(note)
+    last.delete(r.from)
+    if (r.text) out.add(r.seq)
+  }
+  return out
 }
 
-/** A tool call's one line. */
-export function toolLine(r: CorohRowView): string {
-  const line = firstLine(clip(r.text).text)
-  return `  ${r.name ?? 'tool'}${line ? `  ${line}` : ''}${r.truncated ? CUT : ''}`
+/**
+ * A reply as prose and fenced blocks, in order; the fence lines are left out
+ * and nothing else is read. More than REPLY_SEGMENTS pieces are one piece of
+ * prose, as written.
+ */
+export function replySegments(text: string): { code: boolean; text: string }[] {
+  const out: { code: boolean; text: string }[] = []
+  let held: string[] = []
+  let fence: string | undefined
+  const flush = () => {
+    const t = held.join('\n').replace(/^\n+|\s+$/g, '')
+    if (t) out.push({ code: fence !== undefined, text: t })
+    held = []
+  }
+  for (const line of text.split('\n')) {
+    const marks = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    const closes = fence !== undefined && marks?.startsWith(fence) && line.trim() === marks
+    if (closes || (fence === undefined && marks)) {
+      flush()
+      fence = closes ? undefined : marks
+    } else held.push(line)
+  }
+  flush()
+  return out.length > REPLY_SEGMENTS ? [{ code: false, text }] : out
 }
 
-/** One chat line: the name bold, the text as written; `to Claude` only where `opts.forward` is given and the line is another person's. */
-export function drawChatLine($: $T, e: RenderInput<'Pane'>, l: CorohChatLine, opts: Pick<TimelineOpts, 'forward' | 'me'>) {
+/** `text` on one line, for a short pane. */
+const oneLine = (text: string) => Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, SHORT_CHARS).join('')
+
+/** The open reply under its note. */
+function drawReply($: $T, e: RenderInput<'Pane'>, r: CorohRowView, open: CorohOpenNote, opts: TimelineOpts) {
+  const { Box, Text } = $.ui.resolve(e)
+  const says = { loading: REPLY_LOADING, none: REPLY_NONE, failed: REPLY_FAILED, ok: undefined }[open.state]
+  const cut = opts.short ? clip(open.text, SHORT_REPLY_LINES) : { text: open.text, more: false }
+  return (
+    <Box flexDirection="column" paddingLeft={opts.short ? 2 : 4}>
+      {says ? <Text dimColor>{says}</Text> : null}
+      {open.state === 'ok' ? replySegments(cut.text).map(s => (s.code ? <Text mono dimColor>{s.text}</Text> : <Text>{s.text}</Text>)) : null}
+      {open.state === 'ok' && (open.more || cut.more) ? <Text dimColor>{replyGoesOn(r.seq, r.from === opts.me)}</Text> : null}
+    </Box>
+  )
+}
+
+/** A prompt or a note. */
+function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opensReply: boolean, opts: TimelineOpts): RenderChildren {
   const { Box, Text, Button } = $.ui.resolve(e)
-  if (l.kind === 'system') return <Text dimColor>· {l.text}</Text>
-  const line = (
-    <Text>
-      <Text bold>{l.who}</Text>: {l.text}
-      {l.verified ? '' : ' (unverified)'}
+  const color = peerColor(r.from)
+  const prompt = r.kind === 'prompt'
+  const cut = prompt ? clip(r.text, PROMPT_LINES, PROMPT_CHARS) : { text: r.text, more: false }
+  const text = `${cut.text}${cut.more || r.truncated ? '…' : ''}`
+  const who = (
+    <Text bold>
+      <Text color={color}>{prompt ? '›' : '●'}</Text> {r.who}
+      {prompt ? '' : "'s Claude"}
     </Text>
   )
-  const forward = opts.forward
-  if (!forward || !l.from || l.from === opts.me) return line
+  const open = opts.open?.seq === r.seq ? opts.open : undefined
+  const toggle = opensReply ? opts.toggle : undefined
+  const label = opts.short ? (open ? 'less' : 'more') : open ? HIDE_REPLY : SHOW_REPLY
+  const button = toggle ? (
+    <Box flexShrink={0}>
+      <Button key={`note:${r.seq}`} label={label} onPress={() => toggle(r.seq)} />
+    </Box>
+  ) : null
+  const reply = open ? drawReply($, e, r, open, opts) : null
+  if (opts.short) {
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text wrap="truncate-end">
+            {who}
+            {'  '}
+            {oneLine(text)}
+          </Text>
+          {button}
+        </Box>
+        {reply}
+      </Box>
+    )
+  }
   return (
-    <Box flexDirection="row">
-      {line}
-      <Text> </Text>
-      <Button key={`fwd:${l.seq}`} label="to Claude" onPress={() => forward(l.seq)} />
+    <Box flexDirection="column" marginTop={1}>
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        {who}
+        {button}
+      </Box>
+      <Box paddingLeft={2}>
+        <Text>{text}</Text>
+      </Box>
+      {reply}
     </Box>
   )
 }
 
-/** What one span draws: a Text and its string, or a bare string. */
-function spanCost(s: Span): number {
-  return s.bold || s.italic || s.mono ? 2 : 1
-}
-
-/** At least the elements and strings `drawBlocks` makes for `b`. */
-export function blockCost(b: Block): number {
-  const spans = (ss: readonly Span[]) => ss.reduce((n, x) => n + spanCost(x), 0)
-  switch (b.kind) {
-    case 'para':
-    case 'heading':
-      return 1 + spans(b.spans)
-    case 'quote':
-      return 2 + spans(b.spans)
-    case 'item':
-      return 4 + spans(b.spans)
-    case 'rule':
-      return 2
-    case 'table':
-      return 3
-    case 'code':
-      return 2
-  }
-}
-
-/**
- * A reply's blocks (rich.ts) as Box, Text and Code, at most REPLY_NODES of
- * them: from the first block that would pass it, the rest is one plain Text
- * (what a person reads of them, no styling). `cost` is what it all makes.
- */
-export function drawBlocks($: $T, e: RenderInput<'Pane'>, blocks: readonly Block[]): { els: RenderChildren[]; cost: number } {
-  // Every surface's table has Code (Elements); its source and an allow-listed language only.
-  const { Box, Text, Code } = $.ui.resolve(e)
-  const spans = (ss: readonly Span[]) =>
-    ss.map(s =>
-      s.bold || s.italic || s.mono ? (
-        // Inline code is mono, and dim where one face shows it all (the terminal): never a colour.
-        <Text {...(s.bold ? { bold: true } : {})} {...(s.italic ? { italic: true } : {})} {...(s.mono ? { mono: true, dimColor: true } : {})}>
-          {s.text}
-        </Text>
-      ) : (
-        s.text
-      ),
+/** A chat line: the name in its person's colour, the text as written, `→ Claude` on another person's where the host may forward it. */
+function drawChatLine($: $T, e: RenderInput<'Pane'>, l: CorohChatLine, after: boolean, column: number, opts: TimelineOpts): RenderChildren {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const top = after && !opts.short ? { marginTop: 1 } : {}
+  if (l.kind === 'system') {
+    return (
+      <Box {...top}>
+        <Text dimColor>· {l.text}</Text>
+      </Box>
     )
-  const draw = (b: Block) => {
-    switch (b.kind) {
-      case 'para':
-        return <Text>{spans(b.spans)}</Text>
-      case 'heading':
-        return <Text bold>{spans(b.spans)}</Text>
-      case 'quote':
-        return <Text dimColor>│ {spans(b.spans)}</Text>
-      case 'item':
-        return (
-          <Text>
-            {' '.repeat(b.indent)}
-            {b.marker} {spans(b.spans)}
+  }
+  const forward = l.from && l.from !== opts.me ? opts.forward : undefined
+  return (
+    <Box flexDirection="row" justifyContent="space-between" gap={2} {...top}>
+      <Box flexDirection="row" gap={2} flexShrink={1}>
+        <Box flexShrink={0} minWidth={column}>
+          <Text bold color={peerColor(l.from ?? '')}>
+            {l.who}
+            {l.verified ? null : <Text dimColor>?</Text>}
           </Text>
-        )
-      case 'rule':
-        return <Text dimColor>───</Text>
-      case 'table':
-        return (
-          <Box mono>
-            <Text>{b.source}</Text>
-          </Box>
-        )
-      case 'code':
-        return b.language ? <Code source={b.source} language={b.language} /> : <Code source={b.source} />
-    }
-  }
-  const els: RenderChildren[] = []
-  let cost = 0
-  for (const [i, b] of blocks.entries()) {
-    const c = blockCost(b)
-    if (cost + c > REPLY_NODES) {
-      els.push(<Text>{plain(blocks.slice(i))}</Text>)
-      return { els, cost: cost + 2 }
-    }
-    els.push(draw(b))
-    cost += c
-  }
-  return { els, cost }
-}
-
-/** One host row under its speaker line, and at least the elements and strings (`cost`) and the characters of text (`chars`) it makes. */
-function drawRow($: $T, e: RenderInput<'Pane'>, r: CorohRowView, opts: TimelineOpts): { el: RenderChildren; cost: number; chars: number } {
-  const { Box, Text } = $.ui.resolve(e)
-  const { text, more } = clip(r.text)
-  const cut = r.truncated ? CUT : ''
-  const tail = more ? `\n${MORE}` : ''
-  switch (r.kind) {
-    case 'prompt':
-      return {
-        el: (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold color={HOST_COLOR}>
-              › {opts.host ?? 'host'}
-            </Text>
-            <Text>{`${text}${cut}${tail}`}</Text>
-          </Box>
-        ),
-        cost: 6,
-        chars: 2 + (opts.host ?? 'host').length + text.length + cut.length + tail.length,
-      }
-    case 'reply': {
-      const parsed = parseBlocks(text)
-      const blocks = drawBlocks($, e, parsed)
-      return {
-        el: (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold color={CLAUDE_COLOR}>
-              ● Claude
-            </Text>
-            {blocks.els}
-            {cut || tail ? <Text dimColor>{`${cut}${tail}`.trimStart()}</Text> : null}
-          </Box>
-        ),
-        cost: 5 + blocks.cost,
-        // What the blocks draw is what `plain` reads of them (and a newline between each).
-        chars: 8 + plain(parsed).length + cut.length + tail.length,
-      }
-    }
-    case 'tool':
-      return {
-        el: (
-          <Box flexDirection="column">
-            <Text dimColor wrap="truncate-end">
-              {toolLine(r)}
-            </Text>
-          </Box>
-        ),
-        cost: 3,
-        chars: toolLine(r).length,
-      }
-  }
-}
-
-/** At least what one chat line makes, `to Claude` included (`drawChatLine` and its Box). */
-const CHAT_COST = 12
-/** What the older line makes (its Box, Text and string). */
-const OLDER_COST = 3
-/** At least the characters of one chat line, past its name and text (`: `, ` (unverified)`, `to Claude`, `· `). */
-const CHAT_CHARS = 30
-
-/**
- * The children of the pane's scroll Box: the newest items that fit in
- * TIMELINE_NODES and TIMELINE_CHARS, oldest first, and `olderLine` above
- * them (the old end) for the rest.
- */
-export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly CorohRowView[], lines: readonly CorohChatLine[], opts: TimelineOpts) {
-  const { Box, Text } = $.ui.resolve(e)
-  const items = timelineItems(rows, lines)
-  const kept: (Item & { el: RenderChildren })[] = []
-  let cost = OLDER_COST
-  let chars = 40
-  for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i]!
-    const l = it.line
-    const d = it.row
-      ? drawRow($, e, it.row, opts)
-      : { el: <Box flexDirection="column">{drawChatLine($, e, l!, opts)}</Box>, cost: CHAT_COST, chars: CHAT_CHARS + l!.who.length + l!.text.length }
-    if (cost + d.cost > TIMELINE_NODES || chars + d.chars > TIMELINE_CHARS) break
-    cost += d.cost
-    chars += d.chars
-    kept.push({ ...it, el: d.el })
-  }
-  kept.reverse()
-  const older = items.length - kept.length
-  const line = older > 0 ? (
-    <Box flexDirection="column">
-      <Text dimColor>{olderLine(older)}</Text>
+        </Box>
+        <Box flexShrink={1}>
+          <Text {...(opts.short ? { wrap: 'truncate-end' as const } : {})}>{opts.short ? oneLine(l.text) : l.text}</Text>
+        </Box>
+      </Box>
+      {forward ? (
+        <Box flexShrink={0}>
+          <Button key={`fwd:${l.seq}`} label="→ Claude" onPress={() => forward(l.seq)} />
+        </Box>
+      ) : null}
     </Box>
-  ) : null
-  const els = kept.map(it => it.el)
-  return line ? [line, ...els] : els
+  )
+}
+
+/** The children of the pane's scroll Box: the newest items that fit, oldest first. */
+export function drawTimeline($: $T, e: RenderInput<'Pane'>, rows: readonly CorohRowView[], lines: readonly CorohChatLine[], opts: TimelineOpts): RenderChildren[] {
+  const { Text } = $.ui.resolve(e)
+  const items = timelineItems(rows, lines)
+  const opens = noteItems(rows)
+  let chars = 0
+  let from = items.length
+  while (from > 0 && items.length - from < TIMELINE_ITEMS) {
+    const it = items[from - 1]!
+    // Its name, its Button and the words around them too.
+    chars += 40
+    if ('line' in it) chars += it.line.who.length + it.line.text.length
+    else {
+      chars += it.row.who.length + (it.row.kind === 'prompt' ? Math.min(it.row.text.length, PROMPT_CHARS) : it.row.text.length)
+      if (opts.open?.seq === it.row.seq) chars += opts.open.text.length + 100
+    }
+    if (chars > TIMELINE_CHARS) break
+    from--
+  }
+  const shown = items.slice(from)
+  const names = shown.map(it => ('line' in it && it.line.kind !== 'system' ? Array.from(it.line.who).length + (it.line.verified ? 0 : 1) : 0))
+  const column = Math.min(NAME_COLUMN, Math.max(0, ...names))
+  return [
+    opts.first && !opts.short ? <Text dimColor>{opts.first}</Text> : null,
+    from > 0 ? <Text dimColor>{EARLIER}</Text> : null,
+    ...shown.map((it, i) => {
+      if ('row' in it) return drawRow($, e, it.row, opens.has(it.row.seq), opts)
+      const before = shown[i - 1]
+      return drawChatLine($, e, it.line, before !== undefined && 'row' in before, column, opts)
+    }),
+  ]
 }

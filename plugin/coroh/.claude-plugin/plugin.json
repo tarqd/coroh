@@ -11,6 +11,12 @@
       "title": "coroh binary",
       "description": "Absolute path of a coroh binary to run instead of the installed one (asks /coroh trust before its first run)",
       "default": ""
+    },
+    "chimes": {
+      "type": "boolean",
+      "title": "Chimes",
+      "description": "Play a short sound when someone asks to join and when someone joins (a terminal plays sound on macOS only)",
+      "default": true
     }
   }
 }

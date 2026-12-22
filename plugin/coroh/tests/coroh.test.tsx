@@ -5,7 +5,7 @@ import { LineSplitter } from '../hooks/feed'
 import { NO_RELEASE, install, isPlaceholder, release, useRelease } from '../hooks/install'
 import type { Release } from '../hooks/install'
 import { RELEASE } from '../hooks/release'
-import { AS_NOT_APPLIED, AS_TOO_OLD, BAD_IDENTITY_NAME, IDENTITY_FAILED, NO_DEFAULT_IDENTITY, UNKNOWN_IDENTITY } from '../hooks/register'
+import { ALREADY_SHARING, AS_NOT_APPLIED, AS_TOO_OLD, BAD_IDENTITY_NAME, IDENTITY_FAILED, NO_DEFAULT_IDENTITY, SHARING_NOT_COPIED, UNKNOWN_IDENTITY } from '../hooks/register'
 import { S } from '../hooks/shared'
 
 // Checkpoint G: the mod as a client of a stand-in daemon. Every hook here
@@ -293,8 +293,8 @@ const streams = (w: W) => paths(w, '/v1/feed').filter(p => !p.includes('wait'))
 /** Share with COROH_BIN trusted. */
 async function shared($: Engine, w: W) {
   await $.session.start(START)
-  const text = await w.run($, 'share')
-  expect(text).toContain('TICKET-ABC')
+  // This world has no clipboard.
+  expect(await w.run($, 'share')).toBe(SHARING_NOT_COPIED)
   await w.clock.settle()
 }
 
@@ -495,7 +495,7 @@ test('origin bridge (Remote Control): trust and share run as typed', async ($, o
   const bridge = (args: string) => $.command.run({ command: 'coroh', args, ...CMD, origin: { kind: 'bridge' } })
   expect((await bridge('share')).text).toContain('/coroh trust')
   expect((await bridge('trust')).text).toContain('trusted /home/me/bin/coroh')
-  expect((await bridge('share')).text).toContain('TICKET-ABC')
+  expect((await bridge('share')).text).toBe(SHARING_NOT_COPIED)
 })
 
 test('lock and stop still run from any origin (they only narrow or end a room)', async ($, on) => {
@@ -802,7 +802,7 @@ test('ensureDaemon hosting: share re-attaches (no second share); join is refused
   await $.session.start(START)
   expect(await w.run($, 'join TICKET-XYZ')).toContain('/coroh stop first')
   expect(w.calls.some(c => c.method === 'POST')).toBe(false)
-  expect(await w.run($, 'share')).toContain('TICKET-ABC')
+  expect(await w.run($, 'share')).toBe(ALREADY_SHARING)
   expect(w.calls.some(c => c.path === '/v1/share')).toBe(false)
   expect(w.value('room')?.state).toBe('hosting')
 })
@@ -890,7 +890,7 @@ for (const verb of ['share', 'join'] as const) {
   })
 }
 
-test('share --as work: the body names it; the answer and the pane name the daemon\'s identity', async ($, on) => {
+test('share --as work: the body names it; the pane names the daemon\'s identity', async ($, on) => {
   const w = world(on, TRUSTED)
   w.d.routes['POST /v1/share'] = () => {
     w.d.state = { ...HOSTING, identity_name: 'work' }
@@ -901,13 +901,12 @@ test('share --as work: the body names it; the answer and the pane name the daemo
   await w.clock.settle()
   const { grant_key: _k, ...body } = w.calls.find(c => c.path === '/v1/share')?.body ?? {}
   expect(body).toEqual({ anchor: ANCHOR, as: 'work' })
-  expect(text).toContain('TICKET-ABC')
-  expect(text.endsWith('\nYou are sharing as the coroh identity work.')).toBe(true)
+  expect(text).toBe(SHARING_NOT_COPIED)
   expect(w.value('room')?.identity).toBe('work')
   for (const surface of SURFACES) {
     const ui = await roomTab($, surface)
     const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
-    expect(t[t.indexOf('binary /opt/coroh') + 1]).toBe('identity work')
+    expect(t[t.indexOf('binary /opt/coroh') - 1]).toBe('sharing as work')
     await ui.unmount()
   }
 })
@@ -929,7 +928,7 @@ for (const args of ['join TICKET-J2 --as work', 'join --as work TICKET-J2', 'joi
     const text = await w.run($, args)
     const body = keyless(w.calls.find(c => c.path === '/v1/join')?.body)
     expect(body).toEqual({ ticket: 'TICKET-J2', as: 'work' })
-    expect(text).toBe('asking to join as the coroh identity work: the coroh pane shows a pairing code to read to the host')
+    expect(text).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.\nYou are joining as the coroh identity work.")
     expect(text.includes('TICKET-J2')).toBe(false)
     expect(w.value('room')?.identity).toBe('work')
   })
@@ -953,23 +952,22 @@ for (const bad of ['a b', 'x'.repeat(40), 'work\nmore', '.dot', 5]) {
     expect(w.value('room')?.identity).toBe(undefined)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     const t: string[] = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
-    expect(t.some(x => x.startsWith('identity'))).toBe(false)
+    expect(t.some(x => / as /.test(x))).toBe(false)
     await ui.unmount()
     await w.run($, 'stop')
     w.d.state = { role: null, state: 'idle', cursor: 0 }
     const joinText = await w.run($, 'join TICKET-XYZ')
-    expect(joinText).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+    expect(joinText).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
     expect(w.value('room')?.identity).toBe(undefined)
   })
 }
 
-test('attach with another --as: the answer says --as was not applied, then names the room\'s identity', async ($, on) => {
+test('attach with another --as: the answer says --as was not applied; the pane names the room\'s identity', async ($, on) => {
   const w = world(on, { ...TRUSTED, state: { ...HOSTING, identity_name: 'hana' } })
   await $.session.start(START)
   const text = await w.run($, 'share --as work')
-  expect(text.startsWith(`${AS_NOT_APPLIED} `)).toBe(true)
-  expect(text).toContain('TICKET-ABC')
-  expect(text.endsWith('\nYou are sharing as the coroh identity hana.')).toBe(true)
+  expect(text).toBe(`${AS_NOT_APPLIED} ${ALREADY_SHARING}`)
+  expect(w.value('room')?.identity).toBe('hana')
   expect(w.calls.some(c => c.path === '/v1/share')).toBe(false)
   // The same name: no such sentence.
   expect((await w.run($, 'share --as hana')).startsWith(AS_NOT_APPLIED)).toBe(false)
@@ -1166,7 +1164,7 @@ test('feed: three long-poll failures while hello is silent keep polling with bac
   expect(w.value('link')?.transport).toBe('poll')
 })
 
-test('feed: reset recovers in order: state, chat until last, then re-attach at state.cursor', async ($, on) => {
+test('feed: reset recovers in order: state, chat until last, rows, then re-attach at state.cursor', async ($, on) => {
   const w = world(on, TRUSTED)
   w.d.feed.push(feedLines({ t: 'open', cursor: 0 }, chat(1, 1, 'one'), { t: 'reset', cursor: 50 }))
   let page = 0
@@ -1178,12 +1176,14 @@ test('feed: reset recovers in order: state, chat until last, then re-attach at s
   }
   w.d.routes['GET /v1/state'] = () => ({ status: 200, body: { ...HOSTING, cursor: 50 } })
   w.d.feed.push(feedLines({ t: 'open', cursor: 50 }))
-  await shared($, w)
+  await $.session.start(START)
+  // The daemon holds a room already.
+  expect(await w.run($, 'share')).toBe(ALREADY_SHARING)
+  await w.clock.settle()
   await w.clock.settle()
   const after = w.calls.map(c => c.path).slice(w.calls.findIndex(c => c.path === '/v1/feed?after=0') + 1)
-  expect(after.slice(0, 4)).toEqual(['/v1/state', '/v1/chat?after=1', '/v1/chat?after=2', '/v1/feed?after=50'])
+  expect(after.slice(0, 5)).toEqual(['/v1/state', '/v1/chat?after=1', '/v1/chat?after=2', '/v1/rows?after=0&view=pane', '/v1/feed?after=50'])
   expect(w.value('chat').map((l: any) => l.seq)).toEqual([1, 2, 3])
-  expect(paths(w, '/v1/rows')).toEqual([])
 })
 
 test('feed: a guest reset also pages rows before re-attaching', async ($, on) => {
@@ -1196,7 +1196,8 @@ test('feed: a guest reset also pages rows before re-attaching', async ($, on) =>
   await w.run($, 'join TICKET-XYZ')
   await w.clock.settle()
   const after = w.calls.map(c => c.path).slice(w.calls.findIndex(c => c.path === '/v1/feed?after=0') + 1)
-  expect(after.slice(0, 4)).toEqual(['/v1/state', '/v1/chat?after=0', '/v1/rows?after=0', '/v1/feed?after=20'])
+  // (The second read is the pane's own, once per join.)
+  expect(after.slice(0, 5)).toEqual(['/v1/state', '/v1/chat?after=0', '/v1/rows?after=0&view=pane', '/v1/rows?tail=300&view=pane', '/v1/feed?after=20'])
   expect(w.value('rows').map((r: any) => r.seq)).toEqual([1])
 })
 
@@ -1251,7 +1252,7 @@ test('feed: ended shows the reason, stops the loop, clears link, mode off', asyn
   await w.clock.settle()
   expect(w.value('link')).toBe(null)
   expect(w.value('room')?.state).toBe('ended')
-  expect(w.value('room')?.notice).toContain('host_stopped')
+  expect([w.value('room')?.ended, w.value('room')?.notice]).toEqual([{ reason: 'host_stopped' }, undefined])
   const before = w.calls.length
   await w.clock.advance(60_000)
   expect(w.calls.length).toBe(before)
@@ -1278,43 +1279,22 @@ const PANE = {
 
 const SURFACES = ['terminal', 'desktop'] as const
 
-/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+/** The pane with its Room view shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
 async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
 
 for (const surface of SURFACES) {
-  test(`pane (${surface}): the pairing code goes to /v1/admit exactly as typed, never into an answer`, async ($, on) => {
-    const w = world(on, TRUSTED)
-    w.d.routes['GET /v1/state'] = () => ({
-      status: 200,
-      body: { ...HOSTING, requests: [{ peer: 'ee55ff66', identity: 'ee55ff66', kind: 'person', name: 'Bo', known: false }] },
-    })
-    await shared($, w)
-    const ui = await roomTab($, surface)
-    expect((await ui.find({ type: 'Text', text: /waiting: Bo/ }))?.text).toContain('Bo')
-    expect((await ui.find({ type: 'Text', text: /binary/ }))?.text).toBe('binary /opt/coroh')
-    await ui.input({ key: 'admit', text: ' 48 39 21 MARKER-A1 ' })
-    const admit = w.calls.filter(c => c.path === '/v1/admit')
-    expect(admit.length).toBe(1)
-    expect(admit[0]?.method).toBe('POST')
-    expect(admit[0]?.body).toEqual({ code: ' 48 39 21 MARKER-A1 ' })
-    await ui.unmount()
-    for (const args of ['lock', 'unlock', 'say MARKER-A1', 'trust', 'nonsense']) await w.run($, args)
-    expect(w.answers.some(a => a.includes('MARKER-A1'))).toBe(false)
-  })
-
   test(`pane (${surface}): chat goes to /v1/say exactly as typed, never into an answer`, async ($, on) => {
     const w = world(on, TRUSTED)
     w.d.feed.push(feedLines({ t: 'open', cursor: 0 }, chat(1, 1, 'hello from Ana')))
     await shared($, w)
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /hello from Ana/ }))?.text).toBe('Ana: hello from Ana')
+    expect((await ui.find({ type: 'Text', text: /hello from Ana/ }))?.text).toBe('hello from Ana')
     await ui.input({ key: 'say', text: '  hi <b>all</b> MARKER-S1 ' })
     const say = w.calls.filter(c => c.path === '/v1/say')
     expect(say.length).toBe(1)
@@ -1332,23 +1312,8 @@ for (const surface of SURFACES) {
     await $.session.start(START)
     await w.run($, 'share')
     await w.clock.settle()
-    const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /The room is unlocked/ }))?.text).toBe('! The room is unlocked')
-    await ui.unmount()
-  })
-
-  test(`pane (${surface}): a guest sees the pairing code while pending`, async ($, on) => {
-    const w = world(on, TRUSTED)
-    w.d.routes['GET /v1/state'] = () => ({
-      status: 200,
-      body: { role: 'guest', state: 'pending', cursor: 1, members: [], requests: [], exposure: [], join: { code: '613 207', host_name: 'Hana' } },
-    })
-    await $.session.start(START)
-    await w.run($, 'join TICKET-XYZ')
-    await w.clock.settle()
-    const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /pairing code 613 207/ }))?.text).toContain('read this code to the host')
-    expect(await ui.find({ type: 'Input', key: 'admit' })).toBe(undefined)
+    const ui = await roomTab($, surface)
+    expect((await ui.find({ type: 'Text', text: /The room is unlocked/ }))?.text).toBe('The room is unlocked')
     await ui.unmount()
   })
 }
@@ -1357,8 +1322,8 @@ for (const surface of SURFACES) {
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } }
 const KEPT_ROOM = (role: string) => ({
-  shape: 'room-9',
-  value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: '/opt/coroh' },
+  shape: 'room-10',
+  value: { role, state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
 })
 
 test('reload while hosting: daemon start again, state read, feed resumes at the kept cursor', async ($, on) => {

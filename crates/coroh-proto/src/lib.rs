@@ -13,10 +13,11 @@
 //! One shared thing travels on the wire: the **chat log** (append-only,
 //! host-sequenced, each line signed by its sender), plus presence and
 //! admission. Each room says what it shares ([`RoomKind`] in `Welcome`).
-//! A [`RoomKind::CoClaude`] room also carries the host's **transcript rows**
-//! ([`Row`], [`HostMsg::Rows`], [`HostMsg::RowHistory`]) and the host
-//! session's state ([`SessionInfo`]); rows are host-sequenced in their own
-//! space, apart from chat. A `CoClaude` room can also share the host's
+//! A [`RoomKind::CoClaude`] room also carries **transcript rows** ([`Row`],
+//! [`HostMsg::Rows`], [`HostMsg::RowHistory`]; protocol v13: every row says
+//! whose session it is from) and what each member's Claude is doing now
+//! ([`Activity`]); rows are host-sequenced in their own space, apart from
+//! chat. A `CoClaude` room can also share the host's
 //! code ([`sync`], protocol v9): the grant travels on the control stream
 //! ([`HostMsg::Code`]), requests and answers on their own SYNC streams
 //! (coroh-net's stream contract). It can share TCP ports on the host's
@@ -50,7 +51,7 @@ pub use offer::{OfferEntry, OfferPhase, OfferRefusal, OfferState, PushHead};
 pub use sync::{CodeGrant, Oid, SyncReq, SyncResp};
 
 /// Wire protocol version, sent in [`GuestMsg::Hello`] and [`HostMsg::Welcome`].
-pub const PROTO_VERSION: u16 = 12;
+pub const PROTO_VERSION: u16 = 13;
 
 /// Hard cap on one encoded frame (bytes, excluding the 4-byte length prefix).
 /// `ChatHistory` and `RowHistory` are the largest frames; see coroh-room's
@@ -60,24 +61,31 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Most bytes of `Prompt` and `Reply` row text. The host cuts longer text
 /// and sets [`Row::truncated`].
 pub const ROW_TEXT_MAX: usize = 128 * 1024;
-/// Most characters of a `Tool` row's one-line summary.
-pub const TOOL_SUMMARY_MAX: usize = 200;
-/// Most characters of a tool name. Wide enough for Claude Code's MCP names
-/// (`mcp__<server>__<tool>`, where the server id alone can be a 36-char
-/// uuid); the host cuts a longer name and ends it with `…`, so a row is
-/// never lost to its tool's name.
-pub const TOOL_NAME_MAX: usize = 128;
+/// Most characters and lines of a `Note` row's text, and of an `End` row's.
+pub const NOTE_MAX_CHARS: usize = 400;
+pub const NOTE_MAX_LINES: usize = 6;
+/// Most characters of a row's author name.
+pub const ROW_NAME_MAX: usize = 64;
+/// Most characters of the path in a live line ([`Doing`]).
+pub const DOING_PATH_MAX: usize = 200;
 /// A `RowHistory` frame closes before the next row would take its rows'
 /// text past this many bytes (one row near [`ROW_TEXT_MAX`] always fits).
 pub const ROW_HISTORY_CHUNK_BYTES: usize = 256 * 1024;
-/// Most rows in one [`HostMsg::Rows`] frame (and in one batch the host's
-/// client hands the room).
+/// Most rows in one [`HostMsg::Rows`] or [`GuestMsg::Rows`] frame (and in
+/// one batch the host's client hands the room).
 pub const ROW_BATCH_MAX: usize = 64;
 /// Most bytes of summed row text in one [`HostMsg::Rows`] frame. Twice the
 /// daemon's 1 MiB `/v1/rows` body cap (cleaning a tab, two bytes as JSON
 /// `\t`, into four spaces is the only growth), so a full batch always fits
 /// [`MAX_FRAME`]; coroh-room's `worst_case_rows_frame` test pins it.
 pub const ROW_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Most summed row text a guest's client puts in one [`GuestMsg::Rows`]
+/// frame: one row of any size fits, and a longer batch goes as several
+/// frames. The host takes no larger guest frame ([`GUEST_FRAME_MAX`]).
+pub const GUEST_ROWS_BYTES: usize = ROW_TEXT_MAX;
+/// Most encoded bytes of one frame from a guest who was let in:
+/// [`GUEST_ROWS_BYTES`] of text, with room for each row's other fields.
+pub const GUEST_FRAME_MAX: usize = GUEST_ROWS_BYTES + ROW_BATCH_MAX * 64;
 
 /// A connection's transport key: the 32-byte iroh public key (ed25519) that
 /// QUIC/TLS authenticates. Fresh per session (a saved room keeps its own).
@@ -245,14 +253,20 @@ pub enum GuestMsg {
     Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
     /// Take back offer `n`.
     OfferWithdraw { n: u32 },
+    /// `CoClaude` rooms (protocol v13): rows of this guest's own session, in
+    /// order, never empty ([`check_drafts`]), at most [`GUEST_ROWS_BYTES`] of
+    /// summed text.
+    Rows(Vec<RowDraft>),
+    /// `CoClaude` rooms (protocol v13): what this guest's Claude is doing
+    /// now ([`Activity::check`]).
+    Activity(Activity),
 }
 
 /// host → guest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
     /// Reply to a valid Hello. Always followed by `ChatHistory`, `Presence`
-    /// and `RoomState` (and in a `CoClaude` room `Session` and
-    /// `RowHistory`).
+    /// and `RoomState` (and in a `CoClaude` room `RowHistory`).
     Welcome {
         proto: u16,
         you: EndpointId,
@@ -294,18 +308,22 @@ pub enum HostMsg {
     /// Host only (never sent to guests): who is waiting to be let in. Never
     /// carries their codes; the host has to hear those from the guest.
     JoinRequests(Vec<JoinRequest>),
-    /// `CoClaude` rooms: the new transcript rows one batch from the host's
-    /// client added, ascending by seq, never empty ([`check_rows`]).
+    /// `CoClaude` rooms: the new transcript rows one batch added, ascending
+    /// by seq, never empty ([`check_rows`]). Sent to everyone, the rows'
+    /// author included.
     Rows(Vec<Row>),
-    /// `CoClaude` rooms: the recent rows, sent to a joiner after `Session`,
+    /// `CoClaude` rooms: the recent rows, sent to a joiner after `Activity`,
     /// ascending by seq, in chunks; the last chunk has `done: true` (an
     /// empty log is one empty chunk with `done: true`).
     RowHistory { rows: Vec<Row>, done: bool },
-    /// `CoClaude` rooms: the host session's state. Sent to a joiner after
-    /// `RoomState` and broadcast whenever it changes.
-    Session(SessionInfo),
+    /// `CoClaude` rooms: what the Claude of `from`, a member, is doing now
+    /// (v13; before it, the host session's status alone). A joiner gets one
+    /// after `RoomState` for each member whose activity is not the default,
+    /// and everyone gets one whenever a member's changes. It goes with the
+    /// member: nothing is sent when they leave.
+    Activity { from: EndpointId, activity: Activity },
     /// `CoClaude` rooms: what the host shares of its code. Sent to a joiner
-    /// directly after `Session` when `grant` is not empty, and broadcast
+    /// directly after `Activity` when `grant` is not empty, and broadcast
     /// whenever the grant changes, or (with `commits` on) HEAD or its
     /// branch moves. `rev` counts those moves and says nothing else: a
     /// guest learns where HEAD is only from [`SyncResp::Info`], after it
@@ -329,123 +347,253 @@ pub enum HostMsg {
     OfferList(Vec<OfferEntry>),
 }
 
-/// One row of the host's Claude Code transcript, as a `CoClaude` room
-/// shares it: one content block of one transcript entry.
+/// One row of a member's Claude Code session, as a `CoClaude` room shares
+/// it: one text block of one transcript entry, a note, or the end of a turn.
 ///
 /// Rows are **not signed** one by one. They are as trustworthy as the host,
 /// like system chat lines: the connection is to the host's endpoint, and
 /// [`HostMsg::Welcome`]'s `host_proof` binds that endpoint to the host's
-/// identity. A receiver checks every row with [`Row::check`] and hangs up
-/// on one that fails.
+/// identity. Who a row is from ([`Row::from`]) is the host's word too. A
+/// receiver checks every row with [`Row::check`] and hangs up on one that
+/// fails.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     /// Host-assigned, strictly increasing, starting at 1; its own space,
-    /// apart from chat [`Seq`]s.
+    /// apart from chat [`Seq`]s. One sequence for every author.
     pub seq: Seq,
+    /// The host's clock, whoever the row is from.
     pub ts_ms: TimestampMs,
-    /// The transcript entry's uuid.
+    /// Whose session the row is from.
+    pub from: EndpointId,
+    /// Their name when the room took the row: one [`text::clean_line`] of
+    /// at most [`ROW_NAME_MAX`] characters.
+    pub from_name: String,
+    /// The transcript entry's uuid (a random one for `Note` and `End`).
     pub id: [u8; 16],
     /// The content block's index within that entry.
     pub idx: u16,
     pub kind: RowKind,
-    /// [`text::clean_block`]ed for `Prompt` and `Reply`; one
-    /// [`text::clean_line`] summary for `Tool`. Bounds: [`ROW_TEXT_MAX`],
-    /// [`TOOL_SUMMARY_MAX`].
+    /// [`text::clean_block`]ed; bounds by kind ([`RowKind::check`]).
     pub text: String,
-    /// The host cut `text` to fit its bound.
+    /// The author's client cut `text` to fit its bound.
     pub truncated: bool,
 }
 
-/// What a [`Row`] holds.
+/// A row as its author's client makes it: no seq, no time and no author (the
+/// room adds them).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowDraft {
+    pub id: [u8; 16],
+    pub idx: u16,
+    pub kind: RowKind,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// What a [`Row`] holds. A tool call has no row, and neither does what a
+/// tool answered: a call shows only as the live line ([`Doing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RowKind {
-    /// What the host typed to Claude.
+    /// What the person typed to Claude.
     Prompt,
     /// Claude's text.
     Reply,
-    /// A tool call; the row's text is a one-line summary. What the tool
-    /// answered has no row: it never leaves the host.
-    Tool { name: String },
+    /// A line or two about the work, for the other people.
+    Note,
+    /// A turn ended. The text is empty, or the first lines of its final
+    /// reply.
+    End,
 }
 
-/// Why a [`Row`] fails [`Row::check`].
+impl RowKind {
+    /// Whether `text` may be a row of this kind. `Prompt` and `Reply`: at
+    /// most [`ROW_TEXT_MAX`] bytes. `Note`: not empty, at most
+    /// [`NOTE_MAX_CHARS`] characters and [`NOTE_MAX_LINES`] lines. `End`:
+    /// empty, or like a `Note`. Always [`text::is_clean_block`].
+    pub fn check(self, text: &str) -> Result<(), RowError> {
+        let long = match self {
+            RowKind::Prompt | RowKind::Reply => text.len() > ROW_TEXT_MAX,
+            RowKind::Note if text.is_empty() => return Err(RowError::Empty),
+            RowKind::Note | RowKind::End => {
+                text.chars().count() > NOTE_MAX_CHARS || text.split('\n').count() > NOTE_MAX_LINES
+            }
+        };
+        if long {
+            Err(RowError::TooLong)
+        } else if !text::is_clean_block(text) {
+            Err(RowError::NotClean)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why a [`Row`] or [`RowDraft`] is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
     #[error("row text is too long")]
     TooLong,
     #[error("row text isn't clean")]
     NotClean,
-    #[error("tool name is empty, too long or not clean")]
-    BadName,
+    #[error("a note has no text")]
+    Empty,
+    /// [`Row::from_name`] is empty, too long or not clean.
+    #[error("row author's name is empty, too long or not clean")]
+    BadAuthor,
+    /// A note over its author's rate (the room's own refusal).
+    #[error("too many notes just now")]
+    Rate,
     /// A batch is empty, holds too many rows or too much text, or its seqs
-    /// don't strictly ascend ([`check_rows`]).
+    /// don't strictly ascend ([`check_rows`], [`check_drafts`]).
     #[error("row batch is empty, too big or out of order")]
     BadBatch,
+}
+
+/// The size bounds every batch of rows keeps: not empty, at most
+/// [`ROW_BATCH_MAX`] rows and [`ROW_BATCH_BYTES`] of summed text.
+fn check_batch<'a>(texts: impl ExactSizeIterator<Item = &'a String>) -> Result<(), RowError> {
+    let n = texts.len();
+    if n == 0 || n > ROW_BATCH_MAX || texts.map(String::len).sum::<usize>() > ROW_BATCH_BYTES {
+        return Err(RowError::BadBatch);
+    }
+    Ok(())
 }
 
 /// Checks a [`HostMsg::Rows`] batch: not empty, at most [`ROW_BATCH_MAX`]
 /// rows and [`ROW_BATCH_BYTES`] of summed text, seqs strictly ascending, and
 /// every row passing [`Row::check`].
 pub fn check_rows(rows: &[Row]) -> Result<(), RowError> {
-    if rows.is_empty() || rows.len() > ROW_BATCH_MAX {
-        return Err(RowError::BadBatch);
-    }
-    if rows.iter().map(|r| r.text.len()).sum::<usize>() > ROW_BATCH_BYTES {
-        return Err(RowError::BadBatch);
-    }
+    check_batch(rows.iter().map(|r| &r.text))?;
     if rows.windows(2).any(|w| w[1].seq <= w[0].seq) {
         return Err(RowError::BadBatch);
     }
     rows.iter().try_for_each(Row::check)
 }
 
+/// Checks a [`GuestMsg::Rows`] batch: the size bounds of [`check_rows`], and
+/// every draft's text passing [`RowKind::check`].
+pub fn check_drafts(drafts: &[RowDraft]) -> Result<(), RowError> {
+    check_batch(drafts.iter().map(|d| &d.text))?;
+    drafts.iter().try_for_each(|d| d.kind.check(&d.text))
+}
+
 impl Row {
-    /// Size and cleanliness: `Prompt`/`Reply` text within [`ROW_TEXT_MAX`]
-    /// bytes and [`text::is_clean_block`]; `Tool` text within
-    /// [`TOOL_SUMMARY_MAX`] chars and equal to its [`text::clean_line`];
-    /// tool names non-empty, within [`TOOL_NAME_MAX`] chars and equal to
-    /// their `clean_line`.
+    /// Size and cleanliness of the text ([`RowKind::check`]) and of the
+    /// author's name (not empty, at most [`ROW_NAME_MAX`] characters, equal
+    /// to its [`text::clean_line`]).
     pub fn check(&self) -> Result<(), RowError> {
-        match &self.kind {
-            RowKind::Prompt | RowKind::Reply => {
-                if self.text.len() > ROW_TEXT_MAX {
-                    Err(RowError::TooLong)
-                } else if !text::is_clean_block(&self.text) {
-                    Err(RowError::NotClean)
-                } else {
-                    Ok(())
-                }
-            }
-            RowKind::Tool { name } => {
-                if name.is_empty() || name.chars().count() > TOOL_NAME_MAX || text::clean_line(name) != *name {
-                    Err(RowError::BadName)
-                } else if self.text.chars().count() > TOOL_SUMMARY_MAX {
-                    Err(RowError::TooLong)
-                } else if text::clean_line(&self.text) != self.text {
-                    Err(RowError::NotClean)
-                } else {
-                    Ok(())
-                }
-            }
+        self.kind.check(&self.text)?;
+        let name = &self.from_name;
+        if name.is_empty() || name.chars().count() > ROW_NAME_MAX || text::clean_line(name) != *name {
+            return Err(RowError::BadAuthor);
         }
+        Ok(())
     }
 }
 
-/// The host's Claude Code session, as guests see it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionInfo {
+/// What a member's Claude is doing now, as the others see it. State, not a
+/// row: never kept, searched or replayed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
     pub status: SessionStatus,
+    /// The tool call running now (`None` while idle).
+    pub doing: Option<Doing>,
 }
 
-/// What the host's Claude is doing.
+/// Whether a member's Claude is working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SessionStatus {
     #[default]
     Idle,
     /// A turn is running.
     Busy,
-    /// Claude is waiting on the host (a permission prompt, a question).
+    /// Claude is waiting on its person (a permission prompt, a question).
     Waiting,
+}
+
+/// A tool call in two words: a fixed verb and, for file tools, the path.
+/// Nothing else of the call leaves the machine it runs on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Doing {
+    pub verb: Verb,
+    /// Empty unless the verb is `Edit`, `Write` or `Read`; one
+    /// [`text::clean_line`] of at most [`DOING_PATH_MAX`] characters.
+    pub path: String,
+}
+
+/// What kind of tool is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Verb {
+    Edit,
+    Write,
+    Read,
+    Search,
+    Run,
+    Web,
+    Agent,
+    /// Any other tool.
+    Tool,
+    /// Reading the shared session.
+    Session,
+    /// Reading shared code.
+    Code,
+}
+
+impl Verb {
+    pub const ALL: [Verb; 10] = [
+        Verb::Edit,
+        Verb::Write,
+        Verb::Read,
+        Verb::Search,
+        Verb::Run,
+        Verb::Web,
+        Verb::Agent,
+        Verb::Tool,
+        Verb::Session,
+        Verb::Code,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verb::Edit => "edit",
+            Verb::Write => "write",
+            Verb::Read => "read",
+            Verb::Search => "search",
+            Verb::Run => "run",
+            Verb::Web => "web",
+            Verb::Agent => "agent",
+            Verb::Tool => "tool",
+            Verb::Session => "session",
+            Verb::Code => "code",
+        }
+    }
+
+    /// Whether a [`Doing`] with this verb may name a path.
+    pub fn has_path(self) -> bool {
+        matches!(self, Verb::Edit | Verb::Write | Verb::Read)
+    }
+}
+
+/// A [`Doing`] outside its bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a live line's path is too long, not clean or out of place")]
+pub struct BadDoing;
+
+impl Doing {
+    /// The path's bounds: see [`Doing::path`].
+    pub fn check(&self) -> Result<(), BadDoing> {
+        let ok = self.path.is_empty()
+            || (self.verb.has_path()
+                && self.path.chars().count() <= DOING_PATH_MAX
+                && text::clean_line(&self.path) == self.path);
+        if ok { Ok(()) } else { Err(BadDoing) }
+    }
+}
+
+impl Activity {
+    pub fn check(&self) -> Result<(), BadDoing> {
+        self.doing.as_ref().map_or(Ok(()), Doing::check)
+    }
 }
 
 /// A guest waiting for the host's approval.
@@ -521,21 +669,43 @@ mod tests {
     }
 
     fn row(kind: RowKind, text: &str) -> Row {
-        Row { seq: 1, ts_ms: 2, id: [9; 16], idx: 3, kind, text: text.into(), truncated: false }
+        Row {
+            seq: 1,
+            ts_ms: 2,
+            from: EndpointId([7; 32]),
+            from_name: "gus".into(),
+            id: [9; 16],
+            idx: 3,
+            kind,
+            text: text.into(),
+            truncated: false,
+        }
+    }
+
+    fn draft(kind: RowKind, text: &str) -> RowDraft {
+        RowDraft { id: [9; 16], idx: 3, kind, text: text.into(), truncated: false }
+    }
+
+    fn idle() -> HostMsg {
+        HostMsg::Activity { from: EndpointId([7; 32]), activity: Activity::default() }
     }
 
     #[test]
-    fn roundtrip_v8_frames() {
+    fn roundtrip_row_and_activity_frames() {
         let rows = vec![
             row(RowKind::Prompt, "fix the cache\n\n    please"),
             row(RowKind::Reply, "| a | b |\n|---|---|"),
-            row(RowKind::Tool { name: "Bash".into() }, "cargo test"),
+            row(RowKind::Note, "Ran the tests.\nTwo fail."),
+            row(RowKind::End, ""),
         ];
         let mut msgs: Vec<HostMsg> = vec![HostMsg::Rows(rows.clone()), HostMsg::Rows(vec![rows[0].clone()])];
         msgs.push(HostMsg::RowHistory { rows: rows.clone(), done: true });
         msgs.push(HostMsg::RowHistory { rows: vec![], done: false });
         for status in [SessionStatus::Idle, SessionStatus::Busy, SessionStatus::Waiting] {
-            msgs.push(HostMsg::Session(SessionInfo { status }));
+            let doing = Some(Doing { verb: Verb::Edit, path: "src/a b.rs".into() });
+            for doing in [None, doing] {
+                msgs.push(HostMsg::Activity { from: EndpointId([7; 32]), activity: Activity { status, doing } });
+            }
         }
         for m in msgs {
             let b = codec::encode(&m).unwrap();
@@ -547,7 +717,7 @@ mod tests {
         let b = codec::encode(&HostMsg::Rows(rows.clone())).unwrap();
         assert_eq!(b[4], 12);
         assert_eq!(codec::encode(&HostMsg::RowHistory { rows: vec![], done: true }).unwrap()[4], 13);
-        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+        assert_eq!(codec::encode(&idle()).unwrap()[4], 14);
     }
 
     /// `Code` is variant 15: the grant's two flags, then `rev` as a varint
@@ -561,7 +731,7 @@ mod tests {
         let off = HostMsg::Code { grant: CodeGrant::NONE, rev: 0 };
         assert_eq!(&codec::encode(&off).unwrap()[4..], &[15, 0, 0, 0]);
         // Everything before it keeps its v8 number.
-        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+        assert_eq!(codec::encode(&idle()).unwrap()[4], 14);
     }
 
     /// v10 appended `Ports` after `Code` (15): variant 16, then the list's
@@ -576,10 +746,9 @@ mod tests {
         assert_eq!(&codec::encode(&none).unwrap()[4..], &[16, 0]);
         assert_eq!(&codec::encode(&HostMsg::Ports { ports: vec![1, 127, 128] }).unwrap()[4..], &[16, 3, 1, 0x7f, 0x80, 0x01]);
         // Everything before it keeps its v9 number.
-        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo::default())).unwrap()[4], 14);
+        assert_eq!(codec::encode(&idle()).unwrap()[4], 14);
         let code = HostMsg::Code { grant: CodeGrant::NONE, rev: 0 };
         assert_eq!(codec::encode(&code).unwrap()[4], 15);
-        assert_eq!(PROTO_VERSION, 12);
     }
 
     /// v11 appended `Offer` (4) and `OfferWithdraw` (5) after `Typing`,
@@ -636,10 +805,9 @@ mod tests {
         assert_eq!(h(&HostMsg::OfferList(vec![entry])), want);
         assert_eq!(h(&HostMsg::OfferList(vec![])), [19, 0]);
         // Everything before them keeps its v10 number.
-        assert_eq!(h(&HostMsg::Session(SessionInfo::default()))[0], 14);
+        assert_eq!(h(&idle())[0], 14);
         assert_eq!(h(&HostMsg::Code { grant: CodeGrant::NONE, rev: 0 })[0], 15);
         assert_eq!(h(&HostMsg::Ports { ports: vec![] })[0], 16);
-        assert_eq!(PROTO_VERSION, 12);
         // And every new frame round-trips.
         let all_h = [
             HostMsg::Offers { open: true },
@@ -656,61 +824,135 @@ mod tests {
         }
     }
 
-    /// v12 dropped what a tool answered from the wire: the row kind that
-    /// carried it (3, the last) no longer decodes, and `Session` is its
-    /// status alone. A v11 `Session` had one byte more, which postcard
-    /// ignores; what keeps a v11 peer out is the version in `Hello`.
+    /// v13 gave every row an author, dropped tool rows, and made `Session`
+    /// (14) the activity of one member; `GuestMsg` gained `Rows` (6) and
+    /// `Activity` (7).
     #[test]
-    fn v11_result_rows_no_longer_decode() {
-        assert_eq!(codec::encode(&HostMsg::Session(SessionInfo { status: SessionStatus::Waiting })).unwrap()[4..], [14, 2]);
-        // One row as v11 wrote it: seq, ts, 16 bytes of id, idx, then the kind.
-        let frame = |kind: &[u8]| {
-            let mut body = vec![12, 1, 1, 2];
-            body.extend_from_slice(&[9; 16]);
-            body.push(3);
-            body.extend_from_slice(kind);
-            body.extend_from_slice(&[2, b'o', b'k', 0]);
+    fn v13_frames_are_pinned() {
+        assert_eq!(PROTO_VERSION, 13);
+        let g = |m: &GuestMsg| {
+            let b = codec::encode(m).unwrap();
+            assert_eq!(&codec::decode::<GuestMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        let h = |m: &HostMsg| {
+            let b = codec::encode(m).unwrap();
+            assert_eq!(&codec::decode::<HostMsg>(&b).unwrap().unwrap().0, m);
+            b[4..].to_vec()
+        };
+        // seq, ts, author, name, id, idx, kind, text, truncated.
+        let want = |kind: u8, text: &[u8]| {
+            let mut w = vec![12, 1, 1, 2];
+            w.extend_from_slice(&[7; 32]);
+            w.extend_from_slice(&[3, b'g', b'u', b's']);
+            w.extend_from_slice(&[9; 16]);
+            w.extend_from_slice(&[3, kind, text.len() as u8]);
+            w.extend_from_slice(text);
+            w.push(0);
+            w
+        };
+        for (kind, n, text) in
+            [(RowKind::Prompt, 0, "ok"), (RowKind::Reply, 1, "ok"), (RowKind::Note, 2, "ok"), (RowKind::End, 3, "")]
+        {
+            assert_eq!(h(&HostMsg::Rows(vec![row(kind, text)])), want(n, text.as_bytes()), "{kind:?}");
+        }
+        assert!(codec::decode::<HostMsg>(&{
+            let body = want(4, b"ok");
             let mut b = (body.len() as u32).to_be_bytes().to_vec();
             b.extend_from_slice(&body);
             b
-        };
-        let call = codec::decode::<HostMsg>(&frame(&[2, 2, b'l', b's'])).unwrap().unwrap().0;
-        assert_eq!(call, HostMsg::Rows(vec![row(RowKind::Tool { name: "ls".into() }, "ok")]));
-        assert!(codec::decode::<HostMsg>(&frame(&[3, 2, b'l', b's', 0])).is_err());
+        })
+        .is_err());
+
+        let activity = Activity { status: SessionStatus::Busy, doing: Some(Doing { verb: Verb::Read, path: "a".into() }) };
+        let tail = [1, 1, 2, 1, b'a'];
+        let mut w = vec![14];
+        w.extend_from_slice(&[7; 32]);
+        w.extend_from_slice(&tail);
+        assert_eq!(h(&HostMsg::Activity { from: EndpointId([7; 32]), activity: activity.clone() }), w);
+        let mut w = vec![7];
+        w.extend_from_slice(&tail);
+        assert_eq!(g(&GuestMsg::Activity(activity)), w);
+        assert_eq!(g(&GuestMsg::Activity(Activity::default())), [7, 0, 0]);
+        for (i, verb) in Verb::ALL.into_iter().enumerate() {
+            let a = Activity { status: SessionStatus::Waiting, doing: Some(Doing { verb, path: String::new() }) };
+            assert_eq!(g(&GuestMsg::Activity(a)), [7, 2, 1, i as u8, 0], "{verb:?}");
+        }
+
+        let mut w = vec![6, 1];
+        w.extend_from_slice(&[9; 16]);
+        w.extend_from_slice(&[3, 2, 2, b'h', b'i', 0]);
+        assert_eq!(g(&GuestMsg::Rows(vec![draft(RowKind::Note, "hi")])), w);
+        assert_eq!(g(&GuestMsg::OfferWithdraw { n: 1 })[0], 5, "everything before keeps its number");
     }
 
     #[test]
     fn row_check_bounds() {
         use RowError::*;
-        let tool = || RowKind::Tool { name: "Bash".into() };
         for kind in [RowKind::Prompt, RowKind::Reply] {
-            assert_eq!(row(kind.clone(), &"x".repeat(ROW_TEXT_MAX)).check(), Ok(()));
-            assert_eq!(row(kind.clone(), &"x".repeat(ROW_TEXT_MAX + 1)).check(), Err(TooLong));
+            assert_eq!(row(kind, &"x".repeat(ROW_TEXT_MAX)).check(), Ok(()));
+            assert_eq!(row(kind, &"x".repeat(ROW_TEXT_MAX + 1)).check(), Err(TooLong));
             // Bytes, not chars.
-            assert_eq!(row(kind.clone(), &"é".repeat(ROW_TEXT_MAX / 2 + 1)).check(), Err(TooLong));
-            assert_eq!(row(kind.clone(), "  indented\n\n").check(), Ok(()));
-            assert_eq!(row(kind.clone(), "a\tb").check(), Err(NotClean));
-            assert_eq!(row(kind, "\u{1b}[2J").check(), Err(NotClean));
+            assert_eq!(row(kind, &"é".repeat(ROW_TEXT_MAX / 2 + 1)).check(), Err(TooLong));
+            assert_eq!(row(kind, "  indented\n\n").check(), Ok(()));
         }
-        assert_eq!(row(RowKind::Reply, "a\u{202E}b").check(), Err(NotClean));
+        for kind in [RowKind::Note, RowKind::End] {
+            // Characters, not bytes.
+            assert_eq!(row(kind, &"é".repeat(NOTE_MAX_CHARS)).check(), Ok(()));
+            assert_eq!(row(kind, &"x".repeat(NOTE_MAX_CHARS + 1)).check(), Err(TooLong));
+            assert_eq!(row(kind, &["x"; NOTE_MAX_LINES].join("\n")).check(), Ok(()));
+            assert_eq!(row(kind, &["x"; NOTE_MAX_LINES + 1].join("\n")).check(), Err(TooLong));
+            assert_eq!(row(kind, &"\n".repeat(NOTE_MAX_LINES)).check(), Err(TooLong), "blank lines count");
+        }
+        assert_eq!(row(RowKind::Note, "").check(), Err(Empty));
+        assert_eq!(row(RowKind::End, "").check(), Ok(()));
         // Hidden-text carriers: a Tag-block character, a soft hyphen, a
         // supplementary variation selector.
         // Line breaks other than `\n` (line and paragraph separators, NEL):
-        // a guest's `framed` indents only after `\n`, so it relies on these.
-        for hidden in ["a\u{E0041}b", "a\u{00AD}b", "a\u{E0100}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b", "a\u{0B}b", "a\u{0C}b"] {
-            assert_eq!(row(RowKind::Reply, hidden).check(), Err(NotClean), "{hidden:?}");
-            assert_eq!(row(tool(), hidden).check(), Err(NotClean), "{hidden:?}");
+        // a `framed` block indents only after `\n`, so it relies on these.
+        for kind in [RowKind::Prompt, RowKind::Reply, RowKind::Note, RowKind::End] {
+            for bad in [
+                "a\tb", "\u{1b}[2J", "a\u{202E}b", "a\u{E0041}b", "a\u{00AD}b", "a\u{E0100}b", "a\u{2028}b", "a\u{2029}b",
+                "a\u{85}b", "a\u{0B}b", "a\u{0C}b",
+            ] {
+                assert_eq!(row(kind, bad).check(), Err(NotClean), "{kind:?} {bad:?}");
+            }
         }
-        assert_eq!(row(tool(), &"é".repeat(TOOL_SUMMARY_MAX)).check(), Ok(()));
-        assert_eq!(row(tool(), &"x".repeat(TOOL_SUMMARY_MAX + 1)).check(), Err(TooLong));
-        assert_eq!(row(tool(), "two\nlines").check(), Err(NotClean));
-        assert_eq!(row(tool(), " padded").check(), Err(NotClean));
-        for name in ["", " Bash", "Ba\u{1b}sh", "a\nb"] {
-            assert_eq!(row(RowKind::Tool { name: name.into() }, "x").check(), Err(BadName), "{name:?}");
+        let named = |name: &str| Row { from_name: name.into(), ..row(RowKind::Reply, "x") }.check();
+        assert_eq!(named(&"é".repeat(ROW_NAME_MAX)), Ok(()));
+        for bad in ["", " gus", "gu\u{1b}s", "a\nb", "a\u{2028}b", &"n".repeat(ROW_NAME_MAX + 1)] {
+            assert_eq!(named(bad), Err(BadAuthor), "{bad:?}");
         }
-        let long = "n".repeat(TOOL_NAME_MAX);
-        assert_eq!(row(RowKind::Tool { name: long.clone() }, "x").check(), Ok(()));
-        assert_eq!(row(RowKind::Tool { name: long + "n" }, "x").check(), Err(BadName));
+    }
+
+    #[test]
+    fn doing_check_bounds() {
+        let ok = |verb, path: &str| Doing { verb, path: path.into() }.check().is_ok();
+        for verb in Verb::ALL {
+            assert!(ok(verb, ""), "{verb:?}");
+            assert_eq!(ok(verb, "src/retry.rs"), verb.has_path(), "{verb:?}");
+        }
+        assert!(ok(Verb::Edit, &"é".repeat(DOING_PATH_MAX)));
+        assert!(!ok(Verb::Edit, &"x".repeat(DOING_PATH_MAX + 1)));
+        for bad in [" a", "a\nb", "a\u{1b}b", "a\u{202E}b"] {
+            assert!(!ok(Verb::Read, bad), "{bad:?}");
+        }
+        let doing = Some(Doing { verb: Verb::Run, path: "x".into() });
+        assert!(Activity { status: SessionStatus::Busy, doing }.check().is_err());
+        assert!(Activity::default().check().is_ok());
+    }
+
+    #[test]
+    fn check_drafts_cases() {
+        let d = |text: &str| draft(RowKind::Reply, text);
+        assert_eq!(check_drafts(&[]), Err(RowError::BadBatch), "empty");
+        assert_eq!(check_drafts(&vec![d("x"); ROW_BATCH_MAX]), Ok(()));
+        assert_eq!(check_drafts(&vec![d("x"); ROW_BATCH_MAX + 1]), Err(RowError::BadBatch));
+        let full = vec![d(&"x".repeat(ROW_TEXT_MAX)); ROW_BATCH_BYTES / ROW_TEXT_MAX];
+        assert_eq!(check_drafts(&full), Ok(()));
+        let over: Vec<RowDraft> = full.into_iter().chain([d("x")]).collect();
+        assert_eq!(check_drafts(&over), Err(RowError::BadBatch));
+        assert_eq!(check_drafts(&[d("ok"), draft(RowKind::Note, "")]), Err(RowError::Empty), "one bad draft");
     }
 
     #[test]
@@ -733,7 +975,7 @@ mod tests {
         assert_eq!(check_rows(&[at(1, "a"), at(1, "b")]), Err(RowError::BadBatch), "equal seqs");
         assert_eq!(check_rows(&[at(2, "a"), at(1, "b")]), Err(RowError::BadBatch), "descending seqs");
         assert_eq!(check_rows(&[at(1, "a"), at(2, "a\tb"), at(3, "c")]), Err(RowError::NotClean), "one bad row");
-        let long = Row { seq: 2, ..row(RowKind::Tool { name: "Bash".into() }, &"x".repeat(TOOL_SUMMARY_MAX + 1)) };
+        let long = Row { seq: 2, ..row(RowKind::Note, &"x".repeat(NOTE_MAX_CHARS + 1)) };
         assert_eq!(check_rows(&[at(1, "a"), long]), Err(RowError::TooLong));
     }
 

@@ -5,20 +5,20 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
+import type { CorohChatLine, CorohExposure, CorohGuestCodeView, CorohLink, CorohOpenNote, CorohPaneUi, CorohRoomView, CorohRowView, CorohWorkspace } from '../types'
 
 export type $T = EngineInterface
 
 // Change a tag when that value's fields change: a value an earlier version
 // stored outlives a reload, and is then read as the initial.
-const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-9' })
+const room = atom({ plugin: 'coroh', key: 'room' } as const, null as CorohRoomView | null, { shape: 'room-10' })
 const chat = atom({ plugin: 'coroh', key: 'chat' } as const, [] as CorohChatLine[], { shape: 'chat-1' })
-const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-2' })
+const rows = atom({ plugin: 'coroh', key: 'rows' } as const, [] as CorohRowView[], { shape: 'rows-3' })
 const link = atom({ plugin: 'coroh', key: 'link' } as const, null as CorohLink | null, { shape: 'link-1' })
 const workspace = atom({ plugin: 'coroh', key: 'workspace' } as const, null as CorohWorkspace | null, { shape: 'workspace-1' })
 /** The default of the person's own view choices (`CorohPaneUi`). */
 export const PANE_UI: CorohPaneUi = { tab: 'chat' }
-const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-2' })
+const pane = atom({ plugin: 'coroh', key: 'pane' } as const, PANE_UI as CorohPaneUi, { shape: 'pane-3' })
 
 // Every read and write of them goes through these (the validator reads a
 // state reference only in the file that makes it). A read while a render
@@ -57,9 +57,11 @@ export function getWorkspace($: $T) {
 export function setWorkspace($: $T, fn: (v: CorohWorkspace | null) => CorohWorkspace | null) {
   return update($, workspace, fn)
 }
-/** The person's own view choices as fixed enums, whatever was stored. */
+/** The person's own view choices, whatever was stored. */
 function paneUi(v: Partial<CorohPaneUi> | null | undefined): CorohPaneUi {
-  return { tab: v?.tab === 'room' ? 'room' : 'chat' }
+  const o: Partial<CorohOpenNote> | undefined = v?.open
+  const open = typeof o?.seq === 'number' && typeof o.text === 'string' && ['loading', 'ok', 'none', 'failed'].includes(o.state ?? '') ? (o as CorohOpenNote) : undefined
+  return { tab: v?.tab === 'room' ? 'room' : 'chat', ...(open ? { open } : {}) }
 }
 export async function getPaneUi($: $T): Promise<CorohPaneUi> {
   return paneUi(await read($, pane))
@@ -70,6 +72,15 @@ export function setPaneUi($: $T, fn: (v: CorohPaneUi) => CorohPaneUi) {
 
 /** The pane's id. */
 export const PANE = 'coroh'
+/** What the pane is opened with (`rows`: the body rows it asks for above the prompt on a narrow terminal). */
+export const PANE_OPEN = { id: PANE, title: 'coroh', rows: 8 } as const
+
+const PEER_COLORS = ['#5B8DEF', '#E0763A', '#3FB68B', '#C264D8', '#D9A62E', '#E0567A'] as const
+/** The colour a person has in the pane, the same everywhere: by the first byte of their peer id. */
+export function peerColor(peer: string): (typeof PEER_COLORS)[number] {
+  const byte = Number.parseInt(peer.slice(0, 2), 16)
+  return PEER_COLORS[Number.isNaN(byte) ? 0 : byte % PEER_COLORS.length]!
+}
 
 /**
  * Moves the pane to its first or last row: on the terminal its scroll Box,
@@ -122,23 +133,24 @@ const EXPOSURE_CHARS = 600
 /** Lines of chat and rows kept for drawing. */
 export const KEEP = 300
 /**
- * Most characters of a row's text the pane draws; a row view keeps one more,
+ * Most characters of any one text the pane draws; a row view keeps one more,
  * so the pane knows there was more (the whole row stays in the daemon's
- * store, where the guest's Claude reads it).
+ * store, where the session tools read it).
  */
 export const ROW_DRAW_CHARS = 4000
 
-/** One row of a daemon answer or a `row` feed event, as the pane keeps it. */
+/** One row of a daemon answer or a `row` feed event, as the pane keeps it; `undefined` for a kind it does not draw (a `reply` among them). */
 export function rowView(v: any): CorohRowView | undefined {
   if (typeof v?.seq !== 'number') return undefined
-  const kinds = ['prompt', 'reply', 'tool'] as const
+  const kinds = ['prompt', 'note', 'end'] as const
   const kind = kinds.find(k => k === v.kind)
   if (!kind) return undefined
   return {
     seq: v.seq,
     ts: typeof v.ts === 'number' ? v.ts : 0,
+    from: typeof v.from === 'string' ? v.from.slice(0, 64) : '',
+    who: typeof v.who === 'string' ? v.who.slice(0, 64) : '',
     kind,
-    ...(typeof v.name === 'string' ? { name: v.name.slice(0, 128) } : {}),
     text: typeof v.text === 'string' ? v.text.slice(0, ROW_DRAW_CHARS + 1) : '',
     truncated: v.truncated === true,
   }
@@ -192,12 +204,14 @@ export const S: {
   conn: Conn | undefined
   /** The binary the daemon was started from. */
   bin: string | undefined
+  /** Whether that binary is the person's own override (`COROH_BIN` or `bin_path`), not the installed one: the pane then names it. */
+  binOverride: boolean
   /** The override path the last share or join answer named as untrusted (`/coroh trust` trusts it); only a command answer sets it. */
   pendingTrust: string | undefined
   /** The download `/coroh install` asked consent for; never outlives a reload. */
   pendingInstall: { url: string; digest: string; target: string; dest: string } | undefined
   /** The `userConfig` values. */
-  options: { bin_path: string }
+  options: { bin_path: string; chimes: boolean }
   /**
    * The room's ticket, read from /v1/state at share, attach and re-attach,
    * for the pane's invite block (never in $.state).
@@ -280,9 +294,10 @@ export const S: {
   mode: undefined,
   conn: undefined,
   bin: undefined,
+  binOverride: false,
   pendingTrust: undefined,
   pendingInstall: undefined,
-  options: { bin_path: '' },
+  options: { bin_path: '', chimes: true },
   ticket: undefined,
   pendingCopy: undefined,
   pendingCopyPress: undefined,
@@ -295,11 +310,16 @@ export const S: {
   pendingClone: undefined,
 }
 
-/** A fresh share's grant key: 32 random bytes as hex. */
-export function newGrantKey(): string {
-  const bytes = new Uint8Array(32)
+/** `n` random bytes as hex. */
+export function randomHex(n: number): string {
+  const bytes = new Uint8Array(n)
   ;(globalThis as unknown as { crypto: { getRandomValues(a: Uint8Array): Uint8Array } }).crypto.getRandomValues(bytes)
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** A fresh share's grant key: 32 random bytes as hex. */
+export function newGrantKey(): string {
+  return randomHex(32)
 }
 
 /**
@@ -345,11 +365,6 @@ export function offersOff(v: CorohRoomView): CorohRoomView {
   }
 }
 
-/** Open offers in a host's view (open or being copied). */
-export function openOffers(v: CorohRoomView): number {
-  return v.offers?.list.filter(o => o.state !== 'taken').length ?? 0
-}
-
 /** Sharing or a guest: the mod does anything at all only then. */
 export function isLive(): boolean {
   return S.mode === 'host' || S.mode === 'guest'
@@ -359,8 +374,6 @@ export function isLive(): boolean {
 
 /** The status line shown last by this load (undefined: none). */
 let shownStatus: string | undefined
-
-const GUEST_STATES = ['connecting', 'pending', 'need_code', 'joined', 'ended']
 
 /**
  * A guest's staleness line (plan §7.3): the host's HEAD against the one
@@ -372,23 +385,26 @@ export function staleText(gc: CorohGuestCodeView | undefined): string | undefine
   return `host is at ${gc.hostHead.slice(0, 7)}; you fetched ${gc.fetchedHead.slice(0, 7)}`
 }
 
-/** The status line for a room view: counts and fixed words only. */
+/**
+ * The status line for a room view: counts and fixed words only. The engine
+ * writes the plugin's name before it.
+ */
 export function statusText(v: CorohRoomView): string {
+  const n = v.members.length
+  const people = `${n} ${n === 1 ? 'person' : 'people'}`
+  const parts: string[] = []
   if (v.role === 'guest') {
-    const state = GUEST_STATES.includes(v.state) ? v.state : 'unknown'
-    const stale = v.state === 'joined' ? staleText(v.guestCode) : undefined
-    return stale ? `coroh: watching · ${state} · ${stale}` : `coroh: watching · ${state}`
+    const stale = staleText(v.guestCode)
+    if (v.state === 'joined') parts.push('joined', people, ...(stale ? [stale] : []))
+    else parts.push('asking to join')
+  } else {
+    const alone = !v.members.some(m => m.role === 'guest')
+    const asking = v.requests.length
+    parts.push('sharing')
+    if (!alone) parts.push(people)
+    if (asking > 0) parts.push(`${asking} asking to join`)
+    else if (alone) parts.push('waiting for someone')
   }
-  const n = v.members.filter(m => m.role === 'guest').length
-  const m = v.requests.length
-  const parts = [`coroh: sharing`, `${n} guest${n === 1 ? '' : 's'}`, `${m} waiting`]
-  const copies = v.code?.guests.filter(g => g.asked).length ?? 0
-  if (copies > 0) parts.push(`${copies} cop${copies === 1 ? 'y' : 'ies'} asked`)
-  if (!v.locked) parts.push('unlocked')
-  if (v.code?.grant.commits || v.code?.grant.uncommitted) parts.push('code shared')
-  if (v.ports?.list.length) parts.push('ports shared')
-  const offers = openOffers(v)
-  if (offers > 0) parts.push(`${offers} offer${offers === 1 ? '' : 's'}`)
   if (v.capture?.stopped) parts.push('capture stopped')
   return parts.join(' · ')
 }

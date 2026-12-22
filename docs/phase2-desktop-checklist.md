@@ -8,8 +8,8 @@ the Claude Code version and the machine).
 
 Placeholders: `<coroh>` is the absolute path of a coroh binary
 (`cargo build --release --locked -p coroh-cli` makes
-`target/release/coroh`), `<ticket>` the ticket `/coroh share` prints,
-`<code>` the pairing code a guest's pane shows, `<runtime>` the daemon's
+`target/release/coroh`), `<ticket>` the ticket in the invite `/coroh share` copies,
+`<code>` the 4-character code a guest's pane shows, `<runtime>` the daemon's
 directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 `/tmp/coroh-<uid>`), `<sid>` the 16-hex name of the session's files there,
 `<log>` a log file path of your choosing.
@@ -47,11 +47,10 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 ### 2. The pane from a typed `/coroh share`, and its inputs
 
 - Do: type `/coroh share` in the desktop composer. Have a guest run
-  `/coroh join <ticket>`. Click the pane's "the code they read to you"
-  field and type `<code>`, then Enter. Click the chat field, type a line,
-  Enter.
-- Expect: the coroh pane opens (a docked tab) with the invite and the
-  ticket; the code field and the chat field take keys (note whether a
+  `/coroh join <ticket>`. Type `<code>` into the `Join request` pane (click
+  its field first if it has no keys), then Enter. Click the chat field of the
+  coroh pane, type a line, Enter.
+- Expect: the coroh pane opens (a docked tab) with the invite; the code field and the chat field take keys (note whether a
   click was needed first, as in the terminal); the guest is let in; the
   guest sees the chat line. Neither the code nor the chat line appears in
   the conversation.
@@ -60,7 +59,7 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 ### 3. Forward to Claude against the desktop composer
 
 - Do: with a guest in, have the guest send a chat line. In the host pane,
-  click `to Claude` beside it, once with an empty composer and once with
+  click `→ Claude` beside it, once with an empty composer and once with
   some text already typed there.
 - Expect: the composer holds `<coroh-message from="…" peer="…">`, the
   line, `</coroh-message>`; with text already there, the frame is
@@ -69,16 +68,16 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   Nothing is sent until you press Enter.
 - **Result:**
 
-### 4. The status row and the exposure lines
+### 4. The status row and what is shared
 
 - Do: while sharing with one guest in, look at the area around the
-  composer and at the pane. Click `Unlock`/`Lock`.
-- Expect: a status row reading like "coroh: sharing · 1 guest · 0
-  waiting" (with "unlocked" while unlocked) is visible. The standing
-  lines ("! sharing this session: …", "! a guest was let in: …", and "the
-  room is unlocked: …" while it is) are at the top of the pane and
-  again right above the chat
-  input, so they are in view at either end as chat lines arrive.
+  composer and at the pane. Press `Room`, then `Unlock`/`Lock`.
+- Expect: a status row reading like "coroh: sharing · 2 people" is
+  visible. The header names both people, each with a dot in a colour of
+  their own, and a live line says what a Claude is doing while it works
+  (no spinner on desktop). In the Room view, under Details, `What is
+  shared` holds the standing sentences ("sharing this session: …", "a
+  guest was let in: …", and "the room is unlocked: …" while it is).
 - **Result:**
 
 ### 5. Processes from the desktop app
@@ -164,14 +163,14 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 
 ### 12. `Copy invite`, long rows and many chat lines
 
-- Do: click `Copy invite` in the host pane and paste into another app.
+- Do: click `Copy again` in the host pane and paste into another app.
   Send Claude a prompt whose reply is long (several hundred lines), and
   have the guest send about 100 chat lines.
-- Expect: either the ticket is pasted ("invite copied"), or the notice
-  "could not copy here: select the ticket above" and the printed ticket
-  can be selected and copied by hand. In the guest's pane a long row is
-  cut with "… (more: ask your Claude to search the session)"; both panes
-  stay responsive and scroll.
+- Expect: either the whole `/coroh join <ticket>` line is pasted (a toast
+  says "Invite copied"), or the notice "could not copy here: select the invite under
+  Room" and that line can be selected there and copied by hand. `Show
+  reply` beside the turn's note opens the reply's first 40 lines as plain
+  text and says that it goes on; both panes stay responsive and scroll.
 - **Result:**
 
 ### 13. Compaction or rewind while sharing
@@ -189,23 +188,23 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
 
 - Do: with the host on any surface, type `/coroh join <ticket>` in a
   Code session of the desktop app (`COROH_BIN` set and trusted there too).
-  Read the pane's pairing code to the host, who types it. Once in, ask
+  Read the pane's code to the host, who types it. Once in, ask
   the guest's Claude "what is the host doing?" (with the permission mode
   the app opens in, not auto). Then, in two separate runs: (a) press
   `Leave` in the guest's pane; (b) have the host press `Kick` beside the
   guest. After each, ask the guest's Claude the same question.
 - Expect: the coroh pane opens on the guest as a docked tab, shows
-  "asking to join", then the pairing code, then the host's session status
-  and the timeline of rows and chat, oldest first with the newest at the
+  "Asking to join", then the code in a box, then the people, what each
+  Claude is doing and the timeline of rows and chat, oldest first with the newest at the
   bottom right above the chat field, the pane scrolled to its end (note
   whether it was, and whether it still was after sending a chat line and
   after pressing `Chat`); its chat field takes keys (note whether a click
   was needed first). The transcript gets the fixed join
   row ("[coroh] This user joined a shared Claude Code session as a
   guest. …") once, and no host name or chat line. The guest's Claude
-  answers through `mcp__coroh__session_search`, `session_recent` or
-  `session_summary`; note whether the first call of each tool asked for
-  permission, and what the dialog said. After (a) the pane says "You left
+  answers through `mcp__coroh__session_search` or `session_read`, and posts
+  with `mcp__coroh__note`; none of the three asks for permission (note it if
+  one did, and what the dialog said). After (a) the pane says "You left
   the room.", after (b) "The host removed you from the room."; each
   time the transcript gets the fixed leave row ("[coroh] The shared
   session ended. The coroh tools are gone.") once, and a call the guest's
@@ -221,9 +220,10 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   app, ask the host's Claude to read a small file that holds a marker
   line you made up. On the guest, look at the pane and ask the guest's
   Claude for the newest rows.
-- Expect: the guest sees only the one-line summary of the call (the
-  file's path), never the marker, in the pane and in the guest's Claude's
-  `session_recent` answer. Neither pane has a control for tool output.
+- Expect: the guest sees the host's prompt and the turn's note (or how its reply
+  begins), no line
+  for the call, and never the marker, in the pane and in the guest's Claude's
+  `session_read` answer.
 - **Result:**
 
 ### 16. `/coroh share` from Remote Control, and from elsewhere
@@ -234,11 +234,59 @@ directory (`$COROH_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/coroh`, else
   from somewhere that is not the person: another Claude Code session's
   message to this one, or a channel message if one is set up.
 - Expect: from Remote Control (origin `bridge`) the share runs as if
-  typed in the composer: the room opens, the answer prints the ticket,
+  typed in the composer: the room opens, the answer says whether the invite was
+  copied (note onto which machine's clipboard),
   and the pane opens on the desktop. From another session or a channel
   no room opens: either the fixed answer "only you, typing it, can run
   that /coroh command; nothing was done", or the line arrives as ordinary
   text and runs no command (as Phase 0 saw for a `/probe` line sent from
   another session). Note which, and that no `coroh daemon` process
   started (`ps`).
+- **Result:**
+
+## Milestone A: both sides shared, one pane, the join dialog
+
+On the desktop app, and where it says so in a real terminal. Note what was
+seen beside each.
+
+1. `/coroh share`: paste somewhere else. Is `/coroh join <ticket>` on the
+   clipboard? Does the answer say `Invite copied`? Terminal and desktop.
+2. In a terminal that blocks OSC 52: does the pane still claim `Invite
+   copied`? (Expected: yes; the dim line and Room → Invite are the way out.)
+3. Empty room: the spinner turns; `c` copies while the pane holds the keys;
+   `1` in an empty composer copies from the band.
+4. A request arrives, terminal at 160 columns, empty composer: does the
+   `Join request` pane appear by itself, and do four typed characters land
+   in the code field with no click? Enter lets them in; the pane closes;
+   the `coroh` pane is shown again; where do the next keys go?
+5. The same with text in the composer: the pane opens without the keys,
+   says `Click the code field to type.`, and nothing typed is lost.
+6. The same at 80 columns: only the band row appears; `1` opens the dialog
+   and the field takes the keys; `2` rejects.
+7. The same on the desktop app: is the dialog shown unasked? Is the band
+   row there? Does the field take the keys? How do the two panes seat?
+8. Escape in the dialog: it closes, the request still waits, the header
+   chip and band row remain and reopen it.
+9. A wrong code: `That's not it…`, the field keeps the focus.
+10. Two requests at once: both listed; one code lets in exactly that one.
+11. Chime on the request and on the join: heard in a macOS terminal? In the
+    desktop app? Silent with `chimes` off?
+12. The native notification with the window in the background, and with it
+    in front (is it a nuisance there?).
+13. Guest waiting screen: the code large and centred, desktop and terminal
+    at both widths.
+14. Working: both panes side by side show the same people, live lines,
+    prompts, notes and chat. The spinner line reads as one sentence.
+15. `Show reply` on a note: the reply opens under it as plain text; a link
+    in it cannot be clicked; `Hide reply` closes it.
+16. Desktop: the pane rests at its end; the chat box and the last notice
+    are in view; the header is reachable by scrolling up.
+17. Ask your own Claude "what is gus's Claude doing?": no permission
+    prompt for `session_search`/`session_read`; the answer cites notes.
+18. Your Claude posts a note without a permission prompt, about once a
+    turn, and the other pane shows it within a second or two.
+19. Plan mode: do the three tools prompt there? (Expected: they may.)
+20. The first request after joining a room: is a prompt cache miss from
+    the fixed row it adds noticeable?
+
 - **Result:**

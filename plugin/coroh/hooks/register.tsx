@@ -1,22 +1,24 @@
 import type { Register } from 'claude-code'
 
-import { appendStored, armCapture, captureAppend, captureStatus, resumeCapture, startCapture, stopCapture } from './capture'
+import { appendStored, armCapture, captureAppend, captureStatus, captureTurnEnd, resumeCapture, startCapture, stopCapture } from './capture'
 import { cloneCommand } from './clone'
-import { codeCommand, reasonText } from './code'
+import { codeCommand } from './code'
 import { call, daemonStart, daemonStop, ensureDaemon, errorCode, guestRepo, readState, repoFolders, resolveBin, trust } from './daemon'
 import type { Bin } from './daemon'
 import { roomFromState, startFeed } from './feed'
 import type { Transport } from './feed'
-import { guestJoined, runTool } from './guest'
+import { guestJoined, loadTail } from './guest'
 import { runCodeTool } from './guestcode'
 import { offerVerb, runGuestOfferTool } from './guestoffer'
-import { clearLink, kickByName, stop } from './host'
+import { clearLink, kickByName, putInvite, stop } from './host'
 import { install } from './install'
+import { drawBand, drawJoin } from './join'
 import { runHostOfferTool, syncHostOfferTools, takeVerb } from './offers'
 import { forwardCommand } from './ports'
+import { READ_FAILED, allowTool, runSessionTool, syncSessionTools } from './session'
 import {
   IDENTITY_NAME,
-  PANE,
+  PANE_OPEN,
   PANE_UI,
   S,
   dropPending,
@@ -40,7 +42,7 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // Phase 2). The mod is a client of the local `coroh daemon` (HTTP over its
 // Unix socket); the daemon holds the room.
 //
-//   /coroh share [--as <identity>]          open a room for this session (prints the ticket)
+//   /coroh share [--as <identity>]          open a room for this session (copies the invite)
 //   /coroh join <ticket> [--as <identity>]  ask to join someone's room (the pane shows the code)
 //   /coroh lock | unlock    host: refuse or allow new requests
 //   /coroh kick <name>      host: remove the one guest of that name
@@ -93,17 +95,20 @@ import { afterExitWorktree, isolateHook, recordRepo, releaseHook, statusHook, te
 // both the person's own, in one room, with the share's key; the pane's
 // Ports section lists them, each with a one-press Stop (`port-stop:<port>`),
 // and `/coroh forward off [<port>]` stops them from any origin. Unrelated to
-// the pane's `to Claude` button for a chat line (`fwd:<seq>`, host.ts).
+// the pane's `→ Claude` button for a chat line (`fwd:<seq>`, host.ts).
 //
 // Capture (capture.ts) hears doors `prompt` and `response` only, after the
 // rest of the hook chain has stored the row; the door `tool-result` is never
-// hooked. The pane (view.tsx, actions in host.ts) is the only route for
-// chat, pairing codes, the invite and moderation.
+// hooked. The panes (view.tsx, actions in host.ts; the join dialog, join.tsx)
+// are the only route for chat, pairing codes and moderation. No answer holds
+// the ticket: `/coroh share` puts the invite on the person's clipboard.
 //
-// A guest's own Claude reads the shared session through three read-only
-// tools over the guest daemon's row store (guest.ts), registered only while
-// joined and taken off on every end path; it is told of the join and of the
-// end by one fixed appended row each, never by a prompt section. In the
+// Everyone's own Claude, the host's and each guest's, has the same three
+// tools while in the room (session.ts): `note` posts a line to the others,
+// `session_search` and `session_read` read what the others' sessions shared,
+// framed by this session's own daemon. They are taken off on every end path.
+// One fixed appended row per room says when to use them, and a guest's Claude
+// is told of the end by another (guest.ts); never a prompt section. In the
 // host's repository up to three more (guestcode.ts) read the host's
 // uncommitted changes and fetch its commits while it shares them, with one
 // fixed row once per room; the join names the session's own repository
@@ -335,19 +340,21 @@ async function reattach($: $T, cursor: number, transport: Transport, session: st
     }
     S.conn = started.conn
     S.bin = bin.path
+    S.binOverride = bin.isOverride
     S.mode = st.role === 'guest' ? 'guest' : 'host'
     keepTicket(st)
-    // What the daemon does not hold (a host's capture health, a guest's
-    // `told`) is carried over from the kept view.
+    // What the daemon does not hold (capture's health, `told`) is carried over from the kept view.
     const kept = await getRoom($).catch(() => null)
     const view = roomFromState(st, bin.path, undefined, kept)
     await setRoom($, () => view)
     await startFeed($, cursor, transport)
     if (S.mode === 'host') {
       await resumeCapture($, st)
+      await loadTail($)
+      await syncSessionTools($)
       // An earlier load may have held the offer tools; offers may be closed now.
       await syncHostOfferTools($, { reload: true })
-    } else await guestJoined($, { reload: true })
+    } else await guestJoined($, { reload: true, resume: st })
   } catch {
     await drop().catch(() => undefined)
   }
@@ -357,6 +364,7 @@ async function reattach($: $T, cursor: number, transport: Transport, session: st
 async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: any): Promise<void> {
   S.conn = conn
   S.bin = bin.path
+  S.binOverride = bin.isOverride
   S.mode = role
   dropPending()
   keepTicket(st)
@@ -368,7 +376,7 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   const sid = await $.session.id()
   await setLink($, () => ({ socket: conn.socket, session: sid, cursor: 0, transport: 'stream' as const }))
   try {
-    await $.ui.open({ id: PANE, title: 'coroh' })
+    await $.ui.open(PANE_OPEN)
   } catch {
     // Another surface or plugin holds it; /coroh share can be typed again.
   }
@@ -376,13 +384,17 @@ async function begin($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: an
   await scrollPane($, 'end')
   await startFeed($, 0)
   if (role === 'guest') await guestJoined($).catch(() => undefined)
-  else await syncHostOfferTools($)
+  else {
+    await syncSessionTools($)
+    await syncHostOfferTools($)
+  }
 }
 
 /** Reattach to this session's live room after `ensureDaemon` found it. */
 async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: any): Promise<void> {
   S.conn = conn
   S.bin = bin.path
+  S.binOverride = bin.isOverride
   S.mode = role
   dropPending()
   keepTicket(st)
@@ -396,40 +408,24 @@ async function attach($: $T, role: 'host' | 'guest', conn: Conn, bin: Bin, st: a
   const cursor = held?.cursor ?? 0
   await setLink($, () => ({ socket: conn.socket, session: sid, cursor, transport: held?.transport ?? ('stream' as const) }))
   try {
-    await $.ui.open({ id: PANE, title: 'coroh' })
+    await $.ui.open(PANE_OPEN)
   } catch {
     // As above.
   }
   await scrollPane($, 'end')
   await startFeed($, cursor, held?.transport ?? 'stream')
-  if (role === 'guest') await guestJoined($).catch(() => undefined)
-  else await syncHostOfferTools($)
-}
-
-/** What code sharing adds to the share answer, by what the daemon shares (`code` of its share answer or state). */
-export function codeSentence(code: any): string {
-  if (code?.available !== true) return `\nNo code is shared: ${reasonText(typeof code?.reason === 'string' ? code.reason : undefined)}.`
-  if (code.grant?.commits !== true) return '\nNo code is shared.'
-  const off = 'Code sharing is on from the start: /coroh code off, or the Code section of the coroh pane, turns it off.'
-  if (code.grant.uncommitted === true) {
-    return (
-      '\nThose who are in this repository can also copy the commits your checkout is on, offer you commits, and read your uncommitted changes, ' +
-      `including new files that .gitignore does not exclude; they are not checked for secrets. ${off}`
-    )
+  if (role === 'guest') await guestJoined($, { resume: st }).catch(() => undefined)
+  else {
+    await loadTail($)
+    await syncSessionTools($)
+    await syncHostOfferTools($)
   }
-  const why = code.uncommitted_reason ? ` Your uncommitted changes are not shared: ${reasonText(code.uncommitted_reason)}.` : ''
-  return `\nThose who are in this repository can also copy the commits your checkout is on, and offer you commits.${why} ${off}`
 }
 
-function ticketAnswer(st: any): string {
-  const ticket = typeof st?.room?.ticket === 'string' ? st.room.ticket : ''
-  return (
-    `this session is shared (an approval room). Ticket: ${ticket}\n` +
-    'Whoever asks to join with it waits until you type the code they read to you into the coroh pane; ' +
-    'anyone you let in can read this conversation from this point on, including the rest of a turn that is running now.' +
-    codeSentence(st?.code)
-  )
-}
+export const SHARING_COPIED = "Sharing. Invite copied: paste it to whoever you're pairing with."
+export const SHARING_NOT_COPIED = 'Sharing. The invite could not be copied from here: press Copy in the coroh pane.'
+export const COPIED_AGAIN = 'Already sharing. Invite copied again.'
+export const ALREADY_SHARING = 'Already sharing. Press Copy in the coroh pane for the invite.'
 
 /**
  * A resolveBin answer as a command answer to the person: an untrusted
@@ -442,11 +438,6 @@ function named(r: { answer: string; untrusted?: string }): string {
   return r.answer
 }
 
-/** The share answer's identity line (the daemon's name only). */
-function sharingAs(name: string | undefined): string {
-  return name ? `\nYou are sharing as the coroh identity ${name}.` : ''
-}
-
 async function share($: $T, as?: string): Promise<string> {
   const resolved = await resolveBin($)
   if ('answer' in resolved) return named(resolved)
@@ -456,7 +447,7 @@ async function share($: $T, as?: string): Promise<string> {
   if ('attach' in got) {
     await attach($, 'host', got.conn, bin, got.state)
     await resumeCapture($, got.state).catch(() => undefined)
-    return attachPrefix(as, got.state) + ticketAnswer(got.state) + sharingAs(identityOf(got.state))
+    return attachPrefix(as, got.state) + ((await putInvite($)) ? COPIED_AGAIN : ALREADY_SHARING)
   }
   const conn = got.ready
   // The share point: the newest transcript row now. Nothing before it is
@@ -514,7 +505,7 @@ async function share($: $T, as?: string): Promise<string> {
     throw err
   }
   await startCapture($).catch(() => undefined)
-  return ticketAnswer({ room: { ticket: r.json?.ticket }, code: r.json?.code }) + sharingAs(identityOf(r.json) ?? identityOf(read))
+  return (await putInvite($)) ? SHARING_COPIED : SHARING_NOT_COPIED
 }
 
 async function join($: $T, ticket: string, as?: string): Promise<string> {
@@ -560,10 +551,11 @@ async function join($: $T, ticket: string, as?: string): Promise<string> {
   const st = read ?? { role: 'guest', state: 'connecting' }
   await begin($, 'guest', conn, bin, st)
   const name = identityOf(r.json) ?? identityOf(read)
-  return name
-    ? `asking to join as the coroh identity ${name}: the coroh pane shows a pairing code to read to the host`
-    : 'asking to join: the coroh pane shows a pairing code to read to the host'
+  return JOINING + (name ? `\nYou are joining as the coroh identity ${name}.` : '')
 }
+
+export const JOINING =
+  "Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies."
 
 export const LOCKED = 'the room is locked: no one new can ask to join'
 /** Locking stops new joins only (plan §2.4 rule 3). */
@@ -650,6 +642,7 @@ async function run($: $T, args: string, origin: string): Promise<string> {
 export const register: Register = (on, options) => {
   S.options = {
     bin_path: typeof options.bin_path === 'string' ? options.bin_path : '',
+    chimes: options.chimes !== false,
   }
 
   on('session.start', async ($, e, next) => {
@@ -704,6 +697,13 @@ export const register: Register = (on, options) => {
     captureStatus($, e.status)
     return next(e)
   })
+  // A turn's end (capture.ts): the answer passes on exactly as `next` gave it.
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (S.mode === undefined) await init($)
+    captureTurnEnd($, e)
+    return r
+  }).catch(($, e, next) => next(e))
 
   // Answers its own command: never calls `next`, never sets `context`, and
   // every answer is for the person alone.
@@ -712,15 +712,20 @@ export const register: Register = (on, options) => {
     return answer(await run($, e.args, typeof e.origin?.kind === 'string' ? e.origin.kind : ''))
   })
 
-  // The guest's three tools (guest.ts). They are registered only while this
-  // session is a joined guest; this hook is the second guard: in any other
-  // mode or state a call answers the fixed `ENDED` and reads nothing. It
-  // never calls `next` (the tool is this mod's own), and a fault answers a
-  // fixed error too.
-  on('tool.run', { tool: ['mcp__coroh__session_search', 'mcp__coroh__session_recent', 'mcp__coroh__session_summary'] }, async ($, e) => {
+  // The session tools (session.ts), host's and guest's alike. They are
+  // registered only while in a room; this hook is the second guard: outside
+  // one a call answers the fixed `ENDED` and reads nothing. It never calls
+  // `next` (the tool is this mod's own), and a fault answers a fixed error too.
+  on('tool.run', { tool: ['mcp__coroh__note', 'mcp__coroh__session_search', 'mcp__coroh__session_read'] }, async ($, e) => {
     if (S.mode === undefined) await init($)
-    return runTool($, e as { tool: string } & Record<string, unknown>)
-  }).catch(() => ({ deny: 'the shared session could not be read just now; try again' }))
+    return runSessionTool($, e as { tool: string; agentId?: string } & Record<string, unknown>)
+  }).catch(() => ({ deny: READ_FAILED }))
+  // Those three alone run without asking the person each time, and only in a
+  // room; the code and offer tools keep the engine's own asks.
+  on('tool.check', { tool: ['mcp__coroh__note', 'mcp__coroh__session_search', 'mcp__coroh__session_read'] }, async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    return allowTool($, () => next(e))
+  }).catch(($, e, next) => next(e))
 
   // The guest's three code tools (guestcode.ts), registered while joined by
   // what the host shares with this guest. The second guard: unless this
@@ -761,9 +766,18 @@ export const register: Register = (on, options) => {
   // back exactly as it came.
   on('tool.run', { tool: 'ExitWorktree' }, async ($, e, next) => afterExitWorktree($, e, next))
 
-  // Only this mod's own pane; it reads $.state and nothing else.
+  // Only this mod's own panes; each reads $.state and nothing else.
   on('ui.render', { component: 'Pane', requestId: 'coroh' }, async ($, e) => {
     if (S.mode === undefined) await init($)
     return drawPane($, e)
+  })
+  // The join dialog, and this mod's row of the band above the prompt (join.tsx).
+  on('ui.render', { component: 'Pane', requestId: 'coroh-join' }, async ($, e) => {
+    if (S.mode === undefined) await init($)
+    return drawJoin($, e)
+  })
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (S.mode === undefined) await init($)
+    return (await drawBand($, e)) ?? next(e)
   })
 }

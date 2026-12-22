@@ -15,7 +15,8 @@ import {
   TAKE_SENTENCES,
   TAKE_USAGE,
 } from '../hooks/offers'
-import { hostSummary, keptLine } from '../hooks/view'
+import { SHARING_COPIED } from '../hooks/register'
+import { keptLine } from '../hooks/view'
 
 // Offers from guests, host side (hooks/offers.ts, the Offers section in
 // view.tsx), against a stand-in host daemon: nothing turns them on (the
@@ -141,7 +142,8 @@ function world(on: On, opts: Opts = {}) {
     return { value: (opts.copy ?? { isCopied: true }) as any }
   })
   on('tool.register', (_, e) => {
-    regs.push(e)
+    // (The session tools are session.test.tsx's.)
+    if (!['note', 'session_search', 'session_read'].includes(e.name)) regs.push(e)
     return { value: { tool: `mcp__coroh__${e.name}` } }
   })
   on('state.get', (_, e) => {
@@ -257,7 +259,8 @@ function world(on: On, opts: Opts = {}) {
   const posts = (path: string) =>
     calls.filter(c => c.method === 'POST' && c.path === path).map(c => (d.grantKey && c.body?.grant_key === d.grantKey ? { ...c.body, grant_key: 'SHARE_KEY' } : c.body))
   const room = (): any => (kv.get('coroh.room')?.value as any)?.value
-  const appended = () => session.appended().map(a => (a.message.content as any[]).map(b => b.text).join(''))
+  // (The room's own row is session.test.tsx's.)
+  const appended = () => session.appended().map(a => (a.message.content as any[]).map(b => b.text).join('')).filter(t => !t.startsWith('[coroh] This user is sharing'))
   /** Feed `events` now (the held stream answers with them). */
   const feed = async (events: object[]) => {
     d.feeds.push(events)
@@ -280,9 +283,8 @@ const PANE = {
 
 async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
@@ -291,7 +293,7 @@ const keysOf = async (ui: any): Promise<string[]> => (await ui.findAll({ type: '
 
 async function shared($: Engine, w: W) {
   await $.session.start(START)
-  expect(await w.run($, 'share')).toContain(TICKET)
+  expect(await w.run($, 'share')).toBe(SHARING_COPIED)
   await w.clock.settle()
 }
 const offersReads = (w: W) => w.calls.filter(c => c.path.startsWith('/v1/offers')).length
@@ -321,14 +323,14 @@ function nothingOfPeers(w: W, extra: string[] = []) {
 }
 
 const keptRoom = (extra: object = {}) => ({
-  shape: 'room-9',
+  shape: 'room-10',
   value: {
     role: 'host',
     state: 'hosting',
     locked: false,
     members: [],
     requests: [],
-    session: { status: 'idle' },
+    session: { status: 'idle' }, sessions: {},
     exposure: [],
     bin: '/opt/coroh',
     offersTold: true,
@@ -576,8 +578,6 @@ test('a new offer: the fixed notice, the list from the `offers` event, no name a
   ])
   expect(w.room().notice).toBe(OFFER_NOTICE)
   expect(w.room().offers.list.map((o: any) => o.id)).toEqual([1])
-  expect(w.statuses.at(-1)).toContain('· 1 offer')
-  expect(hostSummary(w.room())).toContain('Offers: 1 open')
   nothingOfPeers(w)
 })
 
@@ -707,7 +707,8 @@ for (const surface of SURFACES) {
     expect(w.posts('/v1/offers/take')).toEqual([{ id: 3 }])
     expect(w.room().notice).toBe('offer 3 is being copied')
     await ui.press({ key: 'offer-copy:2' })
-    expect(w.copies).toEqual([{ text: REF(2), surface }])
+    // (The share's own copy came first.)
+    expect(w.copies.slice(1)).toEqual([{ text: REF(2), surface }])
     await ui.press({ key: 'offer-drop:2' })
     expect(w.posts('/v1/offers/drop')).toEqual([{ id: 2 }])
     await ui.unmount()

@@ -10,7 +10,7 @@
 //!
 //! 1. The host types `/coroh share`, then `/coroh forward P` twice: the
 //!    first answer is the consent, the second shares the port.
-//! 2. The guest types `/coroh join <ticket>`; the host's join-request line
+//! 2. The guest types `/coroh join <ticket>`; the host's join dialog
 //!    says admitting also gives the guest port P; the host types the
 //!    pairing code into its pane.
 //! 3. The guest's pane offers P with an Open naming the local port it will
@@ -116,36 +116,30 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     let (h, ticket) = trust_and_share(&mut ht, &host);
     share_port(&mut ht, &h, port, "1");
 
-    // 2. Guest: join; the host's join-request line names the port; the host
+    // 2. Guest: join; the host's join dialog names the port; the host
     // types the pairing code into its pane.
     type_line(&mut gt, &format!("/coroh join {ticket}"));
     gt.wait_text("not trusted yet", T);
     type_line(&mut gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g1 = guest.daemon();
     let st = g1.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_until("the join-request line naming the port", T, |s| {
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    let s = ht.wait_until("the join dialog naming the port", T, |s| {
         squeezed(s).contains(&squeeze(&format!("admitting also gives them your port {port}")))
     });
     snap("2-host-join-request", &s);
     let hst = h.get("/v1/state").json();
     assert_eq!(hst["requests"][0]["ports"], json!([port]), "the waiting guest's request names the port: {hst}");
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    enter_code(&mut ht, &code);
     let st = g1.wait_state(&mut gt, "joined with port P offered", |v| v["state"] == "joined" && offered(v) == vec![port]);
     assert_eq!(st["can_open_ports"], true, "a join the host person admitted: {st}");
     let host_identity = st["host"]["identity"].as_str().expect("the host's identity").to_owned();
     let host8 = host_identity[..8].to_owned();
-    ht.send(b"\x1b");
-    ht.pump(Duration::from_millis(300));
+    to_composer(&mut ht);
     // The admitted notice names the port.
     let hst = h.wait_state(&mut ht, "the admitted exposure", |v| exposure_text(v, "admitted").is_some());
     let admitted = exposure_text(&hst, "admitted").unwrap();
@@ -153,7 +147,7 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
 
     // 3. The guest's pane offers P with an Open naming the port it takes:
     // another number, since the host's server holds P on this machine. The
-    // Ports section is on the Room tab.
+    // Ports section is in the Room view.
     click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the guest's Ports section", T, |s| {
         squeezed(s).contains(&squeeze(&format!("{port}: offered by the host, not open here"))) && s.contains("[ Open on")
@@ -257,7 +251,7 @@ fn a_guest_opens_the_hosts_port_and_no_forwarded_byte_reaches_a_model() {
     let st = g2.wait_state(&mut gt, "joined again with P offered", |v| v["state"] == "joined" && offered(v) == vec![port]);
     assert_eq!(st["can_open_ports"], false, "a join the host let in without its press: {st}");
     assert!(g2.all_events().iter().all(|e| !(e["t"] == "join" && e["state"] == "pending")), "no press was asked for");
-    // A new room opens on the Chat tab again.
+    // A new room opens on the timeline again.
     click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the rejoin line in the guest's pane", T, |s| pane_squeezed(s).contains(&squeeze(PORTS_REJOIN)));
     snap("5-guest-rejoined", &s);
@@ -950,6 +944,22 @@ fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str) -> Term {
     t
 }
 
+/// The code into the host's join dialog, as a person would: typed straight
+/// away if the dialog took the keys, after a click on the field if it says it
+/// did not.
+fn enter_code(t: &mut Term, code: &str) {
+    t.wait_text("4-character code", T);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    if s.contains("Click the code field to type.") {
+        eprintln!("the join dialog did not take the keys: a click first");
+        let Some(at) = s.locate("4 characters") else { t.fail(&format!("no code field:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+    }
+    t.type_text(code);
+    t.pump(Duration::from_millis(200));
+    t.send(b"\r");
+}
+
 /// `/coroh share`, `/coroh trust`, `/coroh share`: the host's daemon and ticket.
 fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh share");
@@ -957,21 +967,32 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh trust");
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(t, "/coroh share");
-    t.wait_text("this session is shared", T);
+    t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
 }
 
-/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
-/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
-/// wait for the other tab's Button, which says the press took.
+/// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one
+/// Button, named after the view it goes to), then wait for the other name,
+/// which says the press took. The pane may redraw between the look and the
+/// press, and Claude Code drops a second click on one spot within about a
+/// second, so a press that did not take is tried again.
 #[track_caller]
 fn click_text(t: &mut Term, label: &str) {
     let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
-    let s = t.wait_text(label, T);
-    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
-    t.click((at.0, at.1 + 2));
+    for _ in 0..4 {
+        let s = t.wait_text(label, T);
+        let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if t.screen().contains(other) {
+                return;
+            }
+            t.pump(Duration::from_millis(100));
+        }
+    }
     t.wait_text(other, T);
 }
 
@@ -1005,7 +1026,7 @@ fn squeezed(s: &Screen) -> String {
 /// header starts at, so a sentence the pane wraps over rows is read whole,
 /// not interleaved with the transcript beside it.
 fn pane_squeezed(s: &Screen) -> String {
-    let Some((_, col)) = s.locate("coroh · ") else { return String::new() };
+    let Some((_, col)) = s.locate("● hana") else { return String::new() };
     let rows: Vec<String> = s.rows.iter().map(|r| r.chars().skip(col as usize).collect()).collect();
     squeeze(&rows.join("\n"))
 }

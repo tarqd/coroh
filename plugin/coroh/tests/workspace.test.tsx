@@ -54,7 +54,7 @@ const STATE = {
     return { ...this.base, state: 'connecting', host: null, join: null, ended: null }
   },
   pending(): any {
-    return { ...this.base, state: 'pending', host: null, join: { code: '613 207', host_name: HOST }, ended: null }
+    return { ...this.base, state: 'pending', host: null, join: { code: 'J7DK', host_name: HOST }, ended: null }
   },
   joined(): any {
     return {
@@ -337,18 +337,17 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 } as const
 
-/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+/** The pane with its Room view shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
 async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
 
 const joinEvents = () => [
-  { n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST },
+  { n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST },
   { n: 2, t: 'presence', members: STATE.joined().members },
   { n: 3, t: 'join', state: 'joined' },
 ]
@@ -357,7 +356,7 @@ const joinEvents = () => [
 async function joined($: Engine, t: W) {
   await $.session.start(START)
   t.d.feeds.push(joinEvents())
-  expect(await t.run(`join ${TICKET}`)).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+  expect(await t.run(`join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
   t.d.state = STATE.joined()
   await t.clock.settle()
   expect(t.room().state).toBe('joined')
@@ -485,8 +484,8 @@ test('a reload between the join and the move: the repository kept in $.state gua
   const kept = {
     'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 3, transport: 'stream' } },
     'coroh.room': {
-      shape: 'room-9',
-      value: { role: 'guest', state: 'joined', hostName: HOST, locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: BIN, told: { join: true, end: false }, tools: true },
+      shape: 'room-10',
+      value: { role: 'guest', state: 'joined', hostName: HOST, locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: BIN, told: { join: true, end: false }, tools: true },
     },
     'coroh.workspace': { shape: 'workspace-1', value: { session: 'sess-1', repoRoot: ROOT } },
   }
@@ -511,7 +510,7 @@ test('not joined: no room, asking to join, or waiting for the pairing code', asy
   const t = world($, on)
   await $.session.start(START)
   expect(await t.run('worktree')).toBe(NOT_JOINED)
-  t.d.feeds.push([{ n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST }])
+  t.d.feeds.push([{ n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST }])
   await t.run(`join ${TICKET}`)
   t.d.state = STATE.pending()
   await t.clock.settle()

@@ -84,7 +84,7 @@ export function listText(ports: readonly number[]): string {
   return `port${ports.length === 1 ? '' : 's'} ${ports.join(', ')}`
 }
 
-/** The join-request line while ports are shared: what admitting gives (`undefined` for none). */
+/** The join dialog's line while ports are shared: what admitting gives (`undefined` for none). */
 export function admitLine(ports: readonly number[] | undefined): string | undefined {
   return ports && ports.length ? `admitting also gives them your ${listText(ports)}` : undefined
 }

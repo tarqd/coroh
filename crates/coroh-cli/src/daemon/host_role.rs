@@ -1,11 +1,11 @@
 //! The host role: a `CoClaude` approval room run through
 //! [`crate::host::start`], and a pump that turns the host's frames into
-//! feed events, keeps the mirror `/v1/state` serves and fills the chat store
-//! `/v1/chat` serves.
+//! feed events, keeps the mirror `/v1/state` serves and fills the chat and
+//! row stores the read routes serve.
 //!
-//! The pump puts no `row` and no `session` event on the feed: the host's
-//! client is the source of both, and `/v1/rows` and `/v1/session` answer
-//! them (the room loop doesn't even hand `Rows` frames to the host).
+//! The host's own rows and activity come back to it as the room broadcast
+//! them, like everyone else's: that is what fills its row store and puts
+//! `row` and `session` events on its feed.
 //!
 //! Exposure notices ([`Exposure`]) are feed `notice`s with `exposure: true`
 //! and a `code`, and stand in [`Mirror::exposure`] (one entry per code, the
@@ -46,11 +46,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::{
-    ChatEntry, ChatKind, CodeGrant, EndpointId, HostMsg, IdentityId, JoinRequest, Member, Role,
-    RoomKind, SessionInfo, SessionStatus,
+    Activity, ChatEntry, ChatKind, CodeGrant, Doing, EndpointId, HostMsg, IdentityId, JoinRequest,
+    Member, Role, RoomKind, SessionStatus,
 };
 use coroh_room::{
-    HostAction, HostActionError, KnownPeer, RoomInput, RowDraft, RowsError, RowsOutcome,
+    HostAction, HostActionError, KnownPeer, NewRow, RoomInput, RowKey, RowsError, RowsOutcome,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -58,7 +58,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::feed::{Feed, event};
 use super::forward_host;
 use super::offer_host::{OfferHost, TakeConfig};
-use super::store::ChatStore;
+use super::store::{ChatStore, RowStore, activity_event, keep_rows};
 use super::sync_host::{Code, CodeHost, Head};
 use crate::host::{self, FwdShared, HostHandle, HostSetup, LoopIn, RoomSnapshot, SyncServer};
 use crate::identity;
@@ -161,10 +161,11 @@ pub(crate) struct Mirror {
     /// The standing exposure notices, oldest first, one per kind, with the
     /// time (ms) of the newest.
     pub exposure: Vec<(Exposure, u64)>,
-    /// The last session state, row seq and last row read from the room loop.
-    pub session: SessionInfo,
+    /// What each member's Claude is doing (host first), the row seq and the
+    /// host's last row, as last read from the room loop.
+    pub sessions: Vec<(EndpointId, Activity)>,
     pub row_seq: u64,
-    pub last_row: Option<([u8; 16], u16)>,
+    pub last_row: Option<RowKey>,
     /// What the person wants shared of the code.
     pub want: Want,
     /// The room's code grant: `want`, less what can't be shared now.
@@ -195,6 +196,7 @@ pub(crate) struct HostCtl {
     pub identity_name: Arc<str>,
     pub mirror: Arc<Mutex<Mirror>>,
     pub chat: Arc<Mutex<ChatStore>>,
+    pub rows: Arc<Mutex<RowStore>>,
     /// The share point the client gave `POST /v1/share` (opaque: the
     /// newest transcript id at share time), fixed for the room's life and
     /// served by `/v1/state`; never sent to guests.
@@ -347,7 +349,7 @@ pub(crate) async fn attach(
         chat_seq: snap.chat_seq,
         ended: false,
         exposure: Vec::new(),
-        session: snap.session,
+        sessions: snap.sessions,
         row_seq: snap.row_seq,
         last_row: snap.last_row,
         want: Want::default(),
@@ -362,6 +364,7 @@ pub(crate) async fn attach(
         });
     }
     let chat = Arc::new(Mutex::new(ChatStore::default()));
+    let row_store = Arc::new(Mutex::new(RowStore::default()));
     let ctl = HostCtl {
         loop_tx: handle.loop_tx.clone(),
         ticket: handle.ticket.clone(),
@@ -370,6 +373,7 @@ pub(crate) async fn attach(
         identity_name: Arc::from(identity_name),
         mirror: mirror.clone(),
         chat: chat.clone(),
+        rows: row_store.clone(),
         anchor,
         feed: feed.clone(),
         session_lock: Default::default(),
@@ -381,7 +385,7 @@ pub(crate) async fn attach(
         offers: offers.clone(),
     };
     let host_rx = handle.take_host_rx();
-    let pump = tokio::spawn(pump(host_rx, feed, mirror, chat, (handle.fwd.clone(), offers, code.clone()), handle.me, on_end));
+    let pump = tokio::spawn(pump(host_rx, feed, mirror, (chat, row_store), (handle.fwd.clone(), offers, code.clone()), handle.me, on_end));
     let head_poll = code.host().is_some().then(|| tokio::spawn(poll_code(ctl.clone())));
     Ok(HostRole {
         ctl,
@@ -592,10 +596,12 @@ fn restate_shared(feed: &Feed, mirror: &Mutex<Mirror>) {
             _ => None,
         }) {
             None => None,
-            Some(g) if grant.widens(*g) => Some(grant),
+            // Set under the lock that found it wider: a route and the pump
+            // come here for the same change, and one of them announces it.
             Some(g) => {
+                let wider = grant.widens(*g);
                 *g = grant;
-                None
+                wider.then_some(grant)
             }
         }
     };
@@ -653,7 +659,7 @@ pub(crate) async fn action(
 /// mirror's row seq and last row follow an accepted batch.
 pub(crate) async fn rows(
     ctl: &HostCtl,
-    rows: Vec<RowDraft>,
+    rows: Vec<NewRow>,
 ) -> Result<Result<RowsOutcome, RowsError>> {
     let (reply, rx) = oneshot::channel();
     ctl.loop_tx
@@ -668,19 +674,26 @@ pub(crate) async fn rows(
     Ok(out)
 }
 
-/// Set the room's session status; `Err` if the room loop is gone.
-pub(crate) async fn set_session(ctl: &HostCtl, status: SessionStatus) -> Result<SessionInfo> {
+/// Set what the host's Claude is doing (`None` leaves that part as it is);
+/// `Err` if the room loop is gone.
+pub(crate) async fn set_session(
+    ctl: &HostCtl,
+    status: Option<SessionStatus>,
+    doing: Option<Option<Doing>>,
+) -> Result<Activity> {
     let _order = ctl.session_lock.lock().await;
     let (reply, rx) = oneshot::channel();
     ctl.loop_tx
-        .send(LoopIn::Session { status, reply })
+        .send(LoopIn::Session { status, doing, reply })
         .map_err(|_| anyhow!("the room loop is gone"))?;
-    let info = rx.await?;
-    ctl.mirror.lock().unwrap().session = info;
-    Ok(info)
+    let now = rx.await?;
+    if let Some((_, host)) = ctl.mirror.lock().unwrap().sessions.first_mut() {
+        *host = now.clone();
+    }
+    Ok(now)
 }
 
-/// Bring the mirror's session state, row seq and last row up to date from
+/// Bring the mirror's sessions, row seq and last row up to date from
 /// the room loop (a no-op once the room has ended: the last values stay).
 pub(crate) async fn refresh(ctl: &HostCtl) {
     if ctl.mirror.lock().unwrap().ended {
@@ -689,7 +702,7 @@ pub(crate) async fn refresh(ctl: &HostCtl) {
     let read = tokio::time::timeout(std::time::Duration::from_secs(2), snapshot(&ctl.loop_tx));
     if let Ok(Ok(snap)) = read.await {
         let mut m = ctl.mirror.lock().unwrap();
-        m.session = snap.session;
+        m.sessions = snap.sessions;
         m.row_seq = snap.row_seq;
         m.last_row = snap.last_row;
     }
@@ -711,7 +724,7 @@ async fn pump(
     mut host_rx: mpsc::UnboundedReceiver<HostMsg>,
     feed: Arc<Feed>,
     mirror: Arc<Mutex<Mirror>>,
-    chat: Arc<Mutex<ChatStore>>,
+    (chat, rows): (Arc<Mutex<ChatStore>>, Arc<Mutex<RowStore>>),
     (fwd, offers, code): (Arc<FwdShared>, Arc<OfferHost>, Code),
     me: EndpointId,
     on_end: impl FnOnce(),
@@ -780,8 +793,16 @@ async fn pump(
             }
             HostMsg::Offers { open } => offers.on_open(open),
             HostMsg::OfferList(list) => offers.on_list(list).await,
-            // No row or session events on the host feed (the module doc);
-            // typing isn't fed.
+            HostMsg::Rows(new) => {
+                for v in keep_rows(&rows, new, Some(me)) {
+                    feed.push(event("row", json!({ "row": v })));
+                }
+            }
+            // State reads `sessions` from the room loop.
+            HostMsg::Activity { from, activity } => {
+                feed.push(activity_event(from, &activity));
+            }
+            // Typing isn't fed.
             _ => {}
         }
     }

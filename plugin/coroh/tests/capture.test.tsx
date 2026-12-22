@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { QUEUE_MAX, appendStored, armCapture, captureAppend, captureStats, stopCapture } from '../hooks/capture'
+import { QUEUE_MAX, appendStored, armCapture, captureAppend, captureStats, doingOf, lead, stopCapture } from '../hooks/capture'
 
 // Checkpoint I: capture on the host (hooks/capture.ts), door by door. Every
 // row is raised through the engine (`$.session.append` on the test's `$`,
@@ -66,6 +66,8 @@ type Opts = {
   duringShare?: () => Promise<void>
   /** The state the share leaves (absent: HOSTING). */
   shareState?: any
+  /** What the engine answers a turn's end with (absent: the answer as text). */
+  turn?: (answer: string) => { text: string } | undefined
   /** The body of the first feed stream (absent: every feed is refused). */
   feed?: string
 }
@@ -90,6 +92,7 @@ function world(on: On, opts: Opts = {}) {
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.state', (_, e) => ({ status: e.status }))
+  on('turn.complete', (_, e) => opts.turn?.(e.answer) ?? { text: e.answer })
   on('session.root', () => ({ value: ROOT }))
   on('session.redact', (_, e) => {
     redacts.push(e.text)
@@ -186,14 +189,16 @@ function world(on: On, opts: Opts = {}) {
   const sent = (needle: string) => rowCalls().some(c => c.raw.includes(needle) || JSON.stringify(c.body).includes(needle))
   /** Whether any request body at all holds `needle`. */
   const anywhere = (needle: string) => calls.some(c => c.raw.includes(needle))
-  return { clock, d, calls, redacts, reads, gets, order, run, rowCalls, posted, sent, anywhere, statuses, kv }
+  /** The bodies of every POST /v1/session, in order. */
+  const sessions = (): any[] => calls.filter(c => c.path === '/v1/session').map(c => c.body)
+  return { sessions, clock, d, calls, redacts, reads, gets, order, run, rowCalls, posted, sent, anywhere, statuses, kv }
 }
 
 type W = ReturnType<typeof world>
 
 async function shared($: Engine, w: W, args = 'share') {
   await $.session.start(START)
-  expect(await w.run($, args)).toContain('TICKET-ABC')
+  expect(await w.run($, args)).toBe('Sharing. The invite could not be copied from here: press Copy in the coroh pane.')
   await w.clock.settle()
 }
 
@@ -226,6 +231,10 @@ const toolResultRow = (uuid: string, tool: string, content: unknown[], more: Rec
   message: { type: 'user', role: 'user', content },
   ...more,
 })
+
+/** A turn's end, as the engine raises it. */
+const end = ($: Engine, answer: string, more: { agentId?: string; reason?: 'answer' | 'aborted' } = {}) =>
+  $.turn.complete({ answer, durationMs: 5, isAborted: false, turnId: 'turn-1', reason: 'answer', ...more })
 
 /** The positive control: an allowed prompt raised now must be posted. */
 async function control($: Engine, w: W, n = 0xfff) {
@@ -358,13 +367,10 @@ test('allowed doors make exactly the expected rows', async ($, on) => {
   expect(w.posted()).toEqual([
     { id: uid(1), idx: 0, kind: 'prompt', text: 'fix the build', truncated: false },
     { id: uid(2), idx: 0, kind: 'reply', text: 'part one\npart two', truncated: false },
-    { id: uid(2), idx: 1, kind: 'tool', name: 'Bash', text: 'cargo build', truncated: false },
-    { id: uid(2), idx: 2, kind: 'tool', name: 'Read', text: 'src/main.rs', truncated: false },
-    { id: uid(2), idx: 3, kind: 'tool', name: 'Edit', text: 'passwd', truncated: false },
-    { id: uid(2), idx: 4, kind: 'tool', name: 'Write', text: 'x.txt', truncated: false },
-    { id: uid(2), idx: 5, kind: 'tool', name: 'Grep', text: '', truncated: false },
   ])
-  for (const m of ['MARK-THINKING', 'MARKMEDIA', 'MARK-SECOND-LINE', 'MARK-DIR', 'MARK-OUT', 'MARK-GREP']) expect(w.sent(m)).toBe(false)
+  // Of the calls, only that something runs.
+  expect(w.sessions()).toEqual([{ doing: { verb: 'run' } }])
+  for (const m of ['cargo build', 'toolu_', 'main.rs', 'passwd', 'x.txt'].concat(['MARK-THINKING', 'MARKMEDIA', 'MARK-SECOND-LINE', 'MARK-DIR', 'MARK-OUT', 'MARK-GREP'])) expect(w.anywhere(m)).toBe(false)
 })
 
 test('an uppercase transcript uuid is posted lowercased', async ($, on) => {
@@ -407,31 +413,136 @@ test('a /coroh share extra-words command row then a prompt: one Prompt row, no c
   expect(w.sent('extra-words')).toBe(false)
 })
 
+// ---- Turn ends, and what a tool does ---------------------------------------------------------
+
+test('turn.complete: the answer passes on as next gave it, and each main-loop turn makes one end row', async ($, on) => {
+  const answered = { text: 'as next gave it', usage: { inputTokens: 1 } as any }
+  const w = world(on, { turn: answer => (answer === 'first' ? answered : undefined) })
+  // Not sharing: nothing is kept.
+  await $.session.start(START)
+  await end($, 'MARK-BEFORE')
+  await shared($, w)
+  const got = await end($, 'first')
+  expect({ text: got.text, usage: got.usage }).toEqual(answered)
+  await end($, 'MARK-SUB', { agentId: 'agent-1' })
+  await end($, '', { reason: 'aborted' })
+  await append($, responseRow(uid(1), [text('a reply')]))
+  await end($, 'one\n\ntwo\nthree\nfour')
+  await w.clock.settle()
+  const rows = w.posted()
+  expect(rows.map(r => [r.kind, r.text, r.truncated])).toEqual([
+    ['end', 'first', false],
+    ['end', '', false],
+    ['reply', 'a reply', false],
+    ['end', 'one\ntwo\nthree…', false],
+  ])
+  const ids = rows.map(r => r.id)
+  expect(ids.every(id => /^[0-9a-f]{32}$/.test(id) || id === uid(1))).toBe(true)
+  expect(new Set(ids).size).toBe(4)
+  await w.run($, 'stop')
+  await end($, 'MARK-AFTER')
+  await w.clock.settle()
+  for (const m of ['MARK-BEFORE', 'MARK-SUB', 'MARK-AFTER']) expect(w.anywhere(m)).toBe(false)
+})
+
+test('a response posts what its first tool does, a text-only one clears it, a subagent and the note tool change nothing', async ($, on) => {
+  const w = world(on)
+  await shared($, w)
+  const use = (name: string, input: object) => ({ type: 'tool_use', id: 't', name, input })
+  await append($, responseRow(uid(1), [text('looking'), use('Edit', { file_path: '/work/src/a.rs' }), use('Bash', { command: 'MARK-CMD' })]))
+  await append($, responseRow(uid(2), [use('Read', { file_path: '/work/b.rs' })], { agentId: 'agent-1' }))
+  await append($, responseRow(uid(3), [use('mcp__coroh__note', { text: 'x' })]))
+  await append($, promptRow(uid(4), 'and then'))
+  await append($, responseRow(uid(5), [text('done')]))
+  await w.clock.settle()
+  expect(w.sessions()).toEqual([{ doing: { verb: 'edit', path: 'src/a.rs' } }, { doing: null }])
+  expect(w.anywhere('MARK-CMD')).toBe(false)
+})
+
+test('doingOf: a closed list of verbs, a path only for the tools that name one file', () => {
+  const table: [string, object, unknown][] = [
+    ['Edit', { file_path: '/work/src/a.rs' }, { verb: 'edit', path: 'src/a.rs' }],
+    ['MultiEdit', { file_path: 'a.rs' }, { verb: 'edit', path: 'a.rs' }],
+    ['NotebookEdit', { notebook_path: '/work/n.ipynb' }, { verb: 'edit', path: 'n.ipynb' }],
+    ['Write', { file_path: '/etc/secret-dir/passwd' }, { verb: 'write', path: 'passwd' }],
+    ['Read', { file_path: '/work/../out/x.txt' }, { verb: 'read', path: 'x.txt' }],
+    ['Read', {}, { verb: 'read' }],
+    ['Read', { file_path: 7 }, { verb: 'read' }],
+    ['Grep', { pattern: 'p', path: '/work/src' }, { verb: 'search' }],
+    ['Glob', { pattern: '**' }, { verb: 'search' }],
+    ['LS', { path: '/work' }, { verb: 'search' }],
+    ['Bash', { command: 'ls' }, { verb: 'run' }],
+    ['BashOutput', {}, { verb: 'run' }],
+    ['KillShell', {}, { verb: 'run' }],
+    ['WebFetch', { url: 'https://x' }, { verb: 'web' }],
+    ['WebSearch', { query: 'q' }, { verb: 'web' }],
+    ['Task', { prompt: 'p' }, { verb: 'agent' }],
+    ['Agent', { prompt: 'p' }, { verb: 'agent' }],
+    ['mcp__coroh__session_search', { query: 'q' }, { verb: 'session' }],
+    ['mcp__coroh__code_diff', { path: 'a' }, { verb: 'code' }],
+    ['mcp__coroh__note', { text: 't' }, undefined],
+    ['mcp__coroh__offer_take', { offer: 1 }, { verb: 'tool' }],
+    ['mcp__other__thing', {}, { verb: 'tool' }],
+    ['TodoWrite', {}, { verb: 'tool' }],
+    ['constructor', {}, { verb: 'tool' }],
+    ['', {}, { verb: 'tool' }],
+  ]
+  for (const [name, input, want] of table) expect([name, doingOf(name, input, ROOT)]).toEqual([name, want])
+})
+
+test('lead: the first 3 lines that are not blank, at most 280 characters', () => {
+  expect(lead('')).toBe('')
+  expect(lead('\n\n  Done.  \n')).toBe('Done.')
+  expect(lead('a\r\n\r\nb\n \nc\n')).toBe('a\nb\nc')
+  expect(lead('a\nb\nc\nd')).toBe('a\nb\nc…')
+  // Fences, the code in them and a line's own marks are not worth its three lines.
+  expect(lead('## Done\n\n```ts\nfoo()\n```\n**All tests pass**\n- `a.rs`: 2**3 and **b**')).toBe('Done\nAll tests pass\n- `a.rs`: 2**3 and **b**')
+  expect(lead('one\n~~~~\n~~~\nx\n~~~~\n#4 is fixed\n```inline``` code')).toBe('one\n#4 is fixed\n```inline``` code')
+  expect(lead('Look:\n```\nnever closed')).toBe('Look:')
+  expect(lead('```\nfoo()\n```')).toBe('```\nfoo()\n```')
+  expect(lead('é'.repeat(280))).toBe('é'.repeat(280))
+  expect(lead('😀'.repeat(281))).toBe(`${'😀'.repeat(279)}…`)
+})
+
+test('an end is cut after it is redacted: no half of a secret at the cut', async ($, on) => {
+  const w = world(on, { redact: t => t.replaceAll('MARK-LONG-SECRET', '[REDACTED]') })
+  await shared($, w)
+  // The secret lies across the 280th character.
+  await end($, `${'x'.repeat(272)}MARK-LONG-SECRET tail`)
+  await w.clock.settle()
+  expect(w.posted()[0].text).toBe(`${'x'.repeat(272)}[REDACT…`)
+  expect(w.anywhere('MARK-LONG')).toBe(false)
+})
+
 // ---- Redaction ---------------------------------------------------------------------
 
-test('redact runs before any post, and its output is what is posted (prompt, reply, tool summary)', async ($, on) => {
+test('redact runs before any post, and its output is what is posted (prompt, reply, turn end, a file\'s path)', async ($, on) => {
   const w = world(on, { redact: t => t.replaceAll('MARK-SECRET', '[REDACTED]') })
   await shared($, w)
   await append($, promptRow(uid(1), 'key MARK-SECRET here'))
-  await append($, responseRow(uid(2), [text('reply MARK-SECRET'), { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'curl -H MARK-SECRET x' } }]))
+  await append($, responseRow(uid(2), [text('reply MARK-SECRET'), { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/work/MARK-SECRET.txt' } }]))
+  await end($, 'end MARK-SECRET')
   await w.clock.settle()
   expect(w.order.indexOf('redact')).toBeGreaterThan(-1)
   expect(w.order.indexOf('redact')).toBeLessThan(w.order.indexOf('rows'))
-  expect(w.posted().map(r => r.text)).toEqual(['key [REDACTED] here', 'reply [REDACTED]', 'curl -H [REDACTED] x'])
-  expect(w.sent('MARK-SECRET')).toBe(false)
+  expect(w.posted().map(r => r.text)).toEqual(['key [REDACTED] here', 'reply [REDACTED]', 'end [REDACTED]'])
+  expect(w.sessions()).toEqual([{ doing: { verb: 'read', path: '[REDACTED].txt' } }])
+  expect(w.anywhere('MARK-SECRET')).toBe(false)
 })
 
 test('a redact that rejects posts the withheld sentence and nothing of the text', async ($, on) => {
   const w = world(on, { redact: t => (t.includes('MARK-REJ') ? REJECT : t) })
   await shared($, w)
   await append($, promptRow(uid(1), 'before MARK-REJ after'))
-  await append($, responseRow(uid(2), [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'echo MARK-REJ' } }]))
+  await append($, responseRow(uid(2), [{ type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: '/work/MARK-REJ' } }]))
+  await end($, 'ended MARK-REJ')
   await w.clock.settle()
-  expect(w.posted()).toEqual([
-    { id: uid(1), idx: 0, kind: 'prompt', text: WITHHELD, truncated: false },
-    { id: uid(2), idx: 1, kind: 'tool', name: 'Bash', text: WITHHELD, truncated: false },
+  expect(w.posted().map(r => [r.kind, r.text, r.truncated])).toEqual([
+    ['prompt', WITHHELD, false],
+    ['end', WITHHELD, false],
   ])
-  expect(w.sent('MARK-REJ')).toBe(false)
+  expect(w.sessions()).toEqual([{ doing: { verb: 'edit' } }])
+  expect(w.anywhere('MARK-REJ')).toBe(false)
   expect(w.sent('before')).toBe(false)
 })
 
@@ -480,16 +591,6 @@ test('an over-long prompt is cut to 128 KiB on a character boundary, truncated t
   expect(bytes(a.text)).toBeLessThan(131_073)
   expect(b.truncated).toBe(true)
   expect(b.text).toBe('a'.repeat(131_070))
-})
-
-test('tool summary 200 characters on one line, tool name 128', async ($, on) => {
-  const w = world(on)
-  await shared($, w)
-  await append($, responseRow(uid(1), [{ type: 'tool_use', id: 't1', name: `mcp__srv__${'n'.repeat(200)}`, input: {} }, { type: 'tool_use', id: 't2', name: 'Bash', input: { command: `${'c'.repeat(300)}\nsecond` } }]))
-  await w.clock.settle()
-  const [named, bash] = w.posted()
-  expect([...named.name].length).toBe(128)
-  expect(bash.text).toBe('c'.repeat(200))
 })
 
 /** A /v1/rows stand-in that holds each answer until the test releases it. */
@@ -601,12 +702,11 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 
-/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+/** The pane with its Room view shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
 async function roomTab($: Engine, surface: 'terminal' | 'desktop') {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
@@ -632,7 +732,7 @@ test('a row whose id is not a uuid is dropped, counted in the pane, and the rest
   expect(w.sent('MARK-BAD')).toBe(false)
   expect(w.sent('not-a-uuid')).toBe(false)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /not sent/ }))?.text).toBe('2 rows were not sent to guests (2 with an id that is not a uuid)')
+  expect((await ui.find({ type: 'Text', text: /not shared/ }))?.text).toBe('2 rows were not shared')
   await ui.unmount()
 })
 
@@ -698,8 +798,8 @@ test('share: a row appended while POST /v1/share runs is captured', async ($, on
 const KEPT = {
   'coroh.link': { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 7, transport: 'stream' } },
   'coroh.room': {
-    shape: 'room-9',
-    value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, exposure: [], bin: '/opt/coroh' },
+    shape: 'room-10',
+    value: { role: 'host', state: 'hosting', locked: false, members: [], requests: [], session: { status: 'idle' }, sessions: {}, exposure: [], bin: '/opt/coroh' },
   },
 }
 
@@ -736,7 +836,6 @@ test('reload with last_row: backfills assistant rows after it, user rows dropped
   expect(readsAfter(w)).toEqual([LAST])
   expect(w.posted()).toEqual([
     { id: uid(0x61), idx: 0, kind: 'reply', text: 'after last', truncated: false },
-    { id: uid(0x61), idx: 1, kind: 'tool', name: 'Read', text: 'a.rs', truncated: false },
   ])
   for (const m of ['MARK-USER-ROW', '/coroh', 'MARK-BEFORE-LAST', 'MARK-RESULT-TEXT', 'MARK-EARLIER-RESULT']) expect(w.sent(m)).toBe(false)
   // Then live.
@@ -822,6 +921,31 @@ test('rows that arrive during the backfill go after it, minus ids it sent', asyn
     [uid(0x91), 'typed during the backfill'],
   ])
 })
+
+for (const heard of [true, false]) {
+  test(`a status ${heard ? 'heard during the backfill is told once live' : 'not heard yet is not told'}`, async ($, on) => {
+    let open: (() => void) | undefined
+    const w = world(on, {
+      state: { ...HOSTING, last_row: { id: LAST, idx: 0 } },
+      kept: KEPT,
+      messages: async e => {
+        if (typeof e?.after !== 'string') return []
+        await new Promise<void>(res => (open = res))
+        return []
+      },
+    })
+    await $.session.start(START)
+    await w.clock.settle()
+    expect(open).toBeDefined()
+    if (heard) await $.session.state({ status: 'idle' })
+    await w.clock.settle()
+    const told = () => w.calls.filter(c => c.path === '/v1/session').map(c => c.body)
+    expect(told()).toEqual([])
+    open?.()
+    await w.clock.settle()
+    expect(told()).toEqual(heard ? [{ status: 'idle' }] : [])
+  })
+}
 
 test('a prompt then its reply during the backfill, the reply also backfilled: the prompt still goes out', async ($, on) => {
   // The usual order after a reload: the person's prompt, then the reply the
@@ -1000,22 +1124,26 @@ test('appendStored: answers exactly what next resolved to, and keeps the stored 
 
 const roomOf = (w: W): any => (w.kv.get('coroh.room')?.value as any)?.value
 const SURFACES = ['terminal', 'desktop'] as const
-const STOPPED_LINE = 'capture has stopped: guests are no longer receiving this conversation. /coroh stop, then /coroh share, opens a new room.'
+const STOPPED_LINE = 'Your side stopped being shared: the others no longer see this conversation. /coroh stop, then /coroh share, opens a new room.'
+
+/** Three rows that go out as one batch (they come while the share is answered). */
+const three = async ($: Engine) => {
+  for (const n of [1, 2, 3]) await append($, promptRow(uid(n), `row ${n}`))
+}
 
 test('health: rows the daemon refuses raise lost by their number', async ($, on) => {
   const w = world(on, {
+    duringShare: () => three($),
     rows: c => ({ status: 200, body: { accepted: c.body.rows.length - 2, duplicates: 0, refused: [{ i: 0, code: 'too_long' }, { i: 2, code: 'bad_id' }] } }),
   })
   await shared($, w)
-  await append($, responseRow(uid(1), [text('a'), { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }, { type: 'tool_use', id: 't2', name: 'Grep', input: {} }]))
   await w.clock.settle()
   expect(roomOf(w).capture).toEqual({ badIds: 0, lost: 2, stopped: false })
 })
 
 test('health: a batch dropped on a 400 raises lost by every row of it, and capture goes on', async ($, on) => {
-  const w = world(on, { rows: (c, n) => (n === 0 ? { status: 400, body: { error: { code: 'bad_request' } } } : { status: 200, body: { accepted: c.body.rows.length, refused: [] } }) })
+  const w = world(on, { duringShare: () => three($), rows: (c, n) => (n === 0 ? { status: 400, body: { error: { code: 'bad_request' } } } : { status: 200, body: { accepted: c.body.rows.length, refused: [] } }) })
   await shared($, w)
-  await append($, responseRow(uid(1), [text('a'), { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }, { type: 'tool_use', id: 't2', name: 'Grep', input: {} }]))
   await w.clock.settle()
   expect(roomOf(w).capture).toEqual({ badIds: 0, lost: 3, stopped: false })
   await control($, w)
@@ -1043,8 +1171,8 @@ for (const surface of SURFACES) {
     expect(roomOf(w).capture).toEqual({ badIds: 0, lost: 3, stopped: true })
     expect(w.statuses.at(-1)).toContain('· capture stopped')
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /capture has stopped/ }))?.text).toBe(STOPPED_LINE)
-    expect((await ui.find({ type: 'Text', text: /not sent to guests/ }))?.text).toBe('3 rows were not sent to guests')
+    expect((await ui.find({ type: 'Text', text: /Your side stopped/ }))?.text).toBe(STOPPED_LINE)
+    expect((await ui.find({ type: 'Text', text: /not shared/ }))?.text).toBe('3 rows were not shared')
     await ui.unmount()
     // Nothing more is posted.
     await append($, promptRow(uid(4), 'MARK-AFTER-401'))
@@ -1072,7 +1200,7 @@ test('health: rows over the queue cap raise lost by their number', async $ => {
 test('health: /coroh stop does not set stopped, and the status row goes', async ($, on) => {
   const w = world(on)
   await shared($, w)
-  expect(w.statuses.at(-1)).toBe('coroh: sharing · 0 guests · 0 waiting · unlocked')
+  expect(w.statuses.at(-1)).toBe('sharing · waiting for someone')
   await w.run($, 'stop')
   expect(roomOf(w)).toBe(null)
   expect(w.statuses.at(-1)).toBe(undefined)
@@ -1091,7 +1219,7 @@ test('health: a feed `ended` does not set stopped, and the status row goes', asy
 })
 
 test('health: the counts survive a reload and go on from there', async ($, on) => {
-  const kept = { ...KEPT, 'coroh.room': { shape: 'room-9', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
+  const kept = { ...KEPT, 'coroh.room': { shape: 'room-10', value: { ...KEPT['coroh.room'].value, capture: { badIds: 1, lost: 2, stopped: false } } } }
   const w = world(on, {
     state: { ...HOSTING },
     kept,
@@ -1104,13 +1232,13 @@ test('health: the counts survive a reload and go on from there', async ($, on) =
   await w.clock.settle()
   expect(roomOf(w).capture).toEqual({ badIds: 1, lost: 3, stopped: false })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /not sent to guests/ }))?.text).toBe('4 rows were not sent to guests (1 with an id that is not a uuid)')
+  expect((await ui.find({ type: 'Text', text: /not shared/ }))?.text).toBe('4 rows were not shared')
   await ui.unmount()
 })
 
 // ---- What tools answered: never read, never sent --------------------------------------------
 
-test('a session with tool results: each call is one quiet tool row, and no answer is read or sent', async ($, on) => {
+test('a session with tool results: no call is a row, and no answer is read or sent', async ($, on) => {
   const [RESP, NEXT] = [uid(0x30), uid(0x32)]
   const answers = ['toolu_A', 'toolu_B'].map(id => ({ tool_use_id: id, text: `MARK-ANSWER ${id}`, isError: false }))
   const w = world(on, {
@@ -1135,10 +1263,10 @@ test('a session with tool results: each call is one quiet tool row, and no answe
   await w.clock.settle()
   expect(w.posted()).toEqual([
     { id: RESP, idx: 0, kind: 'reply', text: 'reading', truncated: false },
-    { id: RESP, idx: 1, kind: 'tool', name: 'Read', text: 'notes.txt', truncated: false },
-    { id: RESP, idx: 2, kind: 'tool', name: 'mcp__coroh__offer_take', text: '', truncated: false },
     { id: NEXT, idx: 0, kind: 'reply', text: 'done', truncated: false },
   ])
+  // The first call of a response, then nothing once a response calls no tool.
+  expect(w.sessions()).toEqual([{ doing: { verb: 'read', path: 'notes.txt' } }, { status: 'busy' }, { doing: null }, { status: 'idle' }])
   // The anchor's read at share is the only one.
   expect(w.reads).toEqual([{ last: 1 }])
   expect(w.anywhere('MARK-ANSWER')).toBe(false)

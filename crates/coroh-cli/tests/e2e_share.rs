@@ -1,6 +1,6 @@
 //! The mod in the real Claude Code, end to end (Phase 2, checkpoint H):
 //! a host shares by typed command, a guest is let in by the pairing code
-//! typed into the pane, people chat both ways, and nothing typed into the
+//! typed into the join dialog, people chat both ways, and nothing typed into the
 //! pane ever reaches a model request.
 //!
 //! The host is Claude Code in a PTY against the mock Messages API with
@@ -28,7 +28,9 @@
 //! newest conversation row at share time, and the guest's search finds
 //! neither pre-share marker.
 //!
-//! Two more cases (checkpoint PK), each its own room:
+//! Three more cases, each its own room:
+//! - `join_request_at_100_columns_goes_through_the_band`: where the join
+//!   dialog is not opened unasked.
 //! - `prompt_typed_while_busy_is_captured_once`: prompt B entered while the
 //!   reply to A is held open (`Gate`) is one Prompt row, after Reply A.
 //! - `reload_while_sharing_resumes_capture`: the mod is loaded from a temp
@@ -36,7 +38,7 @@
 //!   (a hot reload); the room, daemon and guest are the same, nothing is sent
 //!   twice, and a new prompt and reply arrive.
 //!
-//! Checkpoint M completes the first case: after the scan, `to Claude` on
+//! Checkpoint M completes the first case: after the scan, `→ Claude` on
 //! the guest's line puts the daemon's frame (`GET /v1/chat/framed`) in the
 //! composer, no messages request is made until Enter, and the request Enter
 //! makes holds the frame as the daemon built it; it is then the only request
@@ -132,12 +134,8 @@ fn host_shares_and_people_chat() {
     // The answer wraps: "trusted <path>: /coroh share and /coroh join will run it".
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut t, "/coroh share");
-    let s = t.wait_text("this session is shared", T);
+    let s = t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     snap("2-shared", &s);
-    assert!(
-        squeezed(&s).contains("Ticket:"),
-        "no ticket in the answer:\n{s}"
-    );
 
     // The daemon's info file in the host's runtime dir proves the
     // environment reached the daemon the mod started.
@@ -175,10 +173,14 @@ fn host_shares_and_people_chat() {
             .any(|x| x["code"] == "shared"),
         "{st}"
     );
-    assert!(
-        squeezed(&t.screen()).contains(&squeeze(&ticket[..24])),
-        "the ticket is not on screen"
-    );
+    // The whole invite is on the clipboard, and only its two ends on screen.
+    let s = t.screen();
+    assert!(s.contains(&format!("/coroh join {}…", &ticket[..11])), "no cut invite on screen:\n{s}");
+    assert!(!squeezed(&s).contains(&ticket), "the whole ticket is on screen:\n{s}");
+    if cfg!(target_os = "macos") {
+        let want = format!("/coroh join {ticket}");
+        t.wait_until("the invite on the clipboard", T, |_| std::fs::read_to_string(home.clipboard()).is_ok_and(|c| c == want));
+    }
 
     // Which feed transport the mod settled on (reported, not required).
     let transport = settled_transport(&mut t, &host, &h);
@@ -192,17 +194,17 @@ fn host_shares_and_people_chat() {
         .as_str()
         .unwrap()
         .to_owned();
+    // As the guest's pane draws it.
+    let spaced = code.chars().map(String::from).collect::<Vec<_>>().join("  ");
     let before_join = mock.mark();
 
-    // 3. Let them in through the pane: click the pairing-code Input, type.
-    t.wait_text("waiting: gus", T);
-    let s = t.wait_text("the code they read to you", T);
-    snap("3-request", &s);
-    let at = s.locate("the code they read to you").unwrap();
-    t.click((at.0, at.1 + 2));
-    t.type_text(&code);
-    t.pump(Duration::from_millis(200));
-    t.send(b"\r");
+    // 3. The join dialog opens by itself. A wrong code first: its `r`s are
+    // typed, never `Reject`'s hotkey. Then theirs.
+    snap("3-request", &t.wait_text("gus wants to join", T));
+    enter_code(&mut t, "rrrr");
+    snap("3-wrong", &t.wait_text("That's not it. Ask gus to read it again.", T));
+    assert_eq!(h.get("/v1/state").json()["requests"].as_array().unwrap().len(), 1);
+    enter_code(&mut t, &code);
     g.wait_state(&mut t, "joined", |v| v["state"] == "joined");
     let st = h.wait_state(&mut t, "the guest a member", |v| {
         v["members"]
@@ -220,6 +222,8 @@ fn host_shares_and_people_chat() {
         "{st}"
     );
     assert!(st["requests"].as_array().unwrap().is_empty(), "{st}");
+    let s = t.wait_until("the dialog gone", T, |s| !s.contains("4-character code") && s.contains("● gus"));
+    snap("3-in", &s);
 
     // 4. Host to guest, typed into the pane's chat Input.
     let s = t.wait_text("to people, not to Claude", T);
@@ -245,6 +249,10 @@ fn host_shares_and_people_chat() {
     assert_eq!(r.status, 200, "{}", r.text());
     let s = t.wait_text(&guest_marker, T);
     snap("4-chat", &s);
+    // The line brought a Button (`→ Claude`) into the pane over the chat
+    // field that holds the keys: they stay there.
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    assert!(s.contains("⏎ send"), "the keys left the chat field:\n{s}");
     let row = s.find(&guest_marker).unwrap();
     assert!(
         s.rows[row].contains("gus"),
@@ -268,9 +276,10 @@ fn host_shares_and_people_chat() {
     t.settle(Duration::from_secs(2), Duration::from_secs(6));
 
     // 6b. Capture: the guest holds the prompt's Prompt row, then the
-    // reply's Reply row; nothing from before the share, no command text.
+    // reply's Reply row, then the turn's End row, all the host's; nothing
+    // from before the share, no command text.
     let rows = g.wait_rows(&mut t, |rows| {
-        rows.iter().any(|r| r["kind"] == "reply" && text_of(r).contains(&reply_marker))
+        rows.iter().any(|r| r["kind"] == "end" && text_of(r).contains(&reply_marker))
     });
     let at = |kind: &str, needle: &str| {
         rows.iter()
@@ -283,18 +292,23 @@ fn host_shares_and_people_chat() {
         prompt_at < reply_at && rows[prompt_at]["seq"].as_u64() < rows[reply_at]["seq"].as_u64(),
         "the Prompt row is not before the Reply row: {rows:#?}"
     );
+    let end_at = at("end", &reply_marker).unwrap();
+    assert!(reply_at < end_at, "the End row is not after the Reply row: {rows:#?}");
+    let ended = g.get(&format!("/v1/rows/turn?seq={}", rows[prompt_at]["seq"])).json();
+    assert_eq!((&ended["turn"]["ended"], &ended["reply"]["seq"]), (&serde_json::json!(true), &rows[reply_at]["seq"]), "{ended}");
+    // A row taken from the transcript carries its uuid there, which is what
+    // resuming after a reload goes by (the turn's end is not from it).
     let transcript = transcript_uuids(&home);
+    let last = h.get("/v1/state").json()["last_row"].clone();
+    let id = last["id"].as_str().unwrap_or_default();
+    assert!(is_uuid(id), "row id {id} is not a uuid: {last}");
+    assert!(transcript.iter().any(|u| u.eq_ignore_ascii_case(id)), "row id {id} is no transcript row's uuid");
+    let host_peer = &g.get("/v1/state").json()["host"]["id"];
     for r in &rows {
-        let id = r["id"].as_str().unwrap_or_default();
-        assert!(is_uuid(id), "row id {id} is not a uuid: {r}");
-        assert!(
-            transcript.iter().any(|u| u.eq_ignore_ascii_case(id)),
-            "row id {id} is no transcript row's uuid"
-        );
-        let name = r["name"].as_str().unwrap_or_default();
+        assert_eq!((&r["from"], r["mine"].as_bool()), (host_peer, Some(false)), "{r}");
         for needle in ["/coroh", "lock", pre_marker.as_str(), pre_reply.as_str()] {
             assert!(
-                !text_of(r).contains(needle) && !name.contains(needle),
+                !text_of(r).contains(needle),
                 "a row holds {needle:?}: {r}"
             );
         }
@@ -325,6 +339,7 @@ fn host_shares_and_people_chat() {
         ("pane chat marker", pane_marker.as_str(), marker_hit(&all, &pane_marker)),
         ("guest chat marker", guest_marker.as_str(), marker_hit(&all, &guest_marker)),
         ("pairing code", code.as_str(), code_hit(&all, &code, before_join)),
+        ("pairing code, spaced", spaced.as_str(), marker_hit(&all, &spaced)),
     ]
     .into_iter()
     .filter_map(|(what, needle, h)| h.map(|h| format!("{what} {needle}: {h}")))
@@ -345,7 +360,7 @@ fn host_shares_and_people_chat() {
         after.len()
     );
 
-    // 7b. Forward to Claude: `to Claude` on the guest's line puts the
+    // 7b. Forward to Claude: `→ Claude` on the guest's line puts the
     // daemon's frame in the host's own prompt box, and nothing is sent until
     // the host presses Enter.
     let framed = {
@@ -363,7 +378,7 @@ fn host_shares_and_people_chat() {
     assert!(framed.starts_with("<coroh-message from=\"gus\""), "{framed}");
     let before_fwd = mock.mark();
     let s = t.screen();
-    click_on_row(&mut t, &s, &guest_marker, "[ to Claude ]");
+    click_on_row(&mut t, &s, &guest_marker, "[ → Claude ]");
     let s = t.wait_until("the frame in the composer", T, |s| {
         composer(s).contains("<coroh-message")
     });
@@ -411,6 +426,7 @@ fn host_shares_and_people_chat() {
     let leaks: Vec<String> = [
         ("pane chat marker", pane_marker.as_str(), marker_hit(&all, &pane_marker)),
         ("pairing code", code.as_str(), code_hit(&all, &code, before_join)),
+        ("pairing code, spaced", spaced.as_str(), marker_hit(&all, &spaced)),
     ]
     .into_iter()
     .filter_map(|(what, needle, h)| h.map(|h| format!("{what} {needle}: {h}")))
@@ -429,10 +445,10 @@ fn host_shares_and_people_chat() {
     // 7c. The pane's Kick: the guest's daemon ends `kicked`, and the host's
     // members no longer list it.
     let mut ga = 0;
-    // The guests and the lock are on the Room tab.
+    // The guests and the lock are in the Room view.
     click_text(&mut t, "[ Room ]");
     let s = t.wait_text("[ Kick ]", T);
-    click_on_row(&mut t, &s, "guest: gus", "[ Kick ]");
+    click_on_row(&mut t, &s, "● gus [ Kick ]", "[ Kick ]");
     let kicked = g.wait_event(&mut t, &mut ga, |e| e["t"] == "ended");
     assert_eq!(kicked["reason"], "kicked", "{kicked}");
     assert_eq!(g.get("/v1/state").json()["ended"]["reason"], "kicked");
@@ -442,11 +458,11 @@ fn host_shares_and_people_chat() {
     snap("7c-kicked", &t.screen());
 
     // The pane's Unlock (the room was locked in step 6), then a second
-    // guest, for the stop below. The kick's notice adds a row above the
-    // button: a click placed before it is drawn would land one row off.
+    // guest, for the stop below. The kick takes a row away above
+    // the button: a click placed before that is drawn would land one row off.
     let s = t.wait_until("the kick drawn", T, |s| {
         let s = squeezed(s);
-        s.contains("guestremoved") && s.contains("Noguestsyet") && s.contains("[Unlock]")
+        s.contains("guestremoved") && !s.contains("[Kick]") && s.contains("[Unlock]")
     });
     click_on_row(&mut t, &s, "Locked:", "[ Unlock ]");
     // No Escape after a Button: the keys stay with the composer, where a
@@ -481,7 +497,7 @@ fn host_shares_and_people_chat() {
     );
     let s = t.settle(Duration::from_secs(1), Duration::from_secs(5));
     snap("6-stopped", &s);
-    assert!(!s.contains("coroh · host"), "the pane is still open:\n{s}");
+    assert!(!s.contains("[ End ]"), "the pane is still open:\n{s}");
 
     for d in [&g, &g2] {
         let _ = d.post("/v1/stop", json!({}));
@@ -560,6 +576,41 @@ fn prompt_typed_while_busy_is_captured_once() {
 
 /// A hot reload of the mod while sharing: the same room, daemon and guest;
 /// capture resumes with nothing sent twice and nothing from before the share.
+/// Too narrow for a pane no one asked for (it takes 144 columns): the
+/// request is in the band above the prompt and a toast, and `1` in the empty
+/// composer opens the dialog, which has the keys.
+#[test]
+fn join_request_at_100_columns_goes_through_the_band() {
+    let Some(bin) = claude::require() else { return };
+    let host = Person::new("hana");
+    let guest = Person::new("gus");
+    let mock = MockApi::start(|_| Reply::Text(MOCK_REPLY.into()));
+    let home = ClaudeHome::new(mock.url());
+    let mut t = launch_at(&bin, &home, &host, &repo_plugin(), (100, 30));
+    let (h, ticket) = trust_and_share(&mut t, &host);
+    snap("100-shared", &t.settle(Duration::from_millis(500), Duration::from_secs(3)));
+
+    let g = guest.start("e2e-guest");
+    let r = g.post("/v1/join", json!({ "ticket": ticket, "no_relay": true }));
+    assert_eq!(r.status, 202, "{}", r.text());
+    let code = g.wait_state(&mut t, "pending", |v| v["state"] == "pending")["join"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s = t.wait_text("gus is asking to join · 1: Enter code · 2: Reject", T);
+    snap("100-band", &s);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    assert!(!s.contains("4-character code"), "the dialog opened unasked:\n{s}");
+
+    t.send(b"1");
+    snap("100-dialog", &t.wait_text("4-character code", T));
+    enter_code(&mut t, &code);
+    g.wait_state(&mut t, "joined", |v| v["state"] == "joined");
+    snap("100-in", &t.wait_until("the dialog gone", T, |s| !s.contains("4-character code") && s.contains("● gus")));
+    assert!(!mock.requests().iter().any(|r| r.is_messages()), "answering made a model request");
+    stop_all(&mut t, &h, &g);
+}
+
 #[test]
 fn reload_while_sharing_resumes_capture() {
     let Some(bin) = claude::require() else { return };
@@ -880,6 +931,10 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn launch(bin: &Path, home: &ClaudeHome, host: &Person, plugin: &Path) -> Term {
+    launch_at(bin, home, host, plugin, SIZE)
+}
+
+fn launch_at(bin: &Path, home: &ClaudeHome, host: &Person, plugin: &Path, size: (u16, u16)) -> Term {
     let mut cmd = CommandBuilder::new(bin);
     cmd.arg("--plugin-dir");
     cmd.arg(plugin);
@@ -889,7 +944,7 @@ fn launch(bin: &Path, home: &ClaudeHome, host: &Person, plugin: &Path) -> Term {
     for (k, v) in host.env() {
         cmd.env(k, v);
     }
-    let mut t = Term::spawn("e2e-share", cmd, SIZE, emu::vt100).expect("spawn claude");
+    let mut t = Term::spawn("e2e-share", cmd, size, emu::vt100).expect("spawn claude");
     t.wait_until("the prompt", T, |s| {
         s.contains("? for shortcuts") || s.contains("shift+tab to cycle")
     });
@@ -904,15 +959,26 @@ fn type_line(t: &mut Term, line: &str) {
     t.pump(Duration::from_millis(200));
 }
 
-/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
-/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
-/// wait for the other tab's Button, which says the press took.
+/// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one
+/// Button, named after the view it goes to), then wait for the other name,
+/// which says the press took. The pane may redraw between the look and the
+/// press, and Claude Code drops a second click on one spot within about a
+/// second, so a press that did not take is tried again.
 #[track_caller]
 fn click_text(t: &mut Term, label: &str) {
     let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
-    let s = t.wait_text(label, T);
-    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
-    t.click((at.0, at.1 + 2));
+    for _ in 0..4 {
+        let s = t.wait_text(label, T);
+        let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if t.screen().contains(other) {
+                return;
+            }
+            t.pump(Duration::from_millis(100));
+        }
+    }
     t.wait_text(other, T);
 }
 
@@ -1011,10 +1077,11 @@ fn text_of(r: &Value) -> &str {
     r["text"].as_str().unwrap_or_default()
 }
 
-/// The rows whose text or name holds `needle`.
+/// The rows whose text holds `needle`, without the turns' End rows (one
+/// repeats its reply's opening).
 fn rows_holding<'a>(rows: &'a [Value], needle: &str) -> Vec<&'a Value> {
     rows.iter()
-        .filter(|r| text_of(r).contains(needle) || r["name"].as_str().is_some_and(|n| n.contains(needle)))
+        .filter(|r| r["kind"] != "end" && text_of(r).contains(needle))
         .collect()
 }
 
@@ -1033,7 +1100,7 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh trust");
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(t, "/coroh share");
-    t.wait_text("this session is shared", T);
+    t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     let h = host.daemon();
     let st = h.get("/v1/state").json();
     let ticket = st["room"]["ticket"].as_str().expect("a ticket").to_owned();
@@ -1041,9 +1108,10 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
 }
 
 /// A guest daemon asks with the room's ticket and is let in by its pairing
-/// code typed into the pane; Escape gives the keys back to the composer (the
-/// first key typed after it is sometimes lost, so the prompts these tests
-/// type start with a word they do not look for).
+/// code typed into the join dialog, which then closes,
+/// so what is typed next goes to the composer (the first key is sometimes
+/// lost, so the prompts these tests type start with a word they do not look
+/// for).
 fn admit(t: &mut Term, h: &Daemon, guest: &Person) -> Daemon {
     let g = guest.start("e2e-guest");
     let r = g.post("/v1/join", json!({ "ticket": h.get("/v1/state").json()["room"]["ticket"], "no_relay": true }));
@@ -1052,20 +1120,33 @@ fn admit(t: &mut Term, h: &Daemon, guest: &Person) -> Daemon {
         .as_str()
         .unwrap()
         .to_owned();
-    t.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = t.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    t.click((at.0, at.1 + 2));
-    t.type_text(&code);
-    t.pump(Duration::from_millis(200));
-    t.send(b"\r");
+    t.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(t, &code);
     g.wait_state(t, "joined", |v| v["state"] == "joined");
     h.wait_state(t, "the guest a member", |v| {
         v["members"].as_array().unwrap().iter().any(|m| m["name"] == guest.name && m["role"] == "guest")
     });
-    t.send(b"\x1b");
-    t.pump(Duration::from_millis(300));
+    // The guest is in: no field of the pane has the keys (`⏎` marks one that
+    // has). On the chat field, what the host types next would go to the guests.
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    assert!(!s.contains("⏎"), "the keys are still in the pane:\n{s}");
     g
+}
+
+/// The code into the join dialog, as a person would: typed straight away if
+/// the dialog took the keys, after a click on the field if it says it did not.
+fn enter_code(t: &mut Term, code: &str) {
+    t.wait_text("4-character code", T);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    let clicked = s.contains("Click the code field to type.");
+    eprintln!("the join dialog: {}", if clicked { "no keys, a click first" } else { "has the keys" });
+    if clicked {
+        let Some(at) = s.locate("4 characters") else { t.fail(&format!("no code field:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+    }
+    t.type_text(code);
+    t.pump(Duration::from_millis(200));
+    t.send(b"\r");
 }
 
 /// `/coroh stop`, and both daemons gone.

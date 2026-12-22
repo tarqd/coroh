@@ -219,6 +219,8 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     let c = g.get("/v1/state").json()["code"]["clone"].clone();
     assert_eq!((&c["phase"], &c["received"]), (&json!("asking_host"), &json!(0)), "{c}");
     assert!(!copy.exists(), "something was made before the host allowed it");
+    // (Claude Code drops a second click on one spot within about a second.)
+    ht.pump(Duration::from_secs(2));
     press(&mut ht);
     h.wait_state(&mut ht, "the copy allowed", |v| v["code"]["guests"][0]["relation"] == "copy");
     // The copy goes on by itself.
@@ -239,7 +241,7 @@ fn a_guest_with_no_folder_copies_the_hosts_code_without_what_claude_code_loads()
     assert_eq!(st["code"]["clone"]["withheld"], 6, "{st}");
     assert!(st["code"]["job"].is_null(), "a copy is not a fetch job: {st}");
     assert!(st["code"]["fetched"].is_null(), "a copy is not a fetch: {st}");
-    // The copy's lines are on the Room tab.
+    // The copy's lines are in the Room view.
     click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the pane's line for the copy", T, |s| squeezed(s).contains(&squeeze(PANE_LINE)));
     snap("3-guest-copied", &s);
@@ -689,6 +691,22 @@ fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str) -> Term {
     t
 }
 
+/// The code into the host's join dialog, as a person would: typed straight
+/// away if the dialog took the keys, after a click on the field if it says it
+/// did not.
+fn enter_code(t: &mut Term, code: &str) {
+    t.wait_text("4-character code", T);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    if s.contains("Click the code field to type.") {
+        eprintln!("the join dialog did not take the keys: a click first");
+        let Some(at) = s.locate("4 characters") else { t.fail(&format!("no code field:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+    }
+    t.type_text(code);
+    t.pump(Duration::from_millis(200));
+    t.send(b"\r");
+}
+
 /// `/coroh share`, `/coroh trust`, `/coroh share`: the host's daemon and ticket.
 fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh share");
@@ -696,7 +714,7 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh trust");
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(t, "/coroh share");
-    t.wait_text("this session is shared", T);
+    t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
@@ -711,33 +729,38 @@ fn join(ht: &mut Term, gt: &mut Term, guest: &Person, ticket: &str, repo: &str) 
     type_line(gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g = guest.daemon();
     let st = g.wait_state(gt, "pending", |v| v["state"] == "pending");
     assert_eq!(st["code"]["repo"], repo, "the guest's repository as its daemon opened it: {st}");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(ht, &code);
     g.wait_state(gt, "joined", |v| v["state"] == "joined");
-    ht.send(b"\x1b");
-    ht.pump(Duration::from_millis(300));
+    to_composer(ht);
     g
 }
 
-/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
-/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
-/// wait for the other tab's Button, which says the press took.
+/// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one
+/// Button, named after the view it goes to), then wait for the other name,
+/// which says the press took. The pane may redraw between the look and the
+/// press, and Claude Code drops a second click on one spot within about a
+/// second, so a press that did not take is tried again.
 #[track_caller]
 fn click_text(t: &mut Term, label: &str) {
     let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
-    let s = t.wait_text(label, T);
-    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
-    t.click((at.0, at.1 + 2));
+    for _ in 0..4 {
+        let s = t.wait_text(label, T);
+        let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if t.screen().contains(other) {
+                return;
+            }
+            t.pump(Duration::from_millis(100));
+        }
+    }
     t.wait_text(other, T);
 }
 

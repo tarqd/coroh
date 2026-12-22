@@ -127,7 +127,7 @@ const STATE = {
     return { ...this.base, state: 'connecting', host: null, join: null, ended: null }
   },
   pending(): any {
-    return { ...this.base, state: 'pending', host: null, join: { code: '613 207', host_name: HOST }, ended: null }
+    return { ...this.base, state: 'pending', host: null, join: { code: 'J7DK', host_name: HOST }, ended: null }
   },
   joined(code: any = { grant: { commits: true, uncommitted: false }, repo: 'none' }, hostId = HOST_ID): any {
     return {
@@ -352,18 +352,17 @@ const PANE = {
   props: { title: 'coroh', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 } as const
 
-/** The pane with its Room tab shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
+/** The pane with its Room view shown: the person's own press (unless it is shown already), then drawn again (this world's $.state does not redraw). */
 async function roomTab($: Engine, surface: 'terminal' | 'desktop') {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
 
 const joinEvents = () => [
-  { n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST },
+  { n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST },
   { n: 2, t: 'presence', members: STATE.joined().members },
   { n: 3, t: 'join', state: 'joined' },
 ]
@@ -372,7 +371,7 @@ const joinEvents = () => [
 async function joined($: Engine, w: W, state: any = STATE.joined()) {
   await $.session.start(START)
   w.d.feeds.push(joinEvents())
-  expect(await w.run(`join ${TICKET}`)).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+  expect(await w.run(`join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
   w.d.state = state
   await w.clock.settle()
   expect(w.room().state).toBe('joined')
@@ -591,7 +590,7 @@ test('a room boundary drops the first step: the room ends, a new join, and the n
   expect(await w.run('clone')).toBe(NOT_JOINED)
   w.d.state = { role: 'none', state: 'idle', cursor: 0, members: [], requests: [], exposure: [] }
   w.d.feeds.push(joinEvents())
-  expect(await w.run(`join ${TICKET}`)).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+  expect(await w.run(`join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
   w.d.state = STATE.joined()
   await w.clock.settle()
   await w.clock.advance(1500)
@@ -623,7 +622,7 @@ test('not joined (no room, asking, pending): CLONE_NOT_JOINED, and no clone rout
   await $.session.start(START)
   expect(await w.run('clone')).toBe(NOT_JOINED)
   expect(w.calls).toEqual([])
-  w.d.feeds.push([{ n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST }])
+  w.d.feeds.push([{ n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST }])
   await w.run(`join ${TICKET}`)
   w.d.state = STATE.pending()
   await w.clock.settle()
@@ -648,7 +647,7 @@ test('no data folder: CLONE_NO_DATA, and no clone route is called', async ($, on
 
 const KEPT_LINK = { shape: 'link-1', value: { socket: SOCK, session: 'sess-1', cursor: 5, transport: 'stream' } }
 const KEPT_ROOM = {
-  shape: 'room-9',
+  shape: 'room-10',
   value: {
     role: 'guest',
     state: 'joined',
@@ -656,7 +655,7 @@ const KEPT_ROOM = {
     locked: false,
     members: [],
     requests: [],
-    session: { status: 'idle' },
+    session: { status: 'idle' }, sessions: {},
     exposure: [],
     bin: BIN,
     told: { join: true, end: false },

@@ -66,6 +66,16 @@ where
     T: DeserializeOwned,
     R: AsyncRead + Unpin,
 {
+    read_frame_within(r, || max).await
+}
+
+/// Like [`read_frame_max`], with `max` asked for only once the frame's
+/// length has arrived: what a peer may send can change while a read waits.
+pub async fn read_frame_within<T, R>(r: &mut R, max: impl FnOnce() -> usize) -> Result<Option<T>, CodecError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -73,7 +83,7 @@ where
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > max.min(MAX_FRAME) {
+    if len > max().min(MAX_FRAME) {
         return Err(CodecError::TooLarge(len));
     }
     const STEP: usize = 64 * 1024;

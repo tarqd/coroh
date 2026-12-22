@@ -19,13 +19,16 @@ import { stopCapture } from './capture'
 import { call, errorCode } from './daemon'
 import { stopFeed } from './feed'
 import { guestEnded } from './guest'
+import { closeNote } from './notes'
+import { closeJoin } from './join'
 import { syncHostOfferTools } from './offers'
 import { portsOff } from './ports'
+import { syncSessionTools } from './session'
 import { PANE, S, cancelPending, clearStatus, codeOff, dropPending, getRoom, isLive, offersOff, setLink, setRoom } from './shared'
 import type { $T } from './shared'
 
-export const COPIED = 'invite copied'
-export const NOT_COPIED = 'could not copy here: select the ticket above'
+export const COPIED = 'Invite copied'
+export const NOT_COPIED = 'could not copy here: select the invite under Room'
 export const KICK_NO_MATCH = 'no single guest has that name: the Kick buttons in the coroh pane remove one by one'
 
 /** Show a notice line (the local daemon's fixed error code, never peer text). */
@@ -56,19 +59,6 @@ async function act($: $T, path: string, body: unknown, done: string | undefined,
   }
 }
 
-/** The pairing-code Input: POST /v1/admit with the code as typed. */
-export async function admit($: $T, code: string): Promise<void> {
-  await cancelPending($)
-  const conn = hostConn()
-  if (!conn) return
-  try {
-    const r = await call($, conn, 'POST', '/v1/admit', { code })
-    await note($, r.ok ? 'let in' : `not let in (${errorCode(r)})`)
-  } catch {
-    await note($, 'not let in (the daemon did not answer)')
-  }
-}
-
 /** The chat Input: POST /v1/say with the text as typed; whether the daemon took it. */
 export async function say($: $T, text: string): Promise<boolean> {
   await cancelPending($)
@@ -84,24 +74,40 @@ export async function say($: $T, text: string): Promise<boolean> {
   }
 }
 
-/** `Copy invite`: exactly the ticket onto the pressing surface's clipboard. */
-export async function copyInvite($: $T, surface: Parameters<$T['ui']['copy']>[0]['surface']): Promise<void> {
-  await cancelPending($)
-  const ticket = S.ticket
-  if (!ticket || S.mode !== 'host') return
-  let copied = false
-  try {
-    copied = (await $.ui.copy({ text: ticket, surface })).isCopied === true
-  } catch {
-    copied = false
-  }
-  await note($, copied ? COPIED : NOT_COPIED)
+/** The invite as it is pasted: the whole command (what the pane shows and copies). */
+export function inviteLine(ticket: string): string {
+  return `/coroh join ${ticket}`
 }
 
-/** `Reject` on a waiting request: POST /v1/reject with that row's peer. */
-export async function reject($: $T, peer: string): Promise<void> {
+/**
+ * The whole `/coroh join <ticket>` line onto a clipboard: `surface`'s, or
+ * the session's first surface's when the share itself copies it. Whether it
+ * took; the empty room says it (`invite`).
+ */
+export async function putInvite($: $T, surface?: Parameters<$T['ui']['copy']>[0]['surface']): Promise<boolean> {
+  const ticket = S.ticket
+  let copied = false
+  if (ticket) {
+    try {
+      copied = (await $.ui.copy({ text: inviteLine(ticket), ...(surface ? { surface } : {}) })).isCopied === true
+    } catch {
+      copied = false
+    }
+  }
+  await setRoom($, v => (v ? { ...v, invite: copied ? 'copied' : 'failed' } : v))
+  return copied
+}
+
+/** `Copy again`, `Copy invite` and Room's `Copy`. */
+export async function copyInvite($: $T, surface: Parameters<$T['ui']['copy']>[0]['surface']): Promise<void> {
   await cancelPending($)
-  await act($, '/v1/reject', { peer }, 'request rejected', 'not rejected')
+  if (!S.ticket || S.mode !== 'host') return
+  if (!(await putInvite($, surface))) return note($, NOT_COPIED)
+  try {
+    await $.ui.toast(COPIED)
+  } catch {
+    // The empty room says it.
+  }
 }
 
 /** `Kick` on a guest: POST /v1/kick with that row's peer. */
@@ -117,7 +123,7 @@ export async function setLock($: $T, locked: boolean): Promise<void> {
 }
 
 /**
- * `to Claude` on a guest's chat line: the daemon's framed text into the
+ * `→ Claude` on a guest's chat line: the daemon's framed text into the
  * host's own prompt box, byte for byte, never submitted.
  */
 export async function forward($: $T, seq: number): Promise<void> {
@@ -196,9 +202,12 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   S.joinKey = undefined
   clearStatus($)
   if (wasGuest) await guestEnded($, opts).catch(() => undefined)
-  // A host's offer tools come off (a reload's earlier load may have held them).
+  // A host's tools come off (a reload's earlier load may have held them).
   const hosted = (await getRoom($).catch(() => null))?.role === 'host'
+  if (!wasGuest) await syncSessionTools($, { end: true, reload: opts.reload === true && hosted })
   if (!wasGuest) await syncHostOfferTools($, { end: true, reload: opts.reload === true && hosted })
+  if (!wasGuest) await closeJoin($)
+  await closeNote($).catch(() => undefined)
   await setLink($, () => null)
   // No Code section, no Ports section and no Offers section outlives the room.
   await setRoom($, v => {
@@ -209,7 +218,7 @@ export async function clearLink($: $T, opts: { reload?: boolean } = {}): Promise
   }).catch(() => undefined)
 }
 
-/** `/coroh stop`, the host's `Stop sharing` and the guest's `Leave` button. */
+/** `/coroh stop`, the host's `End` and the guest's `Leave` button. */
 export async function stop($: $T): Promise<string> {
   const conn = S.conn
   const was = S.mode

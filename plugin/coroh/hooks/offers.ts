@@ -70,7 +70,7 @@ export const STILL_COPYING = 'the offer is still being copied; call mcp__coroh__
 export const OFFERS_READ_OTHER = 'the offers could not be read just now; try again'
 export const BAD_OFFER = 'give offer as the number mcp__coroh__offers_list shows (a whole number from 1)'
 export const NOTHING_OFFERED = 'no guest has offered anything'
-/** The notice line when a guest offers something (no name: the pane's Room tab shows who). */
+/** The notice line when a guest offers something (no name: the pane's Room view shows who). */
 export const OFFER_NOTICE = 'a guest offered work: see Room'
 /** The Offers section's fixed lines. */
 export const OFFERS_TITLE = 'Offers'

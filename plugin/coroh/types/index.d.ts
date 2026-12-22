@@ -255,6 +255,9 @@ export type CorohGuestOfferView = {
   noBase?: boolean
 }
 
+/** What one member's Claude is doing (/v1/state's `sessions`, the feed's `session` events). */
+export type CorohSessionView = { status: string; verb?: string; path?: string }
+
 /** The room as the pane draws it. */
 export type CorohRoomView = {
   role: 'host' | 'guest'
@@ -265,16 +268,17 @@ export type CorohRoomView = {
   locked: boolean
   members: CorohMember[]
   requests: CorohRequest[]
-  session: { status: string }
-  /** The last plain notice or the reason the room ended: the local daemon's words. */
+  /** What each member's Claude is doing, by peer id: its status and, while a tool runs, a verb and maybe a file. */
+  sessions: Record<string, CorohSessionView>
+  /** The last plain notice: the local daemon's words or this mod's. Cleared when the room ends. */
   notice?: string
   exposure: CorohExposure[]
-  /** The binary the daemon runs from, as resolved (shown on the state line). */
+  /** The binary the daemon runs from, as resolved. */
   bin: string
   /** A guest's pairing code while `pending`, with the host's name. */
   join?: { code: string; hostName: string }
   /**
-   * Host only: capture's health (capture.ts). `badIds`: transcript rows not
+   * Capture's health, once it began (capture.ts). `badIds`: transcript rows not
    * sent because their id is not a uuid; `lost`: rows not sent for any other
    * reason (refused by the daemon, a dropped batch, held when capture
    * stopped, over the queue's cap); `stopped`: capture ended by anything but
@@ -292,9 +296,10 @@ export type CorohRoomView = {
    */
   ports?: CorohPortsView
   /**
-   * Guest only: why the room ended, from the daemon's /v1/state (`reason`
-   * is one of `denied`, `kicked`, `host_closed`, `left`, `failed`, `lease`,
-   * `claude_exited`, `signal`). `detail` is the daemon's fixed sentence, for
+   * Why the room ended. A host's: the feed's reason (`lease`,
+   * `claude_exited`, `signal`, `room_closed`). A guest's, from the daemon's
+   * /v1/state (`reason` is one of `denied`, `kicked`, `host_closed`, `left`,
+   * `failed`, `lease`, `claude_exited`, `signal`). `detail` is the daemon's fixed sentence, for
    * `failed` only; `code`, for `denied` only, is one of the closed deny
    * codes (`DENY_CODES`, `other` for anything else); `hostProto` and
    * `ownProto`, for `proto_mismatch` only, are the protocol versions the
@@ -307,14 +312,15 @@ export type CorohRoomView = {
    */
   identity?: string
   /**
-   * Guest only: whether the guest's Claude was told of the join, of the end
-   * and that the code tools exist (one appended row each, once per room;
-   * kept across a reload).
+   * What this session's Claude was told (one appended row each, once per
+   * room; kept across a reload). `join`: that it is in a room, and what the
+   * session tools are for (host and guest); the rest a guest's: the end, and
+   * that the code and offer tools exist.
    */
   told?: { join: boolean; end: boolean; code?: boolean; offer?: boolean }
   /**
-   * Guest only: whether this load holds the guest tools (registered while
-   * joined): true while any registered tool's dispose has not resolved.
+   * Whether this load holds the session tools (session.ts, registered while
+   * in the room): true while any registered tool's dispose has not resolved.
    */
   tools?: boolean
   /** Guest only: the host's code sharing as this guest sees it. Gone on every end path. */
@@ -335,6 +341,14 @@ export type CorohRoomView = {
    * in this room. Gone on every end path.
    */
   canOpenPorts?: boolean
+  /** Host only: whether the last copy of the invite took, at the share or by a press. */
+  invite?: 'copied' | 'failed'
+  /**
+   * Host only, while someone waits: `failed`, the join dialog could not be
+   * opened, so the coroh pane draws its fields; `note`, what became of the
+   * last code (`wrong`) or Reject, a fixed sentence.
+   */
+  joinUi?: { failed?: boolean; note?: string }
   /** Host only: offers from guests. Gone on every end path. */
   offers?: CorohOffersView
   /** Host only: whether the host's Claude was told of the offer tools (one appended row, once per room; kept across a reload). */
@@ -358,12 +372,14 @@ export type CorohChatLine = {
   verified: boolean
 }
 
-/** One host row as a guest's pane draws it. */
+/** One row of someone's session as the pane draws it: their prompt, a note, or a turn's end (how its reply opens). */
 export type CorohRowView = {
   seq: number
   ts: number
-  kind: 'prompt' | 'reply' | 'tool'
-  name?: string
+  /** Its author: a peer id, and their name when the row was made. */
+  from: string
+  who: string
+  kind: 'prompt' | 'note' | 'end'
   /** At most 4001 characters: what the pane can draw, and whether there is more. */
   text: string
   truncated: boolean
@@ -392,12 +408,20 @@ export type CorohWorkspace = {
 }
 
 /**
- * The person's own choices of how the pane draws (no peer text): which tab
- * is shown. Changed only by their own press on the pane; a fresh room
- * starts from the default.
+ * The note whose reply is open: the final reply of its turn, read from the
+ * session's own daemon at the press and cut to what the pane draws (peer
+ * text, for the pane only). `more`: it goes on.
+ */
+export type CorohOpenNote = { seq: number; state: 'loading' | 'ok' | 'none' | 'failed'; text: string; more: boolean }
+
+/**
+ * The person's own choices of how the pane draws: which view is shown and
+ * which note is open. Changed only by their own press on the pane, or by
+ * the room's end; a fresh room starts from the default.
  */
 export type CorohPaneUi = {
   tab: 'chat' | 'room'
+  open?: CorohOpenNote
 }
 
 /** How this session reaches its daemon; non-null exactly while it shares or is a guest. */
@@ -415,7 +439,7 @@ declare module 'claude-code' {
       room: Shaped<CorohRoomView | null>
       /** The last 300. */
       chat: Shaped<CorohChatLine[]>
-      /** Guest only, the last 300. */
+      /** Everyone's prompts, notes and turn ends, the last 300. */
       rows: Shaped<CorohRowView[]>
       link: Shaped<CorohLink | null>
       workspace: Shaped<CorohWorkspace | null>

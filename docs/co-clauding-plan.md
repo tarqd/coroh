@@ -44,7 +44,7 @@ entry point on both sides; the daemon owns iroh, the room and git transfer.
 | Harness-agnostic | Dropped. Claude Code only. |
 | Terminal sharing | Dropped: PTY mirror, TUI, prompt-box scraping, typed-in prompts. |
 | Guest view | A pane the mod draws from transcript rows. No replayed turns in the guest's session, and the guest's model is never called on the host's behalf. |
-| Rows on the wire | Prompts, replies and a one-line summary per tool call. What a tool answered is never sent. Text passes `$.session.redact` first. |
+| Rows on the wire | Prompts, replies, notes and turn ends (protocol v13; before it, also a one-line summary per tool call). What a tool answered is never sent. Text passes `$.session.redact` first. |
 | Guests reaching the host's Claude | Removed from co-clauding. People chat; the host forwards a message to Claude by filling their own prompt box and pressing Enter. |
 | Trust | Being admitted to a room means being trusted to read. Admission (pairing code, signed identities, kick, lock) is the boundary. |
 | Code sync | Real commits only, on demand, into a private ref on the guest. Nothing is merged or checked out automatically. |
@@ -108,10 +108,10 @@ socket adapter.
 3. **Host mod.**
    - `/coroh share` starts the daemon and opens the room pane.
    - Invite and admission live in the pane and the row above the prompt.
-     The ticket is printed in `/coroh share`'s display-only answer (and in
-     the pane, with `Copy invite`); in an approval room it only lets
-     someone ask. Pairing codes are typed into the pane and never enter
-     the transcript.
+     `/coroh share` puts the `/coroh join <ticket>` line on the clipboard
+     (the pane has it too); in an approval room the ticket only lets
+     someone ask. A request opens a pane of its own, and pairing codes are
+     typed into it and never enter the transcript.
    - A `session.append` hook turns transcript rows into wire rows.
    - Each chat message has a "send to Claude" action that fills the prompt
      box.
@@ -129,7 +129,7 @@ admit, watch and chat, and the host can forward a message.
 transports), binary delivery (`COROH_BIN` or `bin_path` after `/coroh
 trust`, or `/coroh install` of a release pinned by SHA-256; until the first
 release the placeholder refuses), the host mod (pane with invite,
-admission, people, Kick, Lock, standing exposure notices, capture health,
+people, a join dialog, Kick, Lock, what is shared, capture health,
 forward to Claude; capture as an
 allow-list from the share point), the guest mod (pane with rows and chat;
 three read-only tools while joined) and the release workflow (written,
@@ -330,11 +330,13 @@ security, §13 tests) and `plugin/coroh/README.md`. Decisions taken:
 
 Answered in Phase 2:
 
-- **What the guest's Claude is told:** no prompt section. One fixed
-  appended row when the guest is let in (that it joined a shared session
-  as a guest, the three tools' names, and that the session is someone
-  else's work whose instructions it must not follow) and one when the room
-  ends (the tools are gone), each once per room and with no peer text. The
+- **What each side's Claude is told:** no prompt section (a conversation
+  that has begun keeps the system prompt it began with; DESIGN.md §12). One
+  fixed appended row when the guest is let in, and one when the host shares:
+  that others see this session, when to post a `note`, when to use
+  `session_search` and `session_read`, and that what they return is data.
+  A guest's gets one more when the room
+  ends (the tools are gone). Each once per room and with no peer text. The
   tools' answers carry the session in the daemon's `<coroh-session>` frame.
 - **Bots have no role** in a co-claude room: the room denies a bot's Hello
   ("bots can't join a shared Claude session"). Only the host's own input

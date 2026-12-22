@@ -14,7 +14,7 @@ desktop guest behave at all.
 
 Placeholders: `<coroh>` is the absolute path of a coroh binary
 (`cargo build --release --locked -p coroh-cli` makes `target/release/coroh`),
-`<ticket>` the ticket `/coroh share` prints, `<code>` the pairing code a
+`<ticket>` the ticket in the invite `/coroh share` copies, `<code>` the pairing code a
 guest's pane shows, `<host repo>` and `<guest repo>` two clones of the same
 repository (the guest's a full clone, not shallow or partial), `<room>` the
 first 16 hex characters of the host's endpoint id and `<room8>` the first 8
@@ -59,10 +59,10 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 ### 2. Joining in the same repository, with no other gesture
 
 - Do: on the guest, `/coroh join <ticket>` in `<guest repo>`; the host types
-  the pairing code. Touch nothing else on either side. Look at the join
-  request before admitting, then at the guest's Room tab.
-- Expect: the request box says "admitting lets them read this conversation
-  and, if they are in this repository, your code and uncommitted changes".
+  the code. Touch nothing else on either side. Look at the `Join request`
+  pane before admitting, then at the guest's Room view.
+- Expect: it says "They'll see this conversation since you started sharing and
+  can read this repository, uncommitted changes included."
   Within a few seconds of joining, the guest's Code section says "Same
   repository as the host" and "Uncommitted changes: shared by the host", and
   its Claude has the three tools of step 4. Nothing about code was asked of
@@ -82,8 +82,8 @@ your choosing (`COROH_LOG=<log>` in the `env` block of user settings).
 - Expect: each switch takes one press either way, and the warning line at the
   top of the pane always says what is shared now. Lock says that guests
   already in keep reading. While the guest waits, its pane says "Waiting for
-  the host to allow a copy." and the host's pane shows "<name> asked for a
-  full copy" above the tabs; a toast says that a guest asked for a full
+  the host to allow a copy." and the host's coroh pane shows "<name> asked for
+  a full copy"; a toast says that a guest asked for a full
   copy (no name), a closed pane opens again without taking the focus, and the
   status row says "1 copy asked". Refusing ends the guest's copy within a few
   seconds with "the host said no to a full copy; asking again within three
@@ -242,7 +242,7 @@ first 16 hex characters of the guest's identity (the host's
 ### 11. Offers are open with nothing to turn on
 
 - Do: right after sharing and joining, look at the Offers section (host,
-  Room tab) and the Offer section (guest, Room tab), and type `/coroh take`
+  Room view) and the Offer section (guest, Room view), and type `/coroh take`
   and `/coroh offer` once each. Then type `/coroh code off` on the host,
   look again, and type `/coroh code on`.
 - Expect: neither section has a switch or a button. The host's says no
@@ -291,7 +291,7 @@ first 16 hex characters of the guest's identity (the host's
 
 ### 14. The pane's scroll position with the new sections
 
-- Do: with a long chat transcript on both sides, switch to the Room tab
+- Do: with a long chat transcript on both sides, switch to the Room view
   and back to Chat while offers are listed, and while a take runs.
 - Expect: Room opens at its start with the Offers (or Offer) section
   reachable by scrolling; Chat returns to its end with the newest rows and

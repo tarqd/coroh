@@ -1,16 +1,16 @@
 //! The network side of `coroh host`: guest queues, the accept loop, writers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use coroh_net::{FrameSender, HostEndpoint};
-use coroh_proto::{EndpointId, HostMsg};
+use coroh_proto::{EndpointId, GUEST_FRAME_MAX, HostMsg, RoomKind};
 use iroh::endpoint::Connection;
 use tokio::sync::mpsc;
 
 use super::{
-    CLOSE_GRACE, GUEST_FRAME_MAX, GUEST_QUEUE, HELLO_MAX, HELLO_TIMEOUT, LoopIn, MAX_PENDING, SEND_TIMEOUT,
+    CLOSE_GRACE, GUEST_QUEUE, HELLO_MAX, HELLO_TIMEOUT, LoopIn, MAX_PENDING, SEND_TIMEOUT, WAITING_FRAME_MAX,
 };
 
 /// Into a guest writer task.
@@ -41,6 +41,9 @@ pub(crate) struct GuestQueue {
     /// Cost of the frames queued and not yet written; the writer lowers it.
     held: Arc<AtomicUsize>,
     budget: usize,
+    /// The guest was let into a `CoClaude` room (its `Welcome` is queued):
+    /// its reader takes frames as large as its rows need from then on.
+    welcomed: Arc<AtomicBool>,
 }
 
 impl GuestQueue {
@@ -48,7 +51,7 @@ impl GuestQueue {
     pub(crate) fn new(budget: usize) -> (GuestQueue, mpsc::Receiver<Out>, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::channel(GUEST_QUEUE);
         let held = Arc::new(AtomicUsize::new(0));
-        (GuestQueue { tx, held: held.clone(), budget }, rx, held)
+        (GuestQueue { tx, held: held.clone(), budget, welcomed: Arc::default() }, rx, held)
     }
 
     /// Queue a frame, or `Err` if it would pass either bound (the guest is
@@ -58,6 +61,10 @@ impl GuestQueue {
         let held = self.held.load(Ordering::SeqCst);
         if held > 0 && held + cost > self.budget {
             return Err(());
+        }
+        if matches!(*msg, HostMsg::Welcome { kind: RoomKind::CoClaude, .. }) {
+            // Before it is sent: the guest's rows may follow at once.
+            self.welcomed.store(true, Ordering::SeqCst);
         }
         self.held.fetch_add(cost, Ordering::SeqCst);
         if self.tx.try_send(Out::Msg(msg, cost)).is_err() {
@@ -101,6 +108,7 @@ pub(super) async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::Unbo
         generation += 1;
         tracing::info!(%peer, generation, "guest connected");
         let (out_tx, out_rx, held) = GuestQueue::new(queue_bytes);
+        let welcomed = out_tx.welcomed.clone();
         let coroh_net::HostConn {
             tx, mut rx, conn, ..
         } = conn;
@@ -146,7 +154,8 @@ pub(super) async fn accept_loop(endpoint: Arc<HostEndpoint>, loop_tx: mpsc::Unbo
                 {
                     break;
                 }
-                match rx.recv_max(GUEST_FRAME_MAX).await {
+                let max = || if welcomed.load(Ordering::SeqCst) { GUEST_FRAME_MAX } else { WAITING_FRAME_MAX };
+                match rx.recv_within(max).await {
                     Ok(m) => next = m,
                     Err(e) => tracing::debug!(%peer, "read ended: {e}"),
                 }

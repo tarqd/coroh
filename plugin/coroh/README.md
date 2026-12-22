@@ -2,16 +2,18 @@
 
 Share a Claude Code session with other people over [iroh](https://www.iroh.computer/),
 peer to peer. The host types `/coroh share`; people they let in watch the
-conversation from that point on and chat with the host in a pane. Only the
-host's own input ever reaches the host's Claude. A guest can never reach the
-host's Claude or shell. People you let in who are in the same repository can
+conversation from that point on and chat with the host in a pane, and their
+own prompts and replies are shared with the room in turn. Nobody can prompt
+someone else's Claude or reach their shell: a Claude reads the others only
+when it calls a tool for it, and gets their words marked as data. People you let in who are in the same repository can
 also read your code (its commits and your uncommitted changes, only through
 your daemon, which decides what is served) and offer you commits of their own.
 
 **Trust.** Letting someone in is the decision that matters. Whom you admit
 can read this conversation from the share on and, in the same repository,
 your code and your uncommitted changes, and can offer you commits; none of
-that asks again. Admit only people you would hand the repository to.
+that asks again. Admit only people you would hand the repository to. If you
+join, everyone in the room can read your conversation from then on.
 
 coroh is this mod plus a small `coroh` daemon (a Rust binary) that holds the
 room. The mod talks to its own daemon over a private Unix socket. macOS and
@@ -21,8 +23,8 @@ Linux only.
 
 | Command | What it does |
 | --- | --- |
-| `/coroh share [--as <identity>]` | Opens a room for this session and prints its ticket (an approval room: the ticket only lets people ask). |
-| `/coroh join <ticket> [--as <identity>]` | Asks to join someone's room. The pane shows a pairing code to read to the host. |
+| `/coroh share [--as <identity>]` | Opens a room for this session and puts the invite, a whole `/coroh join <ticket>` line, on your clipboard (an approval room: the ticket only lets people ask). |
+| `/coroh join <ticket> [--as <identity>]` | Asks to join someone's room. The pane shows a 4-character code to read to the host. |
 | `/coroh lock`, `/coroh unlock` | Host: refuse or allow new requests. |
 | `/coroh kick <name>` | Host: remove the one guest with that name (the pane's Kick buttons do the same by row). |
 | `/coroh code off`, `/coroh code on` | Host: stop sharing code, or share it again. It is on from the start. |
@@ -61,10 +63,10 @@ default identity, unless `--as <name>` (or `--as=<name>`) names another of
 yours. Identities are made in a terminal, `coroh id new <name>`; `coroh id
 ls` lists yours and `coroh id default <name>` picks the default. The mod
 never makes one: a name you have no identity for (names are exact, case
-included), or no default at all, is refused and nothing is shared or joined. The pane's `identity` line, under
-`binary` in the Room tab's Details, names the identity in use; a guest sees it
-under the pairing code while waiting, and under the reason when the host did
-not let them in.
+included), or no default at all, is refused and nothing is shared or joined. The
+`sharing as` (or `joined as`) line in the Room view's Details names the
+identity in use; a guest sees `joining as` under the code to read out while
+waiting.
 
 The host's room refuses the identity that hosts it. To share and join on one
 machine (say, a terminal session hosting and a desktop session joining),
@@ -98,95 +100,181 @@ shown):
 - the host could not verify your coroh identity;
 - anything else: the host did not let you in.
 
+## Letting someone in
+
+`/coroh share` copies the invite: paste it to whoever you're pairing with.
+A terminal that blocks clipboard writes from programs does not say so; the
+whole line is also in the pane, under `Room`.
+
+They run it and get a code on their screen, large, to read to you:
+
+```
+                 ╭──────────────────╮
+                 │    J  D  S  9    │
+                 ╰──────────────────╯
+                   Read this to hana
+
+              ⠋ Waiting for hana to let you in
+```
+
+On your side a knock sounds, a notification goes out and the `Join request`
+pane opens (each at most once in 30 seconds, so someone asking over and over
+can't keep taking your keys):
+
+```
+● gus wants to join
+Ask gus for the 4-character code on their screen.
+
+code: 4 characters ⏎ Let in
+
+They'll see this conversation since you started sharing and can read
+this repository, uncommitted changes included.
+[ Reject ]  esc closes; the request keeps waiting
+```
+
+Type the code and press Enter. If the pane could not take the keys (you were
+typing), it says to click the field first. Only that field lets anyone in.
+There are two other ways to the pane: `N asking to join` in the coroh pane,
+and the row above the prompt, where a digit in an empty prompt does it:
+
+```
+coroh · gus is asking to join · 1: Enter code · 2: Reject
+```
+
+In a terminal narrower than 144 columns that row (and a toast) is what you
+see first; `1` opens the pane at any width.
+
+The sounds (a knock for a request, another when someone is in) are off with
+the plugin's `chimes` option. A terminal plays them on macOS only.
+
 ## The pane
 
-The top of the pane is its header: the room's state with the main buttons
-beside it (`Copy invite` and `Stop sharing` for the host, `Leave` for a
-guest) and a one-line summary of what is shared. Under it is whatever needs
-you now: the standing warnings, the answer to your last press, and, for the
-host, a bordered `Join requests` box with each person waiting, a `Reject`
-for each (the first three; the rest are counted) and the pairing-code input.
-When someone new asks to join, a short toast says so and the pane opens
-again if you had closed it; their name is shown in the pane only.
+Everyone in the room sees the same pane, host and guests alike:
 
-Then two tabs, which change only when you press them (the one shown is
-marked `•`): `Chat` (the host's
-prompts, Claude's replies and the chat) and `Room` (people and the lock,
-Code, Offers (the host's) or Offer (a guest's),
-Ports, the worktree or copy, the invite, and Details: the binary and the
-identity). The chat input is on both tabs,
-right below the transcript, which is shown oldest first with the newest at
-the bottom, as Claude Code's own is. In a terminal the header, the
-warnings, the tabs and the chat input stay put while the transcript
-scrolls between them. In the desktop app the whole pane scrolls. Either
-way the pane moves to its end when it opens, when a guest's first rows
-arrive, when you send a chat line and when you press `Chat`, so the newest
-rows and the chat input show; in a terminal it then follows new rows until
-you scroll. Because that end is not where the warnings are in the desktop
-app, the host's standing warnings are shown again right above the chat
-input there.
+```
+● hana (you)   ● gus                                [ Room ] [ End ]
+gus's Claude ⠋ is editing src/retry.rs
+────────────────────────────────────────────────────────────────────
+Your Claude can read what your guests and their Claudes are doing.
+Just ask.
+· gus joined
+› hana
+  make the retry backoff configurable
+● hana's Claude                                       [ Show reply ]
+  Added backoff_ms to RetryPolicy. Tests pass.
+gus   can you try it with a 0 ms backoff?               [ → Claude ]
+hana  sure, one sec
+────────────────────────────────────────────────────────────────────
+chat: to people, not to Claude
+```
 
-A short terminal pane (an 80-column terminal puts it under the chat, a few
-rows tall) puts the join requests first, one in full and the rest counted,
-gives each standing warning one row, and leaves the summary to the `Room`
-tab. On a 24-row terminal even that fills the pane, so the warnings, the
-tabs and the chat input are below its last row; a taller or wider terminal
-shows them.
+- **The header**: who is here, each with a dot in their own colour, and the
+  buttons: `Room`, and `End` for the host or `Leave` for a guest.
+- **Live lines**: what each Claude is doing now, others first and yours
+  last. An idle Claude has no line.
+- **What needs you**: a fault (sharing stopped, rows not shared) and, for the
+  host, a guest who asked for a full copy. While someone asks to join, the
+  header has an `N asking to join` button.
+- **The timeline**, oldest first: prompts (`›`, cut to 12 lines), notes
+  (`●`) and chat. A turn whose Claude posted no note shows how its reply
+  begins instead. `Show reply` opens the final reply of that note's turn under
+  it, one at a time; it is read from your own daemon when you press. What
+  anyone else wrote is drawn as plain text: nothing in it is a link, an
+  image or a control.
+- **Your last press's answer**, and the chat field.
 
-Not verified: none of this layout was looked at in the desktop app. The
-desktop order, the tabs, the formatted replies and the join-request toast
-and reopen were checked only through the test kit's drawn tree, and the
-terminal on a real terminal. Where the keyboard focus lands after a tab
-press is unverified on both.
+While you are alone in the room you host, the timeline ends with the invite
+(cut short), `Copy again` and what letting someone in gives.
 
-## Chat and codes go through the pane
+`Room` shows everything else in place of the timeline: people (with `Kick`)
+and the lock, Code, Offers (the host's) or Offer (a guest's), Ports, the
+worktree or copy, the whole invite, and Details: the identity in use, the
+binary if you named one yourself, and what is shared. The same button, now
+called `Chat`, goes back. A guest's header says `! see Room` while that
+view holds a warning.
+
+In a terminal everything but the timeline stays put. In the desktop app the
+whole pane scrolls, so a fault is drawn at both ends. The pane moves to its end when it opens, when a guest's first
+rows arrive, when you send a chat line and when you press `Chat`; in a
+terminal it then follows new rows until you scroll.
+
+A short terminal pane (an 80x24 terminal puts it under the chat, six rows
+tall) gives each thing one row, and one live line at most:
+
+```
+● hana (you)   ● gus                                [ Room ] [ End ]
+› hana  make the retry backoff configurable
+● hana's Claude  Added backoff_ms to RetryPolicy. Tests…    [ more ]
+chat: to people, not to Claude
+```
+
+Not verified: none of this was looked at in the desktop app, whose order
+was checked only through the test kit's drawn tree; the terminal was, on a
+real one. The sounds and the notification were not heard or seen.
+
+## Chat and codes go through the panes
 
 Whatever you type after `/coroh` reaches Claude in your next request. So
-chat, pairing codes and join codes are typed only into the coroh pane's
-input fields, which never reach a model. `/coroh say` refuses. The host lets
-a guest in by typing the code the guest reads to them into the pane.
+chat and codes are typed only into a pane's input field, which never reaches
+a model: chat, and a join code the host gave you, into the coroh pane; the
+code a guest reads to you into the `Join request` pane. `/coroh say` refuses.
 
-In a terminal, a pane input or button takes keys only after you click it
-with the mouse; Escape gives the keys back to the prompt. A terminal that
-does not report mouse clicks to Claude Code therefore cannot type into the
-pane, and there is no typed route instead (by design: typed text reaches
+Letting someone in needs no mouse: the `Join request` pane takes the keys as
+it opens, and `1` in an empty prompt opens it with the keys at any time while
+someone waits. In a terminal, the coroh pane's chat field and buttons take
+keys only after you click them; Escape gives the keys back to the prompt. A
+terminal that does not report mouse clicks to Claude Code therefore cannot
+chat, and there is no typed route instead (by design: typed text reaches
 Claude).
 
 A guest's chat line reaches the host's Claude only when the host presses
-`to Claude` beside it: that puts the line into the host's own prompt box,
+`→ Claude` beside it: that puts the line into the host's own prompt box,
 and the host reads it and presses Enter themselves. Nothing is sent
 automatically.
 
-## What guests can read
+## What leaves your machine
 
-- From the moment you share: your prompts, Claude's replies, and a one-line
-  summary of each tool call (a command's first line, a file's path relative
-  to the project). Nothing from before the share.
-- Never what a tool answered (file contents, command output).
+The same for a host, from the moment they share, and for a guest, from the
+moment they are let in. The host and every guest get it.
+
+- Your prompts, Claude's replies, and what your
+  Claude is doing now (a word such as editing or running, and for a file its
+  path relative to the project). Nothing from before.
+- Notes: one or two sentences your Claude posts for the others when it
+  starts or finishes something.
+- Never a command it runs, or what a tool answered (file contents, command
+  output).
 - Every text is passed through Claude Code's secret redaction first. That is
-  best effort: share only what you would show the people you let in.
+  best effort: share only what you would show the people in the room.
 - Guests never get your shell or a way to make your Claude act. Guests in
   the same repository also get your code (next section).
 
-A guest's own Claude gets three read-only tools over the rows the guest
-already holds (search, recent rows, a summary on the guest's own model),
-only while the guest is in a room.
+If sharing stops working while the room is open, the pane and the status row
+say so, on either side.
 
-In the guest pane, the host's prompts and Claude's replies sit under a
-speaker line, and replies are drawn formatted (bold, code, lists, code
-blocks). Links and images in them are shown as text, `label (target)`, and
-are never clickable elements. A tool call is one line. Nothing in a
-reply is drawn in colour, so the speaker lines are never what a reply can
-draw. A very long or heavily formatted reply is drawn plain past its first part, and when
-the transcript would be more than the pane can hold, the oldest items are
-counted on one line instead of drawn (your Claude's tools still read them).
+## What your Claude can read of the others
+
+While you are in a room, as host or guest, your Claude has three tools.
+They run without asking you, unless your own settings deny them:
+
+- `note` posts a short note for the others.
+- `session_search` finds the others' prompts, replies and notes that hold
+  some words.
+- `session_read` reads their newest ones, or the whole turn around a note.
+
+It is told once per room what they are for, in a fixed message. It is never
+sent anything of the others' unless it calls one of the two reads, and then
+gets it inside a `<coroh-session>` block that says whose it is, to be
+treated as data. The room's chat is in none of them. That marking is a
+strong hint, not a wall: someone in the room can write a note meant to
+mislead your Claude.
 
 ## Sharing code
 
 On from the start, with nothing to turn on: when you share a session that is
 at the top of a git repository, the people you let in who are **in the same
 repository** can read your code. The answer to `/coroh share` says what is
-shared. The coroh pane's Code section (Room tab) shows the folder (the
+shared. The coroh pane's Code section (Room view) shows the folder (the
 repository this session started in, fixed when you shared), the branch and
 commit your checkout is on, and two switches, each one press either way:
 
@@ -266,7 +354,7 @@ shallow or partial; those get the two reads, and can make a copy with
 `/coroh clone`). That ref is private to coroh but stays after the room
 ends; like the host's, `git push --mirror` would send it, and `git
 update-ref -d` removes it. Nothing is merged or checked out. The pane's Code
-section (Room tab) shows the host's checkout, whether your last fetch is behind it,
+section (Room view) shows the host's checkout, whether your last fetch is behind it,
 and which project settings the fetched commits change.
 
 `/coroh worktree` moves a guest's session, while in a room, into a new
@@ -279,7 +367,7 @@ the original folder. A session in a linked worktree moves too, starting
 from that worktree's HEAD. A session that is already in a worktree session
 of Claude Code's own is not moved. After the move, your own shell (`!`
 commands) and the desktop app's Changes panel may still be in the old
-folder: the answer and the pane's Room tab give the `cd` command. Here `<room8>` is the
+folder: the answer and the pane's Room view give the `cd` command. Here `<room8>` is the
 first 8 characters of `<room>`, the room's 16-character id in
 `refs/coroh/<room>/…`: for `refs/coroh/0123456789abcdef/host` the worktree
 is `coroh-01234567` on branch `coroh/01234567`.
@@ -361,7 +449,7 @@ are ordinary files.
 Opening the folder in Claude Code, an editor or a shell, or running anything
 in it, is like doing that in any repository someone else wrote.
 
-**How to work in the copy.** When it is made, the answer and the pane's Room tab show a
+**How to work in the copy.** When it is made, the answer and the pane's Room view show a
 `cd` command (the pane has a "Copy cd command" button). Start a new Claude
 Code session in that folder. To follow the host there, join the room again
 from that session: its repository now shares the host's history, so the
@@ -421,9 +509,9 @@ to the copies) is removed at the next copy or start.
   `docs/phase5-desktop-checklist.md`. No Claude Code session was started in
   a copy by the tests.
 
-### What a guest's tools return
+### Commits a guest copies are not marked
 
-What a guest's own tools return is framed. Commits a guest copies are not:
+What a guest's tools return is marked as someone else's. Commits a guest copies are not:
 once they are in the guest's repository, the guest's Claude reads them with
 its own git, unframed, like a colleague's branch. If the guest merges or
 checks them out, the host's `.claude/` settings and hooks, `.mcp.json`,
@@ -440,7 +528,7 @@ code on` opens them again.
 
 - **Host.** Your Claude has `offers_list`, `offer_take` and `offer_drop`
   while you share code, with one note telling it to use them only when you
-  ask. Or use `/coroh take` and the Offers section of the Room tab.
+  ask. Or use `/coroh take` and the Offers section of the Room view.
 - **Guest.** Your Claude has `code_offer` and `code_offer_status` when your
   session is in the host's repository, or once `/coroh clone` made coroh's
   copy in this room. Ask it to offer a commit, or use `/coroh offer send`.
@@ -512,8 +600,6 @@ push --mirror` would send them.
   repository content to your Claude, unframed, like a colleague's branch.
 - Commit subjects are the guest's own words; your Claude reads them inside
   the frame, as data, but they are still text someone else wrote.
-- A tool row of your Claude's offer tools still goes to guests (its name
-  only, never what the tool answered).
 - Any program running as you can read the daemon's token. With it, it can
   take offers on the host, or make them on a guest's machine, while offers
   are open.
@@ -538,7 +624,7 @@ is shared until you type `/coroh forward 3000` again in the same room, at
 least a second and at most five minutes later, and neither the port nor the
 number of people let in has changed (if either has, you are asked again). A port nothing listens on, a
 port below 1024 and a ninth port are refused. The coroh pane's Ports section
-(Room tab) lists each shared port with the address in use, whether something is
+(Room view) lists each shared port with the address in use, whether something is
 listening, the open connections, the bytes each way and a Stop button;
 `/coroh forward off <port>` does the same from anywhere.
 
@@ -549,7 +635,7 @@ Software on their machines can use it too. A server that trusts local
 connections (admin pages, debug consoles, dev tools without a login) gives
 them whatever it gives you. Their requests reach your server and its logs,
 which your Claude may read. Each time you let someone in while ports are
-shared, the join request says "admitting also gives them your ports ..." and
+shared, the `Join request` pane says "admitting also gives them your ports ..." and
 the notice after it names them. A polite leave ends a guest's admission in
 these rooms, so a guest who left shows up again as a new request (except
 just after their coroh crashed; see "When a connection drops").
@@ -563,7 +649,7 @@ end and the room's lease (a room no mod is attached to for 2 minutes ends)
 cut every forwarded connection on both machines. Open connections do not keep
 a room alive.
 
-As a guest, the pane's Ports section (Room tab) lists the ports the host offers. Nothing
+As a guest, the pane's Ports section (Room view) lists the ports the host offers. Nothing
 listens on your machine until you press Open, which names the local port it
 will take: the host's number when that is free on both `127.0.0.1` and `::1`,
 otherwise another one (the button says "another port"). Your own Claude gets no

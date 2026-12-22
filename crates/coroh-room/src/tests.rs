@@ -1,6 +1,7 @@
 //! Unit tests for the `Room` state machine.
 
 use super::*;
+use coroh_proto::{Doing, Verb};
 
 const HOST: EndpointId = EndpointId([0xff; 32]);
 
@@ -374,10 +375,10 @@ fn known_peers_show_as_the_hosts_label() {
         req,
         Some(JoinRequest { peer: pid(1), identity: id(pid(1)), kind: Kind::Person, name: "alice".into(), known: true })
     );
-    // Someone else claiming the label is just a stranger with that name.
+    // Someone else claiming the label is told apart from it.
     r.handle(RoomInput::Connected { peer: pid(2) }, 0);
     let fx = r.handle(RoomInput::Guest { peer: pid(2), msg: hello_with(pid(2), "alice", None) }, 0);
-    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Host, HostMsg::JoinRequests(l)) if l[1] == JoinRequest { peer: pid(2), identity: id(pid(2)), kind: Kind::Person, name: "alice".into(), known: false })));
+    assert!(fx.iter().any(|e| matches!(e, Effect::SendTo(Target::Host, HostMsg::JoinRequests(l)) if l[1] == JoinRequest { peer: pid(2), identity: id(pid(2)), kind: Kind::Person, name: tagged("alice", pid(2)), known: false })));
 }
 
 #[test]
@@ -469,14 +470,56 @@ fn name_sanitizing() {
 }
 
 #[test]
-fn name_collisions_allowed() {
-    let mut r = room();
-    join(&mut r, pid(1), "sam");
-    join(&mut r, pid(2), "sam");
-    let m = r.members();
-    assert_eq!(m.len(), 3);
-    assert_eq!(m[1].name, "sam");
-    assert_eq!(m[2].name, "sam");
+fn a_name_is_one_identitys() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "gus");
+    join(&mut r, pid(2), "GUS");
+    // Another device of the first one's keeps the name.
+    r.handle(RoomInput::Connected { peer: pid(3) }, 0);
+    r.handle(RoomInput::Guest { peer: pid(3), msg: hello_as(&key_of(pid(1)), Kind::Person, pid(3), "gus", Some(CODE)) }, 0);
+    // The name someone was given is theirs too, and a long one keeps its tag.
+    join(&mut r, pid(4), &tagged("GUS", pid(2)));
+    join(&mut r, pid(5), &"x".repeat(40));
+    join(&mut r, pid(6), &"x".repeat(40));
+    let names = |r: &Room| r.members()[1..].iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    let want = [
+        "gus".to_string(),
+        tagged("GUS", pid(2)),
+        "gus".into(),
+        tagged(&tagged("GUS", pid(2)), pid(4)),
+        "x".repeat(MAX_NAME_CHARS),
+        tagged(&"x".repeat(MAX_NAME_CHARS - 5), pid(6)),
+    ];
+    assert_eq!(names(&r), want);
+    // Rows say the same name, and it stays theirs after they left.
+    let fx = guest_rows(&mut r, pid(2), vec![reply(1, "hi")], 10);
+    assert_eq!(rows_of(&fx)[0].from_name, tagged("GUS", pid(2)));
+    guest_rows(&mut r, pid(1), vec![reply(1, "mine")], 10);
+    for p in [1, 2, 3] {
+        r.handle(RoomInput::Disconnected { peer: pid(p) }, 20);
+    }
+    join(&mut r, pid(7), "gus");
+    join(&mut r, pid(1), "gus");
+    assert_eq!(names(&r)[3..], [tagged("gus", pid(7)), "gus".into()]);
+}
+
+/// The person who asks is told apart before the host reads the name.
+#[test]
+fn a_waiting_requests_name_is_taken() {
+    let mut r = approve_room();
+    ask(&mut r, pid(1), "gus", 0);
+    r.handle(RoomInput::Connected { peer: pid(2) }, 0);
+    let fx = r.handle(RoomInput::Guest { peer: pid(2), msg: hello_with(pid(2), "Gus", None) }, 0);
+    let shown = fx.iter().find_map(|e| match e {
+        Effect::SendTo(Target::Host, HostMsg::JoinRequests(l)) => Some(l.iter().map(|q| q.name.clone()).collect::<Vec<_>>()),
+        _ => None,
+    });
+    assert_eq!(shown, Some(vec!["gus".to_string(), tagged("Gus", pid(2))]));
+}
+
+/// `name` with the start of the identity of `p`.
+fn tagged(name: &str, p: EndpointId) -> String {
+    format!("{name}-{}", &hex::encode(id(p).0)[..4])
 }
 
 #[test]
@@ -658,13 +701,11 @@ fn peer_matching_by_name_and_prefix() {
     p2[1] = 0x22;
     let (p1, p2) = (EndpointId(p1), EndpointId(p2));
     join(&mut r, p1, "sam");
-    join(&mut r, p2, "sam");
+    join(&mut r, p2, "kim");
 
-    // Ambiguous by name → Notice listing both.
-    let n = notices(&host(&mut r, "/kick SAM"), Target::Host);
+    // Ambiguous prefix → Notice listing both.
+    let n = notices(&host(&mut r, "/kick ab"), Target::Host);
     assert!(n[0].contains("ambiguous") && n[0].contains(&p1.short()) && n[0].contains(&p2.short()), "{n:?}");
-    // Ambiguous prefix.
-    assert!(notices(&host(&mut r, "/kick ab"), Target::Host)[0].contains("ambiguous"));
     // Not found.
     assert!(notices(&host(&mut r, "/kick zed"), Target::Host)[0].contains("no member"));
     assert!(notices(&host(&mut r, "/kick cd"), Target::Host)[0].contains("no member"));
@@ -808,7 +849,7 @@ fn reserved_names_get_guest_suffix() {
     let m = r.members();
     assert_eq!(m[1].name, "HOSTY-guest");
     assert_eq!(m[2].name, "Coroh-guest");
-    assert_eq!(m[3].name, "hosty-guest");
+    assert_eq!(m[3].name, tagged("hosty-guest", pid(3)), "the first one has it");
     assert_eq!(m[4].name, "hosty2");
     // Max-length impersonation still gets the suffix (after the cap).
     let mut c = cfg();
@@ -1338,22 +1379,22 @@ fn key(n: u32) -> [u8; 16] {
     id
 }
 
-fn draft(n: u32, kind: RowKind, text: &str) -> RowDraft {
-    RowDraft { ts_ms: 5, id: key(n), idx: 0, kind, text: text.into(), truncated: false }
+fn draft(n: u32, kind: RowKind, text: &str) -> NewRow {
+    NewRow { ts_ms: 5, draft: RowDraft { id: key(n), idx: 0, kind, text: text.into(), truncated: false } }
 }
 
-fn reply(n: u32, text: &str) -> RowDraft {
+fn reply(n: u32, text: &str) -> NewRow {
     draft(n, RowKind::Reply, text)
 }
 
 /// A batch of one, through the `RoomInput` path.
-fn push(r: &mut Room, d: RowDraft) -> Vec<Effect> {
+fn push(r: &mut Room, d: NewRow) -> Vec<Effect> {
     r.handle(RoomInput::HostRows(vec![d]), 10)
 }
 
 /// A batch through `host_rows`, which must not refuse it as a whole.
-fn batch(r: &mut Room, ds: Vec<RowDraft>) -> (RowsOutcome, Vec<Effect>) {
-    let (res, fx) = r.host_rows(ds);
+fn batch(r: &mut Room, ds: Vec<NewRow>) -> (RowsOutcome, Vec<Effect>) {
+    let (res, fx) = r.host_rows(ds, 10);
     (res.expect("batch refused"), fx)
 }
 
@@ -1380,7 +1421,17 @@ fn history(fx: &[Effect], p: EndpointId) -> Vec<(Vec<Row>, bool)> {
         .collect()
 }
 
-const BUSY: SessionInfo = SessionInfo { status: coroh_proto::SessionStatus::Busy };
+const BUSY: Activity = Activity { status: SessionStatus::Busy, doing: None };
+
+/// `BUSY` with a tool running.
+fn editing(path: &str) -> Activity {
+    Activity { status: SessionStatus::Busy, doing: Some(Doing { verb: Verb::Edit, path: path.into() }) }
+}
+
+/// The host's activity as everyone gets it.
+fn host_is(activity: Activity) -> HostMsg {
+    HostMsg::Activity { from: HOST, activity }
+}
 
 #[test]
 fn row_seq_starts_at_one_and_duplicates_are_dropped() {
@@ -1397,10 +1448,10 @@ fn row_seq_starts_at_one_and_duplicates_are_dropped() {
     assert_eq!(r.row_log().len(), 3);
     // Same id, another block: a new row.
     let mut d = reply(2, "second block");
-    d.idx = 1;
+    d.draft.idx = 1;
     assert_eq!(rows_of(&push(&mut r, d))[0].seq, 4);
     assert_eq!(r.last_row(), Some((key(2), 1)));
-    let seqs: Vec<u64> = r.row_log().iter().map(|r| r.seq).collect();
+    let seqs: Vec<u64> = r.row_log().map(|r| r.seq).collect();
     assert_eq!(seqs, [1, 2, 3, 4]);
 }
 
@@ -1412,7 +1463,7 @@ fn row_log_is_capped_by_count() {
         push(&mut r, reply(i, "x"));
     }
     assert_eq!(r.row_log().len(), ROW_LOG_CAP);
-    assert_eq!(r.row_log().front().unwrap().seq, 6);
+    assert_eq!(r.row_log().next().unwrap().seq, 6);
     // Survive eviction.
     assert_eq!(r.row_seq(), n as u64);
     assert_eq!(r.last_row(), Some((key(n), 0)));
@@ -1430,14 +1481,14 @@ fn row_log_is_capped_by_bytes() {
         assert_eq!(rows_of(&push(&mut r, reply(i, &big))).len(), 1);
     }
     assert_eq!(r.row_log().len(), fit);
-    assert!(r.row_log().iter().map(|r| r.text.len()).sum::<usize>() <= ROW_LOG_BYTES);
-    assert_eq!(r.row_log().front().unwrap().seq, 7);
+    assert!(r.row_log().map(|r| r.text.len()).sum::<usize>() <= ROW_LOG_BYTES);
+    assert_eq!(r.row_log().next().unwrap().seq, 7);
     assert_eq!(r.row_seq(), fit as u64 + 6);
     assert_eq!(r.last_row(), Some((key(fit as u32 + 6), 0)));
 }
 
 #[test]
-fn coclaude_join_sends_session_then_backlog_in_order() {
+fn coclaude_join_sends_activity_then_backlog_in_order() {
     let mut r = coclaude();
     for i in 1..=600 {
         push(&mut r, reply(i, "line"));
@@ -1450,13 +1501,7 @@ fn coclaude_join_sends_session_then_backlog_in_order() {
     assert!(matches!(&fx[1], Effect::SendTo(Target::Peer(p), HostMsg::ChatHistory(_)) if *p == a));
     assert!(matches!(&fx[2], Effect::Broadcast(HostMsg::Presence(_))));
     assert!(matches!(&fx[3], Effect::SendTo(Target::Peer(p), HostMsg::RoomState { .. }) if *p == a));
-    assert_eq!(
-        fx[4],
-        Effect::SendTo(
-            Target::Peer(a),
-            HostMsg::Session(BUSY)
-        )
-    );
+    assert_eq!(fx[4], Effect::SendTo(Target::Peer(a), host_is(BUSY)));
     let h = history(&fx, a);
     assert!(matches!(&fx[5], Effect::SendTo(_, HostMsg::RowHistory { .. })));
     assert_eq!(h.len(), 1);
@@ -1502,7 +1547,7 @@ fn empty_row_log_sends_one_empty_done_chunk() {
     let mut r = coclaude();
     let a = pid(1);
     let fx = join(&mut r, a, "alice");
-    assert_eq!(fx[4], Effect::SendTo(Target::Peer(a), HostMsg::Session(SessionInfo::default())));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Activity { .. }))), "nobody is busy: {fx:?}");
     assert_eq!(history(&fx, a), vec![(vec![], true)]);
 }
 
@@ -1511,17 +1556,17 @@ fn chat_rooms_refuse_rows_and_session() {
     let mut r = room();
     join(&mut r, pid(1), "alice");
     // Rows: the whole batch is refused, with no effect at all.
-    assert_eq!(r.host_rows(vec![reply(1, "x")]), (Err(RowsError::NotCoClaude), vec![]));
+    assert_eq!(r.host_rows(vec![reply(1, "x")], 10), (Err(RowsError::NotCoClaude), vec![]));
     assert!(r.handle(RoomInput::HostRows(vec![reply(1, "x")]), 10).is_empty());
-    // Session: a host Notice.
+    // Activity: a host Notice.
     let fx = r.handle(RoomInput::HostSession(BUSY), 10);
     assert_eq!(fx.len(), 1, "{fx:?}");
     assert!(notices(&fx, Target::Host)[0].contains("doesn't share a Claude session"));
     assert_eq!(r.row_seq(), 0);
-    assert_eq!(r.session(), SessionInfo::default());
-    // And a Chat room's joiner gets no Session or RowHistory.
+    assert_eq!(r.session(HOST), Activity::default());
+    // And a Chat room's joiner gets no Activity or RowHistory.
     let fx = join(&mut r, pid(2), "bob");
-    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Session(_) | HostMsg::RowHistory { .. }))));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::SendTo(_, HostMsg::Activity { .. } | HostMsg::RowHistory { .. }))));
 }
 
 #[test]
@@ -1531,12 +1576,12 @@ fn oversize_and_unclean_rows_are_refused() {
         reply(1, &"x".repeat(coroh_proto::ROW_TEXT_MAX + 1)),
         reply(2, "\u{1b}[2Jgone"),
         reply(3, "tab\there"),
-        draft(4, RowKind::Tool { name: "Bash".into() }, "two\nlines"),
-        draft(5, RowKind::Tool { name: "".into() }, "x"),
+        draft(4, RowKind::Note, &"x".repeat(coroh_proto::NOTE_MAX_CHARS + 1)),
+        draft(5, RowKind::Note, ""),
         draft(6, RowKind::Prompt, "\u{202E}reversed"),
     ];
     use coroh_proto::RowError::*;
-    let want = [TooLong, NotClean, NotClean, NotClean, BadName, NotClean];
+    let want = [TooLong, NotClean, NotClean, TooLong, Empty, NotClean];
     for (d, want) in bad.into_iter().zip(want) {
         let (out, fx) = batch(&mut r, vec![d.clone()]);
         assert!(fx.is_empty(), "{d:?}: no effect, no Notice: {fx:?}");
@@ -1555,9 +1600,246 @@ fn session_changes_are_broadcast_once() {
     let mut r = coclaude();
     join(&mut r, pid(1), "alice");
     let fx = r.handle(RoomInput::HostSession(BUSY), 20);
-    assert_eq!(fx, vec![Effect::Broadcast(HostMsg::Session(BUSY))]);
-    // Unchanged session: nothing.
+    assert_eq!(fx, vec![Effect::Broadcast(host_is(BUSY))]);
+    // Unchanged: nothing.
     assert!(r.handle(RoomInput::HostSession(BUSY), 21).is_empty());
+    // The live line is part of it.
+    let now = editing("src/retry.rs");
+    let fx = r.handle(RoomInput::HostSession(now.clone()), 22);
+    assert_eq!(fx, vec![Effect::Broadcast(host_is(now.clone()))]);
+    assert_eq!(r.sessions(), [(HOST, now.clone()), (pid(1), Activity::default())]);
+    // One out of bounds is ignored.
+    assert!(r.handle(RoomInput::HostSession(editing("a\nb")), 23).is_empty());
+    assert_eq!(r.session(HOST), now);
+    // An idle session names no tool.
+    let fx = r.handle(RoomInput::HostSession(Activity { status: SessionStatus::Idle, ..now }), 24);
+    assert_eq!(fx, vec![Effect::Broadcast(host_is(Activity::default()))]);
+}
+
+/// A `Rows` frame from guest `p` at `now`.
+fn guest_rows(r: &mut Room, p: EndpointId, rows: Vec<NewRow>, now: TimestampMs) -> Vec<Effect> {
+    let drafts = rows.into_iter().map(|n| n.draft).collect();
+    r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Rows(drafts) }, now)
+}
+
+fn guest_does(r: &mut Room, p: EndpointId, a: Activity, now: TimestampMs) -> Vec<Effect> {
+    r.handle(RoomInput::Guest { peer: p, msg: GuestMsg::Activity(a) }, now)
+}
+
+#[test]
+fn a_guests_rows_reach_everyone_under_its_name_and_the_rooms_clock() {
+    let mut r = coclaude();
+    push(&mut r, reply(1, "host's"));
+    join(&mut r, pid(1), "alice");
+    let fx = guest_rows(&mut r, pid(1), vec![draft(1, RowKind::Prompt, "do it"), draft(2, RowKind::Note, "on it")], 777);
+    assert_eq!(fx.len(), 1, "one frame: {fx:?}");
+    let rows = rows_of(&fx);
+    let got: Vec<_> = rows.iter().map(|r| (r.seq, r.ts_ms, r.from, r.from_name.as_str(), r.text.as_str())).collect();
+    assert_eq!(got, [(2, 777, pid(1), "alice", "do it"), (3, 777, pid(1), "alice", "on it")]);
+    assert_eq!(coroh_proto::check_rows(&rows), Ok(()));
+    assert_eq!(r.last_row(), Some((key(1), 0)), "the host's own");
+    assert_eq!(r.last_row.get(&id(pid(1))), Some(&(key(1), 0)));
+    // The same ids again: nothing new, no frame.
+    assert!(guest_rows(&mut r, pid(1), vec![draft(1, RowKind::Prompt, "again")], 778).is_empty());
+    // Someone who joins later gets them in the backlog.
+    let h = history(&join(&mut r, pid(2), "bob"), pid(2));
+    assert_eq!(h[0].0.iter().map(|r| r.from).collect::<Vec<_>>(), [HOST, pid(1), pid(1)]);
+}
+
+#[test]
+fn a_bad_draft_drops_the_whole_frame() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    for bad in [reply(2, "tab\there"), draft(2, RowKind::Note, ""), reply(2, &"x".repeat(coroh_proto::ROW_TEXT_MAX + 1))] {
+        assert!(guest_rows(&mut r, pid(1), vec![reply(1, "fine"), bad], 10).is_empty());
+    }
+    assert!(guest_rows(&mut r, pid(1), vec![], 10).is_empty());
+    assert_eq!(r.row_seq(), 0);
+    assert_eq!(r.members().len(), 2, "and the guest stays");
+}
+
+#[test]
+fn a_guests_rows_are_limited_by_count_and_by_bytes() {
+    let batch_max = coroh_proto::ROW_BATCH_MAX as u32;
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    join(&mut r, pid(2), "bob");
+    let rows = |from: u32, n: u32| (from..from + n).map(|i| reply(i, "x")).collect::<Vec<_>>();
+    let mut n = 0;
+    while u64::from(n) < GUEST_ROW_BURST {
+        assert_eq!(rows_of(&guest_rows(&mut r, pid(1), rows(n, batch_max), 1000)).len(), batch_max as usize);
+        n += batch_max;
+    }
+    let told = |fx: &[Effect]| notices(fx, Target::Peer(pid(1)));
+    // Over it: dropped whole, told once per interval.
+    let fx = guest_rows(&mut r, pid(1), rows(n, 2), 1000);
+    assert_eq!((fx.len(), told(&fx)), (1, vec![ROWS_TOO_FAST.to_string()]));
+    assert!(guest_rows(&mut r, pid(1), rows(n, 2), 1000).is_empty());
+    // Two rows' worth comes back after 125 ms: two fit, three don't.
+    assert!(guest_rows(&mut r, pid(1), rows(n, 3), 1125).is_empty());
+    assert_eq!(rows_of(&guest_rows(&mut r, pid(1), rows(n, 2), 1125)).len(), 2);
+    assert_eq!(told(&guest_rows(&mut r, pid(1), rows(900, 64), 4000)), Vec::<String>::new());
+    // Bytes, on the other guest's own buckets.
+    let big = "y".repeat(coroh_proto::ROW_TEXT_MAX);
+    let fit = GUEST_ROW_BYTES_BURST as u32 / coroh_proto::ROW_TEXT_MAX as u32;
+    let bigs = |from: u32, n: u32| (from..from + n).map(|i| reply(i, &big)).collect::<Vec<_>>();
+    let fx = guest_rows(&mut r, pid(2), bigs(1, fit + 1), 5000);
+    assert_eq!(notices(&fx, Target::Peer(pid(2))), [ROWS_TOO_FAST]);
+    assert!(rows_of(&fx).is_empty());
+    assert_eq!(rows_of(&guest_rows(&mut r, pid(2), bigs(1, fit), 5000)).len(), fit as usize, "a dropped frame costs nothing");
+    let fx = guest_rows(&mut r, pid(2), rows(50, 1), 5000);
+    assert!(fx.is_empty(), "no byte left, and told already: {fx:?}");
+    // 128 KiB at 16 KiB/s; rejoining does not refill.
+    r.handle(RoomInput::Disconnected { peer: pid(2) }, 5000);
+    join(&mut r, pid(2), "bob");
+    assert!(rows_of(&guest_rows(&mut r, pid(2), bigs(20, 1), 12_999)).is_empty());
+    assert_eq!(rows_of(&guest_rows(&mut r, pid(2), bigs(20, 1), 13_000)).len(), 1);
+}
+
+#[test]
+fn a_guests_note_over_its_rate_is_refused_alone() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let mut rows: Vec<NewRow> = (1..=NOTE_BURST as u32 + 1).map(|n| draft(n, RowKind::Note, "working")).collect();
+    rows.push(reply(50, "the rest goes on"));
+    let fx = guest_rows(&mut r, pid(1), rows, 10);
+    let kinds: Vec<_> = rows_of(&fx).iter().map(|r| r.kind).collect();
+    assert_eq!((kinds.len(), *kinds.last().unwrap()), (NOTE_BURST as usize + 1, RowKind::Reply));
+    assert_eq!(fx.len(), 1, "no notice: {fx:?}");
+}
+
+#[test]
+fn an_ends_text_goes_when_over_its_rate() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let ends = |from: u32, n: u32| (from..from + n).map(|n| draft(n, RowKind::End, "look here")).collect::<Vec<_>>();
+    let shown = |fx: &[Effect]| rows_of(fx).iter().filter(|r| !r.text.is_empty()).count();
+    let mut said = 0;
+    for f in 0..4 {
+        let fx = guest_rows(&mut r, pid(1), ends(100 * f, 50), 10);
+        assert_eq!(rows_of(&fx).len(), 50, "each turn still ends");
+        said += shown(&fx);
+    }
+    assert_eq!(said, END_TEXT_BURST as usize);
+    let later = 10 + END_TEXT_REFILL_MS;
+    // An empty one costs nothing, and neither author nor notes share it.
+    let mut rows = ends(500, 2);
+    rows.insert(0, draft(499, RowKind::End, ""));
+    rows.push(draft(600, RowKind::Note, "a note"));
+    assert_eq!(shown(&guest_rows(&mut r, pid(1), rows, later)), 2);
+    assert_eq!(batch(&mut r, ends(1, 1)).0.accepted, 1);
+    assert_eq!(r.row_log().next_back().unwrap().text, "look here", "the host's own");
+}
+
+#[test]
+fn a_guests_activity_is_relayed_checked_and_limited() {
+    let mut r = coclaude();
+    join(&mut r, pid(1), "alice");
+    let is = |activity| vec![Effect::Broadcast(HostMsg::Activity { from: pid(1), activity })];
+    assert_eq!(guest_does(&mut r, pid(1), editing("src/a.rs"), 10), is(editing("src/a.rs")));
+    assert!(guest_does(&mut r, pid(1), editing("src/a.rs"), 10).is_empty(), "unchanged");
+    assert!(guest_does(&mut r, pid(1), editing("a\nb"), 10).is_empty(), "a path that isn't clean");
+    assert_eq!(r.session(pid(1)), editing("src/a.rs"));
+    assert_eq!(r.session(HOST), Activity::default());
+    // A joiner is told of the busy guest.
+    let fx = join(&mut r, pid(2), "bob");
+    assert!(fx.contains(&Effect::SendTo(
+        Target::Peer(pid(2)),
+        HostMsg::Activity { from: pid(1), activity: editing("src/a.rs") }
+    )));
+    // Idle names no tool.
+    let idle = Activity { status: SessionStatus::Idle, ..editing("x") };
+    assert_eq!(guest_does(&mut r, pid(1), idle, 10), is(Activity::default()));
+    for i in 4..ACTIVITY_BURST {
+        assert_eq!(guest_does(&mut r, pid(1), editing(&format!("{i}")), 10).len(), 1);
+    }
+    assert!(guest_does(&mut r, pid(1), editing("over"), 10).is_empty(), "dropped, with no answer");
+    assert_eq!(guest_does(&mut r, pid(1), editing("later"), 260), is(editing("later")));
+    // Gone with the guest.
+    r.handle(RoomInput::Disconnected { peer: pid(1) }, 300);
+    assert_eq!(r.session(pid(1)), Activity::default());
+}
+
+#[test]
+fn a_chat_room_takes_no_rows_or_activity_from_guests() {
+    let mut r = room();
+    join(&mut r, pid(1), "alice");
+    for fx in [guest_rows(&mut r, pid(1), vec![reply(1, "x")], 10), guest_does(&mut r, pid(1), BUSY, 10)] {
+        assert_eq!((fx.len(), notices(&fx, Target::Peer(pid(1)))), (1, vec![NOT_COCLAUDE.to_string()]));
+    }
+    assert_eq!((r.row_seq(), r.session(pid(1))), (0, Activity::default()));
+}
+
+#[test]
+fn a_waiting_guests_rows_and_activity_are_ignored() {
+    let mut c = cfg();
+    (c.kind, c.code, c.approve) = (RoomKind::CoClaude, None, true);
+    let mut r = Room::new(c);
+    ask(&mut r, pid(1), "alice", 0);
+    assert!(guest_rows(&mut r, pid(1), vec![reply(1, "x")], 10).is_empty());
+    assert!(guest_does(&mut r, pid(1), BUSY, 10).is_empty());
+    assert_eq!(r.row_seq(), 0);
+}
+
+#[test]
+fn host_rows_carry_their_author() {
+    let mut r = coclaude();
+    let fx = push(&mut r, reply(1, "hi"));
+    let rows = rows_of(&fx);
+    assert_eq!((rows[0].from, rows[0].from_name.as_str(), rows[0].ts_ms), (HOST, r.members()[0].name.as_str(), 5));
+    assert_eq!(rows[0].check(), Ok(()));
+}
+
+/// The duplicate key, `last_row` and the note rate go by the author's
+/// identity, not by the row's id alone.
+#[test]
+fn each_author_has_their_own_keys_and_last_row() {
+    let mut r = coclaude();
+    let add = |r: &mut Room, n: u8, d: NewRow| r.add_row(&(id(pid(n)), pid(n), format!("p{n}")), d, 10);
+    assert_eq!(add(&mut r, 1, reply(1, "one")).unwrap().unwrap().seq, 1);
+    let two = add(&mut r, 2, reply(1, "two")).unwrap().unwrap();
+    assert_eq!((two.seq, two.from, two.from_name.as_str()), (2, pid(2), "p2"), "the same id from another author");
+    assert_eq!(add(&mut r, 1, reply(1, "again")), Ok(None));
+    assert_eq!(add(&mut r, 2, reply(1, "again")), Ok(None));
+    add(&mut r, 2, reply(2, "more")).unwrap();
+    assert_eq!(r.last_row.get(&id(pid(1))), Some(&(key(1), 0)));
+    assert_eq!(r.last_row.get(&id(pid(2))), Some(&(key(2), 0)));
+    assert_eq!(r.last_row(), None, "the host's own");
+    for n in 10..10 + NOTE_BURST as u32 {
+        add(&mut r, 1, draft(n, RowKind::Note, "x")).unwrap();
+    }
+    assert_eq!(add(&mut r, 1, draft(30, RowKind::Note, "x")), Err(coroh_proto::RowError::Rate));
+    assert!(add(&mut r, 2, draft(30, RowKind::Note, "x")).unwrap().is_some());
+}
+
+#[test]
+fn last_row_ignores_notes_and_turn_ends() {
+    let mut r = coclaude();
+    let (out, _) = batch(&mut r, vec![draft(1, RowKind::Prompt, "do it")]);
+    assert_eq!(out.last_row, Some((key(1), 0)));
+    let (out, _) = batch(&mut r, vec![reply(2, "done"), draft(3, RowKind::Note, "did it"), draft(4, RowKind::End, "")]);
+    assert_eq!((out.accepted, out.row_seq, out.last_row), (3, 4, Some((key(2), 0))));
+}
+
+#[test]
+fn notes_are_limited_and_a_refused_one_is_refused_alone() {
+    use coroh_proto::RowError::Rate;
+    let mut r = coclaude();
+    let note = |n: u32| draft(n, RowKind::Note, "working on it");
+    let at = |r: &mut Room, rows: Vec<NewRow>, now| r.host_rows(rows, now).0.unwrap();
+    let mut rows: Vec<NewRow> = (1..=NOTE_BURST as u32 + 1).map(note).collect();
+    rows.push(reply(50, "the rest goes on"));
+    // A bad note costs nothing.
+    rows.insert(0, draft(60, RowKind::Note, "\u{1b}"));
+    let out = at(&mut r, rows, 1_000);
+    assert_eq!(out.accepted, NOTE_BURST as usize + 1);
+    assert_eq!(out.refused[1..], [(NOTE_BURST as usize + 1, Rate)]);
+    // The refused one does not hold its key: sent again later, it is taken.
+    let again = NOTE_BURST as u32 + 1;
+    assert_eq!(at(&mut r, vec![note(again)], 1_000 + NOTE_REFILL_MS - 1).refused, [(0, Rate)]);
+    assert_eq!(at(&mut r, vec![note(again), note(70)], 1_000 + NOTE_REFILL_MS).refused, [(1, Rate)]);
+    // Turn ends are not notes.
+    assert_eq!(at(&mut r, vec![draft(80, RowKind::End, "lead")], 1_000 + NOTE_REFILL_MS).accepted, 1);
 }
 
 #[test]
@@ -1682,21 +1964,21 @@ fn guests_not_yet_in_get_no_rows() {
 /// every bound, with the widest characters.
 #[test]
 fn worst_case_row_history_frame() {
-    use coroh_proto::{MAX_FRAME, ROW_TEXT_MAX, TOOL_NAME_MAX, TOOL_SUMMARY_MAX, codec};
+    use coroh_proto::{MAX_FRAME, NOTE_MAX_CHARS, ROW_TEXT_MAX, codec};
     let wide = '\u{10FFFF}';
     let w = |n: usize| wide.to_string().repeat(n);
     let mut biggest = 0;
-    let scenarios: [&dyn Fn(u32) -> RowDraft; 2] = [
+    let scenarios: [&dyn Fn(u32) -> NewRow; 2] = [
         &|i| reply(i, &w(ROW_TEXT_MAX / 4)),
-        &|i| draft(i, RowKind::Tool { name: w(TOOL_NAME_MAX) }, &w(TOOL_SUMMARY_MAX)),
+        &|i| draft(i, RowKind::End, &w(NOTE_MAX_CHARS)),
     ];
     for make in scenarios {
         let mut r = coclaude();
         for i in 0..ROW_BACKLOG as u32 {
             let mut d = make(i);
             d.ts_ms = u64::MAX;
-            d.idx = u16::MAX;
-            d.truncated = true;
+            d.draft.idx = u16::MAX;
+            d.draft.truncated = true;
             assert_eq!(rows_of(&push(&mut r, d)).len(), 1);
         }
         let fx = join(&mut r, pid(1), "a");
@@ -1740,14 +2022,14 @@ fn a_refused_row_is_skipped_and_its_neighbours_accepted() {
         reply(1, "one"),
         reply(2, "tab\there"),
         reply(4, "four"),
-        draft(5, RowKind::Tool { name: "".into() }, "x"),
+        draft(5, RowKind::Note, ""),
     ];
     let (out, fx) = batch(&mut r, drafts);
     assert_eq!(
         out.refused,
         vec![
             (1, coroh_proto::RowError::NotClean),
-            (3, coroh_proto::RowError::BadName),
+            (3, coroh_proto::RowError::Empty),
         ]
     );
     assert_eq!((out.accepted, out.duplicates, out.row_seq, out.last_row), (2, 0, 2, Some((key(4), 0))));
@@ -1763,20 +2045,20 @@ fn whole_batch_errors_change_nothing() {
     let mut r = coclaude();
     join(&mut r, pid(1), "alice");
     batch(&mut r, vec![reply(1, "kept")]);
-    let before = (r.row_seq(), r.last_row(), r.row_log().clone());
+    let before = (r.row_seq(), r.last_row(), r.row_log().cloned().collect::<Vec<Row>>());
 
-    let many: Vec<RowDraft> = (10..10 + ROW_BATCH_MAX as u32 + 1).map(|n| reply(n, "x")).collect();
-    assert_eq!(r.host_rows(many), (Err(RowsError::TooMany), vec![]));
+    let many: Vec<NewRow> = (10..10 + ROW_BATCH_MAX as u32 + 1).map(|n| reply(n, "x")).collect();
+    assert_eq!(r.host_rows(many, 10), (Err(RowsError::TooMany), vec![]));
     // 17 full rows: one more than ROW_BATCH_BYTES allows.
-    let big: Vec<RowDraft> = (100..117).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
-    assert!(big.iter().map(|d| d.text.len()).sum::<usize>() > ROW_BATCH_BYTES);
-    assert_eq!(r.host_rows(big), (Err(RowsError::TooBig), vec![]));
-    assert_eq!((r.row_seq(), r.last_row(), r.row_log().clone()), before);
+    let big: Vec<NewRow> = (100..117).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
+    assert!(big.iter().map(|d| d.draft.text.len()).sum::<usize>() > ROW_BATCH_BYTES);
+    assert_eq!(r.host_rows(big, 10), (Err(RowsError::TooBig), vec![]));
+    assert_eq!((r.row_seq(), r.last_row(), r.row_log().cloned().collect::<Vec<Row>>()), before);
 
     // The limits themselves are fine.
-    let max: Vec<RowDraft> = (200..200 + ROW_BATCH_MAX as u32).map(|n| reply(n, "x")).collect();
+    let max: Vec<NewRow> = (200..200 + ROW_BATCH_MAX as u32).map(|n| reply(n, "x")).collect();
     assert_eq!(batch(&mut r, max).0.accepted, ROW_BATCH_MAX);
-    let full: Vec<RowDraft> = (300..316).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
+    let full: Vec<NewRow> = (300..316).map(|n| reply(n, &"x".repeat(ROW_TEXT_MAX))).collect();
     assert_eq!(batch(&mut r, full).0.accepted, 16);
 }
 
@@ -1799,7 +2081,7 @@ fn outcome_row_seq_and_last_row_survive_eviction() {
     let mut r = coclaude();
     let mut n = 0u32;
     while (n as usize) < ROW_LOG_CAP + 10 {
-        let ds: Vec<RowDraft> = (n + 1..=n + 64).map(|i| reply(i, "x")).collect();
+        let ds: Vec<NewRow> = (n + 1..=n + 64).map(|i| reply(i, "x")).collect();
         n += 64;
         batch(&mut r, ds);
     }
@@ -1816,24 +2098,22 @@ fn outcome_row_seq_and_last_row_survive_eviction() {
 
 /// The largest `Rows` frame (a full batch at `ROW_BATCH_BYTES` of the widest
 /// characters, every other field at its widest) encodes under `MAX_FRAME`.
-/// Text dominates: a tool row's name adds at most 256 bytes but can't carry
-/// the text a `Reply` can.
 #[test]
 fn worst_case_rows_frame() {
     use coroh_proto::{MAX_FRAME, ROW_BATCH_BYTES, ROW_BATCH_MAX, codec};
     let wide = '\u{10FFFF}'.to_string();
     let mut r = coclaude();
     let per = ROW_BATCH_BYTES / ROW_BATCH_MAX / 4;
-    let drafts: Vec<RowDraft> = (0..ROW_BATCH_MAX as u32)
+    let drafts: Vec<NewRow> = (0..ROW_BATCH_MAX as u32)
         .map(|i| {
             let mut d = reply(i, &wide.repeat(per));
             d.ts_ms = u64::MAX;
-            d.idx = u16::MAX;
-            d.truncated = true;
+            d.draft.idx = u16::MAX;
+            d.draft.truncated = true;
             d
         })
         .collect();
-    assert_eq!(drafts.iter().map(|d| d.text.len()).sum::<usize>(), ROW_BATCH_BYTES);
+    assert_eq!(drafts.iter().map(|d| d.draft.text.len()).sum::<usize>(), ROW_BATCH_BYTES);
     let (out, fx) = batch(&mut r, drafts);
     assert_eq!(out.accepted, ROW_BATCH_MAX, "{:?}", out.refused);
     let Effect::Broadcast(m @ HostMsg::Rows(_)) = &fx[0] else { panic!() };
@@ -1923,8 +2203,9 @@ fn head_moves_are_broadcast_only_while_commits_are_shared() {
 }
 
 #[test]
-fn a_joiner_gets_code_right_after_session_only_while_shared() {
+fn a_joiner_gets_code_right_after_activity_only_while_shared() {
     let mut r = shared_room();
+    r.handle(RoomInput::HostSession(BUSY), 0);
     r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     // Nothing shared: no Code at all.
@@ -1947,13 +2228,13 @@ fn a_joiner_gets_code_right_after_session_only_while_shared() {
             HostMsg::Welcome { .. } => "Welcome",
             HostMsg::ChatHistory(_) => "ChatHistory",
             HostMsg::RoomState { .. } => "RoomState",
-            HostMsg::Session(_) => "Session",
+            HostMsg::Activity { .. } => "Activity",
             HostMsg::Code { .. } => "Code",
             HostMsg::RowHistory { .. } => "RowHistory",
             m => panic!("{m:?}"),
         })
         .collect();
-    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Session", "Code", "RowHistory"]);
+    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Activity", "Code", "RowHistory"]);
     assert_eq!(*to_b[4], code_msg(COMMITS, 1));
     // Only bob was sent it; alice already heard the broadcast.
     assert!(codes_to(&fx, a).is_empty());
@@ -2034,15 +2315,16 @@ fn unlocking_never_lets_a_new_identity_reach_code() {
 #[test]
 fn an_admitted_identity_comes_back_to_code_without_the_host_unless_locked() {
     let mut r = shared_room();
+    r.handle(RoomInput::HostSession(BUSY), 0);
     assert_eq!(grant(&mut r, COMMITS).0, Ok(()));
     r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     ask_and_admit(&mut r, a, "alice", 2);
 
-    // Unlocked: back in with Session, then Code, and no host action.
+    // Unlocked: back in with Activity, then Code, and no host action.
     let fx = reconnect(&mut r, a, 3);
     assert!(matches!(fx[0], Effect::SendTo(_, HostMsg::Welcome { .. })), "{fx:?}");
-    let session = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Session(_)) if *p == a));
+    let session = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Activity { .. }) if *p == a));
     let code = fx.iter().position(|e| matches!(e, Effect::SendTo(Target::Peer(p), HostMsg::Code { .. }) if *p == a));
     assert_eq!(code, session.map(|s| s + 1), "{fx:?}");
     assert_eq!(codes_to(&fx, a), vec![code_msg(COMMITS, 1)]);
@@ -2242,6 +2524,7 @@ fn a_join_code_set_later_empties_the_port_list() {
 #[test]
 fn a_joiner_gets_ports_after_code_only_while_shared() {
     let mut r = shared_room();
+    r.handle(RoomInput::HostSession(BUSY), 0);
     r.handle(RoomInput::HeadMoved, 1);
     let a = pid(1);
     // Nothing shared: no Ports frame at all, not even an empty one.
@@ -2269,19 +2552,19 @@ fn a_joiner_gets_ports_after_code_only_while_shared() {
             HostMsg::Welcome { .. } => "Welcome",
             HostMsg::ChatHistory(_) => "ChatHistory",
             HostMsg::RoomState { .. } => "RoomState",
-            HostMsg::Session(_) => "Session",
+            HostMsg::Activity { .. } => "Activity",
             HostMsg::Code { .. } => "Code",
             HostMsg::Ports { .. } => "Ports",
             HostMsg::RowHistory { .. } => "RowHistory",
             m => panic!("{m:?}"),
         })
         .collect();
-    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Session", "Code", "Ports", "RowHistory"]);
+    assert_eq!(names, ["Welcome", "ChatHistory", "RoomState", "Activity", "Code", "Ports", "RowHistory"]);
     assert_eq!(*to_b[5], ports_msg(&[3000, 5173]));
     // Only bob was sent it; alice already has the list.
     assert!(ports_to(&fx, a).is_empty(), "{fx:?}");
 
-    // Ports without code: right after Session.
+    // Ports without code: right after Activity.
     assert_eq!(grant(&mut r, CodeGrant::NONE).0, Ok(()));
     let c = pid(3);
     let fx = ask_and_admit(&mut r, c, "carol", 4);
@@ -2292,7 +2575,7 @@ fn a_joiner_gets_ports_after_code_only_while_shared() {
             _ => None,
         })
         .collect();
-    let session = to_c.iter().position(|m| matches!(m, HostMsg::Session(_))).unwrap();
+    let session = to_c.iter().position(|m| matches!(m, HostMsg::Activity { .. })).unwrap();
     assert_eq!(*to_c[session + 1], ports_msg(&[3000, 5173]), "{to_c:?}");
 }
 

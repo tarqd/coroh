@@ -32,7 +32,7 @@
 //!    clone on `coroh/<room8>` at the guest's own HEAD, with nothing of the
 //!    host's checked out. The room is still joined: the same daemon, under
 //!    the same session id. The guest's Claude then calls
-//!    `mcp__coroh__session_recent`, `code_changes` and Bash, and each answers
+//!    `mcp__coroh__session_read`, `code_changes` and Bash, and each answers
 //!    from the copy (Bash prints the copy's folder, branch and HEAD).
 //! 7. The host types `/coroh stop`: the guest's daemon ends and the ref
 //!    stays; after `/clear`, a guest prompt lists no coroh code tool (nor
@@ -75,7 +75,7 @@ const CHANGES: &str = "mcp__coroh__code_changes";
 const DIFF: &str = "mcp__coroh__code_diff";
 const FETCH: &str = "mcp__coroh__code_fetch";
 const TOOLS: [&str; 3] = [CHANGES, DIFF, FETCH];
-const RECENT: &str = "mcp__coroh__session_recent";
+const READ: &str = "mcp__coroh__session_read";
 const BASH: &str = "Bash";
 /// The start of `/coroh worktree`'s answer (hooks/workspace.ts).
 const MOVED: &str = "This session now works in ";
@@ -137,8 +137,8 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
                 let uses = tool_uses(r);
                 let base = *wt_base.lock().unwrap().get_or_insert(uses.len());
                 return match uses.get(base..).and_then(<[String]>::last).map(String::as_str) {
-                    None => Reply::ToolUse { name: RECENT.into(), input: json!({}) },
-                    Some(RECENT) => Reply::ToolUse { name: CHANGES.into(), input: json!({}) },
+                    None => Reply::ToolUse { name: READ.into(), input: json!({}) },
+                    Some(READ) => Reply::ToolUse { name: CHANGES.into(), input: json!({}) },
                     Some(CHANGES) => Reply::ToolUse { name: BASH.into(), input: json!({ "command": WHERE, "description": "Show where this session works" }) },
                     _ => Reply::Text(format!("{MOCK_REPLY} {answered_wt}")),
                 };
@@ -176,13 +176,13 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     // `dontAsk`: what is allowed runs, anything else is refused without a
     // dialog. (Auto mode sets a plain `Bash` rule aside and its server-side
     // check cannot reach the mock.)
-    let allowed = [&TOOLS[..], &[RECENT, BASH]].concat().join(",");
+    let allowed = [&TOOLS[..], &[BASH]].concat().join(",");
     let mut gt = launch(&bin, &guest_home, &guest, "e2e-code-guest", &["--permission-mode", "dontAsk", "--allowedTools", &allowed]);
 
     // 1. Host: share. That is all: code is shared from then on.
     let (h, ticket) = trust_and_share(&mut ht, &host);
-    // The answer wraps beside the pane: each phrase looked for is on one row.
-    let s = ht.wait_until("the share answer names the code", T, |s| squeezed(s).contains(&squeeze("copy the commits your checkout is on")));
+    // The empty room says so.
+    let s = ht.wait_until("the pane names the code", T, |s| squeezed(s).contains(&squeeze("uncommitted changes included.")));
     snap("1-host-shared", &s);
     let as_shared = h.wait_state(&mut ht, "both levels on", |v| v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }))["code"].clone();
     assert_eq!(as_shared["want"], json!({ "code": true, "uncommitted": true }), "{as_shared}");
@@ -203,34 +203,29 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     type_line(&mut gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g = guest.daemon();
     let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
     // The join named the guest's own clone (`$.session.repo()`).
     assert_eq!(st["code"]["repo"], "ok", "the guest's repository as its daemon opened it: {st}");
-    gt.wait_text(&format!("pairing code {code}: read this code to the host"), T);
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    gt.wait_text(&spaced(&code), T);
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(&mut ht, &code);
     let st = g.wait_state(&mut gt, "joined with the host's grant", |v| {
         v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true }) && v["code"]["same_repo"] == "same"
     });
     assert_eq!(st["code"]["host_head"], host_head.as_str(), "{st}");
-    // The Code section is on the Room tab; the header says what is shared on both.
-    gt.wait_text("Code: on (uncommitted included)", T);
+    // The Code section is in the Room view; the timeline's first line says what the
+    // guest's Claude can read.
+    gt.wait_text("Your Claude can read this session and hana's code. Just ask.", T);
     click_text(&mut gt, "[ Room ]");
     gt.wait_text("Same repository as the host", T);
     let s = gt.wait_text("Uncommitted changes: shared by the host", T);
     snap("2-guest-code-section", &s);
     // Back to Chat: the chat below is read from the transcript.
     click_text(&mut gt, "[ Chat ]");
-    ht.send(b"\x1b");
-    ht.pump(Duration::from_millis(300));
+    to_composer(&mut ht);
 
     // 3. Chat both ways through the panes.
     let s = ht.wait_text("to people, not to Claude", T);
@@ -383,9 +378,9 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
             gt.pump(Duration::from_millis(100));
         }
     };
-    let recent = wt_result(RECENT);
-    let text = tool_result_text(&recent);
-    assert!(!result_is_error(&recent), "session_recent failed in the copy: {text}");
+    let read = wt_result(READ);
+    let text = tool_result_text(&read);
+    assert!(!result_is_error(&read), "session_read failed in the copy: {text}");
     assert!(text.starts_with("<coroh-session"), "no session block from the copy: {text}");
     let changes = wt_result(CHANGES);
     let text = tool_result_text(&changes);
@@ -413,7 +408,7 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
     assert_eq!(repos.git(&repos.guest, &["rev-parse", &host_ref]), host_head, "{host_ref} after the room ended");
     gt.wait_until("the pane's line after the room ended", T, |s| squeezed(s).contains(&squeeze(STAYS)));
     // The stays line is in the attention block; the way back is in the
-    // Room tab's Worktree section.
+    // Room view's Worktree section.
     click_text(&mut gt, "[ Room ]");
     let s = gt.wait_until("the leave line in the pane", T, |s| squeezed(s).contains(&squeeze("/coroh worktree leave goes back to")));
     snap("3c-guest-room-ended-in-copy", &s);
@@ -451,6 +446,9 @@ fn guest_reads_and_fetches_the_hosts_code_through_frames_only() {
         }
         if let Some(hit) = code_hit(all, &code, from) {
             leaks.push(format!("{who}: pairing code {code}: {hit}"));
+        }
+        if let Some(hit) = marker_hit(all, &spaced(&code)) {
+            leaks.push(format!("{who}: pairing code {code}, spaced: {hit}"));
         }
     }
     for folder in [host_folder.clone(), host_home.workdir().to_string_lossy().into_owned()] {
@@ -541,19 +539,14 @@ fn a_guest_in_a_linked_worktree_moves_from_that_worktrees_head() {
     type_line(&mut gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g = guest.daemon();
     let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
     // The join named `$.session.repo().root`; the daemon opened it.
     assert_eq!(st["code"]["repo"], "ok", "a linked worktree's repository as the guest daemon opened it: {st}");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(&mut ht, &code);
     g.wait_state(&mut gt, "joined", |v| v["state"] == "joined");
     let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
     gt.settle(Duration::from_secs(1), Duration::from_secs(4));
@@ -649,17 +642,12 @@ fn work_in_the_guests_worktree_goes_only_by_the_persons_two_step_discard() {
     type_line(&mut gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g = guest.daemon();
     let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
-    ht.wait_text(&format!("waiting: {}", guest.name), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    ht.wait_text(&format!("{} wants to join", guest.name), T);
+    enter_code(&mut ht, &code);
     g.wait_state(&mut gt, "joined", |v| v["state"] == "joined");
     let room8 = h.get("/v1/state").json()["host"]["id"].as_str().unwrap()[..8].to_owned();
     let name = format!("coroh-{room8}");
@@ -1448,6 +1436,27 @@ fn launch_in(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&
     t
 }
 
+/// The code into the host's join dialog, as a person would: typed straight
+/// away if the dialog took the keys, after a click on the field if it says it
+/// did not.
+fn enter_code(t: &mut Term, code: &str) {
+    t.wait_text("4-character code", T);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    if s.contains("Click the code field to type.") {
+        eprintln!("the join dialog did not take the keys: a click first");
+        let Some(at) = s.locate("4 characters") else { t.fail(&format!("no code field:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+    }
+    t.type_text(code);
+    t.pump(Duration::from_millis(200));
+    t.send(b"\r");
+}
+
+/// The code as the guest's pane draws it to be read aloud.
+fn spaced(code: &str) -> String {
+    code.chars().map(String::from).collect::<Vec<_>>().join("  ")
+}
+
 /// `/coroh share`, `/coroh trust`, `/coroh share`: the host's daemon and ticket.
 fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh share");
@@ -1455,21 +1464,32 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh trust");
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(t, "/coroh share");
-    t.wait_text("this session is shared", T);
+    t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
 }
 
-/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
-/// `[ Chat ]`: the person's own choice of what the pane's body shows), then
-/// wait for the other tab's Button, which says the press took.
+/// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one
+/// Button, named after the view it goes to), then wait for the other name,
+/// which says the press took. The pane may redraw between the look and the
+/// press, and Claude Code drops a second click on one spot within about a
+/// second, so a press that did not take is tried again.
 #[track_caller]
 fn click_text(t: &mut Term, label: &str) {
     let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };
-    let s = t.wait_text(label, T);
-    let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
-    t.click((at.0, at.1 + 2));
+    for _ in 0..4 {
+        let s = t.wait_text(label, T);
+        let Some(at) = s.locate(label) else { t.fail(&format!("no {label}:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if t.screen().contains(other) {
+                return;
+            }
+            t.pump(Duration::from_millis(100));
+        }
+    }
     t.wait_text(other, T);
 }
 

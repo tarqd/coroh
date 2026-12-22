@@ -15,7 +15,7 @@
 // Failures are retried with backoff 0.5 s doubling to 5 s. The first attach
 // after `daemon start` uses after=0 (an absent `after` is a reset, which
 // would skip the `shared` notice). A reset is recovered in the order the
-// plan gives: /v1/state, then /v1/chat?after until `last`, then (guest)
+// plan gives: /v1/state, then /v1/chat?after until `last`, then
 // /v1/rows?after, then re-attach from the state's cursor; a chat seq or row
 // seq already held is dropped, and an event `n` already applied is skipped.
 // `ended` shows the reason, stops the loop, clears `link`, and turns the
@@ -24,16 +24,20 @@
 
 import { stopCapture } from './capture'
 import { activityOf, addActivity, applyCodeEvent, codeFromState, refreshCode } from './code'
+import { chime } from './chime'
 import { call, helloOk, readState } from './daemon'
 import { guestEnded, guestJoined } from './guest'
 import { applyCloneEvent, applyGuestCodeEvent, applyJobEvent, applySameRepoEvent, guestCodeFromState, refreshGuestCode, syncCodeTools } from './guestcode'
+import { closeJoin, requestCame } from './join'
+import { closeNote } from './notes'
 import { applyGuestPortsEvent, guestPortsOf, needsCanOpen, refreshGuestPorts } from './guestports'
 import { addPortActivity, applyPortsEvent, portActivityOf, portList, portsChanged, portsFromState, portsOff, refreshPorts } from './ports'
 import { applyGuestOfferEvent, guestOfferFromState, setNoBase, syncGuestOfferTools } from './guestoffer'
 import { OFFER_NOTICE, applyOffersEvent, applyTakeEvent, offersFromState, syncHostOfferTools } from './offers'
-import { DENY_CODES, KEEP, PANE, S, codeOff, dropPending, exposureLine, exposureLines, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
+import { syncSessionTools } from './session'
+import { DENY_CODES, KEEP, PANE_OPEN, S, codeOff, dropPending, exposureLine, exposureLines, offersOff, getChat, getRoom, getRows, isIdentityName, isLive, mergeRows, rowView, setChat, setLink, setRoom, setRows } from './shared'
 import type { $T, Conn } from './shared'
-import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView } from '../types'
+import type { CorohChatLine, CorohLink, CorohMember, CorohRequest, CorohRoomView, CorohRowView, CorohSessionView } from '../types'
 
 export type Transport = CorohLink['transport']
 
@@ -328,6 +332,13 @@ function request(v: any): CorohRequest {
   }
 }
 
+/** What one member's Claude is doing, from a state entry or a `session` event. */
+function sessionView(v: any): CorohSessionView {
+  const verb = str(v?.doing?.verb, 16)
+  const path = str(v?.doing?.path, 200)
+  return { status: str(v?.status, 16) || 'idle', ...(verb ? { verb } : {}), ...(verb && path ? { path } : {}) }
+}
+
 function chatLine(v: any): CorohChatLine | undefined {
   if (typeof v?.seq !== 'number') return undefined
   return {
@@ -345,7 +356,7 @@ function chatLine(v: any): CorohChatLine | undefined {
 const proto = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 65535
 
 /**
- * A guest's `ended` from /v1/state: the reason; the daemon's fixed detail
+ * `ended` from a guest's /v1/state (or a reason alone): the reason; the daemon's fixed detail
  * for `failed` only; for `denied`, the code from the closed list (else
  * `other`) and, for `proto_mismatch`, both versions when both are in range.
  * An older daemon's detail for any other reason (the host's words) is
@@ -369,13 +380,13 @@ export function endedOf(v: any): CorohRoomView['ended'] {
 /**
  * The pane's view of a /v1/state answer. What the daemon does not hold is
  * carried over from `kept`, the view it replaces, when that view is of the
- * same role: a host's capture health; a guest's `told` and `tools`.
+ * same role: capture's health, `tools` and `told`.
  */
 export function roomFromState(st: any, bin: string, notice?: string, kept?: CorohRoomView | null): CorohRoomView {
   const join = st?.join && typeof st.join.code === 'string' ? { code: str(st.join.code, 16), hostName: str(st.join.host_name, 64) } : undefined
   const hostName = typeof st?.host?.name === 'string' ? st.host.name : join?.hostName
   const guest = st?.role === 'guest'
-  const capture = !guest && kept?.role === 'host' ? kept.capture : undefined
+  const capture = kept?.role === (guest ? 'guest' : 'host') ? kept.capture : undefined
   // A host's code sharing (code.ts); the activity seen is carried over.
   const code = guest ? undefined : codeFromState(st?.code, kept?.role === 'host' ? kept.code : undefined)
   // A host's shared ports (ports.ts); the activity seen is carried over.
@@ -402,7 +413,7 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     locked: st?.room?.locked === true,
     members: Array.isArray(st?.members) ? st.members.map(member) : [],
     requests: Array.isArray(st?.requests) ? st.requests.map(request) : [],
-    session: { status: str(st?.session?.status, 16) || 'idle' },
+    sessions: Object.fromEntries((Array.isArray(st?.sessions) ? st.sessions : []).map((s: any) => [str(s?.peer, 64), sessionView(s)])),
     exposure: exposureLines(st?.exposure),
     bin,
     ...(identity ? { identity } : {}),
@@ -416,11 +427,13 @@ export function roomFromState(st: any, bin: string, notice?: string, kept?: Coro
     ...(canOpenPorts !== undefined ? { canOpenPorts } : {}),
     ...(offers ? { offers } : {}),
     ...(guestOffer ? { guestOffer } : {}),
+    ...(!guest && kept?.role === 'host' && kept.invite ? { invite: kept.invite } : {}),
+    ...(!guest && kept?.role === 'host' && kept.joinUi && st?.requests?.length ? { joinUi: kept.joinUi } : {}),
     ...(!guest && kept?.role === 'host' && kept.offersTold ? { offersTold: true } : {}),
     ...(kept?.role === (guest ? 'guest' : 'host') && kept.offerTools !== undefined ? { offerTools: kept.offerTools } : {}),
     ...(ended ? { ended } : {}),
-    ...(guest && kept?.role === 'guest' && kept.told ? { told: kept.told } : {}),
-    ...(guest && kept?.role === 'guest' && kept.tools !== undefined ? { tools: kept.tools } : {}),
+    ...(kept?.role === (guest ? 'guest' : 'host') && kept.told ? { told: kept.told } : {}),
+    ...(kept?.role === (guest ? 'guest' : 'host') && kept.tools !== undefined ? { tools: kept.tools } : {}),
     ...(guest && kept?.role === 'guest' && kept.codeTools !== undefined ? { codeTools: kept.codeTools } : {}),
   }
 }
@@ -459,6 +472,10 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   let guestPortsSeen = false
   // A host's join requests now hold a peer they did not (set as the batch is written).
   let asked = false
+  // A host's room holds a guest it did not (set the same way).
+  let came = false
+  // A host's requests were told, and whether anyone waits now.
+  let waiting: boolean | undefined
   // A guest of a host's now waits for a full copy and did not (set the same way).
   let copyAsked = false
   // A host's `offers` or a guest's `offer` event came: the offer tools follow.
@@ -486,17 +503,22 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
       }
       case 'presence':
         if (Array.isArray(e.members)) {
-          const members = e.members.map(member)
-          edits.push(v => ({ ...v, members }))
+          const members: CorohMember[] = e.members.map(member)
+          edits.push(v => {
+            if (S.mode === 'host' && members.some(m => m.role === 'guest' && !v.members.some(h => h.peer === m.peer))) came = true
+            // Someone who left does nothing here any more.
+            return { ...v, members, sessions: Object.fromEntries(Object.entries(v.sessions).filter(([peer]) => members.some(m => m.peer === peer))) }
+          })
         }
         break
       case 'requests':
         if (Array.isArray(e.requests)) {
           const requests: CorohRequest[] = e.requests.map(request)
+          if (S.mode === 'host') waiting = requests.length > 0
           edits.push(v => {
-            // A peer the held list did not have: someone new is asking (toast after the write).
+            // A peer the held list did not have: someone new is asking (join.tsx, after the write).
             if (S.mode === 'host' && requests.some(r => !v.requests.some(h => h.peer === r.peer))) asked = true
-            return { ...v, requests }
+            return { ...v, requests, joinUi: requests.length && v.joinUi?.failed ? { failed: true } : undefined }
           })
         }
         break
@@ -531,6 +553,8 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
           edits.push(v => ({ ...v, exposure: [...v.exposure.filter(y => y.code !== x.code), x] }))
         } else {
           const notice = str(e.text, 300)
+          // A code that matched no one: the join dialog says it, and what was typed is not kept.
+          if (notice.startsWith('no one waiting has code ')) break
           edits.push(v => ({ ...v, notice }))
         }
         break
@@ -613,17 +637,24 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
         }
         break
       case 'session': {
-        const session = { status: str(e.status, 16) || 'idle' }
-        edits.push(v => ({ ...v, session }))
+        const from = str(e.from, 64)
+        const session = sessionView(e)
+        edits.push(v => {
+          // Last in the record: the newest change (a short pane draws only that one).
+          const { [from]: _was, ...rest } = v.sessions
+          return { ...v, sessions: { ...rest, [from]: session } }
+        })
         break
       }
       case 'join': {
         joinSeen = true
         const join = typeof e.code === 'string' ? { code: str(e.code, 16), hostName: str(e.host_name, 64) } : undefined
         const state = str(e.state, 16)
+        // A guest has no peer id before the host's welcome.
+        const me = typeof e.me === 'string' ? str(e.me, 64) : undefined
         edits.push(v => {
           const { join: _old, ...rest } = v
-          return { ...rest, state, ...(join ? { join } : {}), ...(join?.hostName ? { hostName: join.hostName } : {}) }
+          return { ...rest, state, ...(me ? { me } : {}), ...(join ? { join } : {}), ...(join?.hostName ? { hostName: join.hostName } : {}) }
         })
         break
       }
@@ -646,12 +677,24 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   if (edits.length) {
     await setRoom($, v => {
       asked = false
+      came = false
       copyAsked = false
       return v ? edits.reduce((acc, f) => f(acc), v) : v
     })
   }
-  if (asked && !endedWith) await callToPane($, REQUEST_TOAST)
-  if (copyAsked && !endedWith) await callToPane($, COPY_TOAST)
+  if (!endedWith) {
+    if (waiting === false) await closeJoin($)
+    else if (asked) await requestCame($)
+    if (came) {
+      chime($, 'in')
+      try {
+        await $.ui.toast(SOMEONE_JOINED)
+      } catch {
+        // The pane shows them.
+      }
+    }
+    if (copyAsked) await copyAskedFor($)
+  }
   // A grant that changed changed the standing `shared` line too (one that narrowed has no notice).
   if (hostCode && !endedWith) {
     const now = (await getRoom($))?.code?.grant
@@ -680,24 +723,24 @@ export async function applyEvents($: $T, events: readonly any[], gen: number): P
   return 'ok'
 }
 
-/** The toast a new join request raises: fixed words only (no name, nothing a peer wrote). */
-export const REQUEST_TOAST = 'coroh: someone is asking to join. Their request is in the coroh pane.'
+/** The toast a guest's coming in raises on the host: fixed words only (no name). */
+export const SOMEONE_JOINED = 'Someone joined'
 /** The toast a guest's asking for a full copy raises: fixed words only, too. */
 export const COPY_TOAST = 'coroh: a guest asked for a full copy of this repository. Answer in the coroh pane.'
 
 /**
- * Someone is asking to join, or for a full copy: a fixed-text toast, and the pane opened
- * again (it may have been closed) without taking the focus. The request
- * itself is drawn in the pane only.
+ * A guest asks for a full copy: a fixed-text toast, and the pane opened
+ * again (it may have been closed) without taking the focus. Who asks is
+ * drawn in the pane only.
  */
-async function callToPane($: $T, toast: string): Promise<void> {
+async function copyAskedFor($: $T): Promise<void> {
   try {
-    await $.ui.toast(toast)
+    await $.ui.toast(COPY_TOAST)
   } catch {
     // No toast here: the pane still holds the request.
   }
   try {
-    await $.ui.open({ id: PANE, title: 'coroh' })
+    await $.ui.open(PANE_OPEN)
   } catch {
     // Another surface or plugin holds it.
   }
@@ -705,9 +748,9 @@ async function callToPane($: $T, toast: string): Promise<void> {
 
 /**
  * The room is over: show why, stop the loop, clear `link`, mode off. A
- * guest's tools come off and its Claude is told (guest.ts); its view gets
- * `ended` from the daemon's /v1/state (it lingers, still answering), else
- * the event's reason.
+ * guest's tools come off and its Claude is told (guest.ts). The view gets
+ * `ended`, a guest's from the daemon's /v1/state (it lingers, still
+ * answering), else the event's reason; the pane makes a sentence of it.
  */
 export async function finishEnded($: $T, reason: string): Promise<void> {
   const wasGuest = S.mode === 'guest'
@@ -720,25 +763,28 @@ export async function finishEnded($: $T, reason: string): Promise<void> {
   S.grantKey = undefined
   S.joinKey = undefined
   dropPending()
+  if (!wasGuest) await closeJoin($)
+  await closeNote($)
   await setLink($, () => null)
-  // No offer tool outlives its room.
+  // No tool outlives its room.
+  if (!wasGuest) await syncSessionTools($, { end: true })
   await syncHostOfferTools($, { end: true })
   await syncGuestOfferTools($, { end: true })
   const clean = reason.replace(/[^a-z0-9_ -]/gi, '')
-  let ended: CorohRoomView['ended']
+  let ended = endedOf({ reason: clean })
   if (wasGuest) {
     await guestEnded($).catch(() => undefined)
     const st = conn ? await readState($, conn) : undefined
-    ended = (st?.role === 'guest' ? endedOf(st.ended) : undefined) ?? endedOf({ reason: clean })
+    ended = (st?.role === 'guest' ? endedOf(st.ended) : undefined) ?? ended
   }
   await setRoom($, v =>
-    v ? { ...offersOff(portsOff(codeOff(v))), state: 'ended', requests: [], exposure: [], notice: `the room ended (${clean})`, ...(ended ? { ended } : {}) } : v,
+    v ? { ...offersOff(portsOff(codeOff(v))), state: 'ended', requests: [], joinUi: undefined, exposure: [], notice: undefined, ...(ended ? { ended } : {}) } : v,
   )
 }
 
 /**
  * Recover after a reset: /v1/state, then chat after the last seq held until
- * `last`, then (guest) rows the same way; re-attach from the state's cursor.
+ * `last`, then rows the same way; re-attach from the state's cursor.
  */
 export async function recover($: $T, conn: Conn, gen: number): Promise<Outcome> {
   const st = await readState($, conn)
@@ -746,6 +792,11 @@ export async function recover($: $T, conn: Conn, gen: number): Promise<Outcome> 
   const before = await getRoom($)
   const view = roomFromState(st, S.bin ?? before?.bin ?? '', before?.notice, before)
   await setRoom($, () => view)
+  if (S.mode === 'host' && st.state !== 'ended') {
+    // What the lost events would have said of the requests.
+    if (!view.requests.length) await closeJoin($)
+    else if (before && view.requests.some(r => !before.requests.some(h => h.peer === r.peer))) await requestCame($)
+  }
   if (st.state === 'ended') {
     await finishEnded($, typeof st.ended?.reason === 'string' ? st.ended.reason : 'ended')
     return 'ended'
@@ -760,19 +811,17 @@ export async function recover($: $T, conn: Conn, gen: number): Promise<Outcome> 
     }
     if (lines.length === 0 || F.chatSeq >= (r.json.last ?? 0)) break
   }
-  if (st.role === 'guest') {
-    for (let page = 0; page < 100; page++) {
-      const r = await call($, conn, 'GET', `/v1/rows?after=${F.rowSeq}`)
-      if (!r.ok || !Array.isArray(r.json?.rows)) return 'fail'
-      const got = (r.json.rows as unknown[]).map(rowView).filter((x): x is CorohRowView => !!x && x.seq > F.rowSeq)
-      if (got.length) {
-        F.rowSeq = got.at(-1)!.seq
-        await setRows($, list => mergeRows(list, got))
-      }
-      if (got.length === 0 || F.rowSeq >= (r.json.last ?? 0)) break
+  for (let page = 0; page < 100; page++) {
+    const r = await call($, conn, 'GET', `/v1/rows?after=${F.rowSeq}&view=pane`)
+    if (!r.ok || !Array.isArray(r.json?.rows)) return 'fail'
+    const got = (r.json.rows as unknown[]).map(rowView).filter((x): x is CorohRowView => !!x && x.seq > F.rowSeq)
+    if (got.length) {
+      F.rowSeq = got.at(-1)!.seq
+      await setRows($, list => mergeRows(list, got))
     }
-    await guestJoined($).catch(() => undefined)
+    if (got.length === 0 || F.rowSeq >= (r.json.last ?? 0)) break
   }
+  if (st.role === 'guest') await guestJoined($).catch(() => undefined)
   if (gen !== F.gen) return 'ok'
   if (typeof st.cursor === 'number') F.cursor = st.cursor
   await saveLink($)

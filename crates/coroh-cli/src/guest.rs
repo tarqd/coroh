@@ -34,8 +34,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use coroh_proto::crypto::{Verified, verify_entry};
 use coroh_proto::text::clean_chat;
 use coroh_proto::{
-    ChatEntry, CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, Oid,
-    PROTO_VERSION, RoomKind, Row, SessionInfo,
+    Activity, ChatEntry, CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, IdentityProof, Member, MsgSig, Oid,
+    PROTO_VERSION, RoomKind, Row, RowDraft,
 };
 use tokio::sync::mpsc;
 
@@ -67,6 +67,12 @@ pub(crate) enum GuestCmd {
     Offer { n: u32, tip: Oid, base: Oid, commits: u32 },
     /// Withdraw an offer (`GuestMsg::OfferWithdraw`); dropped until let in.
     OfferWithdraw { n: u32 },
+    /// Rows of this guest's own session (`GuestMsg::Rows`), already within
+    /// [`coroh_proto::check_drafts`]; dropped until let in.
+    Rows(Vec<RowDraft>),
+    /// What this guest's Claude is doing (`GuestMsg::Activity`); dropped
+    /// until let in.
+    Activity(Activity),
 }
 
 /// What happened on the connection, for the guest's own client. The last
@@ -102,7 +108,9 @@ pub(crate) enum GuestEvent {
         #[allow(dead_code, reason = "the connection enforces it; clients only keep the rows")]
         done: bool,
     },
-    Session(SessionInfo),
+    /// What the Claude of `from` is doing now (`CoClaude` rooms only; already
+    /// checked with [`Activity::check`]).
+    Activity { from: EndpointId, activity: Activity },
     /// What the host shares of its code. Sent again when the commit it is
     /// on moves; which commit that is comes only in the answer to
     /// [`coroh_proto::SyncReq::Info`].
@@ -197,7 +205,7 @@ where
             }
             c = cmd_rx.recv() => match c {
                 Some(GuestCmd::Leave) => return Wait::Leave,
-                Some(GuestCmd::Say(_) | GuestCmd::Code(_) | GuestCmd::Offer { .. } | GuestCmd::OfferWithdraw { .. }) => {}
+                Some(_) => {}
                 None => return Wait::HangUp,
             },
         }
@@ -305,8 +313,8 @@ impl Session {
                                 code = Some(c);
                                 break;
                             }
-                            Some(GuestCmd::Say(_) | GuestCmd::Offer { .. } | GuestCmd::OfferWithdraw { .. }) => {}
                             Some(GuestCmd::Leave) | None => return None,
+                            Some(_) => {}
                         }
                     }
                 }
@@ -358,31 +366,28 @@ impl Session {
         let mut polite = false;
         let end: Option<Failure> = loop {
             tokio::select! {
-                cmd = self.cmd_rx.recv() => match cmd {
-                    Some(GuestCmd::Say(text)) => {
-                        if let Some(msg) = signed_chat(&self.setup.me_id.key, &self.room, &self.me, &mut client_ref, &text)
-                            && let Err(e) = tx.send(&msg).await
-                        {
-                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
+                cmd = self.cmd_rx.recv() => {
+                    let msg = match cmd {
+                        Some(GuestCmd::Say(text)) => {
+                            signed_chat(&self.setup.me_id.key, &self.room, &self.me, &mut client_ref, &text)
                         }
-                    }
-                    Some(GuestCmd::Code(_)) => {}
-                    Some(GuestCmd::Offer { n, tip, base, commits }) => {
-                        if let Err(e) = tx.send(&GuestMsg::Offer { n, tip, base, commits }).await {
-                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
+                        Some(GuestCmd::Code(_)) => None,
+                        Some(GuestCmd::Offer { n, tip, base, commits }) => Some(GuestMsg::Offer { n, tip, base, commits }),
+                        Some(GuestCmd::OfferWithdraw { n }) => Some(GuestMsg::OfferWithdraw { n }),
+                        Some(GuestCmd::Rows(rows)) => Some(GuestMsg::Rows(rows)),
+                        Some(GuestCmd::Activity(a)) => Some(GuestMsg::Activity(a)),
+                        Some(GuestCmd::Leave) => {
+                            polite = true;
+                            break None;
                         }
+                        None => break None,
+                    };
+                    if let Some(msg) = msg
+                        && let Err(e) = tx.send(&msg).await
+                    {
+                        break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
                     }
-                    Some(GuestCmd::OfferWithdraw { n }) => {
-                        if let Err(e) = tx.send(&GuestMsg::OfferWithdraw { n }).await {
-                            break Some(Failure::new(FailKind::Connection, format!("send failed: {e}")));
-                        }
-                    }
-                    Some(GuestCmd::Leave) => {
-                        polite = true;
-                        break None;
-                    }
-                    None => break None,
-                },
+                }
                 msg = net_rx.recv() => match msg {
                     None => break None,
                     Some(Err(e)) => break Some(Failure::new(FailKind::Connection, e)),
@@ -402,7 +407,12 @@ impl Session {
                         HostMsg::Notice(text) => self.emit(GuestEvent::Notice(text)).await,
                         HostMsg::Presence(m) => self.emit(GuestEvent::Presence(m)).await,
                         HostMsg::RoomState { locked } => self.emit(GuestEvent::RoomState { locked }).await,
-                        HostMsg::Session(s) => self.emit(GuestEvent::Session(s)).await,
+                        HostMsg::Activity { from, activity } => {
+                            if kind != RoomKind::CoClaude || activity.check().is_err() {
+                                break Some(Failure::new(FailKind::BadActivity, "the host sent activity out of bounds"));
+                            }
+                            self.emit(GuestEvent::Activity { from, activity }).await
+                        }
                         // Rows are as trustworthy as the host, but must be in
                         // bounds: a host sending a bad one is broken.
                         HostMsg::Rows(rows) => match gate.live(&rows) {
@@ -477,6 +487,9 @@ pub(crate) enum FailKind {
     HostProof,
     /// The host sent rows outside the protocol's bounds ([`RowGate`]).
     BadRows,
+    /// The host sent a member's activity outside the protocol's bounds, or
+    /// in a chat room.
+    BadActivity,
     /// The host sent a code grant outside the protocol's bounds, or in a
     /// chat room.
     BadCode,
@@ -492,6 +505,7 @@ impl FailKind {
             FailKind::Protocol => "the host speaks another protocol version",
             FailKind::HostProof => "the host's identity proof didn't check out",
             FailKind::BadRows => "the host sent rows outside the protocol's bounds",
+            FailKind::BadActivity => "the host sent session activity outside the protocol's bounds",
             FailKind::BadCode => "the host sent a code grant outside the protocol's bounds",
             FailKind::UnexpectedFrame => "the host sent an unexpected frame",
         }
@@ -515,7 +529,7 @@ fn frame_name(m: &HostMsg) -> &'static str {
         HostMsg::JoinRequests(_) => "JoinRequests",
         HostMsg::Rows(_) => "Rows",
         HostMsg::RowHistory { .. } => "RowHistory",
-        HostMsg::Session(_) => "Session",
+        HostMsg::Activity { .. } => "Activity",
         HostMsg::Code { .. } => "Code",
         HostMsg::Ports { .. } => "Ports",
         HostMsg::Offers { .. } => "Offers",
@@ -737,7 +751,7 @@ pub async fn run(a: JoinArgs) -> Result<()> {
                 Some(GuestEvent::Notice(text)) => lineio::print_notice(&text),
                 // Transcript frames belong to CoClaude rooms, which this
                 // client refused at Welcome: a host sending them is broken.
-                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Session(_) | GuestEvent::Code { .. }) => {
+                Some(GuestEvent::Rows(_) | GuestEvent::RowHistory { .. } | GuestEvent::Activity { .. } | GuestEvent::Code { .. }) => {
                     if end.is_none() {
                         end = Some(End::Error("unexpected frame from host (transcript rows in a chat room)".into()));
                         // Hang up without a Bye.
@@ -879,6 +893,8 @@ mod tests {
         Row {
             seq,
             ts_ms: 0,
+            from: EndpointId([7; 32]),
+            from_name: "hana".into(),
             id: [0; 16],
             idx: 0,
             kind: coroh_proto::RowKind::Reply,

@@ -23,7 +23,8 @@
 //! SIGTERM ends the session.
 //!
 //! Hostile-guest bounds: Hello must arrive within [`HELLO_TIMEOUT`] and fit in
-//! [`HELLO_MAX`] bytes; later guest frames are capped at [`GUEST_FRAME_MAX`];
+//! [`HELLO_MAX`] bytes; later guest frames are capped at [`WAITING_FRAME_MAX`],
+//! and once the guest was sent the `Welcome` of a `CoClaude` room at [`coroh_proto::GUEST_FRAME_MAX`];
 //! at most [`MAX_PENDING`] connections may be pre-Hello at once; a write
 //! to a guest that takes no byte for [`SEND_TIMEOUT`] ends it (a deadline
 //! on progress, not on the whole frame, so a large frame read steadily over
@@ -95,9 +96,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use coroh_net::{FwdStream, HostEndpoint, NetOptions, PushStream, SyncStream};
-use coroh_proto::{CodeGrant, EndpointId, GuestMsg, HostMsg, IdentityId, Member, RoomKind, Seq, SessionInfo, SessionStatus};
+use coroh_proto::{
+    Activity, CodeGrant, Doing, EndpointId, GuestMsg, HostMsg, IdentityId, Member, RoomKind, Seq, SessionStatus,
+};
 use coroh_room::{
-    Effect, HostAction, HostActionError, JoinCode, KnownPeer, Room, RoomConfig, RoomInput, RowDraft, RowsError,
+    Effect, HostAction, HostActionError, JoinCode, KnownPeer, NewRow, Room, RoomConfig, RoomInput, RowKey, RowsError,
     RowsOutcome, Target,
 };
 use iroh::endpoint::Connection;
@@ -139,7 +142,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max encoded size of a guest's Hello.
 const HELLO_MAX: usize = 4 * 1024;
 /// Max encoded size of any later guest frame (chat lines are ≤ 2000 chars).
-const GUEST_FRAME_MAX: usize = 64 * 1024;
+/// Once a guest is let into a `CoClaude` room it is
+/// [`coroh_proto::GUEST_FRAME_MAX`], which its rows need.
+const WAITING_FRAME_MAX: usize = 64 * 1024;
 /// Max connections that haven't sent Hello yet.
 const MAX_PENDING: usize = 32;
 
@@ -173,14 +178,15 @@ pub(crate) enum LoopIn {
     /// A batch of transcript rows ([`Room::host_rows`]): its effects are
     /// executed and the outcome answered.
     Rows {
-        rows: Vec<RowDraft>,
+        rows: Vec<NewRow>,
         reply: oneshot::Sender<Result<RowsOutcome, RowsError>>,
     },
-    /// Set the room's session status ([`RoomInput::HostSession`]) and
-    /// answer with the result.
+    /// Set what the host's Claude is doing ([`RoomInput::HostSession`]) and
+    /// answer with the result. `None` leaves that part as it is.
     Session {
-        status: SessionStatus,
-        reply: oneshot::Sender<SessionInfo>,
+        status: Option<SessionStatus>,
+        doing: Option<Option<Doing>>,
+        reply: oneshot::Sender<Activity>,
     },
     /// A SYNC stream a guest opened (kind byte read, nothing else): let it
     /// through to [`sync::serve_sync`] or refuse it, before its request is read.
@@ -203,8 +209,9 @@ pub(crate) struct RoomSnapshot {
     /// Seq of the newest chat entry (0 before the first).
     pub chat_seq: Seq,
     pub row_seq: Seq,
-    pub last_row: Option<([u8; 16], u16)>,
-    pub session: SessionInfo,
+    pub last_row: Option<RowKey>,
+    /// What each member's Claude is doing, host first.
+    pub sessions: Vec<(EndpointId, Activity)>,
     /// Whether every guest needs the host's admit (code can be shared).
     pub admits_every_guest: bool,
     /// What the room shares and takes, for tests that hold the mirror
@@ -438,6 +445,7 @@ pub(crate) async fn start(setup: HostSetup) -> Result<HostHandle> {
     let fwd = Arc::new(FwdShared::default());
 
     let ctx = Ctx {
+        me,
         guests: HashMap::new(),
         host_tx,
         ticket: ticket.clone(),
@@ -495,6 +503,8 @@ fn write_ticket_file(path: Option<&std::path::Path>, ticket: &str, code: Option<
 // ---------------------------------------------------------------- room loop
 
 struct Ctx {
+    /// The room's endpoint, which is the host's member id.
+    me: EndpointId,
     guests: HashMap<EndpointId, GuestSlot>,
     /// Frames for the host's own client.
     host_tx: mpsc::UnboundedSender<HostMsg>,
@@ -620,7 +630,7 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
                 chat_seq: room.chat_log().last().map_or(0, |e| e.seq),
                 row_seq: room.row_seq(),
                 last_row: room.last_row(),
-                session: room.session(),
+                sessions: room.sessions(),
                 admits_every_guest: room.admits_every_guest(),
                 #[cfg(test)]
                 code_grant: room.code_grant(),
@@ -630,14 +640,16 @@ fn step(room: &mut Room, inp: LoopIn, ctx: &mut Ctx) {
             return;
         }
         LoopIn::Rows { rows, reply } => {
-            let (result, effects) = room.host_rows(rows);
+            let (result, effects) = room.host_rows(rows, lineio::now_ms());
             execute(room, effects, ctx);
             let _ = reply.send(result);
             return;
         }
-        LoopIn::Session { status, reply } => {
-            apply(room, RoomInput::HostSession(SessionInfo { status }), ctx);
-            let _ = reply.send(room.session());
+        LoopIn::Session { status, doing, reply } => {
+            let was = room.session(ctx.me);
+            let now = Activity { status: status.unwrap_or(was.status), doing: doing.unwrap_or(was.doing) };
+            apply(room, RoomInput::HostSession(now), ctx);
+            let _ = reply.send(room.session(ctx.me));
             return;
         }
         LoopIn::Sync(stream) => return let_sync_in(room, stream, ctx),
@@ -674,15 +686,10 @@ fn execute(room: &mut Room, effects: Vec<Effect>, ctx: &mut Ctx) {
     for eff in effects {
         match eff {
             Effect::Broadcast(msg) => {
-                // Rows come from the host's own client, which hears the
-                // outcome from `LoopIn::Rows`; they are never echoed to it.
-                let for_host = (!matches!(msg, HostMsg::Rows(_))).then(|| msg.clone());
+                let _ = ctx.host_tx.send(msg.clone());
                 let msg = Arc::new(msg);
                 for p in ctx.guests.keys().filter(|p| joined.contains(p)) {
                     send(*p, &msg, &ctx.guests);
-                }
-                if let Some(m) = for_host {
-                    let _ = ctx.host_tx.send(m);
                 }
             }
             Effect::SendTo(Target::Host, msg) => {
@@ -737,7 +744,17 @@ mod tests {
     use coroh_proto::{ChatEntry, ChatKind, IdentityId, Kind, Row, RowKind};
 
     fn row(seq: u64, text: &str) -> Row {
-        Row { seq, ts_ms: 0, id: [0; 16], idx: 0, kind: RowKind::Reply, text: text.into(), truncated: false }
+        Row {
+            seq,
+            ts_ms: 0,
+            from: EndpointId([1; 32]),
+            from_name: "hana".into(),
+            id: [0; 16],
+            idx: 0,
+            kind: RowKind::Reply,
+            text: text.into(),
+            truncated: false,
+        }
     }
 
     fn entry(text: &str) -> ChatEntry {

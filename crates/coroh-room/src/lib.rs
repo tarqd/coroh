@@ -32,8 +32,8 @@
 //!   2. `SendTo(joiner, ChatHistory)`: the last [`HISTORY_TAIL`] entries
 //!   3. `Broadcast(Presence)`: the joiner's (only) copy of Presence
 //!   4. `SendTo(joiner, RoomState { locked })`
-//!   5. `CoClaude` rooms only: `SendTo(joiner, Session)`, then
-//!      `SendTo(joiner, Code)` while code sharing is on (see "Code
+//!   5. `CoClaude` rooms only: `SendTo(joiner, Activity)` for each member
+//!      whose activity is not the default, then `SendTo(joiner, Code)` while code sharing is on (see "Code
 //!      sharing"), then `SendTo(joiner, Ports)` while a port is shared
 //!      (see "Ports"), then `SendTo(joiner, Offers { open: true })` while
 //!      the host takes offers (see "Offers"), then `SendTo(joiner,
@@ -54,28 +54,55 @@
 //!   same effects, and also say whether they found their target.
 //!
 //! ## Transcript rows (`RoomKind::CoClaude`)
-//! The host's integration feeds rows in batches through [`Room::host_rows`]
-//! (or [`RoomInput::HostRows`], which drops the outcome), and the session's
-//! state as [`RoomInput::HostSession`].
+//! One log for the room; every row has an author. The host's integration
+//! feeds the host's own rows in batches through [`Room::host_rows`] (or
+//! [`RoomInput::HostRows`], which drops the outcome), and what the host's
+//! Claude is doing as [`RoomInput::HostSession`]. A joined guest sends the
+//! same of its own session as `GuestMsg::Rows` and `GuestMsg::Activity`
+//! (protocol v13). Everyone gets everyone's, the author included.
 //! - A whole batch is refused, with no effect and nothing changed, in a
 //!   `Chat` room ([`RowsError::NotCoClaude`]), with more than
-//!   [`coroh_proto::ROW_BATCH_MAX`] drafts ([`RowsError::TooMany`]) or more
+//!   [`coroh_proto::ROW_BATCH_MAX`] rows ([`RowsError::TooMany`]) or more
 //!   than [`coroh_proto::ROW_BATCH_BYTES`] of summed text
 //!   ([`RowsError::TooBig`]).
-//! - Otherwise each draft in order: one whose `(id, idx)` is already held
-//!   (including earlier in the same batch) is counted as a duplicate; one
-//!   that fails [`coroh_proto::Row::check`] is skipped and reported by its
-//!   index with the [`RowError`]; the rest get the next row seqs (from 1, apart from
-//!   chat seqs). No host Notice either way: the [`RowsOutcome`] is the
-//!   report.
+//! - Otherwise each row in order: one whose `(id, idx)` is already held from
+//!   the same author's identity (including earlier in the same batch) is
+//!   counted as a duplicate; one that fails [`coroh_proto::Row::check`] is
+//!   skipped and reported by its index with the [`RowError`]; so is a note
+//!   over its author's rate ([`NOTE_BURST`], one more every
+//!   [`NOTE_REFILL_MS`]; [`RowError::Rate`]). An `End` row's text is drawn
+//!   like a note's, so over a rate of its own ([`END_TEXT_BURST`],
+//!   [`END_TEXT_REFILL_MS`]) it is taken with no text. The rest get the next row
+//!   seqs (from 1, apart from chat seqs). No host Notice either way: the
+//!   [`RowsOutcome`] is the report.
 //! - Exactly one `Broadcast(HostMsg::Rows)` holding the accepted rows in
-//!   order when at least one was accepted, nothing otherwise.
+//!   order when at least one was accepted, nothing otherwise. The host's own
+//!   client gets it too.
+//! - A guest's `Rows` frame goes the same way, with the guest as the author
+//!   and the room's own clock as the time. The frame is dropped whole when
+//!   [`coroh_proto::check_drafts`] refuses it, or when it doesn't fit what
+//!   its identity may send now: [`GUEST_ROW_BURST`] rows, refilled at
+//!   [`GUEST_ROW_PER_SEC`]/s, and [`GUEST_ROW_BYTES_BURST`] of text,
+//!   refilled at [`GUEST_ROW_BYTES_PER_SEC`]/s. The guest is told of the
+//!   second case ([`ROWS_TOO_FAST`], at most once per
+//!   [`ROWS_NOTICE_INTERVAL_MS`]); a note over its rate is refused alone,
+//!   silently. So an admitted guest can push older rows out of the log, at
+//!   that pace, until the host kicks it.
 //! - The row log keeps at most [`ROW_LOG_CAP`] rows and [`ROW_LOG_BYTES`] of
 //!   text, oldest dropped. [`Room::last_row`] and [`Room::row_seq`] survive
-//!   eviction, so the integration can say where capture stopped.
-//! - `HostSession` is stored and broadcast as `HostMsg::Session` when it
-//!   changes; in a `Chat` room it is refused with a host Notice.
-//! - A joiner gets `Session`, then the last [`ROW_BACKLOG`] rows cut to
+//!   eviction, so the integration can say where capture stopped. `last_row`
+//!   is kept per author and follows `Prompt` and `Reply` rows only: a `Note`
+//!   or `End` row is no place in a transcript.
+//! - The room holds one [`Activity`] per member ([`Room::sessions`]).
+//!   `HostSession` sets the host's and is broadcast as `HostMsg::Activity`
+//!   when it changes; an idle one names no tool, one that fails
+//!   [`Activity::check`] is ignored. A guest's `Activity` frame sets that
+//!   guest's the same way, at most [`ACTIVITY_BURST`] frames, refilled at
+//!   [`ACTIVITY_PER_SEC`]/s, the rest dropped with no answer. In a `Chat`
+//!   room each of these (and a guest's `Rows`) changes nothing and is
+//!   answered with a Notice. A member that leaves loses its entry, with no frame:
+//!   receivers drop it by `Presence`.
+//! - A joiner gets the last [`ROW_BACKLOG`] rows cut to
 //!   [`ROW_BACKLOG_BYTES`] of text, ascending, in `RowHistory` chunks: a
 //!   chunk closes when the next row would take its text past
 //!   [`coroh_proto::ROW_HISTORY_CHUNK_BYTES`]; the last has `done: true`; an
@@ -229,7 +256,11 @@
 //!   treatment, then `[ ] ( ) : " < > &` are removed, and they are capped at
 //!   [`MAX_NAME_CHARS`]; empty → the peer's short hex id. A guest name equal
 //!   (case-insensitive) to the host's name or [`SYSTEM_NAME`] gets
-//!   [`RESERVED_NAME_SUFFIX`] appended.
+//!   [`RESERVED_NAME_SUFFIX`] appended. A name another identity goes by
+//!   ([`Room::taken`]) gets `-` and the start of the guest's identity id
+//!   before anyone is shown it, so a name is one person in the join request,
+//!   the member list and the rows alike; two devices of one identity share
+//!   theirs.
 //!
 //! ## Resource bounds (hostile guests)
 //! - The log keeps the last [`LOG_CAP`] entries; older ones are evicted.
@@ -276,9 +307,9 @@ use coroh_proto::{
         OFFER_RATE_BURST, OFFER_RATE_EVERY_MS, OFFER_TAKES_MAX, OFFERS_PER_GUEST, OFFERS_PER_ROOM, OFFERS_TAKEN_MAX,
         OfferEntry, OfferPhase, OfferRefusal, OfferState, check_offer,
     },
-    ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
+    Activity, ChatEntry, ChatKind, CodeGrant, EndpointId, GuestMsg, HostMsg, HostProof, IdentityId, IdentityProof, JoinRequest,
     Kind, Member, MsgSig, Oid, PROTO_VERSION, ROW_BATCH_BYTES, ROW_BATCH_MAX, ROW_HISTORY_CHUNK_BYTES, Role, RoomKind,
-    Row, RowError, RowKind, Seq, SessionInfo, Signed, TimestampMs, Typing, crypto::SigningKey,
+    Row, RowDraft, RowError, RowKind, Seq, SessionStatus, Signed, TimestampMs, Typing, check_drafts, crypto::SigningKey,
     text::clean_chat,
 };
 
@@ -317,6 +348,35 @@ pub const ROW_LOG_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BACKLOG: usize = 500;
 /// Most summed row text bytes sent to a joiner (the newest rows win).
 pub const ROW_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Notes one author may post at once.
+pub const NOTE_BURST: u64 = 5;
+/// After [`NOTE_BURST`], one more note every this long.
+pub const NOTE_REFILL_MS: u64 = 20_000;
+/// `End` rows with text one author may post at once (short turns come close
+/// together, so more than notes)...
+pub const END_TEXT_BURST: u64 = 10;
+/// ...and one more every this long.
+pub const END_TEXT_REFILL_MS: u64 = 10_000;
+
+/// Rows one guest may send at once...
+pub const GUEST_ROW_BURST: u64 = 256;
+/// ...and per second after that.
+pub const GUEST_ROW_PER_SEC: u64 = 16;
+/// Row text bytes one guest may send at once...
+pub const GUEST_ROW_BYTES_BURST: u64 = 512 * 1024;
+/// ...and per second after that.
+pub const GUEST_ROW_BYTES_PER_SEC: u64 = 16 * 1024;
+/// `Activity` frames one guest may send at once...
+pub const ACTIVITY_BURST: u64 = 20;
+/// ...and per second after that.
+pub const ACTIVITY_PER_SEC: u64 = 4;
+/// What a guest is told when its rows don't fit its rate.
+pub const ROWS_TOO_FAST: &str =
+    "your session is arriving faster than the room takes it: some of it was not shared";
+/// Minimum gap between two [`ROWS_TOO_FAST`] notices to one guest.
+pub const ROWS_NOTICE_INTERVAL_MS: u64 = 10_000;
+const NOT_COCLAUDE: &str = "this room doesn't share a Claude session";
 
 /// `/help` for guests (one notice per line).
 const GUEST_HELP: &str = "\
@@ -411,47 +471,38 @@ pub enum RoomInput {
     SetJoinCode(JoinCode),
     /// `CoClaude` rooms: a batch of transcript rows from the host's session
     /// ([`Room::host_rows`]; the outcome is dropped).
-    HostRows(Vec<RowDraft>),
-    /// `CoClaude` rooms: the host session's state.
-    HostSession(SessionInfo),
+    HostRows(Vec<NewRow>),
+    /// `CoClaude` rooms: what the host's Claude is doing now.
+    HostSession(Activity),
     /// The host repository's HEAD or its branch moved, as the integration
     /// saw it. Counted in any room; announced only while `commits` is
     /// shared.
     HeadMoved,
 }
 
-/// A transcript row before the room gives it its seq: a
-/// [`coroh_proto::Row`] without `seq`.
+/// A row and its time, before the room gives it its seq and author.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowDraft {
+pub struct NewRow {
     pub ts_ms: TimestampMs,
-    pub id: [u8; 16],
-    pub idx: u16,
-    pub kind: RowKind,
-    pub text: String,
-    pub truncated: bool,
+    pub draft: RowDraft,
 }
 
-impl RowDraft {
-    fn into_row(self, seq: Seq) -> Row {
-        let RowDraft { ts_ms, id, idx, kind, text, truncated } = self;
-        Row { seq, ts_ms, id, idx, kind, text, truncated }
-    }
-}
+/// Which block of which transcript entry a row is: its `(id, idx)`.
+pub type RowKey = ([u8; 16], u16);
 
 /// What [`Room::host_rows`] did with a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowsOutcome {
     /// Rows that got a seq and were broadcast.
     pub accepted: usize,
-    /// Drafts whose `(id, idx)` was already held.
+    /// Rows whose `(id, idx)` was already held.
     pub duplicates: usize,
-    /// Drafts skipped, by their index in the batch.
+    /// Rows skipped, by their index in the batch.
     pub refused: Vec<(usize, RowError)>,
     /// [`Room::row_seq`] after the batch.
     pub row_seq: Seq,
     /// [`Room::last_row`] after the batch.
-    pub last_row: Option<([u8; 16], u16)>,
+    pub last_row: Option<RowKey>,
 }
 
 /// Why [`Room::host_rows`] refused a whole batch (nothing changed).
@@ -568,41 +619,75 @@ impl Sender {
     }
 }
 
-/// Per-guest token bucket, in milli-lines so integer refill is exact.
+/// A token bucket, in thousandths of a token so integer refill is exact.
 struct Bucket {
+    burst: u64,
+    per_sec: u64,
     milli: u64,
     last_ms: TimestampMs,
     last_notice_ms: Option<TimestampMs>,
 }
 
 impl Bucket {
-    const CAP: u64 = RATE_BURST * 1000;
-
-    fn full(now_ms: TimestampMs) -> Self {
-        Bucket { milli: Self::CAP, last_ms: now_ms, last_notice_ms: None }
+    /// `burst` tokens at once, then `per_sec` a second.
+    fn full(burst: u64, per_sec: u64, now_ms: TimestampMs) -> Self {
+        Bucket { burst, per_sec, milli: burst * 1000, last_ms: now_ms, last_notice_ms: None }
     }
 
-    fn refill(&mut self, now_ms: TimestampMs) {
-        // RATE_PER_SEC lines/s == RATE_PER_SEC milli-lines/ms.
+    /// What it would hold at `now_ms` (per_sec tokens/s == per_sec
+    /// milli-tokens/ms).
+    fn milli_at(&self, now_ms: TimestampMs) -> u64 {
         let elapsed = now_ms.saturating_sub(self.last_ms);
-        self.milli = self.milli.saturating_add(elapsed.saturating_mul(RATE_PER_SEC)).min(Self::CAP);
-        self.last_ms = self.last_ms.max(now_ms);
+        self.milli.saturating_add(elapsed.saturating_mul(self.per_sec)).min(self.burst * 1000)
     }
 
-    /// Take one line's worth of tokens if available.
-    fn take(&mut self, now_ms: TimestampMs) -> bool {
-        self.refill(now_ms);
-        if self.milli >= 1000 {
-            self.milli -= 1000;
-            true
-        } else {
-            false
+    fn has(&self, n: u64, now_ms: TimestampMs) -> bool {
+        self.milli_at(now_ms) >= n.saturating_mul(1000)
+    }
+
+    /// Take `n` tokens if they are all there.
+    fn take(&mut self, n: u64, now_ms: TimestampMs) -> bool {
+        let ok = self.has(n, now_ms);
+        self.milli = self.milli_at(now_ms) - if ok { n * 1000 } else { 0 };
+        self.last_ms = self.last_ms.max(now_ms);
+        ok
+    }
+
+    fn is_full_at(&self, now_ms: TimestampMs) -> bool {
+        self.has(self.burst, now_ms)
+    }
+
+    /// Whether to send a notice now: at most one every `gap_ms`.
+    fn notify(&mut self, gap_ms: u64, now_ms: TimestampMs) -> bool {
+        let ok = self.last_notice_ms.is_none_or(|t| now_ms.saturating_sub(t) >= gap_ms);
+        if ok {
+            self.last_notice_ms = Some(now_ms);
+        }
+        ok
+    }
+}
+
+/// What one guest identity may still send.
+struct GuestRate {
+    /// Chat lines and Hellos.
+    lines: Bucket,
+    rows: Bucket,
+    row_bytes: Bucket,
+    activity: Bucket,
+}
+
+impl GuestRate {
+    fn full(now_ms: TimestampMs) -> Self {
+        GuestRate {
+            lines: Bucket::full(RATE_BURST, RATE_PER_SEC, now_ms),
+            rows: Bucket::full(GUEST_ROW_BURST, GUEST_ROW_PER_SEC, now_ms),
+            row_bytes: Bucket::full(GUEST_ROW_BYTES_BURST, GUEST_ROW_BYTES_PER_SEC, now_ms),
+            activity: Bucket::full(ACTIVITY_BURST, ACTIVITY_PER_SEC, now_ms),
         }
     }
 
     fn is_full_at(&self, now_ms: TimestampMs) -> bool {
-        let elapsed = now_ms.saturating_sub(self.last_ms);
-        self.milli.saturating_add(elapsed.saturating_mul(RATE_PER_SEC)) >= Self::CAP
+        [&self.lines, &self.rows, &self.row_bytes, &self.activity].iter().all(|b| b.is_full_at(now_ms))
     }
 }
 
@@ -648,8 +733,8 @@ pub struct Room {
     kicked: HashSet<IdentityId>,
     /// At most [`LOG_CAP`] entries, contiguous ascending seqs.
     log: Vec<ChatEntry>,
-    /// Line rate limits, per identity (instances share one).
-    buckets: HashMap<IdentityId, Bucket>,
+    /// Rate limits per guest identity (instances share one).
+    rates: HashMap<IdentityId, GuestRate>,
     code: CodeState,
     /// Timestamps of recent wrong-code attempts (room-wide).
     code_fails: VecDeque<TimestampMs>,
@@ -665,17 +750,23 @@ pub struct Room {
     host_seq: u64,
     /// Approval rooms: times of recent join requests (room-wide).
     request_times: VecDeque<TimestampMs>,
-    /// `CoClaude` rooms: the retained transcript rows, ascending by seq.
-    row_log: VecDeque<Row>,
+    /// `CoClaude` rooms: the retained transcript rows, ascending by seq,
+    /// each with its author's identity.
+    row_log: VecDeque<(IdentityId, Row)>,
     /// Summed text bytes of `row_log`.
     row_log_bytes: usize,
-    /// `(id, idx)` of every row in `row_log`.
-    row_keys: HashSet<([u8; 16], u16)>,
+    /// The author and key of every row in `row_log`.
+    row_keys: HashSet<(IdentityId, RowKey)>,
     /// The last assigned row seq (0 = none yet). Never reset.
     row_seq: Seq,
-    /// `(id, idx)` of the last accepted row. Never reset.
-    last_row: Option<([u8; 16], u16)>,
-    session: SessionInfo,
+    /// Each author's last accepted `Prompt` or `Reply` row. Never reset.
+    last_row: HashMap<IdentityId, RowKey>,
+    /// Note rate per author: see [`spend`].
+    note_rate: HashMap<IdentityId, (u64, TimestampMs)>,
+    /// The same for `End` rows with text.
+    end_rate: HashMap<IdentityId, (u64, TimestampMs)>,
+    /// What each member's Claude is doing (no entry: the default).
+    sessions: HashMap<EndpointId, Activity>,
     /// What the host shares of its code.
     grant: CodeGrant,
     /// How often the host's HEAD or branch moved.
@@ -691,8 +782,7 @@ pub struct Room {
     next_offer: u32,
     /// Each joined instance's last offer number.
     offer_last_n: HashMap<EndpointId, u32>,
-    /// Offer rate per identity: tokens in milliseconds of refill (one
-    /// offer costs [`OFFER_RATE_EVERY_MS`]), and when last refilled.
+    /// Offer rate per identity: see [`spend`].
     offer_rate: HashMap<IdentityId, (u64, TimestampMs)>,
 }
 
@@ -713,7 +803,7 @@ impl Room {
             guests: Vec::new(),
             kicked: HashSet::new(),
             log: Vec::new(),
-            buckets: HashMap::new(),
+            rates: HashMap::new(),
             next_seq: 1,
             typing: HashMap::new(),
             requests: Vec::new(),
@@ -724,8 +814,10 @@ impl Room {
             row_log_bytes: 0,
             row_keys: HashSet::new(),
             row_seq: 0,
-            last_row: None,
-            session: SessionInfo::default(),
+            last_row: HashMap::new(),
+            note_rate: HashMap::new(),
+            end_rate: HashMap::new(),
+            sessions: HashMap::new(),
             grant: CodeGrant::NONE,
             head_rev: 0,
             ports: BTreeSet::new(),
@@ -758,8 +850,8 @@ impl Room {
             RoomInput::HostLine { text } => self.on_line(Sender::Host, &text, None, now_ms, &mut fx),
             RoomInput::HostTyping(t) => self.on_typing(Sender::Host, t, now_ms, &mut fx),
             RoomInput::SetJoinCode(c) => self.set_code(c, now_ms, &mut fx),
-            RoomInput::HostRows(drafts) => fx = self.host_rows(drafts).1,
-            RoomInput::HostSession(info) => self.on_host_session(info, &mut fx),
+            RoomInput::HostRows(rows) => fx.extend(self.host_rows(rows, now_ms).1),
+            RoomInput::HostSession(activity) => self.on_host_session(activity, &mut fx),
             RoomInput::HeadMoved => {
                 self.head_rev = self.head_rev.wrapping_add(1);
                 if self.grant.commits {
@@ -803,19 +895,24 @@ impl Room {
 
     /// Add a batch of the host's transcript rows (see "Transcript rows" in
     /// the crate docs). An `Err` changed nothing and has no effects.
-    pub fn host_rows(&mut self, drafts: Vec<RowDraft>) -> (Result<RowsOutcome, RowsError>, Vec<Effect>) {
+    pub fn host_rows(
+        &mut self,
+        rows: Vec<NewRow>,
+        now_ms: TimestampMs,
+    ) -> (Result<RowsOutcome, RowsError>, Vec<Effect>) {
         if self.cfg.kind != RoomKind::CoClaude {
             return (Err(RowsError::NotCoClaude), Vec::new());
         }
-        if drafts.len() > ROW_BATCH_MAX {
+        if rows.len() > ROW_BATCH_MAX {
             return (Err(RowsError::TooMany), Vec::new());
         }
-        if drafts.iter().map(|d| d.text.len()).sum::<usize>() > ROW_BATCH_BYTES {
+        if rows.iter().map(|r| r.draft.text.len()).sum::<usize>() > ROW_BATCH_BYTES {
             return (Err(RowsError::TooBig), Vec::new());
         }
         let (mut accepted, mut duplicates, mut refused) = (Vec::new(), 0, Vec::new());
-        for (i, draft) in drafts.into_iter().enumerate() {
-            match self.add_row(draft) {
+        let author = (self.cfg.host_key.identity(), self.cfg.host, self.cfg.host_name.clone());
+        for (i, new) in rows.into_iter().enumerate() {
+            match self.add_row(&author, new, now_ms) {
                 Ok(Some(row)) => accepted.push(row),
                 Ok(None) => duplicates += 1,
                 Err(why) => refused.push((i, why)),
@@ -826,7 +923,7 @@ impl Room {
             duplicates,
             refused,
             row_seq: self.row_seq,
-            last_row: self.last_row,
+            last_row: self.last_row(),
         };
         let fx = if accepted.is_empty() { Vec::new() } else { vec![Effect::Broadcast(HostMsg::Rows(accepted))] };
         (Ok(outcome), fx)
@@ -866,14 +963,14 @@ impl Room {
     }
 
     /// The retained transcript rows (ascending by seq).
-    pub fn row_log(&self) -> &VecDeque<Row> {
-        &self.row_log
+    pub fn row_log(&self) -> impl DoubleEndedIterator<Item = &Row> + ExactSizeIterator {
+        self.row_log.iter().map(|(_, r)| r)
     }
 
-    /// `(id, idx)` of the last accepted row, for the life of the room
-    /// (eviction doesn't change it).
-    pub fn last_row(&self) -> Option<([u8; 16], u16)> {
-        self.last_row
+    /// The host's last accepted `Prompt` or `Reply` row, for the life of the
+    /// room (eviction doesn't change it).
+    pub fn last_row(&self) -> Option<RowKey> {
+        self.last_row.get(&self.cfg.host_key.identity()).copied()
     }
 
     /// The last assigned row seq (0 before the first row).
@@ -881,9 +978,15 @@ impl Room {
         self.row_seq
     }
 
-    /// The host session's state as guests last heard it.
-    pub fn session(&self) -> SessionInfo {
-        self.session
+    /// What a member's Claude is doing, as the room last said it (the
+    /// default for anyone else).
+    pub fn session(&self, peer: EndpointId) -> Activity {
+        self.sessions.get(&peer).cloned().unwrap_or_default()
+    }
+
+    /// [`Room::session`] of every joined member, host first.
+    pub fn sessions(&self) -> Vec<(EndpointId, Activity)> {
+        self.members().iter().map(|m| (m.peer, self.session(m.peer))).collect()
     }
 
     /// What the host shares of its code now.
@@ -1002,6 +1105,17 @@ impl Room {
             GuestMsg::Typing(t) => self.on_typing(Sender::Guest(peer), t, now_ms, fx),
             GuestMsg::Offer { n, tip, base, commits } => self.on_offer(peer, n, tip, base, commits, now_ms, fx),
             GuestMsg::OfferWithdraw { n } => self.on_offer_withdraw(peer, n, fx),
+            GuestMsg::Rows(_) | GuestMsg::Activity(_) if self.cfg.kind != RoomKind::CoClaude => {
+                Self::notice(fx, Target::Peer(peer), NOT_COCLAUDE);
+            }
+            GuestMsg::Rows(drafts) => self.on_guest_rows(peer, drafts, now_ms, fx),
+            GuestMsg::Activity(activity) => {
+                if let Some(identity) = self.guest(peer).map(|g| g.identity)
+                    && self.rate(identity, now_ms).activity.take(1, now_ms)
+                {
+                    self.set_activity(peer, activity, fx);
+                }
+            }
         }
     }
 
@@ -1035,12 +1149,12 @@ impl Room {
 
     // ---- rate limiting --------------------------------------------------
 
-    fn bucket(&mut self, identity: IdentityId, now_ms: TimestampMs) -> &mut Bucket {
-        if !self.buckets.contains_key(&identity) && self.buckets.len() >= BUCKET_PRUNE_AT {
+    fn rate(&mut self, identity: IdentityId, now_ms: TimestampMs) -> &mut GuestRate {
+        if !self.rates.contains_key(&identity) && self.rates.len() >= BUCKET_PRUNE_AT {
             let guests = &self.guests;
-            self.buckets.retain(|i, b| guests.iter().any(|g| g.identity == *i) || !b.is_full_at(now_ms));
+            self.rates.retain(|i, r| guests.iter().any(|g| g.identity == *i) || !r.is_full_at(now_ms));
         }
-        self.buckets.entry(identity).or_insert_with(|| Bucket::full(now_ms))
+        self.rates.entry(identity).or_insert_with(|| GuestRate::full(now_ms))
     }
 
     /// Charge one line to a guest's identity (its instances share the
@@ -1050,13 +1164,11 @@ impl Room {
         let Some(identity) = self.guest(peer).map(|g| g.identity) else {
             return false;
         };
-        let b = self.bucket(identity, now_ms);
-        if b.take(now_ms) {
+        let lines = &mut self.rate(identity, now_ms).lines;
+        if lines.take(1, now_ms) {
             return true;
         }
-        let notify = b.last_notice_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RATE_NOTICE_INTERVAL_MS);
-        if notify {
-            b.last_notice_ms = Some(now_ms);
+        if lines.notify(RATE_NOTICE_INTERVAL_MS, now_ms) {
             Self::notice(
                 fx,
                 Target::Peer(peer),
@@ -1113,7 +1225,7 @@ impl Room {
         let proven = proof.verify(&peer, &self.cfg.host);
         let reason = self.deny_reason(&peer, proven.map(|p| p.0), proto, code, now_ms, fx).or_else(|| {
             let identity = proven.expect("deny_reason checked it").0;
-            (!self.bucket(identity, now_ms).take(now_ms)).then_some(Refusal::Deny(DenyReason::JoiningTooFast))
+            (!self.rate(identity, now_ms).lines.take(1, now_ms)).then_some(Refusal::Deny(DenyReason::JoiningTooFast))
         });
         match reason {
             Some(Refusal::NeedCode) => {
@@ -1131,14 +1243,14 @@ impl Room {
             return Self::deny(fx, peer, DenyReason::NoBots);
         }
         let name = match known {
-            Some(k) => k.label.clone(),
+            Some(k) => self.distinct(k.label.clone(), identity),
             None => {
                 let mut name = sanitize_name(raw_name, &peer);
                 let lc = name.to_lowercase();
                 if lc == self.cfg.host_name.to_lowercase() || lc == SYSTEM_NAME {
                     name.push_str(RESERVED_NAME_SUFFIX);
                 }
-                name
+                self.distinct(name, identity)
             }
         };
         if self.cfg.approve && !self.admitted.contains(&identity) && !self.cfg.allow.contains(&identity) {
@@ -1146,6 +1258,33 @@ impl Room {
             return;
         }
         self.admit(peer, identity, kind, name, now_ms, fx);
+    }
+
+    /// `name`, or if another identity goes by it, with the start of
+    /// `identity`'s id appended (as much of it as makes the name its own).
+    fn distinct(&self, name: String, identity: IdentityId) -> String {
+        if !self.taken(&name, identity) {
+            return name;
+        }
+        let id = hex::encode(identity.0);
+        let with = |n: usize| {
+            // Cut to fit, so a guest's client doesn't cut the suffix off.
+            let base: String = name.chars().take(MAX_NAME_CHARS - 1 - n).collect();
+            format!("{}-{}", base.trim_end(), &id[..n])
+        };
+        [4, 8].into_iter().map(with).find(|s| !self.taken(s, identity)).unwrap_or_else(|| with(24))
+    }
+
+    /// Whether a member, a waiting request, a known peer's label or the
+    /// author of a held row has this name (whatever its case) and another
+    /// identity than `identity`.
+    fn taken(&self, name: &str, identity: IdentityId) -> bool {
+        let lc = name.to_lowercase();
+        let is = |who: &IdentityId, n: &str| *who != identity && n.to_lowercase() == lc;
+        self.guests.iter().any(|g| is(&g.identity, &g.name))
+            || self.requests.iter().any(|r| is(&r.identity, &r.name))
+            || self.cfg.known.iter().any(|(who, k)| is(who, &k.label))
+            || self.row_log.iter().any(|(who, r)| is(who, &r.from_name))
     }
 
     /// Let `peer` in as `name` (already sanitized): the join effects in the
@@ -1173,7 +1312,11 @@ impl Room {
         fx.push(Effect::Broadcast(HostMsg::Presence(self.members())));
         fx.push(Effect::SendTo(to, self.room_state()));
         if self.cfg.kind == RoomKind::CoClaude {
-            fx.push(Effect::SendTo(to, HostMsg::Session(self.session)));
+            for (from, activity) in self.sessions() {
+                if activity != Activity::default() {
+                    fx.push(Effect::SendTo(to, HostMsg::Activity { from, activity }));
+                }
+            }
             if !self.grant.is_empty() {
                 fx.push(Effect::SendTo(to, self.code_msg()));
             }
@@ -1196,8 +1339,7 @@ impl Room {
     fn row_backlog(&self) -> Vec<HostMsg> {
         let mut bytes = 0;
         let start = self
-            .row_log
-            .iter()
+            .row_log()
             .rev()
             .take(ROW_BACKLOG)
             .take_while(|r| {
@@ -1207,7 +1349,7 @@ impl Room {
             .count();
         let mut out = Vec::new();
         let (mut rows, mut chunk_bytes) = (Vec::new(), 0);
-        for r in self.row_log.iter().skip(self.row_log.len() - start) {
+        for r in self.row_log().skip(self.row_log.len() - start) {
             if !rows.is_empty() && chunk_bytes + r.text.len() > ROW_HISTORY_CHUNK_BYTES {
                 out.push(HostMsg::RowHistory { rows: std::mem::take(&mut rows), done: false });
                 chunk_bytes = 0;
@@ -1219,39 +1361,98 @@ impl Room {
         out
     }
 
-    /// One draft of a batch: `Ok(Some(row))` accepted, `Ok(None)` a
-    /// duplicate, `Err` refused.
-    fn add_row(&mut self, draft: RowDraft) -> Result<Option<Row>, RowError> {
-        let key = (draft.id, draft.idx);
-        if self.row_keys.contains(&key) {
+    /// One row of a batch by `author`: `Ok(Some(row))` accepted, `Ok(None)`
+    /// a duplicate, `Err` refused.
+    fn add_row(
+        &mut self,
+        (identity, from, from_name): &(IdentityId, EndpointId, String),
+        NewRow { ts_ms, draft }: NewRow,
+        now_ms: TimestampMs,
+    ) -> Result<Option<Row>, RowError> {
+        let RowDraft { id, idx, kind, mut text, truncated } = draft;
+        let key = (id, idx);
+        if self.row_keys.contains(&(*identity, key)) {
             return Ok(None);
         }
-        let row = draft.into_row(self.row_seq + 1);
+        // Its text is drawn like a note's. Over the rate it goes, and the
+        // turn still ends (text that would be refused anyway costs nothing).
+        if kind == RowKind::End
+            && !text.is_empty()
+            && kind.check(&text).is_ok()
+            && !spend(&mut self.end_rate, *identity, (END_TEXT_BURST, END_TEXT_REFILL_MS), now_ms)
+        {
+            text = String::new();
+        }
+        let from_name = from_name.clone();
+        let row = Row { seq: self.row_seq + 1, ts_ms, from: *from, from_name, id, idx, kind, text, truncated };
         row.check()?;
+        match kind {
+            RowKind::Prompt | RowKind::Reply => {
+                self.last_row.insert(*identity, key);
+            }
+            RowKind::Note if !spend(&mut self.note_rate, *identity, (NOTE_BURST, NOTE_REFILL_MS), now_ms) => {
+                return Err(RowError::Rate);
+            }
+            RowKind::Note | RowKind::End => {}
+        }
         self.row_seq = row.seq;
-        self.last_row = Some(key);
-        self.row_keys.insert(key);
+        self.row_keys.insert((*identity, key));
         self.row_log_bytes += row.text.len();
-        self.row_log.push_back(row.clone());
+        self.row_log.push_back((*identity, row.clone()));
         while self.row_log.len() > ROW_LOG_CAP || self.row_log_bytes > ROW_LOG_BYTES {
-            let Some(old) = self.row_log.pop_front() else {
+            let Some((who, old)) = self.row_log.pop_front() else {
                 break;
             };
             self.row_log_bytes -= old.text.len();
-            self.row_keys.remove(&(old.id, old.idx));
+            self.row_keys.remove(&(who, (old.id, old.idx)));
         }
         Ok(Some(row))
     }
 
-    fn on_host_session(&mut self, info: SessionInfo, fx: &mut Vec<Effect>) {
-        if self.cfg.kind != RoomKind::CoClaude {
-            return Self::notice(fx, Target::Host, "this room doesn't share a Claude session");
-        }
-        if info == self.session {
+    /// A guest's `Rows` frame (see "Transcript rows").
+    fn on_guest_rows(&mut self, peer: EndpointId, drafts: Vec<RowDraft>, now_ms: TimestampMs, fx: &mut Vec<Effect>) {
+        let Some(g) = self.guest(peer) else { return };
+        let author = (g.identity, g.peer, g.name.clone());
+        if check_drafts(&drafts).is_err() {
             return;
         }
-        self.session = info;
-        fx.push(Effect::Broadcast(HostMsg::Session(info)));
+        let (n, bytes) = (drafts.len() as u64, drafts.iter().map(|d| d.text.len() as u64).sum());
+        let rate = self.rate(author.0, now_ms);
+        if !(rate.rows.has(n, now_ms) && rate.row_bytes.has(bytes, now_ms)) {
+            if rate.rows.notify(ROWS_NOTICE_INTERVAL_MS, now_ms) {
+                Self::notice(fx, Target::Peer(peer), ROWS_TOO_FAST);
+            }
+            return;
+        }
+        rate.rows.take(n, now_ms);
+        rate.row_bytes.take(bytes, now_ms);
+        let accepted: Vec<Row> = drafts
+            .into_iter()
+            .filter_map(|draft| self.add_row(&author, NewRow { ts_ms: now_ms, draft }, now_ms).ok().flatten())
+            .collect();
+        if !accepted.is_empty() {
+            fx.push(Effect::Broadcast(HostMsg::Rows(accepted)));
+        }
+    }
+
+    fn on_host_session(&mut self, activity: Activity, fx: &mut Vec<Effect>) {
+        if self.cfg.kind != RoomKind::CoClaude {
+            return Self::notice(fx, Target::Host, NOT_COCLAUDE);
+        }
+        self.set_activity(self.cfg.host, activity, fx);
+    }
+
+    /// Set and broadcast what the Claude of `from` is doing, if that is in
+    /// bounds and a change.
+    fn set_activity(&mut self, from: EndpointId, mut activity: Activity, fx: &mut Vec<Effect>) {
+        if activity.status == SessionStatus::Idle {
+            activity.doing = None;
+        }
+        if activity.check().is_err() || activity == self.session(from) {
+            return;
+        }
+        self.sessions.insert(from, activity.clone());
+        fx.push(Effect::Broadcast(HostMsg::Activity { from, activity }));
     }
 
     // ---- code sharing ---------------------------------------------------
@@ -1371,23 +1572,6 @@ impl Room {
         }
     }
 
-    /// Take one offer's worth of `identity`'s rate, if there is one.
-    fn offer_token(&mut self, identity: IdentityId, now_ms: TimestampMs) -> bool {
-        const CAP: u64 = OFFER_RATE_BURST * OFFER_RATE_EVERY_MS;
-        if self.offer_rate.len() >= BUCKET_PRUNE_AT && !self.offer_rate.contains_key(&identity) {
-            self.offer_rate.retain(|_, (t, last)| t.saturating_add(now_ms.saturating_sub(*last)) < CAP);
-        }
-        let (tokens, last) = self.offer_rate.entry(identity).or_insert((CAP, now_ms));
-        *tokens = tokens.saturating_add(now_ms.saturating_sub(*last)).min(CAP);
-        *last = (*last).max(now_ms);
-        if *tokens >= OFFER_RATE_EVERY_MS {
-            *tokens -= OFFER_RATE_EVERY_MS;
-            true
-        } else {
-            false
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn on_offer(
         &mut self,
@@ -1404,7 +1588,7 @@ impl Room {
         };
         // The rate first, so even the `Closed` answer costs a token: a
         // guest can't make the room answer frame for frame.
-        if !self.offer_token(identity, now_ms) {
+        if !spend(&mut self.offer_rate, identity, (OFFER_RATE_BURST, OFFER_RATE_EVERY_MS), now_ms) {
             return;
         }
         if !self.accept_offers {
@@ -1802,6 +1986,7 @@ impl Room {
         };
         let name = self.guests.remove(pos).name;
         self.typing.remove(&peer);
+        self.sessions.remove(&peer);
         // Its open offers go with it (nobody is there to send them);
         // taken ones stay.
         self.offer_last_n.remove(&peer);
@@ -2092,6 +2277,29 @@ impl Room {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+/// Take one of `identity`'s tokens, if there is one: `burst` at once, then
+/// one more every `every_ms`. `rates` holds each identity's tokens in
+/// milliseconds of refill (one costs `every_ms`), and when last refilled.
+fn spend(
+    rates: &mut HashMap<IdentityId, (u64, TimestampMs)>,
+    identity: IdentityId,
+    (burst, every_ms): (u64, u64),
+    now_ms: TimestampMs,
+) -> bool {
+    let cap = burst * every_ms;
+    if rates.len() >= BUCKET_PRUNE_AT && !rates.contains_key(&identity) {
+        rates.retain(|_, (t, last)| t.saturating_add(now_ms.saturating_sub(*last)) < cap);
+    }
+    let (tokens, last) = rates.entry(identity).or_insert((cap, now_ms));
+    *tokens = tokens.saturating_add(now_ms.saturating_sub(*last)).min(cap);
+    *last = (*last).max(now_ms);
+    let ok = *tokens >= every_ms;
+    if ok {
+        *tokens -= every_ms;
+    }
+    ok
+}
 
 /// Why a Hello is not let in.
 enum Refusal {

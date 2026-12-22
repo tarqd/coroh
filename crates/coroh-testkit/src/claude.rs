@@ -10,13 +10,16 @@
 //! It also makes Claude's screen deterministic, with documented settings
 //! ([`SETTINGS`], the settings reference) and environment ([`ENV`]): one fixed
 //! spinner word, no animation, no turn duration or clock, UTC, no tips or
-//! suggestions, no cwd in the banner, no telemetry or update checks. Some
+//! suggestions, no cwd in the banner, no telemetry or update checks. The coroh
+//! mod's chimes are off, and a stand-in `pbcopy` first on PATH keeps what a mod
+//! copies out of the person's own clipboard ([`ClaudeHome::clipboard`]). Some
 //! keys need recent versions (`timeFormat`/`timeZone` 2.1.257+,
 //! `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` 2.1.319+); older ones ignore them.
 //! No model is pinned: a retired one adds warnings and changes the footer.
 //! No fixed clock either: Claude shows none with these settings, and
 //! macOS can't fake one for the notarized binary.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,7 +66,8 @@ pub const SETTINGS: &str = r#"{
   "awaySummaryEnabled": false,
   "terminalProgressBarEnabled": false,
   "terminalTitleFromRename": false,
-  "companyAnnouncements": []
+  "companyAnnouncements": [],
+  "pluginConfigs": {"coroh@inline": {"options": {"chimes": false}}}
 }"#;
 
 /// Environment for Claude (on top of the mock's URL and key).
@@ -110,7 +114,17 @@ impl ClaudeHome {
         });
         std::fs::write(home.config_dir().join(".claude.json"), serde_json::to_vec_pretty(&config).unwrap()).expect("write config");
         std::fs::write(home.config_dir().join("settings.json"), SETTINGS).expect("write settings");
+        let bin = home.root().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let pbcopy = bin.join("pbcopy");
+        std::fs::write(&pbcopy, format!("#!/bin/sh\nexec cat > '{}'\n", home.clipboard().display())).expect("write pbcopy");
+        std::fs::set_permissions(&pbcopy, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         home
+    }
+
+    /// What Claude's `$.ui.copy` last put on the clipboard on macOS (absent: nothing).
+    pub fn clipboard(&self) -> PathBuf {
+        self.root().join("clipboard")
     }
 
     pub fn root(&self) -> &Path {
@@ -136,6 +150,9 @@ impl ClaudeHome {
         cmd.env("CLAUDE_CONFIG_DIR", self.config_dir());
         cmd.env("ANTHROPIC_BASE_URL", &self.api_url);
         cmd.env("ANTHROPIC_API_KEY", API_KEY);
+        let outer = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(self.root().join("bin")).chain(std::env::split_paths(&outer));
+        cmd.env("PATH", std::env::join_paths(path).expect("PATH"));
         for (k, v) in ENV {
             cmd.env(k, v);
         }

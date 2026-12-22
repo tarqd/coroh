@@ -46,13 +46,13 @@
 //! | `POST /v1/reject` | `{peer}` | `{ok}`, or 404 `no_such_request` |
 //! | `POST /v1/kick` | `{peer}` | `{ok}`, or 404 `no_such_peer` |
 //! | `POST /v1/lock` | `{locked}` | `{ok}` |
-//! | `POST /v1/rows` | `{rows: [{id, idx, kind, name?, text, truncated?, ts_ms?}]}`, 1 to 64 rows | `{accepted, duplicates, refused: [{i, code}], seq, last_row}` |
-//! | `POST /v1/session` | `{status}` | `{ok, session: {status}}` |
+//! | `POST /v1/rows` | `{rows: [{id, idx, kind, text, truncated?, ts_ms?}]}`, 1 to 64 rows | `{accepted, duplicates, refused: [{i, code}], seq, last_row}`; host, or a guest once `joined` (else 409) |
+//! | `POST /v1/session` | `{status?, doing?}`, at least one | `{ok, session: {status, doing}}`; host, or a guest once `joined` (else 409) |
 //! | `GET /v1/chat` | `?after=<seq>&limit=<n>` | `{entries: [{seq, ts, who, from, kind, text, verified}], first, last}`; host or guest |
 //! | `GET /v1/chat/framed` | `?seq=<chat seq>` | `{framed, cut}`; host; 404 `no_such_entry`, 400 `not_forwardable`, 400 `bad_query` |
-//! | `GET /v1/rows` | `?after=<seq>&limit=<n>`, or `?tail=<n>`; `&framed=1` with either | `{rows: [row], first, last}`, plus `framed` when asked; guest |
-//! | `GET /v1/rows/search` | `?q=<text>&limit=<n>` | `{rows: [row + excerpt], total, framed}`; guest |
-//! | `POST /v1/frame` | `{text}` | `{framed}`; guest; 409 until let in |
+//! | `GET /v1/rows` | `?after=<seq>&limit=<n>`, or `?tail=<n>`; `&to=<seq>`, `&framed=1`, `&others=1`, `&view=pane` with either | `{rows: [row], first, last}`, plus `framed` when asked; host or guest |
+//! | `GET /v1/rows/search` | `?q=<text>&limit=<n>`, `&others=1` | `{rows: [row + excerpt], total, framed}`; host or guest |
+//! | `GET /v1/rows/turn` | `?seq=<n>`, `&framed=1`, `&others=1` | `{turn: {from, who, mine, ended, first, last}, reply}`, plus `framed` when asked; host or guest; 404 `no_such_row` |
 //! | `GET /v1/feed` | `?after=<n>`, or `?after=<n>&wait=<s>` | a stream, or one long-poll answer |
 //! | `POST /v1/stop` | `{reason?}` | `{ok}`; then the room ends (`ended` event; a guest leaves politely first, also while pending) and the daemon exits |
 //! | `POST /v1/sync/grant` | `{commits?, uncommitted?, grant_key?}` | `{ok, grant: {commits, uncommitted}, uncommitted_reason}`; host; 403 `grant_key` turning a level on without the share's key; 409 `code_unavailable` with a `reason` |
@@ -80,13 +80,16 @@
 //!
 //! Member: `{peer, identity, kind, name, role}`. Request:
 //! `{peer, identity, kind, name, known}`, and on a host `ports` (what
-//! admitting gives: the ports shared now). Row: `{seq, ts, id, idx, kind,
-//! name?, text, truncated}` (`id` lowercase hyphenated; `name` for `tool`).
+//! admitting gives: the ports shared now). Row: `{seq, ts, from, who, mine,
+//! kind, text, truncated}` (`from` the author's peer id, `who` its name when
+//! the row was made, `mine` whether it is this daemon's own endpoint).
 //!
-//! **`POST /v1/rows`** (host): `id` is the transcript entry's uuid (32 hex
+//! **`POST /v1/rows`** (this session's own rows): `id` is the transcript entry's uuid (32 hex
 //! digits, bare or hyphenated; answered lowercase hyphenated), `idx` the
-//! content block (0 to 65535), `kind` one of `prompt`, `reply`, `tool`,
-//! `name` required for `tool`, `ts_ms` defaulting to the daemon's clock.
+//! content block (0 to 65535), `kind` one of `prompt`, `reply`, `note` (a
+//! step worth saying) and `end` (the turn is over; the text, which may be
+//! empty, is how its reply opens), `ts_ms` defaulting to the daemon's
+//! clock. The room makes each row's author from the connection.
 //! A malformed request (not 1 to 64 rows, a row that is not an object, a
 //! missing or mistyped field, `id` missing or not a string, an unknown kind)
 //! is 400 `bad_request` and applies nothing. A row whose `id` is a string
@@ -94,19 +97,35 @@
 //! the room; the other rows apply. When no row is left, the room is not
 //! asked and the answer is `accepted: 0`, `duplicates: 0` with the room's
 //! current `seq` and `last_row`. The
-//! daemon cleans first (`clean_block` for prompt and reply text;
-//! `clean_line` for a tool summary and names), cuts text to its bound
-//! on a character boundary and sets `truncated`, cuts a name past
-//! `TOOL_NAME_MAX` (128) characters to fit with a trailing `…` (an empty
-//! name is still refused, `bad_name`), then hands the room one
-//! batch, which reaches guests as one `Rows` frame. `refused` lists request
-//! indexes (the room's batch indexes mapped back), ascending, with `code`
-//! one of `bad_id`, `bad_name`, `too_long`, `not_clean`; `seq` is the room's row seq after the batch; `last_row` is
-//! `{id, idx}` or `null`. This answer is the acknowledgement: the host feed
-//! carries no row events.
+//! daemon cleans first (`clean_block`), cuts text to its bound on a
+//! character boundary (128 KiB of a prompt or reply; 6 lines and 400
+//! characters of a note or end, trimmed) and sets `truncated`, then hands
+//! the room one batch, which reaches guests as one `Rows` frame. `refused`
+//! lists request indexes (the room's batch indexes mapped back), ascending,
+//! with `code` one of `bad_id`, `empty` (a note without text), `too_long`,
+//! `not_clean`, `rate` (more than a burst of 5 notes, one more per 20 s);
+//! `seq` is the room's row seq after the batch; `last_row` is `{id, idx}` of
+//! the host's last `prompt` or `reply` (what capture resumes after), or
+//! `null`.
 //!
-//! **`POST /v1/session`** (host): `status` is `idle`, `busy` or `waiting`,
-//! and guests receive it.
+//! A guest's go to the room as one frame, which answers only by the rows it
+//! took coming back to everyone, the guest too: so `accepted` is how many
+//! were sent (none kept here until they come back), `duplicates` and `seq`
+//! are 0, `refused` holds the rows not sent (`bad_id`, and one the room
+//! would refuse for its text, which would drop the whole frame), `ts_ms` is
+//! ignored (the room's clock counts) and `last_row` is the guest's own last
+//! `prompt` or `reply` to have come back. The room drops a frame over its
+//! rate whole and says so in a `notice`; it refuses a note over its rate
+//! alone. 409 `wrong_state` too in a `chat` room.
+//!
+//! **`POST /v1/session`**: what this session's Claude is doing; everyone in
+//! the room receives it (a guest's daemon sends at most 4 changes a second,
+//! the newest always). `status` is `idle`, `busy` or `waiting`;
+//! `doing` is `{verb, path?}` for the tool that runs now, or `null` for
+//! none. A field left out is unchanged; `idle` clears `doing`. `verb` is one
+//! of `coroh_proto::Verb`'s names (else 400 `bad_request`), so no tool's
+//! name or arguments go out; `path` is cleaned to one line, cut to 200
+//! characters, and dropped for a verb that names no file.
 //!
 //! **Code sharing** (host; SYNC streams, served by
 //! [`sync_host`]). `repo_root` on `share` is the session's repository (the
@@ -463,7 +482,8 @@
 //! /v1/code`, then `connecting` again), `joined` (a `chat` room, made by
 //! `coroh host`, is joined too and simply has no rows), `ended`.
 //!
-//! **`GET /v1/rows`** (guest): rows with `seq > after` (default 0), oldest
+//! **`GET /v1/rows`** (host or guest; the room's rows as this daemon got
+//! them, its own among them): rows with `seq > after` (default 0), oldest
 //! first, at most `limit` (default 200, cap 500) and 1 MiB of text (always
 //! at least one). `first`/`last` are the oldest and newest seq held (0 when
 //! empty). The store holds the newest 2000 rows and 8 MiB of text, in
@@ -477,28 +497,32 @@
 //! format and escaping, one builder), one entry per row returned, each
 //! row's text cut to 2000 characters (`…` where cut), the whole block at
 //! most 60,000 characters (`store::FRAMED_ROWS_MAX_CHARS`) with the oldest
-//! rows left out first; the newest row returned is always in it. It is what
-//! the guest's recent-rows tool returns and what its summary reads.
+//! rows left out first; the newest row returned is always in it.
+//! `to=<seq>` leaves out the rows after that one, `others=1` this daemon's
+//! own and `view=pane` the `reply` rows; `limit` and `tail` count what is left, `first` and `last` stay the
+//! store's.
 //!
-//! **`GET /v1/rows/search`** (guest): `q` is 1 to 200 characters (else 400
-//! `bad_query`), matched case-insensitively against row text and tool
-//! names; newest first, at most `limit` (default 20, cap 50); `total`
-//! counts every match. A row's `text` is at most 2000 characters around
-//! its first match (the text's start when only the name matched), with
-//! `excerpt: true` when cut. `framed` is the model-facing block:
-//! `<coroh-session host="NAME">`, one entry per row (`[seq] kind name:
-//! text`, later lines of the text indented two spaces, `…` where cut),
+//! **`GET /v1/rows/search`** (host or guest): `q` is 1 to 200 characters
+//! (else 400 `bad_query`), matched case-insensitively against the text of
+//! prompts, replies and notes (a turn's end repeats its reply); newest
+//! first, at most `limit` (default 20, cap 50); `total` counts every match;
+//! `others=1` as above. A row's `text` is at most 2000 characters around its
+//! first match, with `excerpt: true` when cut. `framed` is the model-facing
+//! block: `<coroh-session host="NAME">`, one entry per row (`[seq] WHO kind:
+//! text`, `WHO` the author's name, later lines of the text indented two
+//! spaces, `…` where cut; a turn's end is `[seq] WHO end` alone),
 //! `</coroh-session>`; the host name attribute-escaped (`&`, `"`, `<`, `>`)
 //! and every `<coroh…`/`</coroh…` look-alike between the tags escaped, so
-//! row text can't close the block or open a look-alike. An empty result is
-//! still a block.
+//! no row text or author's name can close the block or open a look-alike.
+//! An empty result is still a block.
 //!
-//! **`POST /v1/frame`** (guest): `{text}` → `{framed}`, the same
-//! `<coroh-session host="NAME">` block (one builder, `store::session_block`)
-//! around the text cleaned with `clean_block`, for the guest's session
-//! summary. 400 `bad_request` if `text` is missing or not a string; 409
-//! `wrong_state` until the host has been proven (let in once); it answers
-//! after the role ended too; 403 `guest_only` on a host.
+//! **`GET /v1/rows/turn`** (host or guest): the turn row `seq` belongs to:
+//! its author's rows after their `end` before it, up to and including their
+//! next `end`, or their newest row while it runs (`ended: false`). `reply`
+//! is its last `reply` row, `{seq, text, cut}`, the text at most 16,000
+//! characters, or `null`. `framed` as above, with 20,000 characters for a
+//! reply. A row not held, or this daemon's own with `others=1`, is 404
+//! `no_such_row`.
 //!
 //! ### State
 //!
@@ -509,7 +533,7 @@
 //! - Host: `{role: "host", state: "hosting"|"ended", identity_name, room: {kind:
 //!   "co_claude", locked, ticket}, me, host: {id, identity, name},
 //!   members[], requests[], cursor, chat_seq, exposure[], session: {status},
-//!   row_seq, last_row, anchor, code: {available, reason,
+//!   sessions: [{peer, status, doing}], row_seq, last_row, anchor, code: {available, reason,
 //!   root, want: {commits, uncommitted}, grant: {commits, uncommitted},
 //!   uncommitted_reason, head, branch, guests: [{identity, relation,
 //!   asked}]}, ports: [{port, address, listening, open, bytes_in,
@@ -521,7 +545,8 @@
 //!   one the share found; every forwarded connection goes there and
 //!   nowhere else), `listening` whether the last connect found a server, `open` the
 //!   forwarded connections now, `bytes_in` from guests and `bytes_out` to
-//!   them. `session`, `row_seq` and
+//!   them. `sessions` has every member (`doing` `{verb, path?}` or
+//!   `null`), `session` the host's status alone; they, `row_seq` and
 //!   `last_row` are read from the room loop (the last values read, once the
 //!   room has ended). `offers`: `{available, reason, accept, list: [offer],
 //!   kept_bytes}`; an offer is `{id, identity, tip, base, commits, state:
@@ -537,8 +562,8 @@
 //! - Guest: `{role: "guest", state: "connecting"|"pending"|"need_code"|
 //!   "joined"|"ended", identity_name, room: {kind: "co_claude"|"chat", locked} | null, me,
 //!   host: {id, identity, name} | null, join: {code, host_name} | null,
-//!   members[], requests: [], cursor, chat_seq, exposure: [], session,
-//!   row_first, row_seq, last_row: null, ended: {reason, detail?, code?,
+//!   members[], requests: [], cursor, chat_seq, exposure: [], session, sessions,
+//!   row_first, row_seq, last_row, ended: {reason, detail?, code?,
 //!   host_proto?, own_proto?} | null,
 //!   ports: [<guest port>], can_open_ports, code: {grant: {commits, uncommitted},
 //!   host_head, host_branch, fetched: {head, wip, ts} | null, same_repo,
@@ -634,10 +659,13 @@
 //!   own `/v1/stop`), `failed` (a dial or connection failure, or a host that
 //!   broke the protocol's bounds), or the daemon's own `lease`,
 //!   `claude_exited`, `signal`;
-//! - guest daemons only: `{"n","t":"row","row":{…}}` (one per row, backlog
-//!   and live alike), `{"n","t":"session","status"}`,
-//!   `{"n","t":"join","state","code"?,"host_name"?}` (`state` `pending`
-//!   with the code and the host's name, `need_code`, or `joined`),
+//! - `{"n","t":"row","row":{…}}`, one per row the room took, whoever's
+//!   (backlog and live alike), but never a `reply` (`/v1/rows` has them);
+//!   `{"n","t":"session","from","status","doing"?}`, what the Claude of the
+//!   member `from` is doing now;
+//! - guest daemons only: `{"n","t":"join","state","code"?,"host_name"?,"me"?}` (`state` `pending`
+//!   with the code and the host's name, `need_code`, or `joined` with this
+//!   guest's own peer id),
 //!   `{"n","t":"code","grant":{commits,uncommitted},"head","branch"}` (the
 //!   host's grant, `head` and `branch` as state's `code` has them, each time a
 //!   `Code` frame arrives and when an `Info` answer changed the last two),
@@ -657,16 +685,13 @@
 //!   same body twice is not pushed), and `{"n","t":"kicked"}` (before its `ended`; the host's
 //!   reason is not kept).
 //!
-//! The host feed carries no `row` and no `session` events: the host's
-//! client is their source, `/v1/rows` and `/v1/session` answer them, and
-//! `/v1/state` serves `session`, `row_seq` and `last_row`.
-//!
 //! **What a guest daemon does with what the host sends** (all of it is
 //! untrusted on this machine): the connection checks every row frame
 //! (`check_rows` on a live batch, `Row::check` on backlog rows, seqs above
 //! every seq seen, at most 500 backlog rows and 2 MiB plus one 256 KiB
 //! chunk of backlog text, no backlog after its `done` chunk, no rows in a
-//! `chat` room) and a violation ends the role with `failed`; names are
+//! `chat` room) and every activity (a known verb, a clean path of at most
+//! 200 characters, no activity in a `chat` room), and a violation ends the role with `failed`; names are
 //! cleaned to one line and cut to 32 characters, the pairing code to 16,
 //! notices to 200, before they reach state or the feed; a deny reason is
 //! classified to a code and dropped, a kick reason dropped (neither is in
@@ -694,7 +719,8 @@
 //! reset, which would skip the `shared` notice; `after=0` replays everything
 //! while the ring still holds event 1. On a reset: read `/v1/state`, then
 //! `/v1/chat?after=<the last chat seq it has>` until `last` is reached, then
-//! (guest) `/v1/rows?after=<the last row seq it has>` the same way, then
+//! `/v1/rows?after=<the last row seq it has>` the same way (or, with
+//! `view=pane`, until a page is empty), then
 //! re-attach from the state's `cursor`, dropping any chat entry or row
 //! whose seq it already has.
 //!

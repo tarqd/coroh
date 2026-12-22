@@ -11,7 +11,7 @@ import {
   OFFER_USAGE,
 } from '../hooks/guestoffer'
 import { TAKE_NOT_HOST } from '../hooks/offers'
-import { OFFERS_NEED, guestSummary } from '../hooks/view'
+import { OFFERS_NEED } from '../hooks/view'
 
 // Offering work to the host, guest side (hooks/guestoffer.ts, the Offer
 // section in view.tsx), against a stand-in guest daemon: nothing turns it on,
@@ -216,9 +216,8 @@ const PANE = {
 
 async function roomTab($: Engine, surface: (typeof SURFACES)[number]) {
   const ui = await $.ui.mount({ ...PANE, surface })
-  const button = await ui.find({ type: 'Button', key: 'tab:room' })
-  if (!button || button.text.startsWith('• ')) return ui
-  await ui.press({ key: 'tab:room' })
+  if ((await ui.find({ type: 'Button', key: 'tab' }))?.text !== 'Room') return ui
+  await ui.press({ key: 'tab' })
   await ui.unmount()
   return $.ui.mount({ ...PANE, surface })
 }
@@ -231,10 +230,10 @@ const offerRegs = (w: W) => w.regs.filter(r => NAMES.includes(r.name)).map(r => 
 async function joined($: Engine, w: W) {
   await $.session.start(START)
   w.d.feeds.push([
-    { n: 1, t: 'join', state: 'pending', code: '613 207', host_name: HOST },
+    { n: 1, t: 'join', state: 'pending', code: 'J7DK', host_name: HOST },
     { n: 2, t: 'join', state: 'joined' },
   ])
-  expect(await w.run($, `join ${TICKET}`)).toBe('asking to join: the coroh pane shows a pairing code to read to the host')
+  expect(await w.run($, `join ${TICKET}`)).toBe("Asking to join. Read the code in the coroh pane to the host. Once you are in, everyone there sees your prompts and your Claude's notes and replies.")
   await w.clock.settle()
   await w.clock.advance(10)
   await w.clock.settle()
@@ -331,7 +330,7 @@ test('an offer with no base outside the host\'s repository never names code_fetc
 })
 
 const keptRoom = {
-  shape: 'room-9',
+  shape: 'room-10',
   value: {
     role: 'guest',
     state: 'joined',
@@ -339,7 +338,7 @@ const keptRoom = {
     locked: false,
     members: [],
     requests: [],
-    session: { status: 'idle' },
+    session: { status: 'idle' }, sessions: {},
     exposure: [],
     bin: '/opt/coroh',
     told: { join: true, end: false, offer: true },
@@ -621,16 +620,8 @@ for (const surface of SURFACES) {
     expect(t).toContain('#1 def5678 · 3 commits on abc1234 · withdrawn')
     const keys = (await keysOf(ui)).filter(k => k.startsWith('offer'))
     expect(keys).toEqual(['offer-withdraw:4'])
-    expect(guestSummary(w.room(), undefined).text).toContain('Offers: 1')
     await ui.press({ key: 'offer-withdraw:4' })
     expect(w.posts('/v1/offer/withdraw')).toEqual([{ n: 4 }])
     await ui.unmount()
-    expect(guestSummary(w.room(), undefined).text).not.toContain('Offers')
   })
 }
-
-test('guestSummary counts open offers', async ($, on) => {
-  const w = world(on, { offer: { list: [mine(2), mine(1, { state: 'taken' })] } })
-  await joined($, w)
-  expect(guestSummary(w.room(), undefined).text).toBe('Code: on · Offers: 1')
-})

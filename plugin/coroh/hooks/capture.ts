@@ -1,51 +1,59 @@
-// Capture on the host (Phase 2 checkpoints I and PK; plan §4 "Capturing rows
-// on the host"). This file is the data-exfiltration boundary: it alone
-// decides which transcript rows leave the machine, and in what form. Review
-// it alone.
+// Capture, on both sides of a room: the host's from the share on, a guest's
+// from the moment they are let in. This file is the data-exfiltration
+// boundary on every machine in the room: it alone decides which transcript
+// rows leave it, and in what form. Review it alone.
 //
 // - The `session.append` hook (register.tsx) calls `next(e)` first and hands
 //   this file the row as stored (`captureAppend`), so a mod further down the
-//   chain that masks a row masks it for guests too, and a row refused or
+//   chain that masks a row masks it for the others too, and a row refused or
 //   failed is never captured. It only pushes onto a queue; one drain loop
 //   classifies, redacts, cuts and posts.
 // - An allow-list on door and origin (`classify`): the person's own prompt
-//   and the main loop's response (text and tool-use summaries). Nothing
-//   else, no subagent row, no isMeta row. The door `tool-result` is never
-//   hooked (a hook there marks every tool result of every session
-//   `screened_by_plugin`).
-// - What a tool returned never leaves: a tool call is one row with the tool's
-//   name and a one-line summary, and no row kind holds an answer.
+//   and the text of the main loop's response; at the end of a main-loop turn
+//   (`turn.complete`), one `end` row with how its answer opens (`lead`), or
+//   with no text when a note was posted in that turn; and what this Claude
+//   itself hands the `note` tool (`captureNote`). Nothing else, no subagent
+//   row, no isMeta row. The door `tool-result` is never hooked (a hook there
+//   marks every tool result of every session `screened_by_plugin`).
+// - No tool call and nothing a tool returned makes a row. What leaves of a
+//   call is state, not a row: `doingOf`'s verb and, for a tool that names one
+//   file, its path (inside the project; the name alone outside it), replaced
+//   by the next response's.
 // - Every text goes through `$.session.redact` (pieces of at most 100,000
 //   characters); a piece that rejects withholds the whole row's text.
 // - Cut before posting (the daemon's cut is a backstop), posted in order, one
 //   POST /v1/rows at a time, at most 64 rows and 900 KiB of JSON a call.
 // - Where capture starts: at share, armed right after the anchor is read
-//   and before POST /v1/share, never reading existing rows; after a reload,
-//   a backfill of assistant rows after `last_row` (else the anchor), failing
-//   closed to "the newest row on" when there is no candidate or the read is
-//   denied.
-// - Health: rows that do not reach guests are counted in the room view
+//   and before POST /v1/share; for a guest, armed and live when the room
+//   view turns `joined` (guest.ts `guestJoined`). Neither reads an existing
+//   row. After a reload, a backfill of assistant rows after `last_row` (else
+//   a host's anchor), failing closed to "the newest row on" when there is no
+//   candidate or the read is denied.
+// - Health: rows that do not reach the others are counted in the room view
 //   (`capture: { badIds, lost, stopped }`, drawn by the pane and the status
 //   row): ids that are not uuids, rows the daemon refused, a batch dropped
 //   on a 4xx, rows held when a 401 or a failed start or resume stopped
 //   capture (which also sets `stopped`), rows over the queue's cap. The
-//   counts are kept in $.state, so they survive a reload.
+//   counts are kept in $.state, so they survive a reload. (Rows a guest's
+//   room drops for their rate are told by the room's own notice.)
 //
-// Nothing here runs while this session is not sharing: the hook pushes only
-// while a share is starting or capture is live on a host.
+// Nothing here runs while this session is in no room: the hook pushes only
+// while a share is starting or capture is live, and every end path stops it.
 
 import { call } from './daemon'
-import { S, getRoom, setRoom } from './shared'
+import { S, getRoom, isLive, randomHex, setRoom } from './shared'
 import type { $T } from './shared'
 
 // ---- Bounds (proto consts mirrored; plan §1 "Bounds") -------------------------
 
 /** Prompt and Reply text: 128 KiB of UTF-8. */
 export const ROW_TEXT_MAX = 128 * 1024
-/** A tool summary: one line of at most 200 characters. */
-export const TOOL_SUMMARY_MAX = 200
-/** A tool name: at most 128 characters. */
-export const TOOL_NAME_MAX = 128
+/** A note's or turn end's text. */
+export const NOTE_MAX_CHARS = 400
+export const NOTE_MAX_LINES = 6
+/** How much of its answer a turn's end says (`lead`). */
+export const LEAD_CHARS = 280
+export const LEAD_LINES = 3
 /** Rows per POST /v1/rows. */
 export const BATCH_ROWS = 64
 /** JSON bytes per POST /v1/rows (the daemon takes 1 MiB). */
@@ -80,14 +88,17 @@ export type CaptureEntry = {
   message: { type?: unknown; isMeta?: unknown; content?: unknown }
 }
 
-export type RowKind = 'prompt' | 'reply' | 'tool'
+export type RowKind = 'prompt' | 'reply' | 'note' | 'end'
+
+/** What guests are told of a running tool (the daemon's own verbs). */
+export type Verb = 'edit' | 'write' | 'read' | 'search' | 'run' | 'web' | 'agent' | 'session' | 'code' | 'tool'
+export type Doing = { verb: Verb; path?: string }
 
 /** A row before redaction and cutting. */
 export type RowDraft = {
   id: string
   idx: number
   kind: RowKind
-  name?: string
   text: string
 }
 
@@ -137,72 +148,103 @@ export function showPath(path: string, root: string | undefined): string {
   return abs.startsWith(prefix) ? abs.slice(prefix.length) : base
 }
 
-/** The one-line summary of a tool_use block (before redaction and cutting). */
-function summary(name: string, input: unknown, root: string | undefined): string {
-  const i = input && typeof input === 'object' ? (input as Record<string, unknown>) : {}
-  if (name === 'Bash' && typeof i.command === 'string') return firstLine(i.command)
-  if ((name === 'Read' || name === 'Edit' || name === 'Write') && typeof i.file_path === 'string') {
-    return firstLine(showPath(i.file_path, root))
-  }
-  return ''
+/** The tools that name one file, by their input's field for it. */
+const FILE_TOOLS: Record<string, { verb: Verb; field: string }> = {
+  Edit: { verb: 'edit', field: 'file_path' },
+  MultiEdit: { verb: 'edit', field: 'file_path' },
+  NotebookEdit: { verb: 'edit', field: 'notebook_path' },
+  Write: { verb: 'write', field: 'file_path' },
+  Read: { verb: 'read', field: 'file_path' },
+}
+const OTHER_TOOLS: Record<string, Verb> = {
+  Grep: 'search',
+  Glob: 'search',
+  LS: 'search',
+  Bash: 'run',
+  BashOutput: 'run',
+  KillShell: 'run',
+  Monitor: 'run',
+  WebFetch: 'web',
+  WebSearch: 'web',
+  Task: 'agent',
+  Agent: 'agent',
 }
 
-function firstLine(s: string): string {
-  return s.split(/\r\n|\r|\n/, 1)[0] ?? ''
+/**
+ * What guests are told of a tool that runs: a verb of a closed list and, for
+ * the tools that read or change one file, its path as `showPath` gives it.
+ * Never a command, a pattern, an address or a tool's name. `undefined`: the
+ * tool changes nothing about what is shown.
+ */
+export function doingOf(name: string, input: unknown, root: string | undefined): Doing | undefined {
+  const file = Object.hasOwn(FILE_TOOLS, name) ? FILE_TOOLS[name] : undefined
+  if (file) {
+    const path = input && typeof input === 'object' ? (input as Record<string, unknown>)[file.field] : undefined
+    return typeof path === 'string' && path ? { verb: file.verb, path: showPath(path, root) } : { verb: file.verb }
+  }
+  const verb = Object.hasOwn(OTHER_TOOLS, name) ? OTHER_TOOLS[name] : undefined
+  if (verb) return { verb }
+  if (name === 'mcp__coroh__note') return undefined
+  if (name.startsWith('mcp__coroh__session_')) return { verb: 'session' }
+  if (name.startsWith('mcp__coroh__code_')) return { verb: 'code' }
+  return { verb: 'tool' }
+}
+
+/**
+ * The lines of an answer worth quoting: not blank, no fence and no code
+ * inside one, a heading's `#`s and the `**` around a whole line off. With
+ * nothing left, the lines as they are.
+ */
+function leadLines(answer: string): string[] {
+  const raw = answer.split(/\r\n|\r|\n/).filter(l => l.trim())
+  const out: string[] = []
+  let fence = ''
+  for (const line of raw) {
+    const mark = /^\s*(`{3,}(?!.*`)|~{3,})/.exec(line)?.[1]
+    if (fence) {
+      if (mark?.startsWith(fence) && line.trim() === mark) fence = ''
+    } else if (mark) fence = mark
+    else out.push(line.replace(/^\s*#{1,6}\s+/, '').replace(/^\s*\*\*([^*]+)\*\*\s*$/, '$1'))
+  }
+  return out.length ? out : raw
+}
+
+/** What a turn's end says: the first LEAD_LINES of `leadLines`, at most LEAD_CHARS characters, `…` when cut. */
+export function lead(answer: string): string {
+  const lines = leadLines(answer)
+  const c = cutChars(lines.slice(0, LEAD_LINES).join('\n').trim(), LEAD_CHARS)
+  return c.cut || lines.length > LEAD_LINES ? `${cutChars(c.text, LEAD_CHARS - 1).text.trimEnd()}…` : c.text
 }
 
 /**
  * The allow-list: which wire rows one transcript row makes. Everything not
- * named here makes none. `id` is the row's uuid lowercased (checked later); `idx`
- * is 0 for the text row, 1 + k for the k-th tool_use.
+ * named here makes none; a tool call makes none either (`doingOf` is all
+ * that is said of one). `id` is the row's uuid lowercased (checked later).
  */
-export function classify(entry: CaptureEntry, opts: { root: string | undefined }): RowDraft[] {
-  if (entry.agentId !== undefined) return []
+export function classify(entry: CaptureEntry): RowDraft[] {
+  if (entry.agentId !== undefined || entry.message?.isMeta) return []
   const kind = typeof entry.origin?.kind === 'string' ? entry.origin.kind : ''
-  const id = String(entry.uuid ?? '').toLowerCase()
-  const bs = blocks(entry.message?.content)
-  if (entry.message?.isMeta) return []
-  switch (entry.door) {
-    case 'prompt': {
-      if (!PERSON.includes(kind) || entry.message?.type !== 'user') return []
-      const text = textOf(bs)
-      return text ? [{ id, idx: 0, kind: 'prompt', text }] : []
-    }
-    case 'response': {
-      if (kind !== 'model' || entry.message?.type !== 'assistant') return []
-      const out: RowDraft[] = []
-      const text = textOf(bs)
-      if (text) out.push({ id, idx: 0, kind: 'reply', text })
-      let k = 0
-      for (const b of bs) {
-        if (b.type !== 'tool_use') continue
-        const name = typeof b.name === 'string' && b.name ? b.name : 'tool'
-        out.push({ id, idx: 1 + k, kind: 'tool', name, text: summary(name, b.input, opts.root) })
-        k++
-      }
-      return out
-    }
-    default:
-      return []
+  const row = (kind: RowKind): RowDraft[] => {
+    const text = textOf(blocks(entry.message?.content))
+    return text ? [{ id: String(entry.uuid ?? '').toLowerCase(), idx: 0, kind, text }] : []
   }
+  if (entry.door === 'prompt') return PERSON.includes(kind) && entry.message?.type === 'user' ? row('prompt') : []
+  return isModelRow(entry) ? row('reply') : []
+}
+
+/** A main-loop response of the model's. */
+function isModelRow(entry: CaptureEntry): boolean {
+  return entry.door === 'response' && entry.agentId === undefined && entry.origin?.kind === 'model' && entry.message?.type === 'assistant' && !entry.message.isMeta
 }
 
 /**
  * Backfill: a row read through `$.session.messages` carries no door and no
- * origin, so only assistant rows are sent (Reply from `text`, Tool from
- * `toolUses`); every user-role row is dropped.
+ * origin, so only assistant rows' text is sent; every user-role row is
+ * dropped.
  */
-export function classifyRead(m: { role?: unknown; text?: unknown; toolUses?: unknown; uuid?: unknown }, root: string | undefined): RowDraft[] {
-  if (m.role !== 'assistant' || typeof m.uuid !== 'string') return []
-  const id = m.uuid.toLowerCase()
-  const out: RowDraft[] = []
-  if (typeof m.text === 'string' && m.text) out.push({ id, idx: 0, kind: 'reply', text: m.text })
-  const uses = Array.isArray(m.toolUses) ? m.toolUses : []
-  uses.forEach((u: any, k: number) => {
-    const name = typeof u?.tool === 'string' && u.tool ? u.tool : 'tool'
-    out.push({ id, idx: 1 + k, kind: 'tool', name, text: summary(name, u?.input, root) })
-  })
-  return out
+export function classifyRead(m: { role?: unknown; text?: unknown; uuid?: unknown }): RowDraft[] {
+  if (m.role !== 'assistant' || typeof m.uuid !== 'string' || typeof m.text !== 'string' || !m.text) return []
+  return [{ id: m.uuid.toLowerCase(), idx: 0, kind: 'reply', text: m.text }]
 }
 
 // ---- Row identity -----------------------------------------------------------------
@@ -333,17 +375,20 @@ async function redact($: $T, text: string): Promise<{ text: string; cut: boolean
 /** One draft redacted and cut to its bounds, as the daemon takes it. */
 async function finish($: $T, d: RowDraft): Promise<WireRow> {
   const row: WireRow = { ...d, truncated: false }
-  if (d.name !== undefined) row.name = cutChars(wellFormed(firstLine(d.name)), TOOL_NAME_MAX).text || 'tool'
-  const src = d.kind === 'tool' ? firstLine(d.text) : d.text
-  const r = await redact($, src)
+  const r = await redact($, d.text)
   if (!r) {
     row.text = WITHHELD
     return row
   }
   const text = wellFormed(r.text)
-  if (d.kind === 'tool') {
-    const c = cutChars(firstLine(text), TOOL_SUMMARY_MAX)
+  if (d.kind === 'end') {
+    // Cut after it was redacted, so no credential is cut in half unmasked.
+    row.text = lead(text)
+  } else if (d.kind === 'note') {
+    const lines = text.trim().split('\n')
+    const c = cutChars(lines.slice(0, NOTE_MAX_LINES).join('\n'), NOTE_MAX_CHARS)
     row.text = c.text
+    row.truncated = c.cut || lines.length > NOTE_MAX_LINES || r.cut
   } else {
     const c = cutBytes(text, ROW_TEXT_MAX)
     row.text = c.text
@@ -358,7 +403,8 @@ const C: {
   /** `starting`: queueing, not sending (a share or a backfill in progress); `live`: sending. */
   phase: 'off' | 'starting' | 'live'
   gen: number
-  queue: CaptureEntry[]
+  /** Transcript rows, and rows made here (a turn's end). */
+  queue: (CaptureEntry | { made: RowDraft })[]
   draining: boolean
   /** Ids the backfill sent; the queue skips them. */
   sent: Set<string>
@@ -367,7 +413,11 @@ const C: {
   lost: number
   stopped: boolean
   root: string | undefined
-  /** The session.state posts, one at a time. */
+  /** A note was posted in the turn that runs: its end says nothing more. */
+  noted: boolean
+  /** The status `session.state` said last, also while nothing is shared; undefined until this load heard one. */
+  seen: string | undefined
+  /** The POST /v1/session calls, one at a time. */
   status: Promise<void>
 } = {
   phase: 'off',
@@ -379,6 +429,8 @@ const C: {
   lost: 0,
   stopped: false,
   root: undefined,
+  noted: false,
+  seen: undefined,
   status: Promise.resolve(),
 }
 
@@ -388,7 +440,7 @@ export function captureStats(): { badIds: number; lost: number; stopped: boolean
 }
 
 function alive(gen: number): boolean {
-  return gen === C.gen && C.phase !== 'off' && S.mode === 'host'
+  return gen === C.gen && C.phase !== 'off' && isLive()
 }
 
 /** Stop capturing and forget the queue (the counts stay: the room view holds them). */
@@ -397,11 +449,12 @@ export function stopCapture(): void {
   C.phase = 'off'
   C.queue = []
   C.sent = new Set()
+  C.noted = false
 }
 
 /**
- * At share, after the anchor was read and before POST /v1/share: rows from
- * now on are queued (not sent until `goLive`). Nothing already in the
+ * At share, after the anchor was read and before POST /v1/share, and when a
+ * guest is let in: rows from now on are queued (not sent until `goLive`). Nothing already in the
  * transcript is ever read for sending. A fresh room starts its counts at 0.
  */
 export function armCapture(): void {
@@ -412,10 +465,10 @@ export function armCapture(): void {
   C.phase = 'starting'
 }
 
-/** Write the counts into the room view (host only), for the pane and the status row. */
+/** Write the counts into the room view, for the pane and the status row. */
 function noteHealth($: $T): void {
   const capture = { badIds: C.badIds, lost: C.lost, stopped: C.stopped }
-  setRoom($, v => (v && v.role === 'host' ? { ...v, capture } : v)).catch(() => undefined)
+  setRoom($, v => (v ? { ...v, capture } : v)).catch(() => undefined)
 }
 
 function noteLost($: $T, n: number): void {
@@ -458,28 +511,75 @@ export async function appendStored<R>(
 }
 
 /**
- * The hook's half: keep the stored row if capture is starting or live on a
- * host, and wake the drain. Synchronous apart from the wake.
+ * The hook's half: keep the stored row if capture is starting or live, and
+ * wake the drain. Synchronous apart from the wake.
  */
 export function captureAppend($: $T, e: CaptureEntry): void {
-  const take = C.phase === 'starting' || (C.phase === 'live' && S.mode === 'host')
+  const take = C.phase === 'starting' || isCapturing()
   if (!take) return
+  enqueue($, { door: e.door, origin: e.origin, uuid: e.uuid, agentId: e.agentId, message: e.message })
+  if (isModelRow(e)) captureDoing($, blocks(e.message.content))
+}
+
+function isCapturing(): boolean {
+  return C.phase === 'live' && isLive()
+}
+
+function enqueue($: $T, item: (typeof C.queue)[number]): void {
   if (C.queue.length >= QUEUE_MAX) {
     noteLost($, 1)
     return
   }
-  C.queue.push({ door: e.door, origin: e.origin, uuid: e.uuid, agentId: e.agentId, message: e.message })
+  C.queue.push(item)
   if (C.phase === 'live') kick($)
+}
+
+/** A row made here, not taken from the transcript: a random id, then as any other. */
+function captureMade($: $T, kind: 'note' | 'end', text: string): void {
+  if (isCapturing()) enqueue($, { made: { id: randomHex(16), idx: 0, kind, text } })
+}
+
+/** The `turn.complete` hook's half: a main-loop turn's end, while capture is live; how its answer opens, unless a note said it. */
+export function captureTurnEnd($: $T, e: { agentId?: string; answer: string }): void {
+  if (e.agentId !== undefined) return
+  captureMade($, 'end', C.noted ? '' : e.answer)
+  C.noted = false
+}
+
+/** The `note` tool's text as a row; false while capture is not live. A subagent's note does not stand for the turn's end. */
+export function captureNote($: $T, text: string, agentId?: string): boolean {
+  if (!isCapturing()) return false
+  captureMade($, 'note', text)
+  if (agentId === undefined) C.noted = true
+  return true
+}
+
+/** A response row came: what its first tool call does, or nothing running for a row with none. */
+function captureDoing($: $T, bs: Block[]): void {
+  const use = bs.find(b => b.type === 'tool_use')
+  const doing = use ? doingOf(typeof use.name === 'string' ? use.name : '', use.input, C.root) : null
+  if (doing === undefined) return
+  postSession($, async () => {
+    if (!doing?.path) return { doing }
+    // A path is text like any other: masked, or left out when it can't be.
+    const r = await redact($, doing.path)
+    return { doing: r ? { verb: doing.verb, path: wellFormed(r.text) } : { verb: doing.verb } }
+  })
 }
 
 /** `session.state`: post the status while capture is live. */
 export function captureStatus($: $T, status: unknown): void {
-  if (C.phase !== 'live' || S.mode !== 'host') return
   if (typeof status !== 'string') return
+  C.seen = status
+  postSession($, async () => ({ status }))
+}
+
+/** One POST /v1/session after the ones before it; a failure is let go (the next one says it anew). */
+function postSession($: $T, body: () => Promise<object>): void {
   const conn = S.conn
-  if (!conn) return
+  if (!isCapturing() || !conn) return
   C.status = C.status
-    .then(() => call($, conn, 'POST', '/v1/session', { status }, 5000))
+    .then(async () => call($, conn, 'POST', '/v1/session', await body(), 5000))
     .then(
       () => undefined,
       () => undefined,
@@ -495,7 +595,7 @@ async function readRoot($: $T): Promise<string | undefined> {
   }
 }
 
-/** After a successful share (mode host): live. */
+/** After a successful share, or once a guest was let in: live. */
 export async function startCapture($: $T): Promise<void> {
   if (C.phase !== 'starting') return
   const gen = C.gen
@@ -507,10 +607,12 @@ export async function startCapture($: $T): Promise<void> {
     if (gen !== C.gen || C.phase !== 'starting') return
     C.phase = 'live'
     kick($)
+    // Let in, or shared, while a turn runs: the room thinks it idle.
+    if (C.seen !== undefined && C.seen !== 'idle') captureStatus($, C.seen)
   } finally {
-    // Anything but going live while still hosting is a failed start.
+    // Anything but going live while still in the room is a failed start.
     if (gen === C.gen && C.phase === 'starting') {
-      if (S.mode === 'host') stopFailed($, C.queue.length)
+      if (isLive()) stopFailed($, C.queue.length)
       else stopCapture()
     }
   }
@@ -524,7 +626,7 @@ export async function startCapture($: $T): Promise<void> {
  * nothing. Queue entries that came meanwhile go after, minus ids sent.
  */
 export async function resumeCapture($: $T, st: any): Promise<void> {
-  if (C.phase === 'live' && S.mode === 'host') return
+  if (isCapturing()) return
   stopCapture()
   C.phase = 'starting'
   const gen = C.gen
@@ -537,7 +639,7 @@ export async function resumeCapture($: $T, st: any): Promise<void> {
     await resume($, gen, st)
   } finally {
     if (gen === C.gen && C.phase === 'starting') {
-      if (S.mode === 'host') stopFailed($, C.queue.length)
+      if (isLive()) stopFailed($, C.queue.length)
       else stopCapture()
     }
   }
@@ -565,7 +667,7 @@ async function resume($: $T, gen: number, st: any): Promise<void> {
       if (!alive(gen)) return
       // A deny (or a failed read): fail closed, nothing old is sent.
       if (!Array.isArray(got)) break
-      for (const m of got) drafts.push(...classifyRead(m, C.root))
+      for (const m of got) drafts.push(...classifyRead(m))
       const tail = got.at(-1)?.uuid
       if (got.length < 4096 || typeof tail !== 'string') break
       after = tail
@@ -577,7 +679,10 @@ async function resume($: $T, gen: number, st: any): Promise<void> {
   }
   if (!alive(gen)) return
   C.phase = 'live'
-  // Capture runs again: the standing "capture has stopped" line goes.
+  // One said during the backfill was not posted: a turn that ended meanwhile
+  // would look busy to the others until the next one.
+  if (C.seen !== undefined) captureStatus($, C.seen)
+  // Capture runs again: the standing "stopped being shared" line goes.
   if (C.stopped) {
     C.stopped = false
     noteHealth($)
@@ -639,10 +744,14 @@ async function drain($: $T): Promise<void> {
         bytes = 0
         continue
       }
-      const entry = C.queue.shift() as CaptureEntry
+      const entry = C.queue.shift() as (typeof C.queue)[number]
+      if ('made' in entry) {
+        if (!(await add(entry.made))) return
+        continue
+      }
       const id = String(entry.uuid ?? '').toLowerCase()
       if (C.sent.has(id)) continue
-      const drafts = classify(entry, { root: C.root })
+      const drafts = classify(entry)
       if (drafts.length && !isUuid(id)) {
         noteBad($, 1)
         continue
@@ -651,7 +760,7 @@ async function drain($: $T): Promise<void> {
     }
   } finally {
     C.draining = false
-    if (C.phase === 'live' && S.mode === 'host' && C.queue.length) kick($)
+    if (isCapturing() && C.queue.length) kick($)
   }
 }
 

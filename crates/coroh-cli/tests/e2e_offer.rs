@@ -237,18 +237,13 @@ fn a_guests_commits_reach_the_host_only_as_a_coroh_ref_through_frames() {
     type_line(&mut gt, "/coroh trust");
     gt.wait_until("the guest's trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(&mut gt, &format!("/coroh join {ticket}"));
-    gt.wait_until("the join answer", T, |s| squeezed(s).contains("askingtojoin"));
+    gt.wait_until("the join answer", T, |s| squeezed(s).contains("Askingtojoin"));
     let g = guest.daemon();
     let st = g.wait_state(&mut gt, "pending", |v| v["state"] == "pending");
     let code = st["join"]["code"].as_str().unwrap().to_owned();
     assert_eq!(st["code"]["repo"], "ok", "the guest's repository as its daemon opened it: {st}");
-    ht.wait_text(&format!("waiting: {gname}"), T);
-    let s = ht.wait_text("the code they read to you", T);
-    let at = s.locate("the code they read to you").unwrap();
-    ht.click((at.0, at.1 + 2));
-    ht.type_text(&code);
-    ht.pump(Duration::from_millis(200));
-    ht.send(b"\r");
+    ht.wait_text(&format!("{gname} wants to join"), T);
+    enter_code(&mut ht, &code);
     g.wait_state(&mut gt, "joined with the host's grant", |v| {
         v["state"] == "joined" && v["code"]["grant"] == json!({ "commits": true, "uncommitted": true })
     });
@@ -264,8 +259,7 @@ fn a_guests_commits_reach_the_host_only_as_a_coroh_ref_through_frames() {
         .and_then(|m| m["identity"].as_str())
         .expect("the guest's identity")[..16]
         .to_owned();
-    ht.send(b"\x1b");
-    ht.pump(Duration::from_millis(300));
+    to_composer(&mut ht);
 
     // Chat both ways through the panes.
     let s = ht.wait_text("to people, not to Claude", T);
@@ -446,7 +440,7 @@ fn a_guests_commits_reach_the_host_only_as_a_coroh_ref_through_frames() {
     assert_eq!(repos.git(&repos.host, &["rev-parse", &offer_ref2]), tip2, "{offer_ref2}");
     let reply = format!("{taken}-2");
     let rows = g.wait_rows(&mut gt, |rows| rows.iter().any(|r| r["kind"] == "reply" && text_of(r).contains(&reply)));
-    assert!(rows.iter().any(|r| r["kind"] == "tool" && r["name"] == TAKE), "no Tool row of the take: {rows:#?}");
+    assert!(!rows.iter().any(|r| r["kind"] == "tool"), "a row of a tool call: {rows:#?}");
     // The session's rows (chat rows carry their author's name by design).
     let rows: Vec<Value> = rows.into_iter().filter(|r| r["kind"] != "chat").collect();
     for needle in ["<coroh-offer", "coroh-offer kind", subject_a.as_str(), subject_c.as_str(), gname.as_str(), offer_ref2.as_str()] {
@@ -1052,10 +1046,10 @@ fn text_of(r: &Value) -> &str {
     r["text"].as_str().unwrap_or_default()
 }
 
-/// The rows whose text or name holds `needle`.
+/// The rows whose text holds `needle`.
 fn rows_holding<'a>(rows: &'a [Value], needle: &str) -> Vec<&'a Value> {
     rows.iter()
-        .filter(|r| text_of(r).contains(needle) || r["name"].as_str().is_some_and(|n| n.contains(needle)))
+        .filter(|r| text_of(r).contains(needle))
         .collect()
 }
 
@@ -1192,6 +1186,22 @@ fn launch(bin: &Path, home: &ClaudeHome, who: &Person, label: &str, args: &[&str
     t
 }
 
+/// The code into the host's join dialog, as a person would: typed straight
+/// away if the dialog took the keys, after a click on the field if it says it
+/// did not.
+fn enter_code(t: &mut Term, code: &str) {
+    t.wait_text("4-character code", T);
+    let s = t.settle(Duration::from_millis(500), Duration::from_secs(3));
+    if s.contains("Click the code field to type.") {
+        eprintln!("the join dialog did not take the keys: a click first");
+        let Some(at) = s.locate("4 characters") else { t.fail(&format!("no code field:\n{s}")) };
+        t.click((at.0, at.1 + 2));
+    }
+    t.type_text(code);
+    t.pump(Duration::from_millis(200));
+    t.send(b"\r");
+}
+
 /// `/coroh share`, `/coroh trust`, `/coroh share`: the host's daemon and ticket.
 fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh share");
@@ -1199,16 +1209,17 @@ fn trust_and_share(t: &mut Term, host: &Person) -> (Daemon, String) {
     type_line(t, "/coroh trust");
     t.wait_until("the trust answer", T, |s| squeezed(s).contains("willrunit"));
     type_line(t, "/coroh share");
-    t.wait_text("this session is shared", T);
+    t.wait_until("the share answer", T, |s| squeezed(s).contains("Sharing.Invitecopied:"));
     let h = host.daemon();
     let ticket = h.get("/v1/state").json()["room"]["ticket"].as_str().expect("a ticket").to_owned();
     (h, ticket)
 }
 
-/// Press the pane Button drawn as `label` (the tabs `[ Room ]` and
-/// `[ Chat ]`), then wait for the other tab's Button, which says the press
-/// took. The pane may redraw between the look and the press (a notice line
-/// arriving moves the rows), so a press that did not take is tried again.
+/// Press the pane Button drawn as `label` (`[ Room ]` or `[ Chat ]`: one
+/// Button, named after the view it goes to), then wait for the other name,
+/// which says the press took. The pane may redraw between the look and the
+/// press, and Claude Code drops a second click on one spot within about a
+/// second, so a press that did not take is tried again.
 #[track_caller]
 fn click_text(t: &mut Term, label: &str) {
     let other = if label == "[ Room ]" { "[ Chat ]" } else { "[ Room ]" };

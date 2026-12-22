@@ -16,7 +16,7 @@ behave at all.
 
 Placeholders: `<coroh>` is the absolute path of a coroh binary
 (`cargo build --release --locked -p coroh-cli` makes `target/release/coroh`),
-`<ticket>` the ticket `/coroh share` prints, `<code>` the pairing code a
+`<ticket>` the ticket in the invite `/coroh share` copies, `<code>` the pairing code a
 guest's pane shows, `<P>` the host's port (a dev server you start, for
 example `python3 -m http.server 3000`, or a Vite, Next, webpack or Rails dev
 server), `<L>` the local port the guest's Open button names or the pane
@@ -69,10 +69,10 @@ block of user settings).
 
 ### 3. Admitting while a port is shared (desktop)
 
-- Do: with `<P>` shared, a guest runs `/coroh join <ticket>`. Read the join
-  request line in the host's pane, then admit the guest. Then the guest
+- Do: with `<P>` shared, a guest runs `/coroh join <ticket>`. Read the host's
+  `Join request` pane, then admit the guest. Then the guest
   leaves (`/coroh stop`) and joins again.
-- Expect: the request line says "admitting also gives them your port <P>"; the
+- Expect: it says "admitting also gives them your port <P>"; the
   notice after the admit names it; with no port shared, the older texts are
   unchanged. After the guest's polite leave and join, it shows as a new
   request again (it must be admitted again) and the line reads sensibly for a
